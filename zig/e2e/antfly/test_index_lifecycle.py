@@ -30,6 +30,7 @@ import requests
 from conftest import IndexReadinessProtocolError, ready_index_status
 from helpers import assert_created_index, json_doc, upsert, wait_until
 from test_backup_restore import (
+    _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     both_replication_backends,
     three_by_three_backup_cluster as _cluster_fixture,
@@ -3332,40 +3333,38 @@ def test_serverless_schema_migration_republishes_versioned_full_text_indexes(
     assert ready_index_status(next_index, until="complete") is not None
 
 
+def _leann_index_definition():
+    return {
+        "type": "embeddings",
+        "external": True,
+        "dimension": 8,
+        "algorithm": "leann",
+        "leann": {"max_degree": 16},
+    }
+
+
+def _leann_vector(i):
+    # Deterministic points over a few clusters with distinct final coordinates.
+    return [float((i * (j + 3)) % 17) + (i % 5) * 0.01 for j in range(7)] + [i * 0.05]
+
+
+def _leann_doc(index, i):
+    return {
+        "body": f"leann {i}",
+        "_embeddings": {index: _pack_f32_le(_leann_vector(i))},
+    }
+
+
 @pytest.mark.parametrize("count", [32, 300], ids=["exact-buffer", "graph"])
 def test_leann_index_returns_exact_nearest_first(stateful_api, count):
     """LEANN's exact buffer and built graph both rank the nearest first."""
     table = f"leann_e2e_{time.time_ns()}"
     index_name = "leann_vectors"
-    dims = 8
     # Retain the graph case above the default build threshold of 256, and
     # qualify the equally searchable exact buffer before a graph exists.
     stateful_api.create_table(table, num_shards=1)
-    stateful_api.create_index(
-        table,
-        index_name,
-        {
-            "type": "embeddings",
-            "external": True,
-            "dimension": dims,
-            "algorithm": "leann",
-            "leann": {"max_degree": 16},
-        },
-    )
-
-    def vector(i: int) -> list[float]:
-        # Deterministic points over a few clusters; the last coordinate makes
-        # each one distinct.
-        base = [float((i * (j + 3)) % 17) + (i % 5) * 0.01 for j in range(dims - 1)]
-        return base + [i * 0.05]
-
-    docs = {
-        f"doc:{i:04d}": {
-            "body": f"leann {i}",
-            "_embeddings": {index_name: _pack_f32_le(vector(i))},
-        }
-        for i in range(count)
-    }
+    stateful_api.create_index(table, index_name, _leann_index_definition())
+    docs = {f"doc:{i:04d}": _leann_doc(index_name, i) for i in range(count)}
     stateful_api.batch_write(table, inserts=docs, sync_level="full_index")
 
     def ready():
@@ -3386,7 +3385,7 @@ def test_leann_index_returns_exact_nearest_first(stateful_api, count):
         result = stateful_api.query_table(
             table,
             {
-                "embeddings": {index_name: _pack_f32_le(vector(i))},
+                "embeddings": {index_name: _pack_f32_le(_leann_vector(i))},
                 "indexes": [index_name],
                 "limit": 10,
             },
@@ -3396,3 +3395,83 @@ def test_leann_index_returns_exact_nearest_first(stateful_api, count):
         # The exact match comes first, not merely somewhere in the top 10.
         assert hits[0]["_id"] == f"doc:{i:04d}", [hit["_id"] for hit in hits]
         assert len({hit["_id"] for hit in hits}) == len(hits)
+
+
+@both_replication_backends
+def test_hosted_leann_index_recovers_graph_and_accepts_more_writes(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "hosted_leann"
+    index = "leann_vectors"
+
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(
+            cluster,
+            session,
+            table,
+            {"num_shards": 1, "indexes": {index: _leann_index_definition()}},
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={f"doc:{i:04d}": _leann_doc(index, i) for i in range(300)},
+            sync_level="full_index",
+            timeout_s=60,
+        )
+
+        def assert_neighbors(voter, key, point, deleted=None):
+            def find():
+                reply = session.post(
+                    f"{cluster.data_api_urls[voter]}/tables/{table}/query",
+                    json={
+                        "embeddings": {index: _pack_f32_le(_leann_vector(point))},
+                        "indexes": [index],
+                        "limit": 10,
+                    },
+                    timeout=10,
+                )
+                if reply.status_code == 503:
+                    return None
+                assert reply.status_code == 200, (reply.text, cluster.debug_logs())
+                hits = _response_hit_ids(reply.json())
+                if hits and hits[0] == key and deleted not in hits:
+                    return hits
+                return None
+
+            hits = wait_until(find, timeout_s=60)
+            assert hits, (voter, key, cluster.debug_logs())
+            assert len(hits) == len(set(hits)), hits
+
+        def assert_replicated_graphs(voters):
+            if cluster.backend != "quepaxa":
+                return
+            for voter in voters:
+                root = cluster.root / f"data-{cluster.data_node_ids[voter]}-replicas"
+                assert wait_until(
+                    lambda: next(root.rglob("leann.replica"), None), timeout_s=30
+                ), (voter, cluster.debug_logs())
+
+        assert_neighbors(0, "doc:0007", 7)
+        assert_replicated_graphs((0, 1, 2))
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert_neighbors(voter, "doc:0299", 299)
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={"replacement": _leann_doc(index, 7)},
+            deletes=("doc:0007",),
+            sync_level="full_index",
+            offline_data=(0,),
+            timeout_s=60,
+        )
+        for voter in (1, 2):
+            assert_neighbors(voter, "replacement", 7, deleted="doc:0007")
+        assert_replicated_graphs((1, 2))

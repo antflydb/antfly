@@ -35842,7 +35842,7 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, alias_index_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_pending, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, alias_index_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             alias_target: ?struct { namespace: doc_identity.Namespace, name: []const u8 } = null,
             dag_index: ?@import("dag_activation_contract.zig").IndexStatusRequest = null,
@@ -36315,6 +36315,7 @@ pub const DB = struct {
                 defer read.abort();
                 try @import("relational/integrity/json.zig").write(try @import("empty_generation_handoff.zig").loadInstallReceipt(&read), &stream);
             },
+            .leann_pending => try stream.write(self.core.index_manager.needsReplicatedLeannPlan()),
             .leann_plan => {
                 const proposals = try self.planLeannRecords(alloc);
                 defer index_manager_mod.IndexManager.freeLeannProposals(alloc, proposals);
@@ -37435,7 +37436,7 @@ pub const DB = struct {
         try enrichment_runtime_mod.reembedDenseDocumentsSession(runtime, alloc, requests, dims, out, found, session);
     }
 
-    /// Leader only: plans the next LEANN record of every replicated LEANN
+    /// Owner only: plans the next LEANN record of every replicated LEANN
     /// index. The caller proposes each proposal's records in order as
     /// `BatchRequest.leann_record` commands. Free with
     /// `IndexManager.freeLeannProposals`.

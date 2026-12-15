@@ -2073,6 +2073,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .shard_id = expected.shard_id,
                     .range_id = expected.range_id,
                 })) return error.IdentityNamespaceMismatch;
+            } else if (req.leann_record != null) {
+                if (comptime !linked_storage) return error.UnsupportedTableCommand;
+                if (work_token == null) return error.ShardWorkChanged;
+                if (self.binding.native_first or req.sync_level != .write or identity != null or
+                    fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
+                try types.validateLeannRecordCommand(req);
             } else if (req.graph_endpoint_cleanup) {
                 if (work_token == null) return error.ShardWorkChanged;
                 if (self.binding.native_first or !req.graph_endpoint_cleanup_planned or req.sync_level != .write or
@@ -2461,7 +2467,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null)
+                    } else if (isDagActivationCommand(req) or req.leann_record != null or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null)
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -2696,7 +2702,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req)) {
+            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and req.leann_record == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req)) {
                 proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
             }
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
@@ -3146,7 +3152,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 false;
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
-            if (routing.has_dag and !isDagActivationCommand(req) and req.relational_generation_gc == null) {
+            if (routing.has_dag and !isDagActivationCommand(req) and req.leann_record == null and req.relational_generation_gc == null) {
                 // Multi-shard graph effects use the shared transaction
                 // coordinator. Fenced artifact commands stage the input on
                 // the source shard and finalize co-located effects.
@@ -3156,7 +3162,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (record.sql_persistence != null or (record.sql_materialized_view_id != null and !materialized_refresh) or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
             try checkRouteScope(fence, routing);
-            if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
+            if (history_control or req.leann_record != null or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -3701,7 +3707,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
-    if (req.context_dependency != null or req.group_source != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
+    if (req.context_dependency != null or req.group_source != null or req.leann_record != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null or req.relational_generation_gc != null) return @max(retirement_protocol, minimum);
     if (local.api_internal_batch.requiresCompletionProtocol(req))

@@ -5062,7 +5062,8 @@ pub fn storageOwnerOpen(
         _ => return .invalid_argument,
     };
     if (request._reserved0 != 0 or !std.mem.allEqual(u8, &request._reserved1, 0) or
-        !std.mem.allEqual(u8, &request._restore_reserved, 0)) return .invalid_argument;
+        !std.mem.allEqual(u8, &request._restore_reserved, 0) or request.replicated_leann > 1 or
+        (request.replicated_leann != 0 and (request.online_source_authority != 1 or request.has_identity_namespace != 1))) return .invalid_argument;
     if (durable_catalog and !lifetime_recovery and (request.historical_raft_apply != 1 or request.has_identity_namespace != 1 or
         request.online_source_authority != 1 or request.dense_embedding_storage != .persisted or request.schema_json.len != 0 or request.indexes_json.len != 0 or
         request.restore_bootstrap_json.len != 0 or request.initial_child_bootstrap_json.len != 0 or
@@ -5284,7 +5285,10 @@ pub fn storageOwnerOpen(
         // Reconcile the authoritative resolver catalog before autonomous
         // replay can hold its catalog fence or invoke distributed callbacks.
         .start_resolver_workers = false,
-        .index_backends = .{ .dense_native_migration_policy_source = if (runtime_hooks) |value| value.nativeMigrationPolicy() else null },
+        .index_backends = .{
+            .dense_native_migration_policy_source = if (runtime_hooks) |value| value.nativeMigrationPolicy() else null,
+            .leann_replication = request.replicated_leann != 0,
+        },
         .load_sql_preparation_from_secret_store = false,
         .secret_store = if (owner_context) |context| context.secret_store else null,
         .remote_content = if (owner_context) |context| context.remoteContent() else null,

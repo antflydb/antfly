@@ -1038,6 +1038,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     row_policy_authority_secret: ?[]const u8 = null,
     row_policy_authority_issuer: ?[]const u8 = null,
     group_visible_root_generation: ?table_reads.GroupVisibleRootGenerationSource = null,
+    replicated_leann_group: ?struct {
+        ptr: *anyopaque,
+        enabled: *const fn (*anyopaque, u64) anyerror!bool,
+    } = null,
     transaction_recovery_source: ?transaction_recovery_source.Source = null,
     completion_recovery: ?@import("completion_recovery_queue.zig").Port = null,
     restore_descriptor_recovery: ?RestoreDescriptorRecovery = null,
@@ -10488,6 +10492,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             .restore_cancel_recovery = @intFromBool(controls.native_adoption == null and descriptor.restore_cancel_recovery),
             .restore_ha_replay = @intFromBool(controls.native_adoption == null and descriptor.restore_ha_replay),
             .online_source_authority = if (descriptor.sql_persistence != null) 2 else @backingInt(self.online_source_authority),
+            .replicated_leann = @intFromBool(descriptor.sql_persistence == null and self.online_source_authority == .raft and
+                if (self.replicated_leann_group) |policy| try policy.enabled(policy.ptr, group_id) else false),
             .sql_preparation_secret = .fromSlice(self.sql_preparation_secret orelse ""),
             .sql_preparation_issuer = .fromSlice(self.sql_preparation_issuer orelse ""),
             .row_policy_authority_secret = .fromSlice(self.row_policy_authority_secret orelse ""),

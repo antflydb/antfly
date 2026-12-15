@@ -352,7 +352,14 @@ pub const LeannStore = struct {
         return self.replicated != null;
     }
 
-    /// Replicated mode, leader only: plans the next record (see
+    pub fn needsReplicatedPlan(self: *LeannStore) bool {
+        const state = self.replicated orelse return false;
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+        return state.needsPlan();
+    }
+
+    /// Replicated mode, owner only: plans the next record (see
     /// `ReplicatedState.plan`).
     pub fn planRecord(self: *LeannStore, alloc: Allocator) !?replicated_mod.Planned {
         const state = self.replicated orelse return error.NotReplicated;

@@ -7213,6 +7213,7 @@ pub const DataServer = struct {
         owner_source.runtime_status_change_hook = self.localChangeHook();
         _ = owner_source.withNativeMigrationPolicy(self.provisioned_storage.denseNativeMigrationPolicySource());
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
+        owner_source.replicated_leann_group = .{ .ptr = self, .enabled = enablesReplicatedLeann };
         self.configureKernelTransactionRecovery(owner_source);
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor, .prove_read_fn = proveRestoreRead });
         _ = owner_source.withRemoteContent(self.api_server_cfg.remote_content);
@@ -9755,8 +9756,30 @@ pub const DataServer = struct {
         }
     }
 
+    fn enablesReplicatedLeann(ptr: *anyopaque, group: u64) !bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const host = self.quepaxa_shards orelse return false;
+        if (host.route(group) != .raft) return true;
+        const remote = self.remote_metadata orelse return false;
+        // Owner reconciliation can reach a placed shard before its replica
+        // mounts. Choose the format from that placement without waiting
+        // on a metadata RPC while the storage owner registry is held.
+        if (remote.cache_mutex.tryLock()) {
+            defer remote.cache_mutex.unlock();
+            if (remote.control_read_generation) |generation| {
+                if (generation.groups.get(group)) |placement| switch (placement.backend) {
+                    .raft => return false,
+                    .quepaxa => return true,
+                    .unknown, .mixed => {},
+                };
+            }
+        }
+        self.requestDataRaftMetadataSync();
+        return error.StorageReadTemporarilyUnavailable;
+    }
+
     fn runLeannReplicationRound(self: *DataServer) !void {
-        const raft = self.data_raft orelse return;
+        if (self.data_raft == null and self.quepaxa_shards == null) return;
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.leann_replication_running.swap(true, .acq_rel)) return;
@@ -9765,12 +9788,25 @@ pub const DataServer = struct {
         const catalog = self.write_source.catalog;
         const deadline = self.leann_replication_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
-            const visit = (try self.leann_replication_sweep.next(self.alloc, catalog, deadline)) orelse return;
-            lockAtomic(&self.data_raft_mutex);
-            const leader = raft.host.http_host.host.isLocalLeader(visit.range.group_id);
-            self.data_raft_mutex.unlock();
-            if (!leader) continue;
+            const visit = (try self.leann_replication_sweep.next(self.alloc, catalog, deadline)) orelse {
+                // Use only local probes for idle QuePaxa shards and pace the
+                // scan once it has covered the complete catalog generation.
+                if (self.quepaxa_shards != null) self.leann_replication_sweep.retry_at_ns = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+                return;
+            };
             const table = visit.table orelse continue;
+            const route = if (self.quepaxa_shards) |host| host.route(visit.range.group_id) else .raft;
+            switch (route) {
+                .unavailable => continue,
+                .mounted => {},
+                .raft => {
+                    const raft = self.data_raft orelse continue;
+                    lockAtomic(&self.data_raft_mutex);
+                    const leader = raft.host.http_host.host.isLocalLeader(visit.range.group_id);
+                    self.data_raft_mutex.unlock();
+                    if (!leader) continue;
+                },
+            }
             const job = try self.alloc.create(LeannReplicationJob);
             errdefer self.alloc.destroy(job);
             const name = try self.alloc.dupe(u8, table.name);
@@ -9793,50 +9829,102 @@ pub const DataServer = struct {
         const server = job.server;
         if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
+        if (server.quepaxa_shards) |host| switch (host.route(job.group_id)) {
+            .mounted => if (!try replicatedLeannPending(server, job)) return,
+            .unavailable => return,
+            .raft => {},
+        };
         // Keep planning until nothing is pending (each committed record
         // applies before the next plan), within a budget, so `full_index`
         // writers waiting on graph coverage are not paced by control rounds.
-        const authority = blk: {
-            lockAtomic(&server.data_raft_mutex);
-            defer server.data_raft_mutex.unlock();
-            break :blk server.localRaftWorkLocked(job.group_id) orelse return error.NotLeader;
+        const authority = server.shardWork(job.group_id) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
         };
+        if (authority == .standalone) return;
         const budget_end = server.dataRaftMonotonicNs() +| 2 * std.time.ns_per_s;
         for (0..leann_replication_max_plans_per_job) |_| {
-            {
+            if (authority == .raft) {
                 lockAtomic(&server.data_raft_mutex);
                 defer server.data_raft_mutex.unlock();
-                try authority.requireCurrent(server.localRaftWorkLocked(job.group_id));
+                try authority.raft.requireCurrent(server.localRaftWorkLocked(job.group_id));
             }
             if (!try runLeannReplicationPlan(server, job, authority)) return;
             if (server.dataRaftMonotonicNs() >= budget_end) return;
         }
     }
-    const leann_replication_max_plans_per_job = 256;
-    /// Plans and proposes one round of records. Returns false when nothing
-    /// was pending.
-    fn runLeannReplicationPlan(server: *DataServer, job: *LeannReplicationJob, authority: RaftLocalWork) !bool {
+    fn replicatedLeannPending(server: *DataServer, job: *LeannReplicationJob) !bool {
         const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
-        var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"leann_plan\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return false;
+        var response = (server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{
+            .relational_topology_json = "{\"mode\":\"leann_pending\"}",
+            .execution_deadline_ns = budget.deadline_ns,
+            .execution_io = budget.io,
+            .cancellation = .fromAtomic(&server.background_jobs_shutdown),
+        }, .stale) catch |err| {
+            if (@import("graph_cleanup_sweep.zig").isDeferredRead(err)) return false;
+            return err;
+        }) orelse return false;
         defer response.deinit(server.alloc);
-        var plan = try std.json.parseFromSlice(antfly.db.types.LeannPlanStatus, server.alloc, response.json, .{});
+        return std.json.parseFromSliceLeaky(bool, server.alloc, response.json, .{});
+    }
+
+    const leann_replication_max_plans_per_job = 256;
+    /// Plans and publishes one round of records. Stops when no plan is ready.
+    fn runLeannReplicationPlan(server: *DataServer, job: *LeannReplicationJob, authority: ShardWork) !bool {
+        const a = server.alloc;
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+        const fence = if (authority == .quepaxa) scoped: {
+            const source = server.write_source.catalog;
+            var route_budget = source.budget(null);
+            route_budget.deadline_ns = route_budget.nowNs() +| 5 * std.time.ns_per_s;
+            route_budget.cancellation = cancellation;
+            var route = try captureQuePaxaWriteFence(a, source, job.group_id, job.table, route_budget);
+            antfly.public_api.table_catalog.narrowRouteFenceBudget(&route, route_budget);
+            break :scoped route;
+        } else null;
+        var reads = server.read_source.source();
+        reads.route_fence = fence;
+        const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
+        var response = (try reads.lookupGroupLocal(a, job.group_id, job.table, "", .{
+            .relational_topology_json = "{\"mode\":\"leann_plan\"}",
+            .execution_deadline_ns = budget.deadline_ns,
+            .execution_io = budget.io,
+            .cancellation = cancellation,
+        }, if (authority == .raft) .leader_lease else .read_index)) orelse return false;
+        defer response.deinit(a);
+        var plan = try std.json.parseFromSlice(antfly.db.types.LeannPlanStatus, a, response.json, .{});
         defer plan.deinit();
         if (plan.value.proposals.len == 0) return false;
+
         const decoder = std.base64.standard.Decoder;
         for (plan.value.proposals) |proposal| for (proposal.records_base64) |encoded| {
-            if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-            const record = try server.alloc.alloc(u8, try decoder.calcSizeForSlice(encoded));
-            defer server.alloc.free(record);
+            try cancellation.check();
+            const record = try a.alloc(u8, try decoder.calcSizeForSlice(encoded));
+            defer a.free(record);
             try decoder.decode(record, encoded);
-            // Records of one proposal (generation chunks, then the record)
-            // must commit in order, so each waits for the previous one.
-            try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, .{ .leann_record = .{ .index_name = proposal.index_name, .record = record }, .sync_level = .write }, .{
-                .discovery = .cached,
-                .allow_remote_forward = false,
-                .required_local_work = authority,
-                .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown),
-                .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
-            }, 5 * std.time.ns_per_s);
+            const request: antfly.db.types.BatchRequest = .{
+                .leann_record = .{ .index_name = proposal.index_name, .record = record },
+                .sync_level = .write,
+            };
+            // A generation's chunks must apply before its publishing record.
+            switch (authority) {
+                .raft => |local| try server.proposeRaftBatchGroupWithLeaderWait(a, job.group_id, job.table, request, .{
+                    .discovery = .cached,
+                    .allow_remote_forward = false,
+                    .required_local_work = local,
+                    .visibility_cancellation = cancellation,
+                    .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
+                }, 5 * std.time.ns_per_s),
+                .quepaxa => |token| {
+                    const host = server.quepaxa_shards orelse return error.NotLeader;
+                    const mounted = switch (host.route(job.group_id)) {
+                        .mounted => |value| value,
+                        else => return error.NotLeader,
+                    };
+                    try mounted.batchOwned(a, fence.?, job.table, request, cancellation, token);
+                },
+                .standalone => unreachable,
+            }
         };
         return true;
     }
@@ -38102,6 +38190,7 @@ const ControlReadGeneration = struct {
         serving_node: ?u64 = null,
         multiple_serving: bool = false,
         quepaxa_readable_count: usize = 0,
+        backend: enum { unknown, raft, quepaxa, mixed } = .unknown,
     };
     alloc: std.mem.Allocator,
     references: std.atomic.Value(usize) = .init(1),
@@ -38161,6 +38250,12 @@ const ControlReadGeneration = struct {
             const entry = try self.groups.getOrPut(alloc, intent.record.group_id);
             if (!entry.found_existing) entry.value_ptr.* = .{};
             try appendUniqueNodeId(alloc, &entry.value_ptr.placement_nodes, intent.record.local_node_id);
+            const backend: @FieldType(Group, "backend") = if (intent.record.bootstrap_mode == .quepaxa_genesis) .quepaxa else .raft;
+            if (entry.value_ptr.backend == .unknown) {
+                entry.value_ptr.backend = backend;
+            } else if (entry.value_ptr.backend != backend) {
+                entry.value_ptr.backend = .mixed;
+            }
             if (antfly.raft.placementMayLeadMembershipTransition(intent)) try appendUniqueNodeId(alloc, &entry.value_ptr.forward_candidates, intent.record.local_node_id);
             if (intent.serving_state == .serving) {
                 const group = entry.value_ptr;
@@ -67049,9 +67144,10 @@ fn implementationTests() type {
             try std.testing.expectEqual(version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{ .deletes = &.{"hub"} }));
         }
 
-        test "leann replication round requires an attached Raft owner and its protocol version" {
+        test "leann replication round requires an attached replication owner and its protocol version" {
             var server: DataServer = undefined;
             server.data_raft = null;
+            server.quepaxa_shards = null;
             try server.runLeannReplicationRound();
             const protocol = @import("../common/data_raft_protocol.zig");
             const version = protocol.batch_leann_record_protocol_version;

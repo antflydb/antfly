@@ -18727,7 +18727,18 @@ pub const IndexManager = struct {
         return true;
     }
 
-    /// Leader only: plans the next record of every replicated LEANN index.
+    pub fn needsReplicatedLeannPlan(self: *IndexManager) bool {
+        if (!self.leann_replication) return false;
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.dense_indexes.items) |*entry| {
+            const store = entry.index.leann orelse continue;
+            if (self.leann_range_pending.load(.acquire) or store.needsReplicatedPlan()) return true;
+        }
+        return false;
+    }
+
+    /// Owner only: plans the next record of every replicated LEANN index.
     /// Each index has at most one record in flight; it is re-planned if the
     /// proposal is lost or the log skips it.
     pub fn planLeannRecords(self: *IndexManager, alloc: Allocator) ![]LeannProposal {

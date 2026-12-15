@@ -4568,6 +4568,12 @@ const QuePaxaWorkHandoff = struct {
         network.isolated.store(0, .release);
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
         try std.testing.expectEqualDeep(replacement, try successor.acquireWork(group, .none));
+        const leann: app.db.types.BatchRequest = .{
+            .leann_record = .{ .index_name = "vectors", .record = "former worker record" },
+            .sync_level = .write,
+        };
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, leann, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, leann, .none, suspended));
         const cleanup: app.db.types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .cleanup = .{
             .txn_id = @splat(22),
             .cutoff_timestamp = 100,

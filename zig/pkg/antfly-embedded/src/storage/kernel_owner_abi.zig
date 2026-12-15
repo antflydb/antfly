@@ -1325,7 +1325,9 @@ pub const OpenRequest = extern struct {
     /// Set when a current descriptor names a graph that could not yet be installed.
     missing_graph_index_out: ?*u8 = null,
     catalog_mode: OwnerCatalogMode = .descriptor,
-    _restore_reserved: [3]u8 = @splat(0),
+    /// This shard derives LEANN graph changes from its ordered log.
+    replicated_leann: u8 = 0,
+    _restore_reserved: [2]u8 = @splat(0),
     target_observer: TargetObserver = .{},
     transaction_recovery: TransactionRecoveryConfig = .{},
     runtime_hooks: RuntimeHooksConfig = .{},
