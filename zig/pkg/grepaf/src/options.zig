@@ -33,6 +33,8 @@ pub const Options = struct {
     source_list: bool = false,
     search: ?[]const u8 = null,
     allow_live: bool = false,
+    // Borrowed from the invocation arena after source-service discovery.
+    source_ids: ?[]const []const u8 = null,
     source_task: ?[]const u8 = null,
     doctor: bool = false,
     source_catalog: ?[]const u8 = null,

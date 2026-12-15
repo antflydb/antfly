@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -105,6 +107,7 @@ func (b localManagement) rankedTargets(ctx context.Context) ([]SearchTarget, err
 }
 
 type indexedProvider struct {
+	methods []string
 	client  IndexedSearchClient
 	binding Binding
 }
@@ -127,38 +130,68 @@ func IndexedTarget(rec CatalogRecord, client IndexedSearchClient, fence string) 
 			}
 		}
 	}
-	return SearchTarget{Source: s, Fence: fence + ":" + rec.PublishedRevision, Provider: indexedProvider{client, b}}
+	return SearchTarget{Source: s, Fence: fence + ":" + rec.PublishedRevision, Provider: indexedProvider{s.Methods, client, b}}
 }
 
 func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage, error) {
 	r := SearchRequest{Mode: q.Method, Text: q.Text, Limit: q.Limit, Matches: 1, RequireSnapshot: q.RequireSnapshot}
-	if r.Mode == "" {
-		r.Mode = "full_text"
-		if _, err := BuildSearchQuery(p.binding, r); err != nil {
-			r.Mode = "semantic"
-		}
+	if r.Mode == "" && len(p.methods) > 0 {
+		r.Mode = p.methods[0]
 	}
-	if _, err := BuildSearchQuery(p.binding, r); err != nil {
+	if !slices.Contains(p.methods, r.Mode) {
 		return RankedPage{}, &SearchFailure{Code: "unsupported"}
 	}
 	raw, err := SearchIndexed(ctx, p.client, p.binding, r)
 	if err != nil {
 		return RankedPage{}, err
 	}
-	return indexedPage(raw, r)
+	stream, err := selectRankedStream(p.binding, r)
+	if err != nil {
+		return RankedPage{}, err
+	}
+	field := stream.Field
+	if r.Mode == "semantic" {
+		field = stream.Retrieval.Semantic.MemberField
+	}
+	return indexedPage(raw, r, p.binding.Fields, field)
 }
-func indexedPage(raw []byte, r SearchRequest) (RankedPage, error) {
+
+// Native projections may return a field either as a literal dotted key or
+// as a nested object. Read only declared fields, never arbitrary metadata.
+func projectedString(raw json.RawMessage, path string) string {
+	for depth := 0; depth < 64 && path != ""; depth++ {
+		var object map[string]json.RawMessage
+		if json.Unmarshal(raw, &object) != nil {
+			return ""
+		}
+		if value, ok := object[path]; ok {
+			var s string
+			if json.Unmarshal(value, &s) == nil {
+				return s
+			}
+			return ""
+		}
+		head, tail, ok := strings.Cut(path, ".")
+		if !ok {
+			return ""
+		}
+		raw, path = object[head], tail
+	}
+	return ""
+}
+
+func indexedPage(raw []byte, r SearchRequest, fields *DocumentFields, memberField string) (RankedPage, error) {
+	if fields == nil {
+		fields = CanonicalDocumentFields()
+	}
 	type hit struct {
 		Hierarchy struct {
 			Matches []struct {
-				Source struct {
-					Scalar string `json:"$"`
-					Text   string `json:"text"`
-				} `json:"_source"`
+				Source json.RawMessage `json:"_source"`
 			} `json:"matches"`
 		} `json:"hierarchy"`
-		ID     string                                      `json:"_id"`
-		Source struct{ Source struct{ Path, URI string } } `json:"_source"`
+		ID     string          `json:"_id"`
+		Source json.RawMessage `json:"_source"`
 	}
 	type response struct {
 		Hits struct {
@@ -185,18 +218,21 @@ func indexedPage(raw []byte, r SearchRequest) (RankedPage, error) {
 	}
 	page := RankedPage{Method: r.Mode, Consistency: env.Info.Consistency, Truncated: env.Hits.Total.Value > uint64(len(env.Hits.Hits)) || env.Hits.Total.Relation == "gte"}
 	for _, h := range env.Hits.Hits {
-		title := h.Source.Source.Path
+		title := projectedString(h.Source, fields.Path)
 		if title == "" {
 			title = h.ID
 		}
 		var snippet string
 		if matches := h.Hierarchy.Matches; len(matches) > 0 {
-			snippet = matches[0].Source.Text
+			snippet = projectedString(matches[0].Source, memberField)
 			if snippet == "" {
-				snippet = matches[0].Source.Scalar
+				snippet = projectedString(matches[0].Source, "text")
+			}
+			if snippet == "" {
+				snippet = projectedString(matches[0].Source, "$")
 			}
 		}
-		page.Hits = append(page.Hits, management.RankedHit{ItemId: h.ID, Title: shorten(title, 512), Uri: h.Source.Source.URI, Snippet: shorten(snippet, 2048)})
+		page.Hits = append(page.Hits, management.RankedHit{ItemId: h.ID, Title: shorten(title, 512), Uri: projectedString(h.Source, fields.URI), Snippet: shorten(snippet, 2048)})
 	}
 	return page, nil
 }
@@ -208,5 +244,5 @@ func shorten(s string, limit int) string {
 	for i > 0 && !utf8.RuneStart(s[i]) {
 		i--
 	}
-	return s[:i]
+	return strings.Clone(s[:i])
 }

@@ -47,13 +47,7 @@ type SearchRequest struct {
 	Matches         int                 `json:"matches,omitempty"`
 }
 
-func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
-	if err := ValidateSearchBindings(binding.SearchVersion, binding.Streams, binding.Artifacts); err != nil {
-		return nil, err
-	}
-	if binding.SearchVersion != SearchVersion {
-		return nil, fmt.Errorf("ranked stream retrieval requires search_version=2")
-	}
+func selectRankedStream(binding Binding, request SearchRequest) (*SearchStream, error) {
 	var selected *SearchStream
 	for i := range binding.Streams {
 		stream := &binding.Streams[i]
@@ -77,6 +71,20 @@ func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
 	}
 	if selected == nil || selected.Retrieval == nil {
 		return nil, fmt.Errorf("unknown or unavailable stream")
+	}
+	return selected, nil
+}
+
+func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
+	if err := ValidateSearchBindings(binding.SearchVersion, binding.Streams, binding.Artifacts); err != nil {
+		return nil, err
+	}
+	if binding.SearchVersion != SearchVersion {
+		return nil, fmt.Errorf("ranked stream retrieval requires search_version=2")
+	}
+	selected, err := selectRankedStream(binding, request)
+	if err != nil {
+		return nil, err
 	}
 	stream := *selected
 	if request.Limit == 0 {
@@ -195,20 +203,9 @@ func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, 
 	if err != nil {
 		return nil, err
 	}
-	// The builder has already rejected ambiguous defaults.
-	var selected SearchStream
-	for _, stream := range binding.Streams {
-		if stream.Name == request.Stream {
-			selected = stream
-			break
-		}
-		if request.Stream == "" && stream.Retrieval != nil {
-			r := stream.Retrieval
-			if request.Mode == "semantic" && r.Semantic != nil && r.Semantic.Default || request.Mode == "full_text" && r.FullText != nil && r.FullText.Default {
-				selected = stream
-				break
-			}
-		}
+	selected, err := selectRankedStream(binding, request)
+	if err != nil {
+		return nil, err
 	}
 	indexName := ""
 	semantic := request.Mode == "semantic"
@@ -226,7 +223,7 @@ func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, 
 		if err != nil {
 			return [32]byte{}, err
 		}
-		if err = checkNativeStream(selected, index, semantic); err != nil {
+		if err = checkNativeStream(*selected, index, semantic); err != nil {
 			return [32]byte{}, err
 		}
 		if !index.Status.Readiness.Complete || !index.Status.Readiness.Queryable {

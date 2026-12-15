@@ -200,7 +200,7 @@ func TestFederationBoundedAndCanceled(t *testing.T) {
 
 func TestFederationNativeProjectionAndFusion(t *testing.T) {
 	raw := []byte(`{"responses":[{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_id":"k","hierarchy":{"matches":[{"_source":{"$":"original text"}}]},"_source":{"source":{"uri":"gdrive://doc","path":"ADR"},"metadata":{"ignored":"secret"}}}]}}],"source_search":{"consistency":"retained_snapshot"}}`)
-	page, err := indexedPage(raw, SearchRequest{Limit: 1, Mode: "full_text"})
+	page, err := indexedPage(raw, SearchRequest{Limit: 1, Mode: "full_text"}, nil, "content.text")
 	require.NoError(t, err)
 	require.True(t, page.Truncated)
 	require.Equal(t, "ADR", page.Hits[0].Title)
@@ -278,4 +278,49 @@ func TestHybridSearch(t *testing.T) {
 	require.True(t, r.Truncated)
 	require.Equal(t, "both", r.Hits[0].ItemId)
 	require.Equal(t, int32(2), calls.Load())
+}
+
+func TestProjectedRankedEvidence(t *testing.T) {
+	raw := []byte(`{"hits":{"hits":[{"_id":"1","_source":{"custom":{"title":"Design"},"custom.url":"https://example.org/doc"},"hierarchy":{"matches":[{"_source":{"passage":{"body":"Grounded evidence"},"text":"wrong"}}]}}]}}`)
+	page, err := indexedPage(raw, SearchRequest{Limit: 1, Mode: "semantic"}, &DocumentFields{Path: "custom.title", URI: "custom.url"}, "passage.body")
+	require.NoError(t, err)
+	require.Len(t, page.Hits, 1)
+	require.Equal(t, "Design", page.Hits[0].Title)
+	require.Equal(t, "https://example.org/doc", page.Hits[0].Uri)
+	require.Equal(t, "Grounded evidence", page.Hits[0].Snippet)
+}
+
+func TestFederationIsolatesProviderFilters(t *testing.T) {
+	filters := map[string]string{"channel": "shared"}
+	f := Federation{Scope: "reader", Resolve: func(context.Context) ([]SearchTarget, error) {
+		var targets []SearchTarget
+		for _, id := range []string{"a", "b"} {
+			t := fixtureTarget(id, liveFixture(func(_ context.Context, q RankedQuery) (RankedPage, error) {
+				if q.Filters["channel"] != "shared" {
+					return RankedPage{}, errors.New("filter changed")
+				}
+				delete(q.Filters, "channel")
+				return RankedPage{}, nil
+			}))
+			t.Source.Filters = []string{"channel"}
+			targets = append(targets, t)
+		}
+		return targets, nil
+	}}
+	pg, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	out, err := f.RankedSearch(t.Context(), management.RankedRequest{Sources: []string{"a", "b"}, Text: "test", Revision: pg.Revision, AllowLive: true, Filters: filters})
+	require.NoError(t, err)
+	require.False(t, out.Partial)
+	require.Equal(t, "shared", filters["channel"])
+}
+
+func TestQueuedSearchTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, o := runRanked(ctx, fixtureTarget("queued", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+		t.Fatal("started expired query")
+		return RankedPage{}, nil
+	})), RankedQuery{})
+	require.Equal(t, "timeout", o.Status)
 }

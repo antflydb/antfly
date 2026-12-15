@@ -80,7 +80,7 @@ fn label(rows: []const Source, id: Str) !Str {
 }
 
 // Return null to keep exact retrieval on its established indexed path.
-pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: connection.Profile, o: *const Options) !?u8 {
+pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: connection.Profile, o: *Options) !?u8 {
     const raw = profile.sources_url orelse {
         if (o.search != null) return error.SourceServiceRequired;
         return null;
@@ -143,9 +143,14 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     for (o.sources.items) |selector| {
         const all = eq(selector, "all");
         if (all and o.sources.items.len != 1) return error.ConflictingSourceOptions;
+        // Match the data-plane contract: an ID takes precedence over aliases.
+        const by_id = for (rows) |s| {
+            if (eq(s.id, selector)) break true;
+        } else false;
         var matches: usize = 0;
         for (rows) |s| {
-            if (!all and !eq(selector, s.id) and !eq(selector, s.name)) continue;
+            if (all and (eq(s.id, "all") or eq(s.name, "all"))) return error.ReservedSourceSelectorAll;
+            if (!all and !eq(selector, if (by_id) s.id else s.name)) continue;
             matches += 1;
             if (eq(s.mode, "live") or (eq(s.mode, "hybrid") and o.search != null)) {
                 live = true;
@@ -165,7 +170,10 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         if (matches == 0) return error.UnknownSource;
     }
     if (ids.items.len == 0) return error.NoEligibleSources;
-    const query = o.search orelse return null;
+    const query = o.search orelse {
+        o.source_ids = ids.items;
+        return null;
+    };
     if (live and !o.allow_live) return error.LiveSearchRequiresAllowLive;
     if (ids.items.len > 16) return error.TooManyRankedSources;
     const body = try std.json.Stringify.valueAlloc(a, .{ .sources = ids.items, .revision = rev, .text = query, .allow_live = o.allow_live, .task = o.source_task, .threshold = if (o.source_task != null) @as(?f64, o.threshold) else null }, .{ .emit_null_optional_fields = false });

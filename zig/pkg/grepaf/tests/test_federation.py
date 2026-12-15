@@ -55,27 +55,27 @@ class FederationTests(unittest.TestCase):
                 owner.requests.append(self.path)
                 second = self.path.endswith("cursor=more")
                 assert self.path.startswith("/sources/v1/search/catalog?")
-                row = dict(
-                    id="b",
-                    name="chat",
-                    mode=owner.mode,
-                    provider="example",
-                    status="connected",
-                )
+                row = {
+                    "id": "b",
+                    "name": "chat",
+                    "mode": owner.mode,
+                    "provider": "example",
+                    "status": "connected",
+                }
                 if not second and not owner.live_only:
-                    row = dict(
-                        id="a",
-                        name="docs",
-                        mode="indexed",
-                        provider="files",
-                        status="searchable",
-                    )
+                    row = {
+                        "id": "a",
+                        "name": "docs",
+                        "mode": "indexed",
+                        "provider": "files",
+                        "status": "searchable",
+                    }
                 self.reply(
-                    dict(
-                        data=[row],
-                        revision="rev2" if second and owner.changed else "rev1",
-                        next_cursor="" if second or owner.live_only else "more",
-                    )
+                    {
+                        "data": [row],
+                        "revision": "rev2" if second and owner.changed else "rev1",
+                        "next_cursor": "" if second or owner.live_only else "more",
+                    }
                 )
 
             def do_POST(self):
@@ -83,35 +83,35 @@ class FederationTests(unittest.TestCase):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.requests.append(data)
                 self.reply(
-                    dict(
-                        hits=[
-                            dict(
-                                probability=0.9 if data.get("task") else None,
-                                item_id="1",
-                                source_id="a",
-                                title="Decision\u001b",
-                                uri="https://example.org/doc",
-                            )
+                    {
+                        "hits": [
+                            {
+                                "probability": 0.9 if data.get("task") else None,
+                                "item_id": "1",
+                                "source_id": "a",
+                                "title": "Decision\u001b",
+                                "uri": "https://example.org/doc",
+                            }
                         ],
-                        outcomes=[
-                            dict(source_id="a", status="ok"),
-                            dict(
-                                source_id="b",
-                                status="throttled" if owner.partial else "ok",
-                                truncated=owner.partial,
-                            ),
+                        "outcomes": [
+                            {"source_id": "a", "status": "ok"},
+                            {
+                                "source_id": "b",
+                                "status": "throttled" if owner.partial else "ok",
+                                "truncated": owner.partial,
+                            },
                         ],
-                        answer="Supported [1]"
+                        "answer": "Supported [1]"
                         if data.get("task") == "answer" and not owner.fallback
                         else "",
-                        answer_status="generation_unavailable"
+                        "answer_status": "generation_unavailable"
                         if owner.fallback
                         else "generated"
                         if data.get("task") == "answer"
                         else "",
-                        partial=owner.partial,
-                        truncated=True,
-                    )
+                        "partial": owner.partial,
+                        "truncated": True,
+                    }
                 )
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -123,17 +123,26 @@ class FederationTests(unittest.TestCase):
     def cli(self, *args):
         return subprocess.run(
             [BINARY, *args],
-            env=dict(
-                PATH=os.environ["PATH"],
-                HOME=self.temp.name,
-                ANTFLY_SOURCES_URL=self.url,
-                ANTFLY_SOURCES_TOKEN="search-only",
-                ANTFLY_TOKEN="database-only",
-            ),
+            check=False,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": self.temp.name,
+                "ANTFLY_SOURCES_URL": self.url,
+                "ANTFLY_SOURCES_TOKEN": "search-only",
+                "ANTFLY_TOKEN": "database-only",
+            },
             capture_output=True,
             text=True,
             timeout=10,
         )
+
+    def test_explicit_service_overrides_current_profile(self):
+        config = Path(self.temp.name) / ".config" / "antfly"
+        config.mkdir(parents=True)
+        (config / "current").write_text("unrelated")
+        result = self.cli("sources", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout))
 
     def test_catalog_and_ranked(self):
         result = self.cli("sources", "--json")
@@ -148,7 +157,12 @@ class FederationTests(unittest.TestCase):
         self.assertIn("Combined ranked results truncated", result.stderr)
         self.assertEqual(
             self.requests[-1],
-            dict(sources=["a", "b"], revision="rev1", text="why?", allow_live=True),
+            {
+                "sources": ["a", "b"],
+                "revision": "rev1",
+                "text": "why?",
+                "allow_live": True,
+            },
         )
         self.partial = True
         result = self.cli("--allow-live", "--search=why?", "--source=all", "--json")

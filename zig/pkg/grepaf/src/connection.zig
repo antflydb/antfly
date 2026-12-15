@@ -40,7 +40,7 @@ pub fn resolve(a: A, options_allocator: A, io: std.Io, env: *const std.process.E
     const home = env.get("HOME");
     var name = options.source_profile;
     const raw = options.source_endpoint orelse env.get("ANTFLY_URL");
-    if (name == null and raw == null) {
+    if (name == null and raw == null and env.get("ANTFLY_SOURCES_URL") == null) {
         name = env.get("ANTFLY_PROFILE");
         if (name == null) if (home) |h| {
             const path = try std.fs.path.join(a, &.{ h, ".config", "antfly", "current" });

@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -225,7 +226,7 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 	for i, t := range selected {
 		j, ok := slices.BinarySearchFunc(current, t.Source.Id, compareID)
 		o := &out.Outcomes[i]
-		if !ok || current[j].Fence != t.Fence || current[j].Source.Status != t.Source.Status {
+		if !ok || current[j].Fence != t.Fence || current[j].Source.Status != t.Source.Status || current[j].Source.Mode != t.Source.Mode || current[j].Source.Provider != t.Source.Provider {
 			*o = management.RankedOutcome{SourceId: t.Source.Id, Status: "access_changed", ObservedAt: int(time.Now().Unix())}
 		}
 		if o.Status != "ok" {
@@ -263,9 +264,14 @@ func compareID(t SearchTarget, id string) int { return strings.Compare(t.Source.
 
 func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, management.RankedOutcome) {
 	o := management.RankedOutcome{SourceId: t.Source.Id, Status: "unavailable", ObservedAt: int(time.Now().Unix())}
-	if t.Provider == nil || ctx.Err() != nil || !(t.Source.Mode == "live" && t.Source.Status == "connected" || (t.Source.Mode == "indexed" || t.Source.Mode == "hybrid") && t.Source.Status == "searchable") {
+	if ctx.Err() != nil {
+		o.Status = "timeout"
 		return RankedPage{}, o
 	}
+	if t.Provider == nil || !(t.Source.Mode == "live" && t.Source.Status == "connected" || (t.Source.Mode == "indexed" || t.Source.Mode == "hybrid") && t.Source.Status == "searchable") {
+		return RankedPage{}, o
+	}
+	q.Filters = maps.Clone(q.Filters)
 	p, err := t.Provider.Search(ctx, q)
 	o.ObservedAt = int(time.Now().Unix())
 	if err != nil || ctx.Err() != nil {
