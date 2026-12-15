@@ -6974,7 +6974,8 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
     directory = tmp_path / "protected"
     current = tmp_path / "current.json"
     successor = tmp_path / "successor.json"
-    for path, name in ((current, "first"), (successor, "next")):
+    active = tmp_path / "active.json"
+    for path, name in ((current, "first"), (successor, "next"), (active, "active")):
         path.touch(mode=0o600)
         path.write_text(
             json.dumps(
@@ -7048,11 +7049,14 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
             },
         )
 
-        def search():
+        def search(after=0):
             deadline = time.monotonic() + 60
             while True:
                 status = call("GET", "/tables/events/indexes/labels")["status"]
-                if status.get("published_revision") is not None:
+                if (
+                    status.get("readiness_state") == "ready"
+                    and (status.get("published_revision") or 0) > after
+                ):
                     break
                 assert (
                     status.get("readiness_state") != "failed"
@@ -7096,10 +7100,10 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
         # catalog stays pinned to the original mount during this offline copy.
         copied_root = tmp_path / "rekeyed"
         copied = json.loads(
-            storage("rekey-artifacts", namespace, current, copied_root, successor)
+            storage("rekey-artifacts", namespace, current, copied_root, active)
         )
         assert copied["namespace"] != namespace
-        assert copied["wrapping_key_id"] == "next"
+        assert copied["wrapping_key_id"] == "active"
         for field in ("file_count", "verified_object_count", "logical_bytes"):
             assert copied[field] == old[field]
         for path, data in sealed.items():
@@ -7123,6 +7127,33 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
         assert new["sha256"] != old["sha256"]
         server.resume()
         assert search() == before
+
+        # Switch authority without editing the persisted catalog. Readiness
+        # must republish against the new identity, using a new upload domain.
+        server.pause(crash=True)
+        settings = json.loads(config.read_text())
+        placement = settings["storage"]["artifacts"]
+        prior = {**placement, **settings["storage"]["artifact_protection"]}
+        placement["prefix"] = copied_root.name
+        settings["storage"]["artifact_protection"] = {
+            "namespace": copied["namespace"],
+            "keyring_path": str(active),
+            "retained": [prior],
+        }
+        config.write_text(json.dumps(settings))
+        graph = copied_root / "buckets" / "indexes" / "objects" / "graph"
+        previous_domains = set(graph.iterdir())
+        server.resume()
+        migrated = search(after=before[0])
+        assert migrated[1] == before[1]
+        assert set(graph.iterdir()) - previous_domains, server.debug_logs()
+        server.pause(crash=True)
+        # Simulate an unavailable predecessor. A cold lookup of the new
+        # publication must use only its own data key and object directory.
+        directory.rename(tmp_path / "old-offline")
+        current.rename(tmp_path / "old-offline.json")
+        server.resume()
+        assert search() == migrated
         failed = False
     finally:
         server.stop(test_failed=failed)

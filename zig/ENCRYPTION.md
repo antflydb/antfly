@@ -3242,11 +3242,63 @@ the new location. Verify recovery and account for both copies before
 retiring keys. Replication spools use a separate identity and are outside
 these commands.
 
+#### Switching protected lake publication roots
+
+After verifying the rekeyed copy, keep writers stopped while installing
+the new configuration on every owner. Keep the previous connection and
+keyring available. The following fields under `storage` switch publication
+to the replacement and preserve access to the previous protected root.
+
+```json
+{
+  "artifacts": {
+    "connection": "private",
+    "bucket": "indexes",
+    "prefix": "replacement"
+  },
+  "artifact_protection": {
+    "namespace": "<replacement namespace>",
+    "keyring_path": "/keys/next.json",
+    "retained": [
+      {
+        "connection": "private",
+        "bucket": "indexes",
+        "prefix": "private",
+        "namespace": "<previous namespace>",
+        "keyring_path": "/keys/first.json"
+      }
+    ]
+  }
+}
+```
+
+The retained list accepts up to 256 protected roots. Specify the original
+prefix, including `native-lake-indexes` when it was implicit. Each entry
+requires a distinct namespace and connection/prefix pair. Historical
+reads match the namespace, bucket, connection, prefix and resolved root.
+The collector also checks the catalog store identity and requires an
+existing bucket. Builds cannot select a retained namespace.
+
+Restart owners and wait for publication on the replacement before
+directing indexed queries to it. A changed store identity requires the
+index coordinator to rebuild and publish from the source. Keep the source
+available and allow time and disk space for the rebuild. Check results
+after a cold restart. Keep predecessor mappings until leases, pending work
+and collection have drained. Removing a mapping early can strand cleanup.
+Account for offline copies separately before retiring keys. This procedure
+does not redirect plaintext locators or migrate active cursors.
+
 The stripped Debug [packaged test](e2e/antfly/test_lake_sql.py)
 publishes a full-text index over Parquet, checks the physical object
 framing after a forced shutdown, rejects a mismatched namespace and
 verifies rewrap leaves every payload unchanged. The same index revision
 and ranked IDs survived cold restart with only the successor keyring.
+After a data-key replacement and configuration change, the server
+published a newer ready generation in a new upload domain. The same
+ranked IDs and new revision survived another cold restart with the
+predecessor directory and keyring offline. A separate native test
+deleted an object from the predecessor while the same ID remained
+readable on the replacement.
 The native repository tests also retrieved a retained row and queried its
 original text index after local manifest or vector metadata loss. These
 checks cover a local filesystem. Shared-volume and multi-host recovery

@@ -8428,7 +8428,7 @@ pub const ApiHttpServer = struct {
             self.lake_gc_token_table = item.table_id;
             self.lake_gc_token_store = binding.identity;
         }
-        var store = try @import("lake_index_store.zig").Store.openRetainedNative(a, config, self.cfg.secret_store, binding.locator, false, self.cfg.deployment_mode, self.cfg.native_lake_artifact_base_dir);
+        var store = try @import("lake_index_store.zig").Store.openForCollection(a, config, self.cfg.secret_store, binding.locator, binding.identity, self.cfg.deployment_mode, self.cfg.native_lake_artifact_base_dir);
         defer store.deinit();
         var budget = self.queryGcBudget(request);
         var completion_proofs = @import("lake_query_gc.zig").CompletionProofs.init(a);

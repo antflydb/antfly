@@ -1812,7 +1812,38 @@ components:
             namespace:
               type: string
               pattern: '^[0-9a-fA-F]{64}$'
-              description: Identity returned by storage provision-artifacts.
+              description: Identity returned by storage provision-artifacts, encrypt-artifacts or rekey-artifacts.
+            retained:
+              type: array
+              maxItems: 256
+              description: >-
+                Protected predecessor roots for historical reads and catalog-directed
+                collection. Each requires its original filesystem connection,
+                bucket, prefix and namespace. New publications use the active root.
+              items:
+                type: object
+                additionalProperties: false
+                required: [connection, bucket, prefix, keyring_path, namespace]
+                properties:
+                  connection:
+                    type: string
+                    minLength: 1
+                    maxLength: 1024
+                  bucket:
+                    type: string
+                    minLength: 3
+                    maxLength: 63
+                  prefix:
+                    type: string
+                    minLength: 1
+                    maxLength: 4096
+                  keyring_path:
+                    type: string
+                    maxLength: 4096
+                    description: Absolute local path to this predecessor's wrapping keyring.
+                  namespace:
+                    type: string
+                    pattern: '^[0-9a-fA-F]{64}$'
         artifacts:
           allOf:
             - $ref: "#/components/schemas/ObjectStorageLocation"

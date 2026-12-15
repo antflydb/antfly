@@ -116,16 +116,58 @@ pub const Store = struct {
         return openRetainedNativeWithTransport(a, config, secrets, locator, read_only, deployment, local_base_dir, null);
     }
     pub fn openRetainedNativeWithTransport(a: A, config: *const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, locator: local.metadata_lake_index_catalog.StoreLocator, read_only: bool, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport) !Store {
+        return openPinned(a, config, secrets, locator, if (read_only) .read else .build, deployment, local_base_dir, transport);
+    }
+
+    const Access = union(enum) {
+        read,
+        build,
+        collect: local.metadata_lake_index_catalog.Digest,
+    };
+
+    /// Only the lifecycle authority can select a predecessor for collection.
+    /// Bind the exact catalog identity before admitting a destructive operation.
+    pub fn openForCollection(a: A, config: *const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, locator: local.metadata_lake_index_catalog.StoreLocator, identity: local.metadata_lake_index_catalog.Digest, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8) !Store {
+        return openPinned(a, config, secrets, locator, .{ .collect = identity }, deployment, local_base_dir, null);
+    }
+
+    fn openPinned(a: A, config: *const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, locator: local.metadata_lake_index_catalog.StoreLocator, access: Access, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport) !Store {
         try locator.validate();
-        const namespace: ?local.metadata_lake_index_catalog.Digest = if (config.storage.artifact_protection) |policy| try policy.identity() else null;
-        if (!std.meta.eql(namespace, locator.filesystem_namespace)) return error.NativeArtifactStoreLocationChanged;
         var retained = config.*;
-        retained.storage.artifacts = .{ .connection = if (locator.connection) |connection| @constCast(connection) else null, .bucket = @constCast(locator.bucket), .prefix = @constCast(locator.prefix) };
-        var opened = try openNativeWithTransport(a, &retained, secrets, read_only, deployment, local_base_dir, transport);
+        if (config.storage.artifact_protection) |active| {
+            const namespace = locator.filesystem_namespace orelse return error.NativeArtifactStoreLocationChanged;
+            if (!std.meta.eql(namespace, try active.identity())) {
+                if (access == .build) return error.NativeArtifactStoreLocationChanged;
+                for (active.retained) |entry| {
+                    if (!std.meta.eql(namespace, try entry.policy().identity())) continue;
+                    retained.storage.artifact_protection = entry.policy();
+                    retained.storage.artifacts = entry.location();
+                    break;
+                } else return error.NativeArtifactStoreLocationChanged;
+            }
+            const location = retained.storage.artifacts;
+            if (!std.mem.eql(u8, location.connection orelse return error.NativeArtifactStoreLocationChanged, locator.connection.?) or
+                !std.mem.eql(u8, location.bucket orelse return error.NativeArtifactStoreLocationChanged, locator.bucket) or
+                !std.mem.eql(u8, location.prefix orelse "native-lake-indexes", locator.prefix)) return error.NativeArtifactStoreLocationChanged;
+        } else {
+            if (locator.filesystem_namespace != null) return error.NativeArtifactStoreLocationChanged;
+            retained.storage.artifacts = .{ .connection = if (locator.connection) |connection| @constCast(connection) else null, .bucket = @constCast(locator.bucket), .prefix = @constCast(locator.prefix) };
+        }
+        // Collection cannot provision a missing protected bucket. Open it
+        // without write authority until both location and identity match.
+        const existing = access == .collect and locator.filesystem_namespace != null;
+        var opened = try openNativeWithTransport(a, &retained, secrets, access == .read or existing, deployment, local_base_dir, transport);
         errdefer opened.deinit();
         // The temporary configuration override must not escape.
         opened.reopen_options = .{ .config = config, .secrets = secrets, .deployment = deployment, .local_base_dir = local_base_dir, .transport = transport };
         if (opened.locator.protocol != locator.protocol or opened.locator.tls != locator.tls or !std.mem.eql(u8, opened.locator.root, locator.root) or !std.mem.eql(u8, opened.locator.bucket, locator.bucket) or !std.mem.eql(u8, opened.locator.prefix, locator.prefix)) return error.NativeArtifactStoreLocationChanged;
+        if (access == .collect) {
+            if (!std.meta.eql(opened.identity, access.collect)) return error.LakeIndexCollectionStoreMismatch;
+            if (existing) {
+                if (!try opened.opened.client.bucketExists(opened.opened.bucket)) return error.ArtifactBucketNotFound;
+                opened.implementation.read_only = false;
+            }
+        }
         return opened;
     }
     /// A synchronous execution lease borrows only configuration and immutable
@@ -331,6 +373,64 @@ test "external lake native protected filesystem objects stream, rewrap and authe
     defer large.deinit(a);
     var artifact = try handle.put("secret native index");
     defer artifact.deinit(a);
+    {
+        var obsolete = try handle.put("old generation only");
+        defer obsolete.deinit(a);
+        const target = try std.fs.path.join(a, &.{ base, "replacement" });
+        defer a.free(target);
+        const report = try @import("../serverless/artifacts/root_copy.zig").run(a, io, root, .{ .protected = .{ .namespace = namespace, .keyring = current } }, target, successor, 1 << 24);
+        defer a.free(report);
+        const copied = try std.json.parseFromSlice(struct { namespace: []const u8 }, a, report, .{ .ignore_unknown_fields = true });
+        defer copied.deinit();
+        const cutover = try std.json.Stringify.valueAlloc(a, .{
+            .deployment_mode = "distributed",
+            .storage = .{
+                .engine = "local",
+                .local = .{ .base_dir = base },
+                .artifacts = .{ .connection = "objects", .bucket = "test-bucket", .prefix = "replacement" },
+                .artifact_protection = .{ .namespace = copied.value.namespace, .keyring_path = successor, .retained = .{.{
+                    .connection = "objects",
+                    .bucket = "test-bucket",
+                    .prefix = "protected",
+                    .namespace = @as([]const u8, &hex),
+                    .keyring_path = current,
+                }} },
+            },
+            .connections = .{ .objects = .{ .kind = "external_io", .capabilities = .{"storage.primary"}, .external_io = .{ .protocol = "filesystem", .root = base } } },
+        }, .{});
+        defer a.free(cutover);
+        var next = try local.common_config.Config.parseFromSlice(a, cutover);
+        defer next.deinit();
+        var active = try Store.open(a, &next, null, false);
+        defer active.deinit();
+        try std.testing.expect(!std.meta.eql(active.identity, writer.identity));
+        try std.testing.expect(!std.meta.eql(active.cache_identity, writer.cache_identity));
+        try std.testing.expectError(error.NativeArtifactStoreLocationChanged, Store.openRetained(a, &next, null, writer.locator, false));
+        var historical = try Store.openRetained(a, &next, null, writer.locator, true);
+        defer historical.deinit();
+        var lazy = try historical.reopenReadOnly(a);
+        defer lazy.deinit();
+        try std.testing.expectEqual(writer.identity, lazy.identity);
+        var reader = lazy.artifactStore();
+        try std.testing.expectError(error.ArtifactStoreReadOnly, reader.delete(obsolete.artifact_id));
+        const old = try reader.getAlloc(obsolete.artifact_id);
+        defer a.free(old);
+        try std.testing.expectEqualStrings("old generation only", old);
+        var redirected = writer.locator;
+        redirected.bucket = "other-bucket";
+        try std.testing.expectError(error.NativeArtifactStoreLocationChanged, Store.openForCollection(a, &next, null, redirected, writer.identity, .distributed, null));
+        try std.testing.expect(!try writer.opened.client.bucketExists("other-bucket"));
+        try std.testing.expectError(error.LakeIndexCollectionStoreMismatch, Store.openForCollection(a, &next, null, writer.locator, active.identity, .distributed, null));
+        var collector = try Store.openForCollection(a, &next, null, writer.locator, writer.identity, .distributed, null);
+        defer collector.deinit();
+        var retired = collector.artifactStore();
+        try retired.delete(obsolete.artifact_id);
+        var live = active.artifactStore();
+        const kept = try live.getAlloc(obsolete.artifact_id);
+        defer a.free(kept);
+        try std.testing.expectEqualStrings("old generation only", kept);
+        try std.testing.expectError(error.FileNotFound, retired.getAlloc(obsolete.artifact_id));
+    }
     try std.testing.expectError(error.InvalidArtifactKey, Fs.rewrapArtifacts(a, root, @splat(0), current, successor));
     try Fs.rewrapArtifacts(a, root, namespace, current, successor);
     try std.testing.expectError(error.Unavailable, Store.open(a, &config, null, true));
