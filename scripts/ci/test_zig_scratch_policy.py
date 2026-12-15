@@ -93,6 +93,47 @@ class ScratchPolicy(unittest.TestCase):
             f"New writes {actual - expected}. Removed {expected - actual}",
         )
 
+    def test_retained_queries_inherit_filesystem_protection(self):
+        # Inode linking preserves the original representation. Keep direct
+        # access confined to the repository's provider-approved link path
+        # and the object adapter's local inventory and authenticated ranges.
+        source = ROOT / "antfly/src"
+        paths = {source / "serverless/artifacts/object_store.zig"}
+        for base in (source / "api", source / "serverless"):
+            paths.update(base.rglob("*lake*.zig"))
+            paths.update(base.glob("lake*/**/*.zig"))
+            paths.update(base.rglob("native_query*.zig"))
+        methods = {
+            "hardLink",
+            "linkat",
+            "linkableMount",
+            "artifactDirectoriesAlloc",
+            "initProtected",
+            "authenticatedRange",
+            "requiresAuthenticatedPages",
+        }
+        actual = Counter(
+            (path.relative_to(source).as_posix(), function, operation)
+            for path in paths
+            if not path.name.endswith("_test.zig")
+            for function, operation in operations(path.read_text(), methods)
+        )
+        repository = "api/native_query_repository.zig"
+        adapter = "serverless/artifacts/object_store.zig"
+        expected = Counter(
+            [
+                (repository, "linkableFilesystem", "linkableMount"),
+                (repository, "linkedNamespace", "artifactDirectoriesAlloc"),
+                (repository, "linkGenerationAs", "hardLink"),
+                (adapter, "initWithClientOptions", "artifactDirectoriesAlloc"),
+                (adapter, "getVerifiedRangeWithBudget", "requiresAuthenticatedPages"),
+                (adapter, "getVerifiedRangeWithBudget", "authenticatedRange"),
+            ]
+        )
+        self.assertEqual(
+            actual, expected, f"Review filesystem access {actual - expected}"
+        )
+
     def test_vector_spools_use_authenticated_io(self):
         vector = ROOT.parent / "lib/vectorindex/src"
         methods = WRITERS | {"openFile", "openFileAbsolute", "readFileAlloc"}

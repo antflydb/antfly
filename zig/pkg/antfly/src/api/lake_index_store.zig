@@ -56,7 +56,7 @@ pub const Store = struct {
         errdefer opened.deinit();
         // The configured opener already enforces create-if-missing policy.
         // This wrapper must never add bucket provisioning authority.
-        var implementation = try artifacts.ObjectStore.initWithClientOptions(a, opened.client, opened.bucket, opened.prefix, .{ .read_only = read_only, .skip_bucket_probe = true, .filesystem = opened.fs_client });
+        var implementation = try artifacts.ObjectStore.initWithClientOptions(a, opened.client, opened.bucket, opened.prefix, .{ .read_only = read_only, .skip_bucket_probe = true });
         errdefer implementation.deinit();
         implementation.cloud_retention_qualified = if (config) |value| value.lake_indexes.cloud_generations.qualified_retention else false;
         const encoded = try std.json.Stringify.valueAlloc(a, .{
@@ -344,6 +344,19 @@ test "external lake native protected filesystem objects stream, rewrap and authe
     wrong.filesystem_namespace.?[0] ^= 1;
     try std.testing.expectError(error.NativeArtifactStoreLocationChanged, Store.openRetained(a, &config, null, wrong, true));
     var reads = retained.artifactStore();
+    // A fresh adapter borrowing just the generic client must inherit the
+    // inventory and cold authenticated range path even without a keyring.
+    var borrowed = try artifacts.ObjectStore.initWithClientOptions(a, retained.opened.client, retained.opened.bucket, retained.opened.prefix, .{ .read_only = true });
+    defer borrowed.deinit();
+    try std.testing.expect(borrowed.local_inventory != null);
+    try std.testing.expect(borrowed.fs_client == retained.opened.fs_client);
+    try std.testing.expect(@import("objectstore").FilesystemClient.linkableMount(borrowed.fs_client) == null);
+    var cold = borrowed.artifactStore();
+    var cold_budget: u64 = 24000;
+    const cold_range = try cold.getVerifiedRangeAllocWithBudget(a, large.artifact_id, large.byte_len, large.checksum, 4090, 100, .none, &cold_budget);
+    defer a.free(cold_range);
+    try std.testing.expectEqualSlices(u8, data[4090..4190], cold_range);
+    try std.testing.expect(cold_budget < 24000 - 100);
     var tiny: u64 = 100;
     try std.testing.expectError(error.ArtifactReadBudgetExceeded, reads.getVerifiedRangeAllocWithBudget(a, large.artifact_id, large.byte_len, large.checksum, 4090, 100, .none, &tiny));
     var budget: u64 = 24000;

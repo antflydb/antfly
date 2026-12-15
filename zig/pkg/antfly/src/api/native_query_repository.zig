@@ -232,8 +232,9 @@ pub const Repository = struct {
     /// destination's authenticated object writer. Recovery, reuse and GC
     /// must make exactly the same decision as publication.
     fn linkableFilesystem(self: *Repository) ?*objectstore.FilesystemClient {
-        const filesystem = self.store.opened.fs_client orelse return null;
-        return if (filesystem.codec == null) filesystem else null;
+        // Transport instrumentation can wrap a client after publication.
+        // Retention always follows the provider established at mount.
+        return objectstore.FilesystemClient.linkableMount(self.store.implementation.fs_client);
     }
 
     pub fn capability(self: *Repository) port.Port {

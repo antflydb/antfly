@@ -93,7 +93,9 @@ fn spoolPayload(fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, 
     try counts.record(reader.length, reader.suite == .aes_256_gcm);
 }
 
-fn objectPayload(a: Allocator, fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
+const Verifier = @import("objectstore").FilesystemClient.ProtectedVerifier;
+
+fn objectPayload(verifier: *const Verifier, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
     var parts = std.mem.splitScalar(u8, path, '/');
     if (!std.mem.eql(u8, parts.next().?, "buckets")) return error.InvalidArtifactId;
     const bucket = parts.next() orelse return error.InvalidArtifactId;
@@ -105,7 +107,7 @@ fn objectPayload(a: Allocator, fs: *const Fs, io: std.Io, file: std.Io.File, pat
     // A leftover staging file has no committed object binding. Do not accept
     // it as evidence of a fully authenticated copy.
     if (!std.mem.eql(u8, kind, "objects")) return error.InvalidArtifactId;
-    const result = try @import("objectstore").FilesystemClient.verifyProtectedObject(a, io, pages, &fs.mount.?.key, file, bucket, key, scratch);
+    const result = try verifier.verify(io, file, bucket, key, scratch);
     try counts.record(result.length, result.aes256_gcm);
 }
 
@@ -121,6 +123,8 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
     var fs = if (spool) try Fs.openReplicationSpool(a, directory, keyring) else try Fs.openArtifacts(a, directory, keyring, namespace);
     defer fs.deinit();
     if (spool) try fs.verifySpoolIdentity(io, namespace);
+    var verifier: ?Verifier = if (spool) null else try Verifier.init(a, pages, &fs.mount.?.key);
+    defer if (verifier) |*v| v.deinit();
     const dependency = fs.keyDependency().?;
     var envelope: Digest = undefined;
     Sha.hash(fs.mount.?.encoded, &envelope, .{});
@@ -151,7 +155,7 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
         } else if (std.mem.eql(u8, entry.path, "artifact.key.lock")) {
             if (before.size != 0 or before.inode != (try lock.stat(io)).inode) return error.SourceFileChanged;
             found_lock = true;
-        } else if (spool) try spoolPayload(&fs, io, file, entry.path, &counts, scratch) else try objectPayload(a, &fs, io, file, entry.path, &counts, scratch);
+        } else if (spool) try spoolPayload(&fs, io, file, entry.path, &counts, scratch) else try objectPayload(&verifier.?, io, file, entry.path, &counts, scratch);
         const after = try dir.statFile(io, entry.path, .{ .follow_symlinks = false });
         if (after.kind != .file or before.inode != after.inode or before.size != after.size or before.ctime.toNanoseconds() != after.ctime.toNanoseconds()) return error.SourceFileChanged;
         var leaf = Sha.init(.{});

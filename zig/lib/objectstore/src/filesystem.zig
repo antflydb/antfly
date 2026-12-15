@@ -60,25 +60,39 @@ pub const FilesystemClient = struct {
 
     /// Offline inspection must not create buckets or clean staging files.
     /// Read the complete payload through the same pinned reader as serving.
-    pub fn verifyProtectedObject(alloc: Allocator, io: std.Io, comptime pages: type, root_key: *const [32]u8, file: std.Io.File, bucket: []const u8, key: []const u8, scratch: []u8) !struct { length: u64, aes256_gcm: bool } {
-        try validateBucket(bucket);
-        try validateKey(key);
-        if (scratch.len == 0) return error.InvalidArgument;
-        const codec = try sealed.Codec.create(alloc, pages, object_header_len, encodeObjectHeader, root_key);
-        defer codec.destroy(alloc);
-        var header = try readObjectHeader(alloc, io, file, try file.length(io), codec, .{ .bucket = bucket, .key = key }, null, null);
-        defer header.deinit(alloc);
-        var digest = std.crypto.hash.sha2.Sha256.init(.{});
-        var offset: u64 = 0;
-        while (offset < header.content_length) {
-            const chunk = scratch[0..@min(scratch.len, header.content_length - offset)];
-            if (try header.reader.readPositionalAll(io, chunk, offset) != chunk.len) return error.CorruptObject;
-            digest.update(chunk);
-            offset += chunk.len;
+    pub const ProtectedVerifier = struct {
+        allocator: Allocator,
+        codec: *sealed.Codec,
+
+        pub fn init(alloc: Allocator, comptime pages: type, root_key: *const [32]u8) !ProtectedVerifier {
+            return .{ .allocator = alloc, .codec = try sealed.Codec.create(alloc, pages, object_header_len, encodeObjectHeader, root_key) };
         }
-        if (!std.meta.eql(std.fmt.bytesToHex(digest.finalResult(), .lower), header.etag)) return error.ChecksumMismatch;
-        return .{ .length = header.content_length, .aes256_gcm = header.reader.aes256_gcm };
-    }
+
+        pub fn deinit(self: *ProtectedVerifier) void {
+            self.codec.destroy(self.allocator);
+            self.* = undefined;
+        }
+
+        pub fn verify(self: *const ProtectedVerifier, io: std.Io, file: std.Io.File, bucket: []const u8, key: []const u8, scratch: []u8) !struct { length: u64, aes256_gcm: bool } {
+            try validateBucket(bucket);
+            try validateKey(key);
+            if (scratch.len == 0) return error.InvalidArgument;
+            const codec = self.codec;
+            const alloc = self.allocator;
+            var header = try readObjectHeader(alloc, io, file, try file.length(io), codec, .{ .bucket = bucket, .key = key }, null, null);
+            defer header.deinit(alloc);
+            var digest = std.crypto.hash.sha2.Sha256.init(.{});
+            var offset: u64 = 0;
+            while (offset < header.content_length) {
+                const chunk = scratch[0..@min(scratch.len, header.content_length - offset)];
+                if (try header.reader.readPositionalAll(io, chunk, offset) != chunk.len) return error.CorruptObject;
+                digest.update(chunk);
+                offset += chunk.len;
+            }
+            if (!std.meta.eql(std.fmt.bytesToHex(digest.finalResult(), .lower), header.etag)) return error.ChecksumMismatch;
+            return .{ .length = header.content_length, .aes256_gcm = header.reader.aes256_gcm };
+        }
+    };
 
     pub fn initProtected(alloc: Allocator, root_dir: []const u8, comptime pages: type, key: *const [32]u8) !FilesystemClient {
         const impl = try alloc.create(std.Io.Threaded);
@@ -122,6 +136,23 @@ pub const FilesystemClient = struct {
             self.alloc.destroy(io_impl);
         }
         self.* = undefined;
+    }
+
+    /// Borrow only the concrete provider behind this handle. Custom client
+    /// wrappers keep control of their own reads and writes.
+    pub fn fromClient(handle: client_mod.Client) ?*FilesystemClient {
+        if (handle.vtable != &vtable) return null;
+        return @ptrCast(@alignCast(handle.ptr));
+    }
+
+    pub fn requiresAuthenticatedPages(self: *const FilesystemClient) bool {
+        return self.codec != null;
+    }
+
+    /// Hard links preserve source bytes and cannot apply a destination codec.
+    pub fn linkableMount(mounted: ?*FilesystemClient) ?*FilesystemClient {
+        const fs = mounted orelse return null;
+        return if (fs.requiresAuthenticatedPages()) null else fs;
     }
 
     pub fn client(self: *FilesystemClient) client_mod.Client {
@@ -1326,6 +1357,14 @@ test "filesystem client supports bucket/object lifecycle and file helpers" {
     var client = fs.client();
     defer client.deinit();
 
+    try std.testing.expect(FilesystemClient.fromClient(client) == &fs);
+    try std.testing.expect(FilesystemClient.linkableMount(FilesystemClient.fromClient(client)) == &fs);
+    var wrapped = client;
+    var custom = client.vtable.*;
+    custom.supports_concurrent_requests = false;
+    wrapped.vtable = &custom;
+    try std.testing.expect(FilesystemClient.fromClient(wrapped) == null);
+    try std.testing.expect(FilesystemClient.linkableMount(FilesystemClient.fromClient(wrapped)) == null);
     try client.makeBucket("docs");
     try std.testing.expect(try client.bucketExists("docs"));
 

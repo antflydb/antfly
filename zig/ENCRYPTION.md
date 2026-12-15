@@ -3170,6 +3170,14 @@ one pass. Conditional reads and verified index ranges authenticate the
 metadata and requested pages on the same open file. The artifact read
 allowance covers physical reads including partial pages and tags.
 
+The artifact adapter discovers the filesystem provider from the mounted
+object client. Owned and borrowed clients use the same setup for local
+inventory and authenticated reads. Custom transports keep their own I/O
+path. Only a direct filesystem client without an object codec can grant
+hard-link access to a query repository. Offline verification creates one
+codec per protected object root and checks every object under its own
+bucket and name.
+
 The configuration covers objects routed to this connection, including
 native lake indexes and retained query chunks. Protected query repositories
 use chunk publication because linking a local inode would preserve its
