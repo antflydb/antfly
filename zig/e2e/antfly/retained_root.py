@@ -53,20 +53,31 @@ def _verify_fleet_recovery(binary, inventory, audit, keyring):
     verifier = (
         Path(__file__).resolve().parents[3] / "scripts/verify_artifact_recovery.py"
     )
-    drill.write_bytes(
-        subprocess.check_output(
-            [
-                sys.executable,
-                verifier,
-                inputs,
-                "--antfly",
-                binary,
-                "--recovery-identity",
-                "test",
-            ],
-            timeout=60,
-        )
-    )
+    command = [
+        sys.executable,
+        verifier,
+        inputs,
+        "--antfly",
+        binary,
+        "--recovery-identity",
+        "test",
+    ]
+    # A distinct directory containing a hard-linked envelope is still
+    # dependent on the original inode. Try the same bytes both ways.
+    marker = base / roots["historical"]["path"] / "artifact.key"
+    source = base / "retained-first" / "artifact.key"
+    assert marker.read_bytes() == source.read_bytes()
+    marker.unlink()
+    marker.hardlink_to(source)
+    rejected = subprocess.run(command, capture_output=True, timeout=60)
+    assert rejected.returncode == 2
+    assert json.loads(rejected.stdout) == {
+        "status": "unverified",
+        "reason": "artifact_recovery_failed",
+    }
+    marker.unlink()
+    shutil.copy2(source, marker)
+    drill.write_bytes(subprocess.check_output(command, timeout=60))
     plan = base / "retirement.json"
     plan.write_text(
         json.dumps(

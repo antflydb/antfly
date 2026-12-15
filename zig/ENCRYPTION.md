@@ -3447,15 +3447,20 @@ pinned inventories. Use the [artifact recovery check](../docs/reference/s3-stora
 to require a fresh authenticated scan of every restored root. Run
 [`verify_artifact_recovery.py`](../scripts/verify_artifact_recovery.py)
 with an independent inventory digest, a separate restored directory per
-copy and its generation's keyring. The command checks the input files and
-mounts again before returning one report across all supplied scopes. Version 7
-fleet plans require this report alongside the earlier recovery checks.
+copy and its generation's keyring. Restored directories must have distinct
+filesystem identities from each other and all visible source roots. Each
+restored file must have a single hard link. The command checks the input
+files and mounts again before returning one report across all supplied
+scopes. Version 7 fleet plans require this report alongside the earlier
+recovery checks.
 Versions 3 through 6 accept it independently. The operator still needs
 to account for every live owner, retained copy and cloud snapshot.
 
 The [packaged recovery cases](e2e/antfly/retained_root.py) used stripped
-Debug CLI `5f4f0273e7d9` to reopen separate historical and current
+Debug CLI `9afa9cf28320` to reopen separate historical and current
 copies of lake roots and a PostgreSQL 18.7 logical replication spool.
+For both formats the drill rejected a hard-linked historical envelope,
+then accepted an independent copy with identical bytes.
 The version 3 fleet check verified both copies and still blocked the
 old key on the historical copy alone. These local drills used separate
 keyring files under the same OS identity. Production recovery permissions

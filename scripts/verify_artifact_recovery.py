@@ -88,6 +88,14 @@ def required_roots(plan, observed):
         raise ValueError("no roots to verify")
     # A mirror requires its own restored directory, even with identical bytes.
     seen = set()
+    # A bind mount can have a distinct canonical path but the same inode.
+    # An isolated recovery host need not have access to the originals.
+    for source in originals:
+        try:
+            info = source.stat()
+        except (FileNotFoundError, PermissionError):
+            continue
+        seen.add((info.st_dev, info.st_ino))
     for _, _, _, root, ring in mounts:
         info = root.stat()
         # Pin every mount and keyring before the first native scan. Later
@@ -107,7 +115,9 @@ def verify(args):
     for scope_id, digest, copy, root, ring in required_roots(
         args.plan.absolute(), observed
     ):
-        proof, inputs = authenticate_artifact_root(copy, args, root, ring)
+        proof, inputs = authenticate_artifact_root(
+            copy, args, root, ring, independent=True
+        )
         observed.extend(inputs)
         rows.append(
             {

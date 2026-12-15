@@ -630,15 +630,19 @@ class RootGeneration:
     files: int
     size: int
     digest: bytes
+    independent: bool
 
     def matches(self, path):
         try:
-            return root_generation(path, self.size, self.files) == self
+            current = root_generation(
+                path, self.size, self.files, independent=self.independent
+            )
+            return current == self
         except (OSError, ValueError):
             return False
 
 
-def root_generation(root, byte_limit, file_limit=MAX_ROOT_FILES):
+def root_generation(root, byte_limit, file_limit=MAX_ROOT_FILES, *, independent=False):
     """Local change detector only. The native reader authenticates the bytes."""
     path = os.fsencode(root)
     info = os.lstat(path)
@@ -669,13 +673,17 @@ def root_generation(root, byte_limit, file_limit=MAX_ROOT_FILES):
                     digest.update(child)
                 stack.pop()
                 if not stack:
-                    return RootGeneration(files, size, digest.digest())
+                    return RootGeneration(files, size, digest.digest(), independent)
                 stack[-1][3].append(digest.digest())
                 continue
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
                 stack.append((entry.path, info, os.scandir(entry.path), []))
             elif stat.S_ISREG(info.st_mode):
+                # A restore must own its files. Retention audits still need
+                # to count shared files as dependencies of each source.
+                if independent and info.st_nlink != 1:
+                    raise ValueError("shared file in restored root")
                 files += 1
                 size += info.st_size
                 if files > file_limit or size > byte_limit:
@@ -2339,13 +2347,15 @@ class RootVerificationError(ValueError):
     pass
 
 
-def authenticate_artifact_root(copy, args, root, keyring, profile_generation=None):
+def authenticate_artifact_root(
+    copy, args, root, keyring, profile_generation=None, *, independent=False
+):
     """Return only authenticated fields and the inputs to recheck before publication."""
     observed = [recovery_generation(Path(keyring).absolute())]
     if profile_generation is not None:
         observed.append(profile_generation)
     limit = DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
-    generation = root_generation(root.absolute(), limit)
+    generation = root_generation(root.absolute(), limit, independent=independent)
     observed.append((root.absolute(), generation))
     command = [
         args.antfly,

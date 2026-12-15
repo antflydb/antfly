@@ -201,3 +201,61 @@ def test_replaced_pending_mount_or_ring_rejects_report(
     monkeypatch.setattr(retention, "native_report", replaced)
     assert run() == 2
     assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("member", ["artifact.key", "data", "artifact.key.lock"])
+def test_linked_restore_is_not_independent(drill, tmp_path, capsys, member):
+    _, _, calls, run = drill
+    source = tmp_path / "source-lake"
+    source.mkdir()
+    (source / member).hardlink_to(tmp_path / "lake" / member)
+    assert run() == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+def test_mirrors_cannot_share_a_member(drill, tmp_path, capsys):
+    _, _, calls, run = drill
+    member = tmp_path / "cdc" / "data"
+    member.unlink()
+    member.hardlink_to(tmp_path / "lake" / "data")
+    assert run() == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+def test_bind_mounted_original_is_not_a_restore(drill, tmp_path, monkeypatch, capsys):
+    _, _, calls, run = drill
+    source = tmp_path / "source-cdc"
+    source.mkdir()
+    # Different canonical names, same directory identity on the host.
+    original = type(source).stat
+
+    def same_directory(path, *args, **kwargs):
+        if path == source:
+            path = tmp_path / "lake"
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(source), "stat", same_directory)
+    assert run() == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+def test_restore_rechecks_links_without_dropping_retained_dependencies(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "restored"
+    nested = root / "objects"
+    nested.mkdir(parents=True)
+    member = nested / "payload"
+    member.write_bytes(b"data")
+    # Even on filesystems where ctime granularity hides the link creation,
+    # a later check must still enforce the restore's isolation requirement.
+    original = retention.file_generation
+    monkeypatch.setattr(retention, "file_generation", lambda info: original(info)[:-1])
+    restored = retention.root_generation(root, 4, independent=True)
+    (tmp_path / "mirror").hardlink_to(member)
+    assert not restored.matches(root)
+    retained = retention.root_generation(root, 4)
+    assert retained.files == 1 and retained.matches(root)

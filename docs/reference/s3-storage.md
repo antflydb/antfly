@@ -814,9 +814,17 @@ The command runs the appropriate [root verification command](backup-preflight.md
 on every restored copy, with a default limit of 64 GiB and a 300-second
 CLI timeout per root. Use `--max-input-bytes` and `--timeout` to adjust
 these limits. It rejects reused directories and missing or extra root
-references. It rechecks the inputs before emitting the report. Exit 2
-means verification failed. Discard the output and correct the recovery
-inputs before retrying.
+references. If an original directory is visible to the recovery host,
+the verifier also compares its device and inode against every restored
+directory to detect bind mounts of the original.
+
+Restore each file with its own inode. Every regular file in a restored
+tree must have a link count of one, including the envelope and lock files.
+The verifier checks this during the initial scan and again before emitting
+the report. Avoid hard-link copies such as `cp -al`. Ordinary retention
+audits still count shared files as key dependencies. Exit 2 means
+verification failed. Discard the output and correct the recovery inputs
+before retrying.
 
 Include one row per scope and copy reference, even for identical mirrors.
 Pin the completed report relative to the plan. The verifier checks its
@@ -827,7 +835,9 @@ keeps dependencies on older keys visible in `fleet.keys`. Check
 `fleet.artifact_recovery.copy_count` against the expected copy count.
 
 The operator establishes the identity and provenance of each restored
-mount. The offline verifier relies on those attestations. A successful
+mount. This includes verifying isolation from inaccessible source roots
+and accounting for shared storage underneath filesystem snapshots or
+clones. The offline verifier relies on those attestations. A successful
 file scan alone cannot establish query results or replication progress.
 
 #### Earlier plan versions
