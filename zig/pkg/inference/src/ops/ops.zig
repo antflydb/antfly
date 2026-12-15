@@ -2932,6 +2932,11 @@ pub const ComputeBackend = struct {
         setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
         streamFrame: ?*const fn (ctx: *anyopaque) void = null,
         stageReadback: ?*const fn (ctx: *anyopaque, tensor: CT) void = null,
+        /// Copy the first value of `tensor` into mapped token slot `slot`
+        /// inside the open frame. False when the frame cannot carry it.
+        stageToken: ?*const fn (ctx: *anyopaque, tensor: CT, slot: usize) bool = null,
+        /// The value a finished frame staged into `slot`.
+        stagedToken: ?*const fn (ctx: *anyopaque, slot: usize) ?f32 = null,
         /// Apply an activation inside the backend-owned decoder runtime.
         applyActivation: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyActivationRequest) anyerror!?CT = null,
         /// Apply tanh-approx GELU backward inside the backend runtime:
@@ -4198,6 +4203,10 @@ pub const ComputeBackend = struct {
         /// list of suppressed token ids. Used by pure-greedy decode paths that
         /// must avoid full-logit host transfers.
         argmaxLastRowSuppressTensor: ?*const fn (ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) anyerror!?CT = null,
+        /// The greedy token of a one-row logits tensor as a device integer
+        /// tensor of one element, for `embeddingLookupTensor`, computed
+        /// without a host read.
+        argmaxTokenTensor: ?*const fn (ctx: *anyopaque, logits: CT, dim: usize, suppress_token_ids: []const i32) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -7108,6 +7117,11 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    pub fn argmaxTokenTensor(self: *const ComputeBackend, logits: CT, dim: usize, suppress_token_ids: []const i32) !?CT {
+        const op = self.vtable.argmaxTokenTensor orelse return null;
+        return op(self.ptr, logits, dim, suppress_token_ids);
+    }
+
     pub fn argmaxLastRowSuppressTensor(self: *const ComputeBackend, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) !?CT {
         if (self.vtable.argmaxLastRowSuppressTensor) |argmax_last_row_suppress_tensor| {
             return argmax_last_row_suppress_tensor(self.ptr, tensor, rows, dim, suppress_token_ids);
@@ -7677,6 +7691,20 @@ pub const ComputeBackend = struct {
     /// second submission. A hint; `toFloat32` is correct without it.
     pub fn decoderRuntimeStageReadback(self: *const ComputeBackend, tensor: CT) void {
         if (self.vtable.regions.decoder.stageReadback) |op| op(self.ptr, tensor);
+    }
+
+    /// Let the open frame copy a one-value result (a chosen token) into
+    /// mapped slot `slot`, readable with `decoderRuntimeStagedToken` once
+    /// that frame finishes, even while a later frame runs. Callers alternate
+    /// slots between frames that can be in flight together.
+    pub fn decoderRuntimeStageToken(self: *const ComputeBackend, tensor: CT, slot: usize) bool {
+        const op = self.vtable.regions.decoder.stageToken orelse return false;
+        return op(self.ptr, tensor, slot);
+    }
+
+    pub fn decoderRuntimeStagedToken(self: *const ComputeBackend, slot: usize) ?f32 {
+        const op = self.vtable.regions.decoder.stagedToken orelse return null;
+        return op(self.ptr, slot);
     }
 
     pub fn decoderRuntimeApplyLinearQkv(self: *const ComputeBackend, request: *const DecoderRuntimeApplyLinearQkvRequest) !?LinearNoBiasTripleResult {

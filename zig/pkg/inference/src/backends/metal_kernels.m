@@ -47447,6 +47447,95 @@ static int antfly_metal_encode_argmax_logits_suppress_on_encoder_at(
         failure_code);
 }
 
+// The greedy token of one logits row, written as an int32 into `out` on the
+// device for the next step's embedding gather. Encodes on the open planned
+// encoder when there is one; otherwise on its own command buffer, committed
+// without waiting (later work on the queue runs after it).
+int antfly_metal_decode_runtime_argmax_into(
+    antfly_metal_decode_runtime *runtime,
+    void *logits_handle,
+    size_t logits_offset,
+    size_t out_dim,
+    const int32_t *suppress_token_ids,
+    size_t suppress_count,
+    void *out_handle,
+    size_t out_offset
+) {
+    if (runtime == NULL || logits_handle == NULL || out_handle == NULL) return -1;
+    if (out_dim < 2048u || out_dim > UINT32_MAX || suppress_count > UINT32_MAX) return -2;
+    if (suppress_count > 0 && suppress_token_ids == NULL) return -3;
+    if (runtime->argmax_logits_reduce_pipeline == nil ||
+        (suppress_count == 0 ? runtime->argmax_logits_partials_pipeline == nil : runtime->argmax_logits_suppress_partials_pipeline == nil)) return -4;
+    @autoreleasepool {
+        id<MTLBuffer> logits_buffer = (__bridge id<MTLBuffer>)logits_handle;
+        id<MTLBuffer> out_buffer = (__bridge id<MTLBuffer>)out_handle;
+        size_t logits_bytes = 0;
+        if (!antfly_metal_size_mul(out_dim, sizeof(float), &logits_bytes)) return -5;
+        if (logits_offset > logits_buffer.length || logits_bytes > logits_buffer.length - logits_offset) return -5;
+        if (out_offset > out_buffer.length || sizeof(uint32_t) > out_buffer.length - out_offset) return -5;
+        id<MTLBuffer> suppress_buffer = nil;
+        size_t suppress_bytes = 0;
+        if (suppress_count > 0) {
+            if (!antfly_metal_size_mul(suppress_count, sizeof(int32_t), &suppress_bytes)) return -6;
+            suppress_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:suppress_token_ids length:suppress_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+            if (suppress_buffer == nil) return -6;
+        }
+        const size_t block_count = (out_dim + 1023u) / 1024u;
+        const size_t partial_bytes = block_count * sizeof(float);
+        if (antfly_metal_decode_runtime_ensure_sample_topk_buffers(runtime, partial_bytes) != 0) return -7;
+        id<MTLBuffer> values = runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT];
+        id<MTLBuffer> ids = runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT];
+        if (values == nil || ids == nil) return -7;
+
+        const bool planned = runtime->active_frame_cb != nil && runtime->active_planned_compute_encoder != nil;
+        id<MTLCommandBuffer> command_buffer = nil;
+        bool frame_owned = true;
+        id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+        if (!planned) {
+            command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+            if (command_buffer == nil) return -8;
+            encoder = antfly_metal_tracked_compute_command_encoder(command_buffer);
+            if (encoder == nil) return -8;
+        } else {
+            antfly_metal_planned_encoder_range accesses[4];
+            if (antfly_metal_planned_range_make(logits_buffer, logits_offset, logits_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -9) != 0 ||
+                antfly_metal_planned_range_make(values, 0, partial_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[1], -9) != 0 ||
+                antfly_metal_planned_range_make(ids, 0, partial_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -9) != 0 ||
+                (suppress_buffer != nil && antfly_metal_planned_range_make(suppress_buffer, 0, suppress_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[3], -9) != 0) ||
+                antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, suppress_buffer != nil ? 4 : 3, -9) != 0) return -9;
+        }
+        const uint32_t out_dim_u32 = (uint32_t)out_dim;
+        if (suppress_buffer == nil) {
+            antfly_metal_set_compute_pipeline(encoder, runtime->argmax_logits_partials_pipeline);
+            antfly_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, values, 0, ids, 0, &out_dim_u32, sizeof(out_dim_u32));
+        } else {
+            const struct { uint32_t out_dim, suppress_count, reserved0, reserved1; } params = { out_dim_u32, (uint32_t)suppress_count, 0, 0 };
+            antfly_metal_set_compute_pipeline(encoder, runtime->argmax_logits_suppress_partials_pipeline);
+            antfly_metal_bind_four_buffers(encoder, logits_buffer, logits_offset, suppress_buffer, 0, values, 0, ids, 0, &params, sizeof(params));
+        }
+        [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
+        [encoder setThreadgroupMemoryLength:256u * sizeof(uint32_t) atIndex:1];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256, 1, 1));
+        if (planned) {
+            antfly_metal_planned_encoder_range reduce_accesses[3];
+            if (antfly_metal_planned_range_make(values, 0, partial_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], -10) != 0 ||
+                antfly_metal_planned_range_make(ids, 0, partial_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], -10) != 0 ||
+                antfly_metal_planned_range_make(out_buffer, out_offset, sizeof(uint32_t), ANTFLY_METAL_PLANNED_RANGE_WRITE, &reduce_accesses[2], -10) != 0 ||
+                antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, reduce_accesses, 3, -10) != 0) return -10;
+        } else {
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        const int rc = antfly_metal_encode_argmax_reduce_on_encoder(runtime, encoder, values, 0, ids, 0, out_buffer, out_offset, (uint32_t)block_count, -11);
+        if (!planned) {
+            [encoder endEncoding];
+            if (rc != 0) return rc;
+            if (!frame_owned) return antfly_metal_decode_runtime_flush_active_frame(runtime) == 0 ? 0 : -12;
+            antfly_metal_commit(command_buffer);
+        }
+        return rc;
+    }
+}
+
 static int antfly_metal_encode_argmax_logits_suppress_on_encoder(
     antfly_metal_decode_runtime *runtime,
     id<MTLComputeCommandEncoder> encoder,

@@ -1469,6 +1469,39 @@ pub fn forwardGreedyLastTokenFromTokenTensor(
     return try forwardGreedyLastTokenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors);
 }
 
+/// The previous token of a greedy decode step: a host id, or the device
+/// token tensor the previous step chose.
+pub const StepInput = union(enum) { id: i64, tensor: CT };
+
+/// One greedy decode step (batch 1, one query row) that leaves its token on
+/// the device, where the next step's embedding reads it, so no host read
+/// sits between steps. Null when the backend has no device argmax.
+pub fn forwardGreedyTokenTensor(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input: StepInput,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+) !?CT {
+    const logits = switch (input) {
+        .id => |id| try forwardLogitsTensor(cb, allocator, config, &[_]i64{id}, 1, seq_len, decode_context),
+        .tensor => |token| logits: {
+            const embed_w = try getEmbeddingWeight(cb, config);
+            defer cb.free(embed_w);
+            const hidden = (try lookupScaledTokenEmbeddingsTensor(cb, allocator, config, embed_w, token, 1, config.hidden_size)) orelse return null;
+            const ple_vectors = computePleVectorsFromTokenTensor(cb, allocator, config, token, hidden, 1) catch |err| {
+                cb.free(hidden);
+                return err;
+            };
+            defer if (ple_vectors) |pv| cb.free(pv);
+            break :logits (try forwardLogitsTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, decode_context, ple_vectors)).logits;
+        },
+    };
+    defer cb.free(logits);
+    return cb.argmaxTokenTensor(logits, config.vocab_size, config.suppressTokenIds());
+}
+
 pub fn forwardGreedyLastTokenTensorOnlyFromTokenTensor(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,

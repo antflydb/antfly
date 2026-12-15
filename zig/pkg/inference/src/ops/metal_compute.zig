@@ -1920,6 +1920,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// What the open or just-finished frame copied into `readback_staging`.
     /// One frame, one read: any frame begin or cancel drops it.
     staged_readback: ?StagedReadback = null,
+    /// Mapped one-value landing slots for tokens chosen by pipelined frames.
+    token_slots: [2]?MetalTensor = .{ null, null },
+    token_slot_integer: [2]bool = .{ false, false },
     /// Device copies of small model norm weights, by the model value's identity.
     model_norm_weight_device_cache: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
     adjusted_norm_weight_device_cache: std.AutoHashMapUnmanaged(AdjustedNormWeightKey, MetalTensor) = .empty,
@@ -6734,6 +6737,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         while (adjusted_norm_it.next()) |entry| entry.value_ptr.deinit();
         self.adjusted_norm_weight_device_cache.deinit(self.allocator);
         if (self.readback_staging) |*staging| staging.deinit();
+        for (&self.token_slots) |*slot| if (slot.*) |*staging| staging.deinit();
         var model_norm_it = self.model_norm_weight_device_cache.valueIterator();
         while (model_norm_it.next()) |tensor| tensor.deinit();
         self.model_norm_weight_device_cache.deinit(self.allocator);
@@ -40172,6 +40176,36 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return null;
     }
 
+    fn argmaxTokenTensorOp(ctx: *anyopaque, logits: CT, dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const buf = toBuf(logits);
+        if (buf.quantized_storage != null or buf.integer_storage or buf.lazy_multiply != null or hasHostView(buf)) return null;
+        const source = if (buf.metal_tensor) |*metal| metal else return null;
+        if (!source.isDevice() or source.dtype != .f32 or source.elemCount() != dim) return null;
+        const vocabulary = std.math.cast(i64, dim) orelse return null;
+        var token = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i32, .private, &.{1});
+        errdefer self.retireTemporaryWorkspaceValue(&token);
+        const rc = metal_runtime.antfly_metal_decode_runtime_argmax_into(
+            runtime,
+            source.deviceHandle(),
+            source.deviceByteOffset(),
+            dim,
+            if (suppress_token_ids.len == 0) null else suppress_token_ids.ptr,
+            suppress_token_ids.len,
+            token.deviceHandle(),
+            token.deviceByteOffset(),
+        );
+        if (rc != 0) {
+            self.retireTemporaryWorkspaceValue(&token);
+            return null;
+        }
+        const result = try self.ctFromOwnedMetalTensor(token);
+        // An argmax over `dim` columns is an index into them by construction.
+        setIntegerBounds(toBuf(result), .{ .minimum = 0, .maximum = vocabulary - 1 }, true);
+        return result;
+    }
+
     fn argmaxLastRowSuppressTensorOp(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
         if (rows == 0 or dim == 0) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -40954,6 +40988,37 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
     }
 
+    pub fn decoderRuntimeStageTokenOp(ctx: *anyopaque, tensor: CT, slot: usize) bool {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (slot >= self.token_slots.len) return false;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
+        if (!metal_runtime.hasActiveFrame(runtime)) return false;
+        const buf = toBuf(tensor);
+        if (buf.persistent_model or buf.lazy_multiply != null or hasHostView(buf)) return false;
+        const source = if (buf.metal_tensor) |*metal| metal else return false;
+        if ((source.dtype != .f32 and source.dtype != .i32) or source.deviceByteLen() < @sizeOf(f32)) return false;
+        const handle = source.deviceHandle() orelse return false;
+        self.token_slot_integer[slot] = source.dtype == .i32;
+        if (self.token_slots[slot] == null) {
+            self.token_slots[slot] = MetalTensor.deviceAllocateFresh(runtime, 16, .shared, &.{4}) catch return false;
+        }
+        const staging = self.token_slots[slot].?.deviceHandle() orelse return false;
+        return metal_runtime.antfly_metal_buffer_copy(runtime, handle, source.deviceByteOffset(), staging, 0, @sizeOf(f32)) == 0;
+    }
+
+    pub fn decoderRuntimeStagedTokenOp(ctx: *anyopaque, slot: usize) ?f32 {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (slot >= self.token_slots.len) return null;
+        const staging = if (self.token_slots[slot]) |*metal| metal else return null;
+        const raw = metal_runtime.antfly_metal_buffer_contents(staging.deviceHandle() orelse return null) orelse return null;
+        if (self.token_slot_integer[slot]) {
+            const value: *const i32 = @ptrCast(@alignCast(raw));
+            return @floatFromInt(value.*);
+        }
+        const value: *const f32 = @ptrCast(@alignCast(raw));
+        return value.*;
+    }
+
     /// The host copy of `buf` its frame staged, if that frame is the last
     /// thing that happened to it.
     fn takeStagedReadback(self: *MetalCompute, buf: *const Buf, allocator: std.mem.Allocator) !?[]f32 {
@@ -41451,6 +41516,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.argmaxRows = argmaxRowsOp;
         vt.argmaxRowsSuppress = argmaxRowsSuppressOp;
         vt.argmaxLastRowSuppressTensor = argmaxLastRowSuppressTensorOp;
+        vt.argmaxTokenTensor = argmaxTokenTensorOp;
         vt.sampleLastRow = sampleLastRowOp;
         vt.zeroTensor = zeroTensorOp;
         vt.subtract = subtractOp;
@@ -41761,6 +41827,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.decoder.setParallelRowKernels = decoderRuntimeSetParallelRowKernelsOp;
         vt.regions.decoder.streamFrame = decoderRuntimeStreamFrameOp;
         vt.regions.decoder.stageReadback = decoderRuntimeStageReadbackOp;
+        vt.regions.decoder.stageToken = decoderRuntimeStageTokenOp;
+        vt.regions.decoder.stagedToken = decoderRuntimeStagedTokenOp;
         vt.regions.decoder.endPlannedComputeScope = decoderRuntimeEndPlannedComputeScopeOp;
         vt.regions.decoder.applyActivation = decoderRuntimeApplyActivationOp;
         vt.regions.decoder.applyGeluBackward = decoderRuntimeApplyGeluBackwardOp;
