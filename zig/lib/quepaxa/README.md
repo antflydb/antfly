@@ -152,6 +152,14 @@ nonce, so independent identical batches remain distinct. Voters reject the same
 scoped command in another slot and compaction preserves its original position
 and outcome without adding a reusable request key to the lookup index.
 Identified API requests continue to use their durable logical keys.
+
+The hosted metadata catalog also uses slot-bound proposals for sequence DDL,
+sequence counter operations, named types, casts, and routines. Their catalog
+journals already record exact outcomes under the original operation identities.
+The metadata server verifies the executing slot and prefix before reading the
+applied journal. The journal holds the retry key and its admission window
+controls which operations can still be observed.
+
 When the compacted cut contains a decision for a slot, the voter drops bytes
 it held for other proposals bound to that slot. Catch-up from a donor
 checkpoint uses the donor's verified decisions to make the same check.

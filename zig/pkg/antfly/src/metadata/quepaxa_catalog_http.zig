@@ -576,6 +576,13 @@ fn AdapterFor(comptime Group: type) type {
                 return proposed catch |err| return proposalError(err);
             }
 
+            pub fn proposeJournaledCatalogWithReceipt(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {
+                if (self.catalog_worker != null) return self.proposeTransitionCommandWithReceiptObserved(command, submitted);
+                const cut = try self.admittedCut(command);
+                if (submitted) |observed| observed.* = true;
+                return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfter, .{ self.group, cut, command }) catch |err| return proposalError(err);
+            }
+
             fn proposalError(err: anyerror) anyerror {
                 return switch (err) {
                     error.NotLeader => error.NotLeader,

@@ -1676,6 +1676,13 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return .{ .epoch = self.originalEpoch(index), .value = self.decisionValue(index).? };
         }
 
+        /// Verify a slot-bound receipt without treating a regular request
+        /// digest as sufficient evidence that this slot executed it.
+        pub fn matchesCommittedSlotBound(self: *const Self, index: u64, value: u256) !bool {
+            const position = try self.committedPosition(index);
+            return position.value == value and self.payloads.get(position.value).?.slot_bound;
+        }
+
         /// Verify exact command bytes supplied by a projection against the
         /// original executing decision, including after payload compaction.
         pub fn executedCommand(self: *const Self, index: u64, bytes: []const u8) !?CommittedPosition {

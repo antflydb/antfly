@@ -175,7 +175,7 @@ pub const CommittedReceipt = struct {
     group: u64,
     incarnation: incarnation.MetadataClusterIncarnation,
     index: u64,
-    request_id: u128,
+    request_id: ?u128,
     value: u256,
     prefix: [32]u8,
 };
@@ -1076,9 +1076,22 @@ pub fn Group(comptime Peer: type) type {
             return self.peer.submitSlotBoundAfter(prefix, random.int(u64), encoded, random, self.max_rounds);
         }
 
+        /// The state machine journals the public operation's identity and
+        /// outcome. The consensus receipt only identifies its executing slot.
+        pub fn proposeJournaledAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !CommittedReceipt {
+            try self.requireReadCut(cut);
+            const encoded = try self.encodeProposalAt(cut.index, command);
+            defer self.peer.alloc.free(encoded);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            const nonce = random.int(u64);
+            const index = try self.peer.submitSlotBoundAfter(cut.index, nonce, encoded, random, self.max_rounds);
+            const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), encoded);
+            return self.captureReceipt(index, null, value);
+        }
+
         fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             if (request_id == activation_request) return error.ReservedCatalogActivation;
-            const cfg = self.peer.log.config;
             const encoded = try self.encodeProposalAt(prefix, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -1087,6 +1100,11 @@ pub fn Group(comptime Peer: type) type {
                 try self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds)
             else
                 try self.peer.submit(request_id, encoded, random, self.max_rounds);
+            return self.captureReceipt(index, request_id, Log.digest(request_id, encoded));
+        }
+
+        fn captureReceipt(self: *Self, index: u64, request_id: ?u128, value: u256) !CommittedReceipt {
+            const cfg = self.peer.log.config;
             try self.peer.mutex.lock(self.peer.io);
             defer self.peer.mutex.unlock(self.peer.io);
             return .{
@@ -1094,7 +1112,7 @@ pub fn Group(comptime Peer: type) type {
                 .incarnation = cfg.incarnation.?,
                 .index = index,
                 .request_id = request_id,
-                .value = @TypeOf(self.peer.log.*).digest(request_id, encoded),
+                .value = value,
                 .prefix = try self.peer.log.prefixHash(index),
             };
         }
@@ -1124,11 +1142,14 @@ pub fn Group(comptime Peer: type) type {
             defer self.peer.mutex.unlock(self.peer.io);
             const log = self.peer.log;
             if (receipt.index > log.committed) return false;
-            const index = log.receipt(receipt.request_id, receipt.value) catch |err| switch (err) {
-                error.RequestConflict => return error.WrongCatalogReceipt,
-                else => return err,
-            };
-            if (index != receipt.index or !std.mem.eql(u8, &receipt.prefix, &(try log.prefixHash(receipt.index)))) return error.WrongCatalogReceipt;
+            if (receipt.request_id) |request_id| {
+                const index = log.receipt(request_id, receipt.value) catch |err| switch (err) {
+                    error.RequestConflict => return error.WrongCatalogReceipt,
+                    else => return err,
+                };
+                if (index != receipt.index) return error.WrongCatalogReceipt;
+            } else if (!try log.matchesCommittedSlotBound(receipt.index, receipt.value)) return error.WrongCatalogReceipt;
+            if (!std.mem.eql(u8, &receipt.prefix, &(try log.prefixHash(receipt.index)))) return error.WrongCatalogReceipt;
             return true;
         }
 

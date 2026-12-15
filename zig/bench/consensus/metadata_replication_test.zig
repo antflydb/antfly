@@ -54,6 +54,86 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     }
 }
 
+test "QuePaxa HTTP named-type retry uses its catalog journal after voter recovery" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Call = adapter.TestDriver.catalogCall;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+
+    const source = adapter.adminSource(&first);
+    const call = source.vtable.system_catalog.?;
+    var submitted = false;
+    const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+    const target: @FieldType(@FieldType(Call, "sql_type_mutate"), "target") = .{ .table = "journaled_enum" };
+    const snapshot = try call(source.ptr, tmp, context, .{ .sql_type_snapshot = .{ .targets = &.{target} } });
+    const Cut = struct { head: u64, incarnation: [16]u8, scopes: []const struct { namespace_id: u64 } };
+    const cut = try std.json.parseFromSliceLeaky(Cut, tmp, snapshot, .{ .ignore_unknown_fields = true });
+    const mutation: Call = .{ .sql_type_mutate = .{
+        .admission = .{ .nonce = @splat(1), .head = cut.head },
+        .target = target,
+        .namespace_id = cut.scopes[0].namespace_id,
+        .incarnation = cut.incarnation,
+        .operation = .{ .create_enum = .{ .labels = &.{ "queued", "done" }, .owner = .auth_disabled } },
+    } };
+    const created = try call(source.ptr, tmp, context, mutation);
+    try std.testing.expect(submitted);
+    const created_outcome = try std.json.parseFromSliceLeaky(struct { success: struct { identity: struct { id: u64 } } }, tmp, created, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(created_outcome.success.identity.id > 0);
+    const index = try first.appliedIndex(group);
+    const log = &cluster.logs[0];
+    const position = try log.committedPosition(index);
+    const payload = try log.fetch(tmp, position.value);
+    defer payload.deinit(tmp);
+    try std.testing.expectEqual(index, @as(u64, @intCast(payload.request >> 64)));
+    try std.testing.expectEqual(position.value, fixture.Log.slotBoundDigest(payload.request, payload.bytes()));
+    try std.testing.expectEqual(null, try log.committedRequest(payload.request));
+
+    _ = try second.readCut();
+    cluster.stop(0);
+    cluster.stop(1);
+    try cluster.recover(1);
+    second = try Catalog.open(&cluster.peers[1], &second_store, .recover);
+    const survivor = adapter.adminSource(&second);
+    const before_retry = try second.readCut();
+    submitted = false;
+    try std.testing.expectEqualStrings(created, try survivor.vtable.system_catalog.?(survivor.ptr, tmp, context, mutation));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(before_retry.index, (try second.readCut()).index);
+    try std.testing.expectEqual(null, try cluster.logs[1].committedRequest(payload.request));
+
+    const later = try second.proposeAfter(before_retry, 2, .{ .upsert_table = .{ .table_id = 7, .name = "after_enum" } });
+    _ = try second.waitForApplied(later);
+    const snapshot_bytes = try second.exportSnapshot(tmp);
+    const path = try std.fmt.allocPrintSentinel(tmp, ".zig-cache/tmp/{s}/compact", .{cluster.dir.sub_path}, 0);
+    var journal = try antfly.wal.WAL.open(path.ptr, .{ .backend = .lsm });
+    defer journal.close();
+    const staged = try second.stageCompactedWal(&journal, snapshot_bytes);
+    var compacted = try fixture.Log.recoverCompactedVoter(tmp, &journal, cluster.configs[1], staged.cut, staged.compaction);
+    defer compacted.deinit();
+    try std.testing.expectError(error.SnapshotRequired, compacted.fetch(tmp, position.value));
+    try std.testing.expect(try compacted.matchesCommittedSlotBound(index, position.value));
+    try std.testing.expect(!try compacted.matchesCommittedSlotBound(later.index, later.value));
+    try std.testing.expectEqual(null, try compacted.committedRequest(payload.request));
+    try std.testing.expectEqual(later.index, (try compacted.committedRequest(2)).?.index);
+}
+
 test "QuePaxa HTTP catalog recovers guarded relation changes and index publication decisions" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

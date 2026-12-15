@@ -1641,8 +1641,18 @@ def ddl_nonadmission_reason(status, reply):
     return None
 
 
-def assert_public_sql_sequence_recovery(cluster, apis):
+def assert_public_sql_sequence_recovery(cluster, apis, metadata_backend):
     api, survivor, peer = (apis[node] + "/db/v1/sql" for node in (100, 101, 102))
+
+    def catalog_voter(quepaxa_voter):
+        if metadata_backend == "raft":
+            return await_raft_metadata_leader(cluster)
+        return quepaxa_voter
+
+    def restart():
+        restart_catalog_majority(
+            cluster, metadata_backend, metadata_backend=metadata_backend
+        )
 
     def mutate(endpoint, statement, timeout=25):
         status, body = json_request(
@@ -1676,7 +1686,7 @@ def assert_public_sql_sequence_recovery(cluster, apis):
     assert next_value(survivor) == 103
     snapshot = catalog_call(
         cluster,
-        2,
+        catalog_voter(2),
         {
             "sql_sequence_snapshot": {
                 "targets": [{"table": sequence}],
@@ -1696,25 +1706,39 @@ def assert_public_sql_sequence_recovery(cluster, apis):
             "operation": {"set": {"value": 103, "called": True}},
         },
     }
-    receipt = catalog_call(cluster, 2, {"sql_sequence_counter_mutate": counter})
+    receipt = catalog_call(
+        cluster, catalog_voter(2), {"sql_sequence_counter_mutate": counter}
+    )
     assert receipt["success"]["state"]["revision"] == entry["counter"]["revision"] + 1
     cluster.stop(1)
-    restart_catalog_majority(cluster)
+    restart()
     assert (
-        catalog_call(cluster, 3, {"sql_sequence_counter_outcome": counter}) == receipt
+        catalog_call(
+            cluster, catalog_voter(3), {"sql_sequence_counter_outcome": counter}
+        )
+        == receipt
+    )
+    assert (
+        catalog_call(
+            cluster, catalog_voter(2), {"sql_sequence_counter_mutate": counter}
+        )
+        == receipt
     )
     assert next_value(survivor) == 106
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(next_value, (peer, survivor))) == [109, 112]
     assert (
-        catalog_call(cluster, 2, {"sql_sequence_counter_outcome": counter}) == receipt
+        catalog_call(
+            cluster, catalog_voter(2), {"sql_sequence_counter_outcome": counter}
+        )
+        == receipt
     )
 
     sequence_ddl(peer, f"ALTER SEQUENCE {sequence} RESTART WITH 200")
     assert next_value(survivor) == 200
     sequence_ddl(survivor, f"DROP SEQUENCE {sequence}")
-    restart_catalog_majority(cluster)
+    restart()
     status, reply = mutate(peer, f"SELECT nextval('{sequence}')")
     assert status != 200 and reply.get("code") == "42P01", (status, reply)
 
@@ -4834,6 +4858,7 @@ def assert_initial_placement(
             or mixed_catalog_creates
             or voter_replacement == "coordinator"
             or sql_fk_partition
+            or sql_sequence
             or sql_temp_cli
             or sql_unique_index_cli
             or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
@@ -9021,7 +9046,9 @@ def assert_initial_placement(
                             return intents
                         if sql_sequence:
                             assert_public_sql_sequence_recovery(
-                                cluster, {i: stores[i]["api_url"] for i in ids}
+                                cluster,
+                                {i: stores[i]["api_url"] for i in ids},
+                                metadata_backend,
                             )
                             return intents
                         if (
@@ -9234,6 +9261,13 @@ def assert_initial_placement(
                     if voter_rejoin:
                         assert_voter_rejoin(stores, next(iter(groups)), leaders[0])
                         return intents
+                    if sql_sequence:
+                        assert_public_sql_sequence_recovery(
+                            cluster,
+                            {i: stores[i]["api_url"] for i in ids},
+                            metadata_backend,
+                        )
+                        return intents
                     if (
                         sql_validation_cli
                         or sql_fk
@@ -9383,7 +9417,6 @@ def exercise(
     quepaxa_data=False,
     worker_probe=None,
     *,
-    sql_sequence=False,
     sql_validation_cli=None,
     mixed_rows=None,
     mixed_profile="custom_schema",
@@ -9399,7 +9432,7 @@ def exercise(
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
             ANTFLY_SETTING_AUTHORITY_ISSUER="quepaxa-qualification-settings",
         )
-        qualify_placement = bool(sql_sequence or sql_validation_cli)
+        qualify_placement = sql_validation_cli is not None
 
         def provision(node):
             cluster.start(
@@ -9424,7 +9457,6 @@ def exercise(
                 2,
                 "/internal/v1/catalog/linearizable-snapshot",
                 quepaxa_data,
-                sql_sequence=sql_sequence,
                 sql_validation_cli=sql_validation_cli,
                 follower_data_binary=follower_data_binary,
             )
@@ -11402,6 +11434,7 @@ if __name__ == "__main__":
         or args.sql_drop
         or args.sql_fk
         or args.sql_session
+        or args.sql_sequence
         or args.voter_rejoin
         or args.voter_replacement
         or args.public_read_history
@@ -11474,8 +11507,6 @@ if __name__ == "__main__":
             )
         if args.quepaxa_data:
             parser.error("Raft metadata provisions Raft data voters in this fixture")
-    if args.sql_sequence and not args.quepaxa_data:
-        parser.error("--sql-sequence requires --quepaxa-data")
     if matching_backend_scenario and (
         args.data_binary is None
         or (
@@ -11664,6 +11695,7 @@ if __name__ == "__main__":
                     else bool(args.sql_fk_partition)
                 ),
                 sql_session=args.sql_session,
+                sql_sequence=args.sql_sequence,
                 sql_temp_cli=args.sql_temp.resolve() if args.sql_temp else None,
                 native_fk_image_loss=args.native_fk_image_loss,
                 native_fk_store_loss=args.native_fk_store_loss,
@@ -11749,7 +11781,6 @@ if __name__ == "__main__":
                 Path(root),
                 args.data_binary.resolve() if args.data_binary else None,
                 args.quepaxa_data,
-                sql_sequence=args.sql_sequence,
                 sql_validation_cli=args.sql_schema_validation.resolve()
                 if args.sql_schema_validation
                 else None,
@@ -11798,7 +11829,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.sql_sequence:
         print(
-            "SQL sequence allocations and retirement survived cold metadata majority restarts."
+            f"{args.metadata_backend} SQL sequence allocations and retirement survived cold metadata majority restarts."
         )
         raise SystemExit(0)
     if args.sql_fk_partition:

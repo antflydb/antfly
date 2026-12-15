@@ -27175,6 +27175,15 @@ pub fn proposeCatalogWithContext(service: anytype, context: api_operation.Reques
     return service.proposeTransitionCommandWithReceipt(command);
 }
 
+/// Use only when the state machine durably journals the caller's exact
+/// outcome and the caller recovers by that journal rather than a proposal ID.
+pub fn proposeJournaledCatalogWithContext(service: anytype, context: api_operation.RequestContext, command: metadata_storage.TransitionCommand) proposalWithContextResult(@TypeOf(service.proposeTransitionCommandWithReceipt(command))) {
+    try context.ensureActive();
+    if (comptime @hasDecl(@TypeOf(service.*), "proposeJournaledCatalogWithReceipt"))
+        return service.proposeJournaledCatalogWithReceipt(command, context.sql_completion_submission);
+    return proposeCatalogWithContext(service, context, command);
+}
+
 test "SQL scope retirement document source markers require newest decoder" {
     const version = metadata_topology_protocol.sql_scope_retirement_version;
     try std.testing.expectEqual(version, (try baseRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_table_retirement = "{\"physical\":{\"summary\":{\"document_source\":true}}}" })));
