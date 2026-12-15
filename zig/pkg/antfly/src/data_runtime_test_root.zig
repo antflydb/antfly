@@ -4819,6 +4819,22 @@ const QuePaxaWorkHandoff = struct {
         try successor.batchOwned(a, fence, binding.table, finalize, .none, replacement);
         try std.testing.expectEqual(before_artifact + 7, try voters[1].replica.appliedIndex());
 
+        // A worker that was paused with a planned generated upload may not
+        // seal that upload through ordinary transaction participant admission.
+        const seal: app.db.types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .prepare = .{
+            .txn_id = @splat(17),
+            .topology_epoch = fence.topology_epoch,
+            .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(17), .admission_digest = @splat(18), .expires_at_unix_ns = 1000 },
+            .dag_source_seal_version = 10,
+            .dag_publication_upload = .{
+                .upload = .{ .namespace = namespace, .digest = chunk.publication_digest, .root = chunk.manifest_root, .created_index = before_artifact + 5 },
+                .source_binding_digest = @splat(19),
+            },
+        } } };
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, seal, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, seal, .none, suspended));
+        try std.testing.expectEqual(before_artifact + 7, try voters[1].replica.appliedIndex());
+
         {
             const Dag = local.storage_db_dag_activation_contract;
             const domain: Dag.authority.Digest = @splat(29);

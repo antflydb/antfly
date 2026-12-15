@@ -1598,21 +1598,17 @@ pub fn driveGeneratedGraphPublication(server: *http.ApiHttpServer, input: @impor
     if (input.authorities) |authorities| {
         var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source orelse return error.InvalidDagDomain, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, authorities);
         defer cohort.deinit(input.allocator);
-        try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort);
+        try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort, input.source_seal);
         return true;
     }
-    return resumeGeneratedGraphPublication(server, input.allocator, input.context, input.table, input.transaction, input.upload);
+    return resumeGeneratedGraphPublication(server, input);
 }
 
-pub fn resumeGeneratedGraphPublication(
-    server: *http.ApiHttpServer,
-    a: A,
-    context: local.api_operation.RequestContext,
-    table: []const u8,
-    transaction: [16]u8,
-    upload: local.storage_db_artifact_publication_transport.DagCustody,
-) !bool {
-    var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
+fn resumeGeneratedGraphPublication(server: *http.ApiHttpServer, input: @import("../../kernel_abi.zig").GeneratedDagPublicationInput) !bool {
+    const a = input.allocator;
+    const table = input.table;
+    const transaction = input.transaction;
+    var source: Registry = .{ .server = server, .context = input.context, .database_id = 1 };
     const prior = (try Registry.read(&source, a, transaction)) orelse return false;
     if (prior.identity.kind != .graph_commit) return error.ExternalTransactionDecisionChanged;
     var seal: ?local.storage_db_artifact_publication_transport.DagSeal = null;
@@ -1623,7 +1619,7 @@ pub fn resumeGeneratedGraphPublication(
         if (!std.mem.eql(u8, participant.table_name, table)) return error.ExternalTransactionDecisionChanged;
         const dag = participant.dag orelse return error.ExternalTransactionDecisionChanged;
         if (dag.publication_upload) |held| {
-            if (!std.meta.eql(held.upload, upload) or owner != null) return error.ExternalTransactionDecisionChanged;
+            if (!std.meta.eql(held.upload, input.upload) or owner != null) return error.ExternalTransactionDecisionChanged;
             owner = participant.route;
             seal = held;
         }
@@ -1631,24 +1627,26 @@ pub fn resumeGeneratedGraphPublication(
     }
     var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, seal orelse return error.ExternalTransactionDecisionChanged, authorities.items);
     defer cohort.deinit(a);
-    try commitGeneratedGraphPublication(server, a, context, transaction, &cohort);
+    try commitGeneratedGraphPublication(server, a, input.context, transaction, &cohort, input.source_seal);
     return true;
 }
 
 /// The internal producer submits only a catalog-routed cohort backed by a
 /// staged upload. No artifact bytes enter the metadata decision log.
-pub fn commitGeneratedGraphPublication(
+fn commitGeneratedGraphPublication(
     server: *http.ApiHttpServer,
     a: A,
     context: local.api_operation.RequestContext,
     transaction: [16]u8,
     cohort: *const distributed.ExternalPreparation,
+    source_seal: distributed.GeneratedDagSourceSeal,
 ) !void {
     var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
     var transport: ParticipantTransport = undefined;
     try transport.init(server);
     const worker = transport.worker();
-    const authority = source.authority();
+    var authority = source.authority();
+    authority.generated_source_seal = source_seal;
     const normalized = try context.platformDeadline();
     const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
     const cut = try source.snapshot(a, .{ .operation = transaction });

@@ -1354,6 +1354,13 @@ pub const ExternalDagPreparation = struct {
     plan: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, []const ExternalParticipant, *[]const db_mod.types.DagDomainPrepare) DagPortStatus,
 };
 
+/// The producer's captured shard authority travels with a generated source
+/// seal. Ordinary DAG writes use the public transaction participant path.
+pub const GeneratedDagSourceSeal = struct {
+    ptr: *anyopaque,
+    seal: @FieldType(ExternalDagPreparation, "seal"),
+};
+
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     /// Schedule a recovery pass on the current owner of the selected shard.
@@ -1402,6 +1409,7 @@ const history_completion = completion_admission.Prepared;
 pub const ExternalAuthority = struct {
     ptr: *anyopaque,
     dag_preparation: ?ExternalDagPreparation = null,
+    generated_source_seal: ?GeneratedDagSourceSeal = null,
     dag_source_resolver: ?DagSourceResolver = null,
     read: *const fn (*anyopaque, std.mem.Allocator, [16]u8) anyerror!?ExternalRecord,
     admit: *const fn (*anyopaque, std.mem.Allocator, ExternalIdentity, []const ExternalParticipant) anyerror!ExternalRecord,
@@ -1964,8 +1972,13 @@ const ExternalFanoutTask = struct {
                 }
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
                 if (intent.dag_source_provisional) {
-                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
-                    try checkDagPort(port.seal(port.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp));
+                    const seal: GeneratedDagSourceSeal = if (p.dag.?.publication_upload != null)
+                        authority.generated_source_seal orelse return error.GraphConstraintNotReady
+                    else ordinary: {
+                        const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+                        break :ordinary .{ .ptr = port.ptr, .seal = port.seal };
+                    };
+                    try checkDagPort(seal.seal(seal.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp));
                 }
             },
             .activate => try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{

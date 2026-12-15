@@ -942,7 +942,11 @@ while planning and staging an upload. The asset producer retains its token
 across execution. The recovery worker validates the exact upload incarnation.
 When the source and graph authority are on separate shards, the shared
 transaction coordinator seals the staged source and orders the authority vote.
-Discarding an aborted upload requires the source's current work assignment.
+Seal admission requires the work assignment captured before planning. QuePaxa
+checks the committed assignment at the source. Raft checks the term and local
+replica incarnation before appending. After a seal, the durable transaction
+record and exact decision authorize recovery. Discarding an aborted upload
+on QuePaxa requires the source's current work assignment.
 Ordered apply verifies the abort and upload incarnation before deleting bytes.
 The shared hosted test exercises cycle rejection, repaired publication, and
 traversal on both cold data survivors on one- and two-shard tables. The

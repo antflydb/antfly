@@ -11159,7 +11159,7 @@ pub const DataServer = struct {
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag)) and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
+            if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag)) and try coordinateStagedDagPublication(job, table_name, hint, cancellation.token())) return;
             try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
@@ -11254,12 +11254,13 @@ pub const DataServer = struct {
     }
 
     fn coordinateStagedDagPublication(
-        self: *DataServer,
+        job: *ArtifactPublicationJob,
         table: []const u8,
-        group: u64,
         hint: @import("antfly_local_sources").storage_db_artifact_publication_transport.RecoveryHint,
         cancellation: antfly.db.types.CancellationToken,
     ) !bool {
+        const self = job.server;
+        const group = job.proposal.group_id;
         const catalog = antfly.public_api.table_catalog;
         const distributed = @import("../api/distributed_txn.zig");
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -11276,6 +11277,7 @@ pub const DataServer = struct {
             .table = table,
             .transaction = transaction,
             .upload = upload,
+            .source_seal = .{ .ptr = job, .seal = sealOwnedDagPublication },
         };
         if (hint.action == .resume_dag) {
             // A sealed source is owned by a durable metadata transaction.
@@ -19452,10 +19454,10 @@ pub const DataServer = struct {
         commit_version: u64,
         cancellation: antfly.db.types.CancellationToken,
     ) !void {
-        return self.sealDagSourceOnRouteWithUpload(alloc, table_name, source_route, transaction, owner, commit_version, cancellation, null);
+        return self.sealDagSourceOnRouteWithWork(alloc, table_name, source_route, transaction, owner, commit_version, cancellation, null, null);
     }
 
-    fn sealDagSourceOnRouteWithUpload(
+    fn sealDagSourceOnRouteWithWork(
         self: *DataServer,
         alloc: std.mem.Allocator,
         table_name: []const u8,
@@ -19465,6 +19467,7 @@ pub const DataServer = struct {
         commit_version: u64,
         cancellation: antfly.db.types.CancellationToken,
         upload: ?@import("antfly_local_sources").storage_db_artifact_publication_transport.DagSeal,
+        work: ?ShardWork,
     ) !void {
         if (commit_version == 0) return error.InvalidBatchRequest;
         try cancellation.check();
@@ -19473,7 +19476,7 @@ pub const DataServer = struct {
         try owner.validate();
         var admission = source_route.fence;
         if (cancellation.ptr != null) admission.admission_cancellation = cancellation;
-        try self.replicatedBatcher().batchGroupParticipant(alloc, admission, table_name, .{
+        const request: antfly.db.types.BatchRequest = .{
             .sync_level = .write,
             .transaction = .{ .prepare = .{
                 .txn_id = transaction,
@@ -19482,7 +19485,23 @@ pub const DataServer = struct {
                 .dag_publication_upload = upload,
                 .dag_source_seal_version = commit_version,
             } },
-        }, cancellation);
+        };
+        if (work) |captured| {
+            const group = admission.route.group_id;
+            return switch (captured) {
+                .standalone => error.NotLeader,
+                .raft => |raft| self.proposeRoutedRaftBatch(alloc, admission, table_name, request, cancellation, raft),
+                .quepaxa => |token| owned: {
+                    if (token.group != group) return error.ShardWorkChanged;
+                    const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
+                    break :owned switch (host.route(group)) {
+                        .mounted => |mounted| mounted.batchOwned(alloc, admission, table_name, request, cancellation, token),
+                        .raft, .unavailable => error.ShardWorkChanged,
+                    };
+                },
+            };
+        }
+        try self.replicatedBatcher().batchGroupParticipant(alloc, admission, table_name, request, cancellation);
     }
 
     const DagParticipant = @import("../system_catalog/prepared_transactions.zig").Participant;
@@ -19496,8 +19515,26 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         const dag = participant.dag orelse return error.InvalidDagDomain;
-        self.sealDagSourceOnRouteWithUpload(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, budget.token(), dag.publication_upload) catch |err|
+        if (dag.publication_upload != null) return error.GraphConstraintNotReady;
+        self.sealDagSourceOnRoute(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, budget.token()) catch |err|
             return classifyDagEvidenceError(&budget, err);
+    }
+
+    fn sealOwnedDagPublication(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) DagKernelAbi.Status {
+        const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
+        const upload = if (participant.dag) |dag| dag.publication_upload else null;
+        const seal = upload orelse return DagKernelAbi.statusFromError(error.InvalidDagDomain);
+        if (participant.route.route.group_id != job.proposal.group_id or
+            !std.mem.eql(u8, &seal.upload.namespace, &job.proposal.namespace))
+            return DagKernelAbi.statusFromError(error.GraphConstraintOwnerChanged);
+        const work: ShardWork = if (job.work_token) |token| .{ .quepaxa = token } else if (job.raft_work) |raft| .{ .raft = raft } else return DagKernelAbi.statusFromError(error.GraphConstraintNotReady);
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&job.server.background_jobs_shutdown);
+        const budget = GraphReadDeadline.init(job.server, cancellation, 5_000);
+        job.server.sealDagSourceOnRouteWithWork(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, budget.token(), seal, work) catch |err| return DagKernelAbi.statusFromError(switch (err) {
+            error.ShardWorkChanged, error.NotLeader, error.GroupLeaderUnavailable => error.GraphConstraintOwnerChanged,
+            else => classifyDagEvidenceError(&budget, err),
+        });
+        return .ok;
     }
 
     fn planExternalDagVotes(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant, out: *[]const antfly.db.types.DagDomainPrepare) DagKernelAbi.Status {
@@ -23116,6 +23153,10 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        if (incoming_req.transaction) |txn| {
+            if (txn == .prepare and txn.prepare.dag_publication_upload != null and route.required_local_work == null)
+                return error.NotLeader;
+        }
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
                 if (route.required_local_term != null or route.required_local_work != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;

@@ -2154,7 +2154,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (req.sync_level == .propose and txn != .resolve) return error.UnsupportedTableCommand;
                 switch (txn) {
                     .begin => |begin| if (begin.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
-                    .prepare => |prepare| if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
+                    .prepare => |prepare| {
+                        if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+                        if (prepare.dag_publication_upload != null and work_token == null) return error.ShardWorkChanged;
+                    },
                     .resolve, .acknowledge, .acknowledge_many => {},
                     .publish_completion => if (req.sync_level != .write or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
                         return error.UnsupportedTableCommand,
