@@ -44,6 +44,10 @@ passage_process_reopen open_ns=15 document_ns=10 applied=22 ordered_hbc_hits=100
 
 
 class AuditTest(unittest.TestCase):
+    def test_inventory_probe_cannot_qualify(self):
+        with self.assertRaisesRegex(ValueError, "journal inventory"):
+            audit(trial() + "passage_replay_inventory foreground=2\n", "matching_rows")
+
     def test_diagnostic_is_never_default(self):
         rows = trial()
         self.assertEqual(audit(rows, "matching_rows")["budget"]["requested"], 3)
