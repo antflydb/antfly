@@ -22,6 +22,7 @@ import json
 import secrets
 import sys
 import time
+from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
 from recovery.kind import main, rotation_evidence, rotation_script
@@ -103,6 +104,10 @@ class DataDrill(Drill):
         super().create(kind, name, **fields)
 
     def start(self):
+        self.api.credentials.update(
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="kind-data-settings",
+        )
         self.endpoints = {}
         self.provision()
         for node in NODES:
@@ -183,6 +188,14 @@ class DataDrill(Drill):
         ]
         if len(groups) != 1:
             return None
+        (physical,) = [
+            row["name"]
+            for row in snap["tables"]
+            if int(row["table_id"]) == self.table_id
+        ]
+        if getattr(self, "physical", physical) != physical:
+            raise RuntimeError("physical table changed during rotation")
+        self.physical = physical
         group = groups[0]
         voters = {
             int(p["record"]["local_node_id"])
@@ -191,11 +204,18 @@ class DataDrill(Drill):
         }
         return group if voters == set(DATA) else None
 
-    def check_rows(self, node):
+    def check_rows(self, node, *, local=False):
         for key, expected in self.docs.items():
             deadline = time.monotonic() + 45
             while True:
-                status, raw = self.call(node, "/documents/" + key)
+                if local:
+                    path = (
+                        f"/internal/v1/groups/{self.group}/tables/"
+                        f"{quote(self.physical, safe='')}/documents/{key}?read_consistency=stale"
+                    )
+                    status, raw = request(self.api, node, "GET", path)
+                else:
+                    status, raw = self.call(node, "/documents/" + key)
                 if status == 200 and json.loads(raw).get("body") == expected:
                     break
                 if status not in (404, 409, 503) or time.monotonic() > deadline:
@@ -285,12 +305,49 @@ class DataDrill(Drill):
         self.disconnect(node)
         run(self.kube + ["delete", "pod", name, "--wait=true"])
         self.write(next(n for n in DATA if n != node))
-        self.launch(node, 2)
+        self.launch(node, 2, rewrap=True)
         self.connect(node)
         log = run(self.kube + ["logs", name, "-c", "rotate"])
         self.evidence.extend(rotation_evidence(log, node, self.targets))
         self.check_rows(node)
         self.write(node)
+
+    def pvc_uid(self, node):
+        uid = run(
+            self.kube
+            + ["get", "pvc", f"voter-{node}", "-o", "jsonpath={.metadata.uid}"]
+        ).strip()
+        if not uid:
+            raise RuntimeError("missing PVC identity")
+        return uid
+
+    def cold_reopen(self):
+        # Drain each projection before removing quorum. No peer can supply
+        # missing rows or a replacement snapshot during the cold checks.
+        for node in DATA:
+            self.check_rows(node, local=True)
+            self.disconnect(node)
+        names = [f"voter-{node}" for node in DATA]
+        run(self.kube + ["delete", "pod", *names, "--wait=true"])
+        run(
+            self.kube
+            + ["delete", "secret", *(name + "-1" for name in names), "--wait=true"]
+        )
+        verified = []
+        for node in DATA:
+            print(f"Cold reopening data voter {node}", file=sys.stderr, flush=True)
+            name = f"voter-{node}"
+            self.launch(node, 2)
+            self.connect(node)
+            if self.pvc_uid(node) != self.claims[node]:
+                raise RuntimeError("data PVC replaced")
+            self.check_rows(node, local=True)
+            verified.append(
+                dict(voter=node, pvc_uid=self.claims[node], local_rows=len(self.docs))
+            )
+            self.disconnect(node)
+            run(self.kube + ["delete", "pod", name, "--wait=true"])
+        return verified
 
     def exercise(self):
         self.start()
@@ -308,6 +365,7 @@ class DataDrill(Drill):
             if time.monotonic() > deadline:
                 raise TimeoutError("data voter placement")
             time.sleep(0.5)
+        self.claims = {node: self.pvc_uid(node) for node in DATA}
         self.write(4)
         for node in DATA:
             self.rotate(node)
@@ -316,6 +374,19 @@ class DataDrill(Drill):
             or self.placement() != self.group
         ):
             raise RuntimeError("inconsistent placement or reused store")
+        isolated = self.cold_reopen()
+        # Restore quorum with only generation two mounted. Require a fresh
+        # commit and local convergence after independent recovery.
+        for node in DATA:
+            self.launch(node, 2)
+        for node in DATA:
+            self.connect(node)
+            self.check_rows(node)
+        self.write(DATA[0])
+        for node in DATA:
+            self.check_rows(node, local=True)
+        if self.placement() != self.group:
+            raise RuntimeError("placement changed after cold recovery")
         return {
             "audit": "kind-data-rotation",
             "status": "verified",
@@ -324,6 +395,8 @@ class DataDrill(Drill):
             "writes": len(self.docs),
             "offline_writes": len(DATA),
             "rotations": self.evidence,
+            "isolated_reopens": isolated,
+            "post_recovery_writes": 1,
         }
 
 

@@ -10063,14 +10063,29 @@ stops in turn while the surviving pair accepts a write. An init container
 rewraps the WAL, root and group apply stores, table primary and change
 journal on the original PVC. The replacement starts with the new keys.
 After each rejoin, the drill checks document reads through each online
-endpoint and verifies the final placement. These API reads can route to
-another replica and do not certify independent offline reads of each PVC.
+endpoint and verifies the final placement. Public reads can route to a
+different replica, so the drill also checks each physical shard through
+the internal local read endpoint before stopping all three data pods.
+
+For the isolated recovery phase, the drill deletes the generation-one
+data key Secrets. It then starts one data pod at a time with its original
+PVC and replacement keys, without the rotation init container. The
+catalog remains online. Each voter must read every expected document
+through its local group endpoint while both data peers are absent.
+The report records the PVC UID and row count per voter in
+`isolated_reopens`. Finally the drill reforms the data quorum, commits
+one more document and checks all three projections and shard placement.
+This exercises an intact catalog with a complete data-tier outage.
 
 Stripped Linux arm64 Debug package `615c5863fcb1` passed the Lite drill
-and both rolling drills. The six catalog and fifteen data stores retained their identities.
+and both rolling drills. The six catalog and fifteen data stores
+retained their identities.
 The verifier required the old key to report `error.Unavailable` followed
-by a successful open with the replacement. Each drill completed seven
-writes, including three during outages. This build increases the private
+by a successful open with the replacement. Each rolling drill completed
+seven writes, including three during outages. The extended data drill
+then recovered all seven rows independently from each of three distinct
+PVCs and verified the eighth write locally on all voters after rejoin.
+This build increases the private
 catalog HTTP handler stack reservation to 32 MiB on Linux Debug after a
 registration stack overflow on the six-pod fixture. Release settings
 retain their previous defaults.

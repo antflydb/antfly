@@ -123,3 +123,62 @@ fi
         check=False,
     )
     assert (result.returncode == 0) == accepted
+
+
+def test_cold_launch_mounts_only_replacement_key(monkeypatch):
+    from kind_encrypted_voters import Drill
+
+    drill = Drill("unused", "fixture", "fixture")
+    pods = []
+    monkeypatch.setattr(
+        drill, "create", lambda kind, name, **kw: pods.append(kw["spec"])
+    )
+    monkeypatch.setattr(drill, "rotation", lambda node: "rotate")
+    drill.launch(4, 2, rewrap=True)
+    drill.launch(4, 2)
+    rotation, cold = pods
+    assert rotation["initContainers"][0]["name"] == "rotate"
+    assert "initContainers" not in cold
+    assert [v["secret"]["secretName"] for v in cold["volumes"] if "secret" in v] == [
+        "voter-4-2"
+    ]
+    assert cold["volumes"][0]["persistentVolumeClaim"]["claimName"] == "voter-4"
+
+
+def test_isolated_read_requires_shard_local_result(monkeypatch):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.group = 12
+    drill.physical = "db/table"
+    drill.docs = {"row0": "expected"}
+    paths = []
+
+    def wrong_row(api, node, method, path):
+        paths.append((node, method, path))
+        return 200, b'{"body":"wrong"}'
+
+    monkeypatch.setattr(data, "request", wrong_row)
+    with pytest.raises(RuntimeError, match="document verification failed"):
+        drill.check_rows(4, local=True)
+    assert paths == [
+        (
+            4,
+            "GET",
+            "/internal/v1/groups/12/tables/db%2Ftable/documents/row0?read_consistency=stale",
+        )
+    ]
+
+
+def test_cold_reopen_rejects_replaced_claim(monkeypatch):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.claims = {4: "original"}
+    monkeypatch.setattr(data, "run", lambda args: "other")
+    monkeypatch.setattr(drill, "check_rows", lambda node, local: None)
+    monkeypatch.setattr(drill, "launch", lambda node, generation: None)
+    monkeypatch.setattr(drill, "connect", lambda node: None)
+    monkeypatch.setattr(drill, "disconnect", lambda node: None)
+    with pytest.raises(RuntimeError, match="PVC replaced"):
+        drill.cold_reopen()

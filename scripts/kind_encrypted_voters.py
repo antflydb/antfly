@@ -156,7 +156,7 @@ class Drill:
     def rotation(self, node):
         return rotation_script(CLI, self.stores(node), require_marker=True)
 
-    def launch(self, node, generation):
+    def launch(self, node, generation, *, rewrap=False):
         name = f"voter-{node}"
         mounts = [
             {"name": "disk", "mountPath": "/disk"},
@@ -243,7 +243,7 @@ class Drill:
                 }
             ],
         }
-        if generation == 2:
+        if rewrap:
             volumes.append(
                 {
                     "name": "old",
@@ -363,7 +363,7 @@ class Drill:
             run(self.kube + ["delete", "pod", name, "--wait=true"])
             self.check()
             self.commit(next(iter(self.forwards)))
-            self.launch(node, 2)
+            self.launch(node, 2, rewrap=True)
             self.connect(node)
             # Kubernetes interleaves the CLI's stderr progress with its JSON reports.
             log = run(self.kube + ["logs", name, "-c", "rotate"])
