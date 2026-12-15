@@ -12919,6 +12919,7 @@ pub const AntflyApiHandler = struct {
                     return ctx.text("read requires primary");
                 },
                 error.HAReadWaitForApply, error.HAReadWaitForMetadata, error.ReadUnavailable => {
+                    try ctx.setHeader("Retry-After", "1");
                     _ = ctx.status(503);
                     return ctx.text("standby read unavailable");
                 },
@@ -13143,6 +13144,7 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("read requires primary");
             },
             error.HAReadWaitForApply, error.HAReadWaitForMetadata, error.ReadUnavailable => {
+                try ctx.setHeader("Retry-After", "1");
                 _ = ctx.status(503);
                 return ctx.text("standby read unavailable");
             },
