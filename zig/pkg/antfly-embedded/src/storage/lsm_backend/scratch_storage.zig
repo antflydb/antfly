@@ -267,7 +267,6 @@ const Writer = struct {
     run: *artifact.ArtifactFile,
     length: usize = 0,
     published: bool = false,
-    failed: bool = false,
 
     fn create(owner: *ScratchStorage, a: A, path: []const u8) !*Writer {
         const self = try a.create(Writer);
@@ -306,16 +305,11 @@ const Writer = struct {
     }
     fn appendSlice(raw: *anyopaque, data: []const u8) !void {
         const self = from(raw);
-        if (self.failed) return error.InvalidAtomicWriteOffset;
-        errdefer self.failed = true;
-        const end = try std.math.add(usize, self.length, data.len);
         try self.run.append(self.file, self.owner.io, self.length, data);
-        self.length = end;
+        self.length += data.len;
     }
     fn patch(raw: *anyopaque, offset: usize, data: []const u8) !void {
         const self = from(raw);
-        if (self.failed) return error.InvalidAtomicWriteOffset;
-        errdefer self.failed = true;
         try self.run.patch(self.file, self.owner.io, self.length, offset, data);
     }
     fn prefix(raw: *anyopaque, length: usize) !u32 {
@@ -323,16 +317,13 @@ const Writer = struct {
     }
     fn range(raw: *anyopaque, offset: usize, length: usize) !u32 {
         const self = from(raw);
-        if (self.failed or offset > self.length or length > self.length - offset) return error.InvalidAtomicWriteOffset;
-        errdefer self.failed = true;
+        if (offset > self.length or length > self.length - offset) return error.InvalidAtomicWriteOffset;
         return self.run.checksum(self.file, self.owner.io, self.length, offset, length, Crc32);
     }
     // Called with the namespace locked. Allocate all metadata before rename.
     fn publish(self: *Writer, sync: bool) !void {
-        if (self.failed) return error.InvalidAtomicWriteOffset;
         const owner = self.owner;
-        const tail = self.length % artifact.block_size;
-        if (tail != 0) try self.run.spool.writeBlock(self.file, owner.io, self.length - tail, self.run.tail[0..tail]);
+        try self.run.sealTail(self.file, owner.io, self.length);
         if (sync) try self.file.sync(owner.io);
         const entry = try owner.a.create(ScratchStorage.Entry);
         errdefer owner.a.destroy(entry);
@@ -395,6 +386,17 @@ test "scratch storage seals atomic patches, protects appends and retires keys wi
         try writer.appendSlice(data);
     }
     try std.testing.expectEqual(8, try fs.fileSize(path));
+    {
+        var failed = try fs.beginAtomicWrite(a, path);
+        {
+            errdefer failed.abort();
+            try failed.appendSlice(data[0..artifact.block_size]);
+            try std.testing.expectError(error.EndOfStream, failed.writeAt(artifact.block_size, "x"));
+            try std.testing.expectError(error.EndOfStream, failed.appendSlice("retry"));
+        }
+        try std.testing.expectError(error.EndOfStream, failed.finish());
+        try std.testing.expectEqual(8, try fs.fileSize(path));
+    }
     var sink = try fs.beginAtomicWrite(a, path);
     {
         errdefer sink.abort();

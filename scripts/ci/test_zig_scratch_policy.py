@@ -364,6 +364,24 @@ class ScratchPolicy(unittest.TestCase):
         posting = (storage / "protected_posting_segment.zig").read_text()
         self.assertEqual(list(operations(posting, OPERATOR_IO)), [])
 
+    def test_scratch_owners_check_failure_before_publication_and_cache_access(self):
+        embedded = ROOT / "antfly-embedded/src"
+        storage = embedded / "storage"
+        lsm = (storage / "lsm_backend/scratch_storage.zig").read_text()
+        writer = lsm[lsm.index("const Writer = struct") :]
+        self.assertEqual(
+            list(
+                operations(writer, {"sealTail", "writeBlock", "tail", "renameAbsolute"})
+            ),
+            [("publish", "sealTail"), ("publish", "renameAbsolute")],
+        )
+        runs = (embedded / "postings_run.zig").read_text()
+        native = runs[runs.index("const NativeRun = struct") :]
+        self.assertEqual(
+            list(operations(native, {"check"})),
+            [("requireAvailable", "check"), ("compactStep", "check")],
+        )
+
     def test_private_index_runs_have_no_raw_io_fallback(self):
         embedded = ROOT / "antfly-embedded/src"
         methods = WRITERS | {"readPositionalAll", "setLength"}

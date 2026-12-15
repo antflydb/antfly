@@ -169,22 +169,11 @@ const NativeRun = struct {
         if (self.capacity) |*claim| claim.resize(claim.bytes -| (on_disk - diskLength(self.scratch.length - bytes)), .{}, 0) catch unreachable;
         self.physical_peak = @max(self.physical_peak, on_disk);
     }
-    fn appendPhysical(self: *Run, bytes: []const u8) !void {
-        errdefer self.compaction_failed = true;
-        return self.scratch.append(bytes);
-    }
-    fn patchPhysical(self: *Run, offset: usize, bytes: []const u8) !void {
-        errdefer self.compaction_failed = true;
-        return self.scratch.patch(offset, bytes);
-    }
-    fn readPhysical(self: *Run, offset: usize, bytes: []u8) !void {
-        return self.scratch.read(offset, bytes);
-    }
     pub fn flush(self: *Run) !void {
         try self.requireAvailable();
         if (self.buffer.items.len == 0) return;
         const bytes = self.buffer.items.len;
-        try self.appendPhysical(self.buffer.items);
+        try self.scratch.append(self.buffer.items);
         self.write_calls += 1;
         self.materialized(bytes);
         self.buffer.clearRetainingCapacity();
@@ -195,7 +184,7 @@ const NativeRun = struct {
         if (bytes.len > 64 * 1024 - self.buffer.items.len) try self.flush();
         try self.admit(try std.math.add(usize, self.buffer.items.len, bytes.len));
         if (bytes.len >= 64 * 1024) {
-            try self.appendPhysical(bytes);
+            try self.scratch.append(bytes);
             self.write_calls += 1;
             self.materialized(bytes.len);
         } else try self.buffer.appendSlice(self.allocator, bytes);
@@ -211,7 +200,7 @@ const NativeRun = struct {
         }
         try self.flush();
         self.read_pages = @splat(.{});
-        try self.patchPhysical(physical, bytes);
+        try self.scratch.patch(physical, bytes);
         self.write_calls += 1;
     }
     /// Seal before exposing a run. Logical coordinates remain stable while
@@ -244,6 +233,8 @@ const NativeRun = struct {
     }
     fn requireAvailable(self: *const Run) !void {
         if (self.compaction != null or self.compaction_failed) return error.InvalidData;
+        // Even a cache hit must observe a failed page load or mutation.
+        try self.scratch.check();
     }
     pub fn compactionWorkBytes(self: *const Run) usize {
         return self.last_compaction_bytes;
@@ -259,6 +250,7 @@ const NativeRun = struct {
     /// until completion, including views obtained before compaction began.
     pub fn compactStep(self: *Run, max_bytes: usize) !bool {
         if (max_bytes == 0 or max_bytes > 64 * 1024 or self.compaction_failed) return error.InvalidData;
+        try self.scratch.check();
         std.debug.assert(self.active_logical == self.length);
         self.last_compaction_bytes = 0;
         if (self.compaction == null) {
@@ -292,8 +284,8 @@ const NativeRun = struct {
         if (state.repack and extent.physical != state.end and state.copied < extent.length) {
             const take = @min(max_bytes, extent.length - state.copied);
             defer std.crypto.secureZero(u8, scratch[0..take]);
-            try self.readPhysical(extent.physical + state.copied, scratch[0..take]);
-            try self.patchPhysical(state.end + state.copied, scratch[0..take]);
+            try self.scratch.read(extent.physical + state.copied, scratch[0..take]);
+            try self.scratch.patch(state.end + state.copied, scratch[0..take]);
             state.copied += take;
             self.last_compaction_bytes = take;
             self.read_calls += 1;
@@ -333,7 +325,7 @@ const NativeRun = struct {
         // Large sequential payloads bypass the small-read cache.
         if (bytes.len >= 16 * 1024) {
             self.read_calls += 1;
-            try self.readPhysical(physical, bytes);
+            try self.scratch.read(physical, bytes);
             return;
         }
         if (self.read_buffer.len == 0) {
@@ -360,7 +352,7 @@ const NativeRun = struct {
                 self.next_read_page[set] +%= 1;
                 const length = @min(16 * 1024, self.scratch.length - page_offset);
                 self.read_calls += 1;
-                try self.readPhysical(page_offset, self.read_buffer[i * 16 * 1024 ..][0..length]);
+                try self.scratch.read(page_offset, self.read_buffer[i * 16 * 1024 ..][0..length]);
                 self.read_pages[i] = .{ .offset = page_offset, .length = length };
                 break :blk i;
             };
@@ -560,8 +552,14 @@ test "encrypted full text scratch spills authenticated pages and rejects a damag
     defer a.free(disk);
     try std.testing.expectEqual(disk.len, try run.scratch.fileForTest().readPositionalAll(io, disk, 0));
     try std.testing.expect(std.mem.indexOf(u8, disk, marker) == null);
+    try logical.readInto(0, restored[0..1]);
     // Bypass the small-read cache and reauthenticate the first page.
     disk[12] ^= 1;
     try run.scratch.fileForTest().writePositionalAll(io, disk[12..13], 12);
     try std.testing.expectError(error.AuthenticationFailed, logical.readInto(0, restored[0..block]));
+    disk[12] ^= 1;
+    try run.scratch.fileForTest().writePositionalAll(io, disk[12..13], 12);
+    try std.testing.expectError(error.AuthenticationFailed, logical.readInto(0, restored[0..1]));
+    try std.testing.expectError(error.AuthenticationFailed, run.appendSlice("retry"));
+    try std.testing.expectError(error.AuthenticationFailed, run.compact());
 }

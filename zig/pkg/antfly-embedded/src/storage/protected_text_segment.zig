@@ -106,7 +106,6 @@ const Builder = struct {
     path: []const u8,
     permit: storage_io.ProcessNativeFdPermit,
     spool: TemporaryArtifact,
-    failure: ?anyerror = null,
 
     fn from(raw: *anyopaque) *Builder {
         return @ptrCast(@alignCast(raw));
@@ -117,21 +116,11 @@ const Builder = struct {
     }
 
     fn append(raw: *anyopaque, data: []const u8) !void {
-        const self = from(raw);
-        if (self.failure) |err| return err;
-        return self.spool.append(data) catch |err| {
-            self.failure = err;
-            return err;
-        };
+        return from(raw).spool.append(data);
     }
 
     fn patch(raw: *anyopaque, offset: usize, data: []const u8) !void {
-        const self = from(raw);
-        if (self.failure) |err| return err;
-        return self.spool.patch(offset, data) catch |err| {
-            self.failure = err;
-            return err;
-        };
+        return from(raw).spool.patch(offset, data);
     }
 
     fn prefix(raw: *anyopaque, length: usize) !u32 {
@@ -139,12 +128,7 @@ const Builder = struct {
     }
 
     fn checksum(raw: *anyopaque, offset: usize, length: usize) !u32 {
-        const self = from(raw);
-        if (self.failure) |err| return err;
-        return self.spool.checksum(offset, length, std.hash.Crc32) catch |err| {
-            self.failure = err;
-            return err;
-        };
+        return from(raw).spool.checksum(offset, length, std.hash.Crc32);
     }
 
     fn destroy(raw: *anyopaque) void {
@@ -158,7 +142,7 @@ const Builder = struct {
     fn finishSource(raw: *anyopaque) !Source {
         const self = from(raw);
         defer destroy(raw);
-        if (self.failure) |err| return err;
+        try self.spool.check();
         var atomic = try self.storage.beginAtomicWrite(self.allocator, self.path);
         var active = true;
         defer if (active) atomic.abort();

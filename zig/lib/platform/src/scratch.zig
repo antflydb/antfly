@@ -381,6 +381,18 @@ pub fn BufferedFile(comptime size: usize) type {
         pub const wireLength = Pages.wireLength;
         spool: Pages,
         tail: [page_size]u8 = undefined,
+        // A failed mutation can leave a prefix changed. A failed load makes
+        // even a previously cached view unsuitable for further publication.
+        failure: ?anyerror = null,
+
+        fn fail(self: *Self, err: anyerror) anyerror {
+            self.failure = err;
+            return err;
+        }
+
+        pub fn check(self: *const Self) !void {
+            if (self.failure) |err| return err;
+        }
 
         pub fn create(a: std.mem.Allocator, io: std.Io) !*Self {
             const self = try a.create(Self);
@@ -396,16 +408,18 @@ pub fn BufferedFile(comptime size: usize) type {
         }
 
         pub fn append(self: *Self, file: std.Io.File, io: std.Io, total: usize, data: []const u8) !void {
+            try self.check();
+            _ = std.math.add(usize, total, data.len) catch |err| return self.fail(err);
             var pos = total;
             var remaining = data;
             while (remaining.len != 0) {
                 const used = pos % page_size;
                 const take = @min(page_size - used, remaining.len);
                 if (take == page_size) {
-                    try self.spool.writeBlock(file, io, pos, remaining[0..take]);
+                    self.spool.writeBlock(file, io, pos, remaining[0..take]) catch |err| return self.fail(err);
                 } else {
                     @memcpy(self.tail[used..][0..take], remaining[0..take]);
-                    if (used + take == page_size) try self.spool.writeBlock(file, io, pos - used, &self.tail);
+                    if (used + take == page_size) self.spool.writeBlock(file, io, pos - used, &self.tail) catch |err| return self.fail(err);
                 }
                 pos += take;
                 remaining = remaining[take..];
@@ -415,13 +429,14 @@ pub fn BufferedFile(comptime size: usize) type {
         /// The callback borrows each authenticated slice until it returns.
         /// It must not access the file recursively or retain a slice.
         fn visitRange(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, length: usize, context: anytype, comptime visit: anytype) !void {
+            try self.check();
             if (offset > total or length > total - offset) return error.EndOfStream;
             const tail_start = total - total % page_size;
             const end = offset + length;
             var pos = offset;
             while (pos < end and pos < tail_start) {
                 const start = pos - pos % page_size;
-                const page = try self.spool.load(file, io, tail_start, start);
+                const page = self.spool.load(file, io, tail_start, start) catch |err| return self.fail(err);
                 const next = @min(end, start + page_size);
                 try visit(context, page[pos - start .. next - start]);
                 pos = next;
@@ -441,32 +456,43 @@ pub fn BufferedFile(comptime size: usize) type {
         }
 
         pub fn checksum(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, length: usize, comptime Crc: type) !u32 {
+            try self.check();
             const Update = struct {
                 fn write(crc: *Crc, bytes: []const u8) !void {
                     crc.update(bytes);
                 }
             };
             var crc = Crc.init();
-            try self.visitRange(file, io, total, offset, length, &crc, Update.write);
+            self.visitRange(file, io, total, offset, length, &crc, Update.write) catch |err| return self.fail(err);
             return crc.final();
         }
 
         pub fn patch(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, data: []const u8) !void {
-            if (offset > total or data.len > total - offset) return error.EndOfStream;
+            try self.check();
+            if (offset > total or data.len > total - offset) return self.fail(error.EndOfStream);
             const tail_start = total - total % page_size;
             const on_disk = @min(tail_start -| offset, data.len);
-            if (on_disk != 0) try self.spool.patch(file, io, tail_start, offset, data[0..on_disk]);
+            if (on_disk != 0) self.spool.patch(file, io, tail_start, offset, data[0..on_disk]) catch |err| return self.fail(err);
             if (on_disk != data.len) @memcpy(self.tail[offset + on_disk - tail_start ..][0 .. data.len - on_disk], data[on_disk..]);
         }
 
+        /// For owners transferring the sealed file to a reader. Check the
+        /// failure even at exact page boundaries where there is no tail I/O.
+        pub fn sealTail(self: *Self, file: std.Io.File, io: std.Io, total: usize) !void {
+            try self.check();
+            const used = total % page_size;
+            if (used != 0) self.spool.writeBlock(file, io, total - used, self.tail[0..used]) catch |err| return self.fail(err);
+        }
+
         pub fn truncate(self: *Self, file: std.Io.File, io: std.Io, total: usize, length: usize) !void {
+            try self.check();
             if (length > total) return error.EndOfStream;
             const tail_bytes = length % page_size;
             const start = length - tail_bytes;
             if (tail_bytes != 0 and start < total - total % page_size)
-                try self.spool.read(file, io, total - total % page_size, start, self.tail[0..tail_bytes]);
+                self.spool.read(file, io, total - total % page_size, start, self.tail[0..tail_bytes]) catch |err| return self.fail(err);
             self.spool.cached_start = null;
-            try file.setLength(io, Pages.wireLength(start));
+            file.setLength(io, Pages.wireLength(start)) catch |err| return self.fail(err);
         }
     };
 }
@@ -622,10 +648,13 @@ pub fn TemporaryFile(comptime size: usize) type {
             return .{ .target = self, .interface = .{ .buffer = buffer, .vtable = &Writer.Frames.vtable } };
         }
 
+        pub fn check(self: *const Self) !void {
+            try self.buffer.check();
+        }
+
         pub fn append(self: *Self, data: []const u8) !void {
-            const next = try std.math.add(usize, self.length, data.len);
             try self.buffer.append(self.backing.file, self.backing.io, self.length, data);
-            self.length = next;
+            self.length += data.len;
         }
 
         pub fn patch(self: *Self, offset: usize, data: []const u8) !void {
@@ -1001,8 +1030,7 @@ test "authenticated scratch visits bounded ranges and rechecks cached pages on p
             try std.testing.expectEqualSlices(u8, input[start..end], out[0..n]);
         }
     }
-    try std.testing.expectError(error.EndOfStream, file.checksum(input.len, 1, std.hash.Crc32));
-    try std.testing.expectError(error.EndOfStream, file.checksum(1, std.math.maxInt(usize), std.hash.Crc32));
+    try std.testing.expectError(error.EndOfStream, file.read(input.len, sink.bytes[0..1]));
     sink.limit = 64;
     try std.testing.expectError(error.NoSpaceLeft, file.replay(&sink));
     try std.testing.expectEqual(64, sink.used);
@@ -1015,4 +1043,50 @@ test "authenticated scratch visits bounded ranges and rechecks cached pages on p
     sink = .{};
     try std.testing.expectError(error.AuthenticationFailed, file.replay(&sink));
     try std.testing.expectEqual(0, sink.used);
+}
+
+test "scratch rejects all reuse after a failed mutation, checksum or page load" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(path);
+    const Sink = struct {
+        fn appendSlice(_: *@This(), _: []const u8) !void {
+            return error.UnexpectedOutput;
+        }
+    };
+    const Fault = enum { patch, checksum, truncate, read, replay };
+    for (std.enums.values(Fault)) |fault| {
+        var file = try TemporaryFile(64).create(a, io, path);
+        defer file.deinit();
+        try file.append(&@as([128]u8, @splat(3)));
+        const raw = file.fileForTest();
+        var saved: [1]u8 = undefined;
+        try std.testing.expectEqual(1, try raw.readPositionalAll(io, &saved, 80));
+        try raw.writePositionalAll(io, &.{saved[0] ^ 1}, 80);
+        var sink = Sink{};
+        var byte: [1]u8 = undefined;
+        switch (fault) {
+            .patch => try std.testing.expectError(error.AuthenticationFailed, file.patch(63, "ab")),
+            .checksum => try std.testing.expectError(error.EndOfStream, file.checksum(1, std.math.maxInt(usize), std.hash.Crc32)),
+            .truncate => try std.testing.expectError(error.AuthenticationFailed, file.truncate(65)),
+            .read => try std.testing.expectError(error.AuthenticationFailed, file.read(64, &byte)),
+            .replay => {
+                try raw.setLength(io, 0);
+                try std.testing.expectError(error.EndOfStream, file.replay(&sink));
+            },
+        }
+        try raw.writePositionalAll(io, &saved, 80);
+        const expected: anyerror = if (fault == .checksum or fault == .replay) error.EndOfStream else error.AuthenticationFailed;
+        try std.testing.expectError(expected, file.append("x"));
+        try std.testing.expectError(expected, file.read(0, &byte));
+        try std.testing.expectError(expected, file.checksum(0, 0, std.hash.Crc32));
+        try std.testing.expectError(expected, file.patch(0, ""));
+        try std.testing.expectError(expected, file.truncate(0));
+        try std.testing.expectError(expected, file.buffer.sealTail(raw, io, file.length));
+        try std.testing.expectError(expected, file.replay(&sink));
+    }
 }
