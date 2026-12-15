@@ -39,8 +39,18 @@ pub const Phase = union(enum) {
     publish: []const u8,
 };
 
+/// In-process authority for the prepare that enlists a maintenance root.
+pub const OwnedPrepare = struct {
+    group: u64,
+    table_id: u64,
+    key: []const u8,
+    writer: group_ops.RoutedRaftBatchWriter,
+    context: operation.RequestContext,
+};
+
 pub const Port = struct {
     writer: group_ops.RoutedRaftBatchWriter,
+    owned_prepare: ?*const OwnedPrepare = null,
 
     pub fn submit(self: Port, a: A, plan: *const plan_mod.Plan, index: usize, fence: metadata.CatalogRouteFence, phase: Phase, original: operation.RequestContext) !void {
         // This scope owns both cancellation borrows for the synchronous call
@@ -264,7 +274,12 @@ pub const Port = struct {
         bounded_fence.admission_deadline_ns = deadline_ns;
         bounded_fence.admission_deadline_io = null;
         bounded_fence.admission_cancellation = context.cancellation;
-        _ = (try self.writer.write(a, .{ .catalog = bounded_fence }, owner.group_id, table, request, .{ .remaining_ms = budget_ms, .forwards_remaining = forwarding_mod.max_forwards, .campaign_allowed = false }, context)) orelse return error.UnknownGroup;
+        const writer = if (self.owned_prepare) |scope| selected: {
+            const transaction = request.transaction orelse break :selected self.writer;
+            if (transaction == .prepare and owner.group_id == scope.group) break :selected scope.writer;
+            break :selected self.writer;
+        } else self.writer;
+        _ = (try writer.write(a, .{ .catalog = bounded_fence }, owner.group_id, table, request, .{ .remaining_ms = budget_ms, .forwards_remaining = forwarding_mod.max_forwards, .campaign_allowed = false }, context)) orelse return error.UnknownGroup;
         // A caller-scope failure after dispatch cannot be reported as a safe
         // pre-proposal failure, even when the transport returned normally.
         context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;

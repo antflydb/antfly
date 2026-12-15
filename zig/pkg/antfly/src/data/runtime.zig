@@ -11518,9 +11518,17 @@ pub const DataServer = struct {
         if (runtime.durable_jobs.executesInline()) return error.CoordinatedTtlBackpressure;
         const io = runtime.io() orelse return error.CoordinatedTtlBackpressure;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        if (self.group_leadership_source) |leadership| {
-            if (!leadership.isLocalLeader(request.group_id)) return error.NotLeader;
-        }
+        const authority: ?ShardWork = capture: {
+            if (self.quepaxa_shards) |host| switch (host.route(request.group_id)) {
+                // QuePaxa may have to acquire a committed assignment. Do
+                // that on the worker lane after releasing the native lease.
+                .mounted => break :capture null,
+                .unavailable => return error.NotLeader,
+                .raft => {},
+            };
+            if (self.data_raft == null and self.quepaxa_shards == null) break :capture .standalone;
+            break :capture .{ .raft = try self.acquireLocalRaftWork(request.group_id) };
+        };
         const observation = self.relational_ttl_queue.reserve(io, self.alloc, request) catch |err| switch (err) {
             error.OutOfMemory => return error.CoordinatedTtlBackpressure,
             else => return err,
@@ -11528,7 +11536,7 @@ pub const DataServer = struct {
         errdefer self.relational_ttl_queue.release(io, observation);
         const job = self.alloc.create(RelationalTtlJob) catch return error.CoordinatedTtlBackpressure;
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .observation = observation, .io = io };
+        job.* = .{ .server = self, .observation = observation, .io = io, .authority = authority };
         const owner = try self.dataServerBackgroundOwnerId(runtime);
         runtime.durable_jobs.submit(.{
             .owner_id = owner,
@@ -11546,6 +11554,7 @@ pub const DataServer = struct {
         server: *DataServer,
         observation: ?*server_coordinated_ttl.Queue.Job,
         io: std.Io,
+        authority: ?ShardWork,
         next_candidate: usize = 0,
     };
 
@@ -11553,22 +11562,36 @@ pub const DataServer = struct {
         const job: *RelationalTtlJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
         const observation = job.observation orelse return;
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        if (job.authority == null) {
+            const host = self.quepaxa_shards orelse return;
+            const group = observation.request.group_id;
+            const mount = switch (host.route(group)) {
+                .mounted => |value| value,
+                .unavailable, .raft => return,
+            };
+            job.authority = .{ .quepaxa = self.availableShardWork(mount, group) catch |err| switch (err) {
+                error.NotLeader, error.Canceled, error.Cancelled => return,
+                else => return err,
+            } };
+        }
+        const ttl = @import("../api/relational_ttl.zig");
         while (true) {
             if (self.background_jobs_shutdown.load(.acquire)) return;
             if (self.hotStandbyWriteGate()) |gate| gate.check() catch return;
-            if (self.group_leadership_source) |leadership| {
-                if (!leadership.isLocalLeader(observation.request.group_id)) return;
-            }
             // This job owns its observations and no native DB/cache lease. Cache
             // eviction can close the original TTL worker without self-joining.
-            const result = @import("../api/relational_ttl.zig").expireStep(
+            const result = ttl.expireStep(
                 self.alloc,
                 self.status_source,
                 self.read_source.source(),
                 self.write_source.source(),
                 observation.request,
                 .fromAtomic(&self.background_jobs_shutdown),
-                .{ .next_candidate = job.next_candidate },
+                .{
+                    .next_candidate = job.next_candidate,
+                    .owned_commit = if (job.authority.? == .standalone) null else .{ .ptr = job, .commit = commitRelationalTtlWork },
+                },
             ) catch |err| {
                 std.log.debug("coordinated TTL observation failed table_id={d} group_id={d} err={s}", .{ observation.request.table_id, observation.request.group_id, @errorName(err) });
                 _ = self.relational_ttl_failed.fetchAdd(1, .monotonic);
@@ -11609,7 +11632,7 @@ pub const DataServer = struct {
         const self = job.server;
         const observation = job.observation orelse return true;
         const successor = self.alloc.create(RelationalTtlJob) catch return false;
-        successor.* = .{ .server = self, .observation = observation, .io = job.io, .next_candidate = job.next_candidate };
+        successor.* = .{ .server = self, .observation = observation, .io = job.io, .authority = job.authority, .next_candidate = job.next_candidate };
         // Tail resubmission yields the finite worker lane. Transfer this same
         // owned page/admission slot; a second group page cannot overtake it.
         job.observation = null;
@@ -11625,6 +11648,46 @@ pub const DataServer = struct {
             return false;
         };
         return true;
+    }
+
+    fn commitRelationalTtlWork(ptr: *anyopaque, a: std.mem.Allocator, tables: []const antfly.public_api.distributed_txn.TableCommitRequest, key: []const u8, context: antfly.public_api.operation.RequestContext) !?antfly.public_api.distributed_txn.CommitOutcome {
+        const job: *RelationalTtlJob = @ptrCast(@alignCast(ptr));
+        const request = job.observation.?.request;
+        return job.server.write_source.commitWithOwnedPrepare(a, tables, &.{
+            .group = request.group_id,
+            .table_id = request.table_id,
+            .key = key,
+            .writer = .{ .ptr = job, .write_fn = prepareRelationalTtlWork },
+            .context = context,
+        });
+    }
+
+    fn prepareRelationalTtlWork(ptr: *anyopaque, a: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, _: antfly.public_api.internal_batch_forwarding.Context, context: antfly.public_api.operation.RequestContext) !?void {
+        const job: *RelationalTtlJob = @ptrCast(@alignCast(ptr));
+        const observation = job.observation orelse return error.NotLeader;
+        if (group != observation.request.group_id or authority != .catalog or
+            authority.catalog.table_id != observation.request.table_id or authority.catalog.route.group_id != group or
+            authority.catalog.route.execution != .replicated) return error.TopologyChanged;
+        if (req.transaction == null or req.transaction.? != .prepare) return error.InvalidBatchRequest;
+        try context.ensureActive();
+        const server = job.server;
+        const fence = authority.catalog;
+        switch (job.authority orelse return error.NotLeader) {
+            .standalone => return error.NotLeader,
+            .raft => |work| try server.proposeRoutedRaftBatch(a, fence, table, req, context.cancellation, work),
+            .quepaxa => |work| {
+                const host = server.quepaxa_shards orelse return error.NotLeader;
+                const mount = switch (host.route(group)) {
+                    .mounted => |value| value,
+                    .unavailable, .raft => return error.NotLeader,
+                };
+                if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
+                    try server.submitQuePaxaCompletion(mount, a, fence, table, req, context, work)
+                else
+                    try mount.batchOwned(a, fence, table, req, context.cancellation, work);
+            },
+        }
+        return {};
     }
 
     fn deinitRelationalTtlJob(ptr: *anyopaque) void {
@@ -58923,6 +58986,13 @@ fn consumerTests() type {
             try port.submit(a, &frozen, 0, fence, .begin, .{});
             try port.submit(a, &frozen, 0, fence, .prepare, .{});
             try std.testing.expectEqual(@as(usize, 2), fake.calls);
+            var stale: Fake = .{ .fail = true };
+            const owned: participant_mod.OwnedPrepare = .{ .group = 601, .table_id = 7, .key = "root", .writer = .{ .ptr = &stale, .write_fn = Fake.write }, .context = .{} };
+            var owned_port = port;
+            owned_port.owned_prepare = &owned;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, owned_port.submit(a, &frozen, 0, fence, .prepare, .{}));
+            try std.testing.expectEqual(@as(usize, 1), stale.calls);
+            try std.testing.expectEqual(@as(usize, 2), fake.calls);
             var wrong = fence;
             wrong.topology_epoch += 1;
             try std.testing.expectError(error.TopologyChanged, port.submit(a, &frozen, 0, wrong, .begin, .{}));
@@ -68682,8 +68752,8 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 0), server.relational_ttl_queue.jobs);
             runtime.durable_jobs = .{ .ptr = &lane, .vtable = &.{ .submit = Lane.submit, .drain_owner = Lane.drain, .close_owner = Lane.drain, .poll = Lane.poll } };
             {
-                lockAtomic(&cache.open_mutex);
-                defer cache.open_mutex.unlock();
+                cache.open_mutex.lockUncancelable(std.testing.io);
+                defer cache.open_mutex.unlock(std.testing.io);
                 try std.testing.expectEqual(@as(u32, 0), try DataServer.expireRelationalRows(&server, request));
                 try std.testing.expectError(error.CoordinatedTtlBackpressure, DataServer.expireRelationalRows(&server, request));
             }
@@ -68692,6 +68762,7 @@ fn implementationTests() type {
             const queued: *DataServer.RelationalTtlJob = @ptrCast(@alignCast(lane.pending.?.ptr));
             try std.testing.expectEqualStrings("r\x00x", queued.observation.?.request.candidates[0].key);
             queued.next_candidate = 1;
+            queued.authority = .{ .raft = .{ .term = 7, .replica_epoch = 5 } };
             const observation = queued.observation.?;
             // Saturation leaves both the owned page and its accepted progress intact.
             try std.testing.expect(!DataServer.submitRelationalTtlSuccessor(queued, &runtime, server.background_jobs_owner_id));
@@ -68704,6 +68775,7 @@ fn implementationTests() type {
             const successor: *DataServer.RelationalTtlJob = @ptrCast(@alignCast(lane.pending.?.ptr));
             try std.testing.expectEqual(observation, successor.observation.?);
             try std.testing.expectEqual(@as(usize, 1), successor.next_candidate);
+            try std.testing.expectEqual(queued.authority, successor.authority);
             previous.deinit(previous.ptr);
             try std.testing.expectEqual(@as(usize, 1), server.relational_ttl_queue.jobs);
             try cache.closeAllDbsLocked();

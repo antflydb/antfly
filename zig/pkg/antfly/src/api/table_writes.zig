@@ -23257,7 +23257,7 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, begin_timestamp, tables, sync_level, attempt, cancellation);
+        return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, begin_timestamp, tables, sync_level, attempt, cancellation, null);
     }
 
     /// A validation session plans against its private restore catalog. Physical
@@ -23277,9 +23277,14 @@ pub const ProvisionedTableWriteSource = struct {
         fn commit(ptr: *anyopaque, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const io = if (self.owner.backend_runtime) |runtime| runtime.io() else null;
-            return self.owner.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, cancellation);
+            return self.owner.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, cancellation, null);
         }
     };
+
+    pub fn commitWithOwnedPrepare(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, scope: *const distributed_txn.OwnedPrepare) !?distributed_txn.CommitOutcome {
+        const io = if (self.backend_runtime) |runtime| runtime.io() else null;
+        return self.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, .write, .ephemeral, scope.context.cancellation, scope);
+    }
 
     fn commitTransactionInCatalog(
         self: *ProvisionedTableWriteSource,
@@ -23291,6 +23296,7 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         attempt: CommitAttempt,
         cancellation: db_mod.types.CancellationToken,
+        owned_prepare: ?*const distributed_txn.OwnedPrepare,
     ) !?distributed_txn.CommitOutcome {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         var local_worker = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
@@ -23300,7 +23306,10 @@ pub const ProvisionedTableWriteSource = struct {
             self.hosted_transaction_worker
         else
             null;
-        const worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
+        var worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
+        worker.owned_prepare = owned_prepare;
+        var completion = self.completion_coordinator;
+        if (completion) |*coordinator| coordinator.recovery.participants.owned_prepare = owned_prepare;
         const commit_version = try distributed_txn.commitVersion(begin_timestamp);
         return try distributed_txn.executeMultiTableCommitWithOptions(
             alloc,
@@ -23313,8 +23322,8 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
-                .completion = self.completion_coordinator,
-                .completion_context = .{ .cancellation = cancellation },
+                .completion = completion,
+                .completion_context = if (owned_prepare) |scope| scope.context else .{ .cancellation = cancellation },
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,
