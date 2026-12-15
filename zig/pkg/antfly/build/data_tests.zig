@@ -63,6 +63,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "pure topology control bypasses only ordinary dense repair writer preflight",
         "data ownership fallback requires a single store across all roles",
         "data relational maintenance yields to raft persistence and follows elections",
+        "raft transaction recovery rejects stale work after replica replacement",
         "data runtime background worker capacity is reserved and closes with its owner",
         "failed full index enrichment does not make resident reads unavailable",
         "enrichment runtime status reports worker lifecycle diagnostics",

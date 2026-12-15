@@ -10505,10 +10505,10 @@ pub const DataServer = struct {
             .raft => {},
         };
         if (self.data_raft == null) return null;
-        return encodeArtifactRaftWork(group_id, try self.acquireArtifactRaftWork(group_id));
+        return encodeArtifactRaftWork(group_id, try self.acquireLocalRaftWork(group_id));
     }
 
-    fn acquireArtifactRaftWork(self: *DataServer, group_id: u64) !RaftLocalWork {
+    fn acquireLocalRaftWork(self: *DataServer, group_id: u64) !RaftLocalWork {
         // Storage can submit control work during owner reconciliation.
         // Defer on contention instead of blocking the apply owner.
         if (!self.data_raft_mutex.tryLock()) return error.NotLeader;
@@ -10631,33 +10631,31 @@ pub const DataServer = struct {
 
     pub fn configureKernelTransactionRecovery(self: *DataServer, owner_source: *antfly.public_api.ProvisionedKernelOwnerSource) void {
         var source = self.write_source.transactionRecoverySource();
-        if (self.quepaxa_shards != null)
-            source.scope_port = .{ .ptr = self, .open = QuePaxaRecoveryScope.open, .may_schedule = QuePaxaRecoveryScope.maySchedule };
+        if (self.data_raft != null or self.quepaxa_shards != null)
+            source.scope_port = .{ .ptr = self, .open = TransactionRecoveryScope.open, .may_schedule = TransactionRecoveryScope.maySchedule };
         _ = owner_source.withTransactionRecoverySource(source);
         owner_source.completion_recovery = self.completionRecoveryScheduler();
     }
 
-    const QuePaxaRecoveryScope = struct {
+    const TransactionRecoveryScope = struct {
         const recovery = @import("../api/transaction_recovery_source.zig");
         const txn = antfly.public_api.distributed_txn;
         const types = antfly.db.types;
         const ExternalOwner = @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner;
-        const WorkToken = @import("quepaxa_table.zig").WorkToken;
 
         server: *DataServer,
         scope: recovery.Source.Scope,
-        table: []const u8,
-        token: ?WorkToken,
+        coordinator: txn.ParticipantRef,
+        work: ShardWork,
         deadline_ns: u64,
 
         fn maySchedule(ptr: *anyopaque, participant: []const u8) bool {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.background_jobs_shutdown.load(.acquire)) return false;
             const owner = txn.parseParticipantRef(participant) orelse return false;
-            const host = server.quepaxa_shards orelse return false;
             // Native maintenance may be holding a DB lease. Inspect only
             // local routing here and leave all quorum work to the job.
-            return switch (host.route(owner.group_id)) {
+            return switch (if (server.quepaxa_shards) |host| host.route(owner.group_id) else .raft) {
                 .raft => server.write_source.storageOwnerOwnsTransactionRecovery(participant),
                 .unavailable => false,
                 .mounted => owner.restore_staging_scope == null,
@@ -10668,64 +10666,88 @@ pub const DataServer = struct {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.background_jobs_shutdown.load(.acquire)) return null;
             if (server.hotStandbyWriteGate()) |gate| try gate.check();
-            const owner = txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
-            const host = server.quepaxa_shards orelse return error.NotLeader;
-            const legacy = server.write_source.transactionRecoverySource();
-            const token = switch (host.route(group)) {
-                .raft => if (legacy.owns(participant)) null else return null,
+            var coordinator = txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
+            const work: ShardWork = switch (if (server.quepaxa_shards) |host| host.route(group) else .raft) {
+                .raft => .{ .raft = server.acquireLocalRaftWork(coordinator.group_id) catch return null },
                 .unavailable => return null,
                 .mounted => |mounted| value: {
-                    if (owner.group_id != group or owner.restore_staging_scope != null)
+                    if (coordinator.group_id != group or coordinator.restore_staging_scope != null)
                         return error.InvalidParticipant;
-                    break :value server.availableShardWork(mounted, group) catch |err| switch (err) {
+                    const token = server.availableShardWork(mounted, group) catch |err| switch (err) {
                         error.NotLeader => return null,
                         else => return err,
                     };
+                    break :value .{ .quepaxa = token };
                 },
             };
-            const table = try server.alloc.dupe(u8, owner.table_name);
-            errdefer server.alloc.free(table);
-            const scope = try server.alloc.create(QuePaxaRecoveryScope);
+            coordinator.table_name = try server.alloc.dupe(u8, coordinator.table_name);
+            errdefer server.alloc.free(coordinator.table_name);
+            const scope = try server.alloc.create(TransactionRecoveryScope);
             scope.* = .{
                 .server = server,
-                .scope = .{ .source = if (token != null) .{ .ptr = scope, .vtable = &vtable } else legacy, .close = close },
-                .table = table,
-                .token = token,
+                .scope = .{ .source = .{ .ptr = scope, .vtable = &vtable }, .close = close },
+                .coordinator = coordinator,
+                .work = work,
                 .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
             };
             return &scope.scope;
         }
 
         fn close(scope: *recovery.Source.Scope) void {
-            const self: *QuePaxaRecoveryScope = @alignCast(@fieldParentPtr("scope", scope));
+            const self: *TransactionRecoveryScope = @alignCast(@fieldParentPtr("scope", scope));
             const alloc = self.server.alloc;
-            alloc.free(self.table);
+            alloc.free(self.coordinator.table_name);
             alloc.destroy(self);
         }
 
-        fn publish(self: *QuePaxaRecoveryScope, request: types.BatchRequest) !void {
+        fn publish(self: *TransactionRecoveryScope, request: types.BatchRequest) !void {
             const server = self.server;
-            const token = self.token orelse return error.NotLeader;
-            const host = server.quepaxa_shards orelse return error.NotLeader;
-            const mounted = switch (host.route(token.group)) {
-                .mounted => |value| value,
-                else => return error.NotLeader,
-            };
-            const shutdown: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &server.background_jobs_shutdown };
-            const cancellation = shutdown.token();
-            var arena = std.heap.ArenaAllocator.init(server.alloc);
-            defer arena.deinit();
-            const alloc = arena.allocator();
-            const catalog = server.write_source.catalog;
-            var budget = catalog.budget(null);
-            budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = self.deadline_ns });
-            budget.cancellation = cancellation;
-            try budget.checkpoint();
-            var fence = try captureQuePaxaWriteFence(alloc, catalog, token.group, self.table, budget);
-            fence.admission_deadline_ns = budget.deadline_ns;
-            fence.admission_deadline_io = budget.io;
-            fence.admission_cancellation = cancellation;
-            try mounted.batchOwned(alloc, fence, self.table, request, cancellation, token);
+            const coordinator = self.coordinator;
+            var scoped_request = request;
+            scoped_request.restore_staging_scope = coordinator.restore_staging_scope;
+            scoped_request.restore_staging_plan_id = coordinator.restore_staging_plan_id;
+            switch (self.work) {
+                .standalone => return error.NotLeader,
+                .raft => |work| return self.proposeRaft(coordinator, scoped_request, work),
+                .quepaxa => |token| {
+                    const host = server.quepaxa_shards orelse return error.NotLeader;
+                    const mounted = switch (host.route(token.group)) {
+                        .mounted => |value| value,
+                        else => return error.NotLeader,
+                    };
+                    const cancellation: types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+                    var arena = std.heap.ArenaAllocator.init(server.alloc);
+                    defer arena.deinit();
+                    const alloc = arena.allocator();
+                    const catalog = server.write_source.catalog;
+                    var budget = catalog.budget(null);
+                    budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = self.deadline_ns });
+                    budget.cancellation = cancellation;
+                    try budget.checkpoint();
+                    var fence = try captureQuePaxaWriteFence(alloc, catalog, token.group, coordinator.table_name, budget);
+                    antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
+                    fence.admission_cancellation = cancellation;
+                    try mounted.batchOwned(alloc, fence, coordinator.table_name, scoped_request, cancellation, token);
+                },
+            }
+        }
+
+        fn proposeRaft(self: *TransactionRecoveryScope, target: txn.ParticipantRef, request: types.BatchRequest, work: RaftLocalWork) !void {
+            const server = self.server;
+            const cancellation: types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+            try cancellation.check();
+            // Cross-group delivery can replay only an immutable terminal
+            // decision. Coordinator mutations must use the same authority
+            // inside proposal admission and may never be forwarded.
+            const current = server.acquireLocalRaftWork(self.coordinator.group_id) catch return error.GroupLeaderUnavailable;
+            try work.requireCurrent(current);
+            const local = target.group_id == self.coordinator.group_id;
+            try server.proposeRaftBatchGroup(server.alloc, target.group_id, target.table_name, request, .{
+                .discovery = .catalog,
+                .required_local_work = if (local) work else null,
+                .allow_remote_forward = !local,
+                .visibility_cancellation = cancellation,
+            });
         }
 
         fn resolve(ptr: *anyopaque, id: types.TxnId, participant: []const u8, status: types.TxnStatus, version: u64) !void {
@@ -10737,22 +10759,37 @@ pub const DataServer = struct {
         }
 
         fn resolveDecision(ptr: *anyopaque, id: types.TxnId, participant: []const u8, status: types.TxnStatus, version: u64, owner: ?ExternalOwner) !void {
-            const self: *QuePaxaRecoveryScope = @ptrCast(@alignCast(ptr));
+            const self: *TransactionRecoveryScope = @ptrCast(@alignCast(ptr));
+            if (status == .pending) return error.InvalidBatchRequest;
             const ref = txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
-            const token = self.token orelse return error.NotLeader;
-            if (ref.group_id == token.group) {
-                if (ref.restore_staging_scope != null or !std.mem.eql(u8, ref.table_name, self.table)) return error.InvalidParticipant;
-                return self.publish(.{ .sync_level = .write, .transaction = .{ .resolve = .{
-                    .txn_id = id,
-                    .status = status,
-                    .commit_version = version,
-                    .external_decision_owner = owner,
-                } } });
+            const coordinator = self.coordinator;
+            const decision: types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .resolve = .{
+                .txn_id = id,
+                .status = status,
+                .commit_version = version,
+                .external_decision_owner = owner,
+            } } };
+            if (ref.group_id == coordinator.group_id) {
+                if (!std.mem.eql(u8, ref.table_name, coordinator.table_name) or
+                    !std.meta.eql(ref.restore_staging_scope, coordinator.restore_staging_scope) or
+                    !std.meta.eql(ref.restore_staging_plan_id, coordinator.restore_staging_plan_id))
+                    return error.InvalidParticipant;
+                return self.publish(decision);
             }
 
             // The remote request only replays an immutable decision. The
-            // coordinator acknowledgement still requires the captured token.
+            // coordinator acknowledgement still requires the captured work.
             const server = self.server;
+            const token = switch (self.work) {
+                .standalone => return error.NotLeader,
+                .raft => |work| {
+                    var routed = decision;
+                    routed.restore_staging_scope = ref.restore_staging_scope;
+                    routed.restore_staging_plan_id = ref.restore_staging_plan_id;
+                    return self.proposeRaft(ref, routed, work);
+                },
+                .quepaxa => |value| value,
+            };
             const host = server.quepaxa_shards orelse return error.NotLeader;
             const mounted = switch (host.route(token.group)) {
                 .mounted => |value| value,
@@ -10779,22 +10816,22 @@ pub const DataServer = struct {
         }
 
         fn scopeExpired(ptr: *const anyopaque) bool {
-            const self: *const QuePaxaRecoveryScope = @ptrCast(@alignCast(ptr));
+            const self: *const TransactionRecoveryScope = @ptrCast(@alignCast(ptr));
             return platform_time.monotonicNs() >= self.deadline_ns;
         }
 
         fn acknowledge(ptr: *anyopaque, id: types.TxnId, _: []const u8, participant: []const u8) !void {
-            const self: *QuePaxaRecoveryScope = @ptrCast(@alignCast(ptr));
+            const self: *TransactionRecoveryScope = @ptrCast(@alignCast(ptr));
             try self.publish(.{ .sync_level = .write, .transaction = .{ .acknowledge = .{ .txn_id = id, .participant = participant } } });
         }
 
         fn acknowledgeMany(ptr: *anyopaque, id: types.TxnId, _: []const u8, participants: []const []const u8) !void {
-            const self: *QuePaxaRecoveryScope = @ptrCast(@alignCast(ptr));
+            const self: *TransactionRecoveryScope = @ptrCast(@alignCast(ptr));
             try self.publish(.{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .txn_id = id, .participants = participants } } });
         }
 
         fn cleanup(ptr: *anyopaque, id: types.TxnId, _: []const u8, cutoff: u64, retained: u64) !void {
-            const self: *QuePaxaRecoveryScope = @ptrCast(@alignCast(ptr));
+            const self: *TransactionRecoveryScope = @ptrCast(@alignCast(ptr));
             try self.publish(.{ .sync_level = .write, .transaction = .{ .cleanup = .{ .txn_id = id, .cutoff_timestamp = cutoff, .retained_cutoff_timestamp = retained } } });
         }
 
@@ -10835,7 +10872,7 @@ pub const DataServer = struct {
         switch (route) {
             .raft => {
                 if (self.data_raft != null) {
-                    const current = try self.acquireArtifactRaftWork(group_id);
+                    const current = try self.acquireLocalRaftWork(group_id);
                     raft_work = if (authored_work) |token| try decodeArtifactRaftWork(group_id, token) else current;
                     raft_work.?.requireCurrent(current) catch return error.NotLeader;
                 } else {
@@ -11080,7 +11117,7 @@ pub const DataServer = struct {
             job.work_token = try self.availableShardWork(mounted, job.proposal.group_id);
         }
         if (job.raft_work) |expected| {
-            const current = try self.acquireArtifactRaftWork(job.proposal.group_id);
+            const current = try self.acquireLocalRaftWork(job.proposal.group_id);
             expected.requireCurrent(current) catch return error.NotLeader;
         } else if (job.work_token == null) {
             if (self.group_leadership_source) |leadership|
@@ -67097,6 +67134,57 @@ fn implementationTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(null));
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 5, .replica_epoch = 6 }));
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 4, .replica_epoch = 7 }));
+        }
+
+        test "raft transaction recovery rejects stale work after replica replacement" {
+            const a = std.testing.allocator;
+            const group = 17;
+            const Recovery = DataServer.TransactionRecoveryScope;
+            const coordinator = "table:docs:group:17";
+            const participant = "table:docs:group:18";
+            const Open = struct {
+                fn replica(owner: *antfly.raft.host.Host, log: *raft_engine.core.MemoryStorage) !void {
+                    _ = try owner.runtime_host.ensureReplica(.{
+                        .group = .{ .group_id = group, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = group, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() },
+                        .bootstrap = .empty,
+                    });
+                    try owner.campaignGroup(group);
+                    _ = try owner.runProgressRoundBounded(16, 16);
+                }
+            };
+            var original = raft_engine.core.MemoryStorage.init(a);
+            defer original.deinit();
+            var replacement = raft_engine.core.MemoryStorage.init(a);
+            defer replacement.deinit();
+            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{ .io = std.testing.io });
+            defer host.deinit();
+            try Open.replica(&host, &original);
+            var http: antfly.raft.HttpHost = undefined;
+            http.host = &host;
+            var managed: antfly.raft.ManagedHttpHostService = undefined;
+            managed.host.http_host = &http;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.data_raft = &managed;
+            server.data_raft_mutex = .unlocked;
+            server.background_jobs_shutdown = .init(false);
+            server.hot_standby_cfg = .{};
+            server.quepaxa_shards = null;
+            const held = (try Recovery.open(&server, group, coordinator)) orelse return error.TestUnexpectedResult;
+            defer held.close(held);
+
+            try std.testing.expect(host.runtime_host.removeGroup(group));
+            try Open.replica(&host, &replacement);
+            const successor = (try Recovery.open(&server, group, coordinator)) orelse return error.TestUnexpectedResult;
+            defer successor.close(successor);
+            const previous: *Recovery = @ptrCast(@alignCast(held.source.ptr));
+            const current: *Recovery = @ptrCast(@alignCast(successor.source.ptr));
+            try std.testing.expectEqual(previous.work.raft.term, current.work.raft.term);
+            try std.testing.expect(previous.work.raft.replica_epoch != current.work.raft.replica_epoch);
+            try std.testing.expectError(error.GroupLeaderUnavailable, held.source.resolve(@splat(1), coordinator, .aborted, 10));
+            try std.testing.expectError(error.GroupLeaderUnavailable, held.source.resolve(@splat(1), participant, .committed, 10));
+            try std.testing.expectError(error.GroupLeaderUnavailable, held.source.acknowledge(@splat(1), coordinator, participant));
+            try std.testing.expectError(error.GroupLeaderUnavailable, held.source.cleanup(@splat(1), coordinator, 20, 15));
         }
 
         test "raft DAG activation rejects source dispatch after losing its authority" {
