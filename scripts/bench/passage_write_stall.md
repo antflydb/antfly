@@ -6746,9 +6746,19 @@ identical seven-copy vector groups with distinct document identities.
 The filter ID list includes foreign keys, so an incorrect result can
 have a perfect score. Exhaustive scoped cosine labels include boundary
 ties. Each run checks tenant, page, uniqueness and ordered hits after
-reopening its own DB. The comparison reports differences in per-query
-hit counts across treatments. It cannot prove that all treatments
-returned the same IDs.
+reopening its own DB. The current comparison checks both recall and ordered
+identity. For each probe, the fixture hashes the 100 physical row numbers
+in rank order as little-endian 64-bit integers. This catches substitutions
+even among tied results. The checker rejects incomplete or changed reopen
+digests and fails if matching rows change any ranking or recall count
+relative to the default. It reports the separate exact-split comparison
+because changing the partitioning algorithm can change ANN results.
+
+The mirrored driver also sets `ANTFLY_BENCH_VERIFY_SPLIT_ROUTING=1` on
+the matching arm. Each guarded split loads the original vectors through
+the same read view and compares the complete transformed float32 matrix
+byte for byte. The extra loads affect cache residency. The replacement
+performance audit rejects any receipt with these checks enabled.
 
 For each of three insertion orders, build with exact splits, current
 defaults and the matching-row diagnostic. Repeat after moving 128
@@ -6768,6 +6778,14 @@ builds scored 220 and 1,800. The 96 guarded splits requested 2,128
 old vectors with matching rows versus 15,246 with the default in
 each comparison. The broad search checks reject foreign IDs even
 when an identical vector belongs to the other tenant.
+
+The ordered comparison on main `e6554c8b10` and v0.3.x `8f4705bc1b`
+verified 33,718 routing rows across 192 guarded splits per branch. All
+48 scoped probe/order/mutation combinations returned the same ordered
+100 hits on all three arms and on reopen. Running without the additional
+coordinate reads produced the same comparison results. These checks
+establish equality on this synthetic workload. Equal encoded rows in
+general do not prove equality of the underlying float32 inputs.
 
 ### Matching-row recall on the frozen sample
 
@@ -6902,3 +6920,19 @@ completed source preparation once and committed once. Every other batch
 submitted once and committed once. This identifies the cause in this
 diagnostic. The default again exceeded the deadline. Inventory timing
 is excluded from performance comparisons.
+
+### Populated four-bit routing oracle
+
+At `8f4705bc1b`, the matched VM ran the bounded replacement with
+`ANTFLY_BENCH_SPLIT_DIAGNOSTIC=matching_rows` and
+`ANTFLY_BENCH_VERIFY_SPLIT_ROUTING=1`. All 90 guarded splits had
+identical transformed coordinates across all 16,140 rows. The planner
+requested 5,445 of 14,247 old rows before the oracle loaded the originals.
+
+The run failed its 90-second deadline with the additional reads enabled.
+The same process subsequently reached 8843 of 8843 from 8715, returned
+the last vector at rank one and verified 100 projections and tenant
+scopes. The active reader completed 9,602 checks without error. The
+reopened process reproduced 100 ordered HBC hits. This diagnostic
+supports routing equivalence for the observed splits only. Exclude
+its timings from performance comparisons.
