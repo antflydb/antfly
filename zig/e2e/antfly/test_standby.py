@@ -2594,6 +2594,43 @@ def test_standby_promotion_preserves_artifact_source_access(
 
     walks = [traversal(key) for key in ("current", "stale", "denied")]
 
+    def graph_match(*, compute):
+        # Even when the projection only names public fields, a generated
+        # edge and an evaluation-only input each require source access.
+        query = {
+            "graph_queries": {
+                "links": {
+                    "index": "relations",
+                    "match": {
+                        "anchor": "a",
+                        "nodes": {"a": {}, "b": {}},
+                        "edges": [{"from": "a", "to": "b", "types": ["cites"]}],
+                    },
+                    "return": {
+                        "bindings": ["a", "b"],
+                        "limit": 10,
+                        "include_documents": True,
+                        "fields": ["body"] if compute else ["body", "_artifacts.brief"],
+                    },
+                }
+            },
+            "limit": 10,
+        }
+        if compute:
+            query["evaluate"] = {
+                "graph_query": "links",
+                "scope": "matches",
+                "max_rows": 10,
+                "compute": {
+                    "owner": {"field": "a.document.body"},
+                    "brief": {"field": "a.document._artifacts.brief.value"},
+                },
+            }
+        return query
+
+    projected = graph_match(compute=False)
+    evaluated = graph_match(compute=True)
+
     refreshed = {
         **ranked,
         "full_text_search": {"field": "statement", "match": "refreshed"},
@@ -2640,13 +2677,35 @@ def test_standby_promotion_preserves_artifact_source_access(
             walk = response.json()["responses"][0]["graph_results"]["walk"]
             if {node["key"] for node in walk["nodes"]} != {"seeded"}:
                 return False
+        for query in (projected, evaluated):
+            response = client.request_raw("POST", "/tables/outputs/query", json=query)
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, response.text
+            links = response.json()["responses"][0]["graph_results"]["links"]
+            rows = links["rows"]
+            if sorted(row["a"]["key"] for row in rows) != sorted(documents):
+                return False
+            for row in rows:
+                assert row["b"]["key"] == "seeded"
+                for binding in row.values():
+                    key = binding["key"]
+                    expected = accepted[key] if query is projected else {"body": key}
+                    assert binding["document"] == expected
+            if query is evaluated:
+                computed = links["computed"]
+                assert sorted(item["owner"] for item in computed) == sorted(documents)
+                for item in computed:
+                    expected = accepted[item["owner"]]["_artifacts"]["brief"]["value"]
+                    assert item["brief"] == expected
         return True
 
     def denied_derived(client):
-        for query in (ranked, refreshed, *walks):
+        for query in (ranked, refreshed, projected, evaluated, *walks):
             response = client.request_raw("POST", "/tables/outputs/query", json=query)
             assert response.status_code == 403, response.text
             assert "protected" not in response.text and '"seeded"' not in response.text
+            assert '"rows"' not in response.text and '"computed"' not in response.text
 
     def verify(client):
         _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -2699,8 +2758,8 @@ def test_standby_promotion_preserves_artifact_source_access(
         lambda: "refreshed" in (_statement(api, "outputs", "current", "brief") or ""),
         timeout=30,
     )
-    assert _wait_until(lambda: derived_ready(api), timeout=30)
     accepted["current"] = projection(api, "current")
+    assert _wait_until(lambda: derived_ready(api), timeout=30)
     _as(api, "filtered", "filtered")
     assert projection(api, "current") == accepted["current"]
 
