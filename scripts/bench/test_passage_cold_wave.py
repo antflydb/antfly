@@ -78,6 +78,7 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 {"physical_reads": True, "wave_s": False, "slowest_s": False},
             )
             for bad, message in (
+                ("passage_route control=hbc selected=hbc\n" + wide, "treatment"),
                 (wide.replace("c" * 64, "d" * 64), "oracle"),
                 (wide.replace("overlap=97", "overlap=96"), "workload"),
                 (wide.replace("bytes=512000", "bytes=511999"), "byte count"),

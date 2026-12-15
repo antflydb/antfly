@@ -147,6 +147,15 @@ class AuditTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit(log + truncated, mode)
 
+    def test_images_require_same_reopen_and_write_source(self):
+        for field in ("cold_reopen", "supplied_plan"):
+            control = images(True).replace("frozen_shard", f"{field}=true frozen_shard")
+            shared = images(False).replace(
+                "frozen_shard", f"{field}=false frozen_shard"
+            )
+            with self.assertRaises(ValueError):
+                compare_images([control], [shared])
+
     def test_matrix_diagnostics_cannot_qualify(self):
         for marker in (
             "passage_split_proof disabled=true",
@@ -211,6 +220,7 @@ class AuditTest(unittest.TestCase):
             sample,
             repeat.replace("reads=124", "reads=245"),
             repeat.replace("22", "23"),
+            repeat.replace("frozen_shard", "cold_reopen=true frozen_shard"),
             repeat.replace("guarded=true groups=4", "guarded=false groups=10").replace(
                 "requested=3", "requested=0"
             ),
