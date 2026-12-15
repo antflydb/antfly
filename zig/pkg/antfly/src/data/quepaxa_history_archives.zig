@@ -30,6 +30,7 @@ const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 const directory = "quepaxa-history-archives";
 const manifest_name = "archive.v1.json";
 const staging_prefix = ".pending-";
+pub const reclaimed_prefix = ".reclaimed-";
 const wal_name = voter_wal.wal_name;
 
 pub const SnapshotSource = union(enum) {
@@ -80,13 +81,17 @@ pub fn catalogPath(a: std.mem.Allocator, root: []const u8, catalog: CatalogIdent
     return std.fs.path.join(a, &.{ root, directory, &incarnation });
 }
 
-fn nameFor(buf: []u8, group: u64, epoch: u64) ![]const u8 {
+pub fn nameFor(buf: []u8, group: u64, epoch: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "{d}-{d}", .{ group, epoch });
 }
 
-fn isStagingName(name: []const u8) bool {
-    if (!std.mem.startsWith(u8, name, staging_prefix)) return false;
-    const suffix = name[staging_prefix.len..];
+fn isPrivateArchiveName(name: []const u8) bool {
+    const suffix = if (std.mem.startsWith(u8, name, staging_prefix))
+        name[staging_prefix.len..]
+    else if (std.mem.startsWith(u8, name, reclaimed_prefix))
+        name[reclaimed_prefix.len..]
+    else
+        return false;
     const separator = std.mem.indexOfScalar(u8, suffix, '-') orelse return false;
     const group = std.fmt.parseInt(u64, suffix[0..separator], 10) catch return false;
     const epoch = std.fmt.parseInt(u64, suffix[separator + 1 ..], 10) catch return false;
@@ -94,9 +99,9 @@ fn isStagingName(name: []const u8) bool {
     return std.mem.eql(u8, suffix, nameFor(&canonical, group, epoch) catch unreachable);
 }
 
-/// Settle published renames and reclaim interrupted publications. The archive
-/// publisher keeps the source WAL until a published archive mounts, so staging
-/// directories never own the only recoverable copy.
+/// Settle published renames and reclaim interrupted publications and removals.
+/// Staging directories never own the only copy. Reclaimed directories were
+/// renamed only after a later catalog activation displaced their successor.
 pub fn settlePublications(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
     const lock = try replica_root.lockReplica(io, dir);
     defer lock.close(io);
@@ -109,7 +114,7 @@ pub fn settlePublications(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !vo
     }
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
-        if (entry.kind != .directory or !isStagingName(entry.name)) continue;
+        if (entry.kind != .directory or !isPrivateArchiveName(entry.name)) continue;
         try pending.ensureUnusedCapacity(a, 1);
         pending.appendAssumeCapacity(try a.dupe(u8, entry.name));
     }

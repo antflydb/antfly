@@ -8370,6 +8370,9 @@ def assert_initial_placement(
                 staging.mkdir()
                 os.link(package, staging / package.name)
                 (staging / f"{package.name}.partial").write_bytes(b"unfinished")
+                interrupted_reclamation = archive_root / f".reclaimed-{group}-1"
+                interrupted_reclamation.mkdir()
+                (interrupted_reclamation / "remaining-segment").write_bytes(b"partial")
                 unrelated = archive_root / f".pending-{group}-02"
                 unrelated.mkdir()
                 symlink = archive_root / f".pending-{group}-3"
@@ -8395,6 +8398,7 @@ def assert_initial_placement(
                                 output = log.read()
                             if rejected in output:
                                 assert not staging.exists(), staging
+                                assert not interrupted_reclamation.exists()
                                 assert unrelated.is_dir(), unrelated
                                 assert symlink.is_symlink(), symlink
                                 assert package.is_file(), package
@@ -8573,6 +8577,31 @@ def assert_initial_placement(
                             == cut
                         )
                     assert_roster(next_roster)
+                    if epoch == 3:
+                        # The epoch-2 donor stayed available through epoch 3.
+                        # The next activation proves that no new voter can
+                        # enter through the epoch-2 history route.
+                        assert package.is_file(), package
+                        start_data(retiring)
+                        try:
+                            deadline = time.monotonic() + 45
+                            archived_root = package.parent
+                            reclaiming = archived_root.with_name(
+                                ".reclaimed-" + archived_root.name
+                            )
+                            while archived_root.exists() or reclaiming.exists():
+                                assert (
+                                    processes[retiring].poll() is None
+                                    and time.monotonic() < deadline
+                                ), archived_root
+                                time.sleep(0.2)
+                        finally:
+                            processes[retiring].kill()
+                            processes[retiring].wait(timeout=15)
+                        print(
+                            "A cold retired donor reclaimed its obsolete epoch-2 archive after epoch 4 activated",
+                            flush=True,
+                        )
                     quorum = (donor_voter, incoming)
                     stores = cold_open_data_majority(stores, quorum, read_path)
                     checkpoint_dir = compacted_image(incoming, epoch=epoch + 1).parent

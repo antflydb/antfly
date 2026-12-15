@@ -31630,6 +31630,11 @@ pub const DataServer = struct {
         }
         const root = self.write_source.replica_root_dir;
         if (authority == .linearizable) try host.restoreHistory(root, registration.node_id, catalog);
+        if (self.remote_metadata) |remote| if (host.nextHistoryProbe(catalog)) |probe| {
+            reclaimObsoleteQuePaxaArchive(a, host, root, catalog, remote, probe) catch |err| {
+                std.log.debug("QuePaxa history archive retirement deferred group_id={d} err={s}", .{ probe.group, @errorName(err) });
+            };
+        };
         if (mounted.len == 0 and desired.count() == 0) return;
         const completed_repair = if (host.snapshotRepairTarget()) |repair| !host.snapshotRepairRunning(repair.group) else false;
         const changed = completed_repair or mounted.len != desired.count() or for (mounted) |id| {
@@ -31969,6 +31974,27 @@ pub const DataServer = struct {
             else => return err,
         };
         self.markStoreStatusDirtyImmediate();
+    }
+
+    fn reclaimObsoleteQuePaxaArchive(
+        a: std.mem.Allocator,
+        host: *@import("quepaxa_shards.zig").Host,
+        root: []const u8,
+        catalog: antfly.metadata_api.CatalogIdentity,
+        remote: *RemoteMetadataSource,
+        probe: @import("quepaxa_shards.zig").Host.HistoryProbe,
+    ) !void {
+        const bytes = try remote.readSystemCatalogAtIdentity(a, .{
+            .deadline_ns = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms,
+        }, .{ .quepaxa_successor_ready_cut = .{
+            .group = probe.group,
+            .predecessor_epoch = probe.predecessor_epoch,
+            .active = true,
+        } }, catalog);
+        if (std.mem.eql(u8, bytes, "null")) return;
+        const ready = try @import("../metadata/quepaxa_successor_plan.zig").ReadyCut.decode(a, bytes);
+        if (ready.group != probe.group or ready.predecessor_epoch != probe.predecessor_epoch) return error.WrongPredecessorHistory;
+        try host.reclaimSupersededHistory(root, catalog, ready);
     }
 
     fn recoverLocalRetiredHistory(

@@ -21,6 +21,7 @@ const table = @import("quepaxa_table.zig");
 const transport = @import("../raft/transport/mod.zig");
 const resolver = @import("../replication/peer_resolver.zig");
 const history = @import("quepaxa_history_archives.zig");
+const ReadyCut = @import("../metadata/quepaxa_successor_plan.zig").ReadyCut;
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 
@@ -141,6 +142,8 @@ pub const Host = struct {
     next_mount_generation: u64 = 1,
     history_archives: std.ArrayList(HistoryArchive) = .empty,
     history_catalog: ?CatalogIdentity = null,
+    history_probe_index: usize = 0,
+    history_probe_at: i96 = 0,
     // Reconciliation owns the slot. The worker only writes its result.
     snapshot_repair: ?SnapshotRepair = null,
     snapshot_tasks: std.Io.Group = .init,
@@ -944,11 +947,73 @@ pub const Host = struct {
         try archive.reclaimOriginalWal(self.alloc, source);
     }
 
+    pub const HistoryProbe = struct { group: u64, predecessor_epoch: u64 };
+
+    /// Reconciliation can run on every observed report. Limit authoritative
+    /// history reads to one probe per interval, even for many archived shards.
+    pub fn nextHistoryProbe(self: *Host, catalog: CatalogIdentity) ?HistoryProbe {
+        if (!std.meta.eql(self.history_catalog, @as(?CatalogIdentity, catalog)) or self.history_archives.items.len == 0) return null;
+        const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
+        if (now < self.history_probe_at) return null;
+        self.history_probe_at = now + 5 * std.time.ns_per_s;
+        const index = self.history_probe_index % self.history_archives.items.len;
+        self.history_probe_index = index + 1;
+        return switch (self.history_archives.items[index]) {
+            inline else => |archive| .{
+                .group = archive.log.config.group,
+                .predecessor_epoch = std.math.add(u64, archive.log.config.epoch, 1) catch return null,
+            },
+        };
+    }
+
+    /// The caller obtains an active cut from a linearizable read in this
+    /// catalog incarnation. A sealed epoch is needed only to admit its
+    /// immediate successor. That successor's terminal cut now has its own
+    /// durably staged successor majority.
+    pub fn reclaimSupersededHistory(self: *Host, root: []const u8, catalog: CatalogIdentity, ready: ReadyCut) !void {
+        if (!std.meta.eql(self.history_catalog, @as(?CatalogIdentity, catalog)) or ready.predecessor_epoch < 2) return;
+        const epoch = ready.predecessor_epoch - 1;
+        for (self.history_archives.items, 0..) |entry, index| {
+            const matched = switch (entry) {
+                inline else => |archive| archive.log.config.group == ready.group and
+                    archive.log.config.epoch == epoch and
+                    std.meta.eql(archive.log.config.incarnation, @as(?[32]u8, catalog.metadata_incarnation)) and
+                    ready.cut.index > archive.log.sealed.?,
+            };
+            if (!matched) continue;
+
+            const base = try history.catalogPath(self.alloc, root, catalog);
+            defer self.alloc.free(base);
+            const dir = try std.Io.Dir.cwd().openDir(self.io, base, .{ .follow_symlinks = false });
+            defer dir.close(self.io);
+            const lock = try @import("../replication/replica_root.zig").lockReplica(self.io, dir);
+            defer lock.close(self.io);
+            const fs = @import("antfly_runtime_fs").fs_paths;
+            var name_buf: [48]u8 = undefined;
+            var reclaimed_buf: [64]u8 = undefined;
+            const name = try history.nameFor(&name_buf, ready.group, epoch);
+            const reclaimed = try std.fmt.bufPrint(&reclaimed_buf, history.reclaimed_prefix ++ "{s}", .{name});
+            std.Io.Dir.renamePreserve(dir, name, dir, reclaimed, self.io) catch |err| switch (err) {
+                error.FileNotFound => {}, // The previous attempt may have moved it.
+                else => return err,
+            };
+            try fs.syncDirectoryHandlePortable(self.io, dir);
+            // Drain admitted reads before unlinking their WAL and image.
+            self.history_archives.swapRemove(index).deinit(self.alloc);
+            self.history_probe_index = index;
+            try dir.deleteTree(self.io, reclaimed);
+            try fs.syncDirectoryHandlePortable(self.io, dir);
+            return;
+        }
+    }
+
     pub fn restoreHistory(self: *Host, root: []const u8, node: u64, catalog: CatalogIdentity) !void {
         if (std.meta.eql(self.history_catalog, @as(?CatalogIdentity, catalog))) return;
         for (self.history_archives.items) |archive| archive.deinit(self.alloc);
         self.history_archives.clearRetainingCapacity();
         self.history_catalog = null;
+        self.history_probe_index = 0;
+        self.history_probe_at = 0;
         const path = try history.catalogPath(self.alloc, root, catalog);
         defer self.alloc.free(path);
         const dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
