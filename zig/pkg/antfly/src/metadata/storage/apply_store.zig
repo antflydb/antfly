@@ -67813,6 +67813,7 @@ test "metadata raft apply store online merge DAG cutover requires every live pro
         .transition_id = cut.transition,
         .donor_group_id = 31,
         .receiver_group_id = 30,
+        .allow_doc_identity_reassignment = true,
         .table_contract = contract,
         .online = state,
     };
