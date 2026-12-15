@@ -18,6 +18,7 @@
 const std = @import("std");
 pub const c = @import("contract.zig");
 const A = std.mem.Allocator;
+const tabular = @import("antfly_documents").tabular;
 const ir = @import("representation.zig");
 const support = @import("source_support.zig");
 pub const Action = c.Action;
@@ -59,13 +60,12 @@ pub const Driver = struct {
     } = null,
 };
 
+fn invalidTable(a: A, candidate: Candidate) !bool {
+    return tabular.hasInvalidTable(a, candidate.text);
+}
+
 fn meaningful(text: []const u8) bool {
-    if (!std.unicode.utf8ValidateSlice(text)) return false;
-    var count: usize = 0;
-    for (text) |b| if (b > ' ' and b != 0x7f) {
-        count += 1;
-    };
-    return count > 0;
+    return !tabular.emptyTranscript(text);
 }
 
 fn selectedBinding(def: c.Definition, action: Action) !?c.Binding {
@@ -125,9 +125,12 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
     // Initial model output is a candidate too. A non-empty string does not
     // demonstrate coverage of source text that the adapter already observed.
     const missing_native = !support.coversNative(page.native_text, candidate.text);
+    const truncated = candidate.truncated or candidate.status == .truncated;
+    const empty_image = page.kind != .audio and !meaningful(candidate.text);
+    const invalid_table = page.kind != .audio and !truncated and try invalidTable(a, candidate);
     var verified_repair = false;
     var verification_interruption: ?anyerror = null;
-    if (missing_native and ir.hasFinding(page, "native_font_fallback")) {
+    if (missing_native and !truncated and candidate.status != .unresolved and !empty_image and !invalid_table and ir.hasFinding(page, "native_font_fallback")) {
         if (driver.validate_fn) |validate| verified_repair = (validate(driver.ptr, page, null, candidate, run) catch |err| switch (err) {
             error.DocumentBudgetExhausted, error.DocumentRendererUnavailable => blk: {
                 verification_interruption = err;
@@ -140,9 +143,14 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
     if (verification_interruption) |err| page = try interrupted(a, page, err);
     try ir.finding(a, &page, "native_text_superseded_by_verification", verified_repair);
     try ir.finding(a, &page, "native_text_coverage_incomplete", missing_native and !verified_repair);
-    if (missing_native and !verified_repair) page.status = .unresolved;
+    if (!truncated and missing_native and !verified_repair) page.status = .unresolved;
+    if (invalid_table) {
+        page.status = .unresolved;
+        try ir.finding(a, &page, "unresolved_table_markup", true);
+    }
+    if (empty_image and page.status == .complete) page.status = .unresolved;
     var refined_whole = false;
-    if ((missing_native and !verified_repair) or page.status == .truncated) {
+    if (empty_image or invalid_table or (missing_native and !verified_repair) or page.status == .truncated) {
         // A truncated region list cannot identify the missing page tail.
         page = try refine(a, def, driver, page_index, page, null, run);
         refined_whole = true;
@@ -177,6 +185,10 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
             },
             else => return err,
         };
+        if (page.kind != .audio and page.status == .complete and std.mem.indexOfScalar(bool, revisions, true) != null and try tabular.hasInvalidTable(a, page.text)) {
+            page.status = .unresolved;
+            try ir.finding(a, &page, "unresolved_table_markup", true);
+        }
         const projection = try ir.projectRevisedTables(a, page.tables, page.regions, revisions, run.limits.max_regions);
         page.tables = projection.tables;
         if (!projection.resolved) {
@@ -297,6 +309,7 @@ fn annotate(a: A, page: *c.Page) !void {
 fn applyPage(a: A, supplied: c.Page, candidate: Candidate, model: []const u8, limit: usize) !c.Page {
     var page = supplied;
     if (candidate.silent_audio and (page.kind != .audio or candidate.text.len != 0 or candidate.truncated)) return error.InvalidDocumentModelResult;
+    try ir.finding(a, &page, "unresolved_table_markup", false);
     try ir.finding(a, &page, "audio_silence", candidate.silent_audio);
     page.audio = if (candidate.audio) |audio| try std.json.parseFromSliceLeaky(@import("antfly_documents").types.AudioMetadata, a, try std.json.Stringify.valueAlloc(a, audio, .{}), .{}) else null;
     page.text = try a.dupe(u8, candidate.text);
@@ -395,7 +408,8 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
         // A second answer is not evidence of improvement. Keep the original if
         // no validator can establish support for the replacement. Incomplete
         // candidates cannot replace it, so skip expensive corroboration.
-        const complete = meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete);
+        const complete = meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete) and
+            (page.kind == .audio or !try invalidTable(scratch.allocator(), candidate));
         const validation: Validation = if (complete and driver.validate_fn != null) verify: {
             try run.emit(.{ .phase = .verification, .source_id = page.source_id, .page_number = page.number, .model = binding.model, .region_id = if (current.*) |v| v.id else null });
             break :verify try driver.validate_fn.?(driver.ptr, page.*, current.*, candidate, run);
@@ -1192,4 +1206,37 @@ test "document silence evidence accepts empty audio without accepting empty reco
     try std.testing.expect(!ir.hasFinding(empty, "audio_silence"));
     try std.testing.expectError(error.InvalidDocumentModelResult, applyPage(work, input, .{ .text = "invented", .silent_audio = true }, "speech", 16));
     try std.testing.expectError(error.InvalidDocumentModelResult, applyPage(work, .{ .source_id = "image", .number = 1, .kind = .image }, .{ .text = "", .silent_audio = true }, "speech", 16));
+}
+
+test "composed OCR retries shifted table cells and never accepts a ragged replacement" {
+    const Fake = struct {
+        const header = "<table><tr><th>Hidden</th><th>Date</th></tr>";
+        const bad = header ++ "<tr><td>Monday</td></tr></table>";
+        const good = header ++ "<tr><td></td><td>Monday</td></tr></table>";
+        fixed: bool,
+        initial: []const u8,
+        calls: usize = 0,
+        fn read(raw: *anyopaque, _: A, binding: c.Binding, _: usize, _: ?[4]f64, _: *c.Run) !Candidate {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .text = if (self.fixed and std.mem.eql(u8, binding.model, "accurate")) good else self.initial, .status = .complete };
+        }
+        fn validate(_: *anyopaque, _: c.Page, _: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
+            try std.testing.expectEqualStrings(good, candidate.text);
+            return .source_supported;
+        }
+    };
+    const def: c.Definition = .{ .models = &.{ .{ .name = "fast", .model = "fast", .operation = .read }, .{ .name = "accurate", .model = "accurate", .operation = .read } }, .read = .{ .reader = "fast", .accurate_reader = "accurate" } };
+    for ([_][]const u8{ Fake.bad, "A|B\n---|---\nMonday", "", " \t", "\u{a0}\u{3000}" }) |initial| for ([_]bool{ true, false }) |fixed| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var run = c.Run{ .limits = def.budget };
+        defer run.deinit();
+        var fake = Fake{ .fixed = fixed, .initial = initial };
+        const result = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{ .source_id = "redacted", .number = 1, .kind = .page }, &run);
+        try std.testing.expectEqual(2, fake.calls);
+        try std.testing.expectEqual(if (fixed) c.Status.complete else c.Status.unresolved, result.status);
+        try std.testing.expectEqual(!fixed and meaningful(initial), ir.hasFinding(result, "unresolved_table_markup"));
+        try std.testing.expectEqualStrings(if (fixed) Fake.good else initial, result.text);
+    };
 }
