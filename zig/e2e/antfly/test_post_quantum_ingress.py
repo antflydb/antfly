@@ -67,17 +67,19 @@ def _require_tls_support(openssl, group, pq_certificate):
     return supported_groups
 
 
-def _tls_certificate(tmp_path, openssl, certificate_key, *, issuer="Antfly PQ test CA"):
-    pq_certificate = certificate_key == "ML-DSA-87"
+def _tls_certificate(
+    tmp_path, openssl, certificate_key, *, issuer="Antfly PQ test CA", authority=None
+):
+    signed = certificate_key == "ML-DSA-87" or authority is not None
     cert = tmp_path / "certificate.pem"
     key = tmp_path / "private.pem"
     ca_cert = cert
-    certificate_request = tmp_path / "request.pem" if pq_certificate else cert
+    certificate_request = tmp_path / "request.pem" if signed else cert
     subprocess.run(
         [
             openssl,
             "req",
-            *(["-new"] if pq_certificate else ["-x509", "-days", "1"]),
+            *(["-new"] if signed else ["-x509", "-days", "1"]),
             "-newkey",
             certificate_key,
             "-nodes",
@@ -94,7 +96,7 @@ def _tls_certificate(tmp_path, openssl, certificate_key, *, issuer="Antfly PQ te
         capture_output=True,
         timeout=15,
     )
-    if pq_certificate:
+    if signed and authority is None:
         ca_cert = tmp_path / "ca.pem"
         ca_key = tmp_path / "ca-key.pem"
         subprocess.run(
@@ -120,6 +122,10 @@ def _tls_certificate(tmp_path, openssl, certificate_key, *, issuer="Antfly PQ te
             capture_output=True,
             timeout=15,
         )
+    if signed:
+        if authority is not None:
+            ca_cert = authority / "ca.pem"
+            ca_key = authority / "ca-key.pem"
         subprocess.run(
             [
                 openssl,
@@ -132,7 +138,7 @@ def _tls_certificate(tmp_path, openssl, certificate_key, *, issuer="Antfly PQ te
                 "-CAkey",
                 str(ca_key),
                 "-set_serial",
-                "2",
+                "3" if authority is not None else "2",
                 "-days",
                 "1",
                 "-copy_extensions",
@@ -992,7 +998,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
     if not haproxy or not openssl:
         pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024 and ML-DSA-87")
     group = "SecP384r1MLKEM1024"
-    _require_tls_support(openssl, group, pq_certificate=True)
+    supported_groups = _require_tls_support(openssl, group, pq_certificate=True)
     ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
     replacement = tmp_path / "replacement"
     replacement.mkdir()
@@ -1206,10 +1212,10 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 require_peer_traffic(cluster.metadata_log)
                 require_peer_traffic(cluster.data_log)
 
-            def exercise_peers(name, offered_group, reason, phase):
+            def exercise_peers(name, offered_group, reason, phase, *, identity=pem):
                 metadata_proxy.close()
                 with cluster.metadata_peers(
-                    "metadata-" + name, offered_group
+                    "metadata-" + name, offered_group, identity=identity
                 ) as rejected:
                     require_rejected_peer(
                         rejected,
@@ -1227,7 +1233,9 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 require_peer_traffic(recovered)
 
                 data_proxy.close()
-                with cluster.data_peers("data-" + name, offered_group) as rejected:
+                with cluster.data_peers(
+                    "data-" + name, offered_group, identity=identity
+                ) as rejected:
                     require_rejected_peer(
                         rejected,
                         lambda: api.post(
@@ -1243,9 +1251,9 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 recovered = data_proxy.enter_context(
                     cluster.data_peers("data-" + phase, group, identity=new_pem)
                 )
-                _seed_cluster_docs_when_writable(
-                    cluster, api, table, {phase: {"phase": phase}}
-                )
+                batch = {phase: {"phase": phase}}
+                _seed_cluster_docs_when_writable(cluster, api, table, batch)
+                witnessed.update(batch)
                 require_peer_traffic(recovered)
 
             def check_rows(*phases):
@@ -1325,7 +1333,43 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 roll_trust(new_ca, "contract")
             else:
                 exercise_peers("classical", "X25519", "no suitable key share", "after")
-                check_rows("before", "after")
+                if "X25519MLKEM768" in supported_groups:
+                    exercise_peers(
+                        "smaller-hybrid",
+                        "X25519MLKEM768",
+                        "no suitable key share",
+                        "after-smaller-hybrid",
+                    )
+                # Isolate peer authentication from the key exchange and trust
+                # bundle. This RSA leaf uses the same trusted ML-DSA-87 CA,
+                # DNS name and hybrid group as the original listeners.
+                classical = tmp_path / "classical-leaf"
+                classical.mkdir()
+                _, cert, classical_pem = _tls_certificate(
+                    classical, openssl, "rsa:2048", authority=tmp_path
+                )
+                subprocess.run(
+                    [
+                        openssl,
+                        "verify",
+                        "-CAfile",
+                        ca,
+                        "-verify_hostname",
+                        "localhost",
+                        cert,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                exercise_peers(
+                    "classical-leaf",
+                    group,
+                    "no suitable signature algorithm",
+                    "after-leaf",
+                    identity=classical_pem,
+                )
+                check_rows(*witnessed)
                 control_proxy.close()
                 rotated_control = control_proxy.enter_context(
                     cluster.control("control-rotated", new_pem)
@@ -1384,17 +1428,13 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
             cluster.restart_crashed_nodes(metadata=False, indices=range(3))
             require_peer_traffic(current_control, discovery)
             exercise_peers("retired", group, "SSL handshake failure", "rotated")
-            if not rolling:
-                check_rows("before", "after", "rotated")
-            else:
-                check_rows(*witnessed, "rotated")
-                witnessed["rotated"] = {"phase": "rotated"}
-                topology = wait_until(
-                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
-                    timeout_s=45,
-                )
-                assert topology, cluster.debug_logs()
-                _assert_group_local_rows(cluster, topology, witnessed)
+            check_rows(*witnessed)
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=45,
+            )
+            assert topology, cluster.debug_logs()
+            _assert_group_local_rows(cluster, topology, witnessed)
             success = True
         finally:
             cluster.stop(test_failed=not success)
