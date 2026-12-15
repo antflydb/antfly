@@ -18,6 +18,7 @@ const grep = @import("grepaf");
 const help =
     \\Usage: grepaf [OPTIONS] PATTERN [PATH ...]
     \\       grepaf --ask QUESTION --model MODEL [OPTIONS] [PATH ...]
+    \\       grepaf --source NAME --ask QUESTION [--answer] [--allow-live]
     \\       grepaf workspace serve [DISCOVERY OPTIONS] [PATH ...]
     \\
     \\Native local-file grep and decision-based source search. No index required.
@@ -99,7 +100,7 @@ const help =
     \\      --ask Q --allow-live  Judge ranked source results at the source service
     \\      --decider NAME       Named source decision model
     \\      --generator NAME     Named source answer generator
-    \\      --answer QUESTION     Generate a cited answer from ranked source evidence
+    \\      --answer              Generate a cited answer for --ask using ranked source evidence
     \\      --decision-context shared-v1  Share context with supporting Decision APIs
     \\      --backend local       In-process native libantfly inference
     \\      --library PATH        Native inference shared library
@@ -150,6 +151,8 @@ pub fn runMain(init: std.process.Init) u8 {
     return run(init) catch |err| {
         if (err != error.BrokenPipe) {
             std.debug.print("grepaf: {s} (see --help)\n", .{@errorName(err)});
+            if (err == error.AnswerRequiresAsk) std.debug.print("Use --source NAME --ask QUESTION --answer.\n", .{});
+            if (err == error.GeneratorRequiresAnswer) std.debug.print("Use --generator with --ask QUESTION --answer.\n", .{});
             if (err == error.LiveSourceRequiresRankedSearch) std.debug.print("Use --search for ranked results from a live source.\n", .{});
             if (err == error.LiveSearchRequiresAllowLive) std.debug.print("Pass --allow-live to share this query with the listed providers.\n", .{});
             if (err == error.SourceServiceRequired) std.debug.print("Configure sources_url in your profile or set ANTFLY_SOURCES_URL and ANTFLY_SOURCES_TOKEN.\n", .{});

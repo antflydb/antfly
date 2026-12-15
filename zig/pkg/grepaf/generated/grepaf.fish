@@ -5,7 +5,7 @@ complete -c grepaf -l after-context -r
 complete -c grepaf -l agent -r -f -a 'codex claude-code opencode'
 complete -c grepaf -l all-artifacts
 complete -c grepaf -l allow-live
-complete -c grepaf -l answer -r
+complete -c grepaf -l answer
 complete -c grepaf -l artifact -r
 complete -c grepaf -l ask -r
 complete -c grepaf -l auto-hybrid-regex

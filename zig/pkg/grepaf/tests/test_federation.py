@@ -100,7 +100,7 @@ class FederationTests(unittest.TestCase):
                                 "status": "throttled" if owner.partial else "ok",
                                 "truncated": owner.partial,
                             },
-                        ],
+                        ][: len(data["sources"])],
                         "answer": "Supported [1]"
                         if data.get("task") == "answer" and not owner.fallback
                         else "",
@@ -175,6 +175,7 @@ class FederationTests(unittest.TestCase):
             "all",
             "--allow-live",
             "--answer",
+            "--ask",
             "why?",
             "--decider",
             "triage",
@@ -195,8 +196,9 @@ class FederationTests(unittest.TestCase):
             r = self.cli(
                 "--source",
                 "all",
-                "--" + task,
+                "--ask",
                 "why?",
+                *(["--answer"] if task == "answer" else []),
                 "--allow-live",
                 "--threshold",
                 "0.7",
@@ -207,13 +209,49 @@ class FederationTests(unittest.TestCase):
             self.assertIn("0.900", r.stdout)
             self.assertEqual("Supported [1]" in r.stdout, task == "answer")
         self.fallback = True
-        r = self.cli("--source", "all", "--answer", "why?", "--allow-live")
+        r = self.cli("--source", "all", "--ask", "why?", "--answer", "--allow-live")
         self.assertEqual(r.returncode, 2)
         self.assertIn("Decision", r.stdout)
         self.assertIn("generation_unavailable", r.stderr)
-        r = self.cli("--source", "all", "--answer", "private")
+        r = self.cli("--source", "all", "--ask", "private", "--answer")
         self.assertEqual(r.returncode, 2)
         self.assertIsInstance(self.requests[-1], str)
+
+    def test_indexed_question_modifiers(self):
+        for args, task in [
+            (["--ask=why?", "--answer"], "answer"),
+            (["--answer", "--ask", "why?"], "answer"),
+            (["ask", "why?", "--answer"], "answer"),
+            (["--ask", "why?", "--decider", "triage"], "ask"),
+        ]:
+            with self.subTest(args=args):
+                result = self.cli(*args, "--source", "docs", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                payload = self.requests[-1]
+                self.assertEqual(payload["text"], "why?")
+                self.assertEqual(payload["task"], task)
+                self.assertEqual(payload["sources"], ["a"])
+                self.assertFalse(payload["allow_live"])
+                self.assertEqual(
+                    bool(json.loads(result.stdout)["answer"]), task == "answer"
+                )
+
+    def test_invalid_answer_flags_fail_before_discovery(self):
+        for args in [
+            ["--answer"],
+            ["--answer", "old question"],
+            ["--answer=why?"],
+            ["--ask", "why?", "--answer", "--answer"],
+            ["--ask", "why?", "--answer", "extra"],
+            ["--ask", "why?", "--answer", "--search", "terms"],
+            ["--ask", "why?", "--generator", "fast"],
+            ["--ask", "why?", "--answer", "--model", "local"],
+            ["--search", "terms", "--answer"],
+        ]:
+            with self.subTest(args=args):
+                result = self.cli("--source", "docs", *args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.requests, [])
 
     def test_no_disclosure(self):
         for args in [

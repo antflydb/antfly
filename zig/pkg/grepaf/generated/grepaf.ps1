@@ -5,7 +5,6 @@ Register-ArgumentCompleter -Native -CommandName grepaf -ScriptBlock { param($wor
  'workspace' { 'serve'; break }
  '--after-context' { ''.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries); break }
  '--agent' { 'codex claude-code opencode'.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries); break }
- '--answer' { ''.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries); break }
  '--artifact' { ''.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries); break }
  '--ask' { ''.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries); break }
  '--backend' { 'http antfly local'.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries); break }

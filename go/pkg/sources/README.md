@@ -296,7 +296,7 @@ The service credential and the database credential have different audiences.
     antfly generators create fast --provider antfly --model your-generator
     antfly sources configure --decider relevance --generator fast --threshold 0.7
     antfly sources settings
-    grepaf --source docs --answer 'How do replicas recover?'
+    grepaf --source docs --ask 'How do replicas recover?' --answer
 
 Choose IDs available on your inference deployment. These names belong to the
 source service and leave the database's static SQL configuration intact.
@@ -311,7 +311,7 @@ Use a trusted secret manager or a protected file. Never pass a key in argv.
 
     antfly secrets set openai.api_key < /run/secrets/openai-key
     antfly generators create reasoning --provider openai --model gpt-4.1 --api-key-ref openai.api_key
-    grepaf --source docs --answer 'Why was this chosen?' --generator reasoning
+    grepaf --source docs --ask 'Why was this chosen?' --answer --generator reasoning
 
 For openai, anthropic, gemini and openrouter, the reference must be the
 provider name followed by .api_key. Standalone sends the key to the native

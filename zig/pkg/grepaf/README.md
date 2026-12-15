@@ -89,20 +89,22 @@ status, consistency and truncation. A stale listing requires a new search.
 
 ```sh
 grepaf --profile demo --source all --allow-live --ask 'Why did the protocol change?' --threshold 0.7
-grepaf --profile demo --source all --allow-live --answer 'Why did the protocol change?'
-grepaf --profile demo --source docs --answer 'How do replicas recover?' --json
+grepaf --profile demo --source all --allow-live --ask 'Why did the protocol change?' --answer
+grepaf --profile demo --source docs --ask 'How do replicas recover?' --answer --json
 ```
 
-With `--allow-live`, source `--ask` judges the ranked window using the
+Plain `--ask` and `ask QUERY` keep the existing decision-based search for
+local files and indexed sources. With a source selected, adding `--decider NAME`,
+`--allow-live` or `--answer` asks the source service to judge the ranked window using the
 [source service's decision model](../../../go/pkg/sources/README.md#decision-filtering-and-cited-answers).
-The service returns evidence and probabilities. Local and ordinary indexed
-`--ask` searches keep their existing model, region and cache options.
-`--answer` requests a generated answer with numbered evidence. Live destinations
-still need explicit consent. Both operations inherit the configured decision threshold, falling back to 0.5.
+The service returns evidence and probabilities. Add `--answer` to generate a
+cited answer from that evidence. The question goes after `--ask` or the `ask`
+subcommand. Live destinations still require `--allow-live`. Both operations
+inherit the configured decision threshold, falling back to 0.5.
 Use --threshold to override it. The [named model settings](../../../go/pkg/sources/README.md#named-models-and-instance-defaults)
 also supply the decider and generator. To choose other registered names, run
 
-    grepaf --source docs --answer 'How do replicas recover?' --decider relevance --generator reasoning
+    grepaf --source docs --ask 'How do replicas recover?' --answer --decider relevance --generator reasoning
 
 The generator override applies only to --answer. The decider override applies
 to --answer and federated --ask. Provider keys stay on the server.

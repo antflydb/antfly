@@ -5,7 +5,6 @@ _grepaf() {
  case $prev in
  --after-context) COMPREPLY=(); if [[ -n $prefix ]]; then COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" ); fi; return;;
  --agent) COMPREPLY=( $(compgen -W 'codex claude-code opencode' -- "$cur") ); if [[ -n $prefix ]]; then COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" ); fi; return;;
- --answer) COMPREPLY=(); if [[ -n $prefix ]]; then COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" ); fi; return;;
  --artifact) COMPREPLY=(); if [[ -n $prefix ]]; then COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" ); fi; return;;
  --ask) COMPREPLY=(); if [[ -n $prefix ]]; then COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" ); fi; return;;
  --backend) COMPREPLY=( $(compgen -W 'http antfly local' -- "$cur") ); if [[ -n $prefix ]]; then COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" ); fi; return;;

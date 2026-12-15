@@ -309,6 +309,8 @@ pub const Options = struct {
         var positional: std.ArrayList([]const u8) = .empty;
         defer positional.deinit(a);
         var decision_mode = false;
+        var answer = false;
+        var ranked_compatible = true;
         var provider_overrides = struct { model: bool = false, endpoint: bool = false, transport: bool = false, context: bool = false }{};
         for (args) |arg| {
             if (std.mem.eql(u8, arg, "--")) break;
@@ -316,7 +318,8 @@ pub const Options = struct {
                 decision_mode = true;
             }
         }
-        self.jev_mode = self.jev_mode or args.len > 0 and std.mem.eql(u8, args[0], "ask");
+        const ask_command = !self.jev_mode and args.len > 0 and std.mem.eql(u8, args[0], "ask");
+        self.jev_mode = self.jev_mode or ask_command;
         if (self.jev_mode) {
             if (self.chunk_lines == 80) self.chunk_lines = 150;
             if (self.context_lines == 8) self.context_lines = 12;
@@ -326,7 +329,7 @@ pub const Options = struct {
             if (self.max_count == std.math.maxInt(usize)) self.max_count = 10;
         }
         var i: usize = 0;
-        if (args.len > 0 and std.mem.eql(u8, args[0], "ask")) i = 1;
+        if (ask_command) i = 1;
         if (args.len > 0 and std.mem.eql(u8, args[0], "files")) {
             self.files = true;
             self.inventory = true;
@@ -351,6 +354,14 @@ pub const Options = struct {
                 const eq = std.mem.indexOfScalar(u8, arg, '=');
                 const name = arg[0 .. eq orelse arg.len];
                 const inline_value = if (eq) |j| arg[j + 1 ..] else null;
+                // Check option names as they are parsed. Values may themselves look like flags.
+                if (!rankedOption(name)) ranked_compatible = false;
+                if (std.mem.eql(u8, name, "--answer")) {
+                    if (inline_value != null) return error.UnexpectedFlagValue;
+                    if (answer) return error.ConflictingFlags;
+                    answer = true;
+                    continue;
+                }
                 if (std.mem.eql(u8, name, "--all-artifacts")) {
                     self.all_artifacts = true;
                     continue;
@@ -616,8 +627,7 @@ pub const Options = struct {
                     const ref = if (std.mem.eql(u8, name, "--decider")) &self.source_decider else &self.source_generator;
                     if (ref.* != null) return error.ConflictingFlags;
                     ref.* = value;
-                } else if (std.mem.eql(u8, name, "--search") or std.mem.eql(u8, name, "--answer")) {
-                    if (std.mem.eql(u8, name, "--answer")) self.source_task = "answer";
+                } else if (std.mem.eql(u8, name, "--search")) {
                     if (self.search != null or value.len == 0 or value.len > 4096) return error.InvalidRankedQuery;
                     self.search = value;
                 } else if (std.mem.eql(u8, name, "--dictionary")) {
@@ -762,7 +772,10 @@ pub const Options = struct {
                 } else if (std.mem.eql(u8, name, "--model")) {
                     provider_overrides.model = true;
                     self.model = value;
-                } else if (std.mem.eql(u8, name, "--threshold")) self.threshold = std.fmt.parseFloat(f64, value) catch return error.InvalidNumber else if (std.mem.eql(u8, name, "--chunk-lines")) self.chunk_lines = try number(value) else if (std.mem.eql(u8, name, "--context-lines")) self.context_lines = try number(value) else if (std.mem.eql(u8, name, "--decision-concurrency")) self.decision_concurrency = try number(value) else if (std.mem.eql(u8, name, "--decision-batch-wait-ms")) self.decision_batch_wait_ms = try number(value) else if (std.mem.eql(u8, name, "--batch-size")) self.batch_size = try number(value) else if (std.mem.eql(u8, name, "--max-regions")) {
+                } else if (std.mem.eql(u8, name, "--threshold")) {
+                    self.explicit_threshold = true;
+                    self.threshold = std.fmt.parseFloat(f64, value) catch return error.InvalidNumber;
+                } else if (std.mem.eql(u8, name, "--chunk-lines")) self.chunk_lines = try number(value) else if (std.mem.eql(u8, name, "--context-lines")) self.context_lines = try number(value) else if (std.mem.eql(u8, name, "--decision-concurrency")) self.decision_concurrency = try number(value) else if (std.mem.eql(u8, name, "--decision-batch-wait-ms")) self.decision_batch_wait_ms = try number(value) else if (std.mem.eql(u8, name, "--batch-size")) self.batch_size = try number(value) else if (std.mem.eql(u8, name, "--max-regions")) {
                     if (self.jev_mode) self.max_regions_per_file = try number(value) else self.max_regions = try number(value);
                 } else if (std.mem.eql(u8, name, "--max-file-size")) self.max_file_bytes = try number(value) else if (std.mem.eql(u8, name, "--timeout-ms")) self.timeout_ms = try number(value) else if (std.mem.eql(u8, name, "--max-count")) self.max_count = try number(value) else if (std.mem.eql(u8, name, "--before-context")) self.before = try number(value) else if (std.mem.eql(u8, name, "--after-context")) self.after = try number(value) else if (std.mem.eql(u8, name, "--context")) {
                     self.before = try number(value);
@@ -772,6 +785,7 @@ pub const Options = struct {
                 } else return error.UnknownFlag;
                 continue;
             }
+            ranked_compatible = false;
             var j: usize = 1;
             while (j < arg.len) : (j += 1) {
                 switch (arg[j]) {
@@ -881,25 +895,25 @@ pub const Options = struct {
                 }
             }
         }
-        if (self.ask != null and self.allow_live) {
-            if (self.search != null or self.ask.?.len > 4096) return error.ConflictingFlags;
-            self.source_task = "ask";
+        if (self.jev_mode and self.ask == null) {
+            if (positional.items.len == 0 and !self.help and !self.version and self.generate == null and !self.pcre2_version) return error.InvalidQuestion;
+            if (positional.items.len > 0) self.ask = positional.orderedRemove(0);
+        }
+        if (answer and self.ask == null) return error.AnswerRequiresAsk;
+        if (self.source_generator != null and !answer) return error.GeneratorRequiresAnswer;
+        if (self.ask != null and (answer or self.allow_live or self.source_decider != null)) {
+            if (self.search != null) return error.ConflictingFlags;
+            if (self.ask.?.len == 0 or self.ask.?.len > 4096) return error.InvalidQuestion;
+            self.source_task = if (answer) "answer" else "ask";
             self.search = self.ask;
             self.ask = null;
         }
-        if ((self.source_decider != null and self.source_task == null) or (self.source_generator != null and !std.mem.eql(u8, self.source_task orelse "", "answer"))) return error.ConflictingFlags;
+        if (self.source_decider != null and self.source_task == null) return error.ConflictingFlags;
         if (self.allow_live and self.search == null) return error.ConflictingFlags;
         if (self.search != null) {
             if (self.sources.items.len == 0) return error.SourceSelectionRequired;
-            var j: usize = 0;
-            while (j < args.len) : (j += 1) {
-                const flag = std.mem.sliceTo(args[j], '=');
-                if (std.mem.eql(u8, flag, "--allow-live") or std.mem.eql(u8, flag, "--json") or std.mem.eql(u8, flag, "--no-config")) continue;
-                if (std.mem.eql(u8, flag, "--threshold")) self.explicit_threshold = true;
-                const task_flag = if (self.source_task) |task| std.mem.eql(u8, flag, "--decider") or std.mem.eql(u8, flag, "--generator") or std.mem.eql(u8, flag, "--threshold") or (std.mem.eql(u8, flag, "--ask") and std.mem.eql(u8, task, "ask")) or (std.mem.eql(u8, flag, "--answer") and std.mem.eql(u8, task, "answer")) else false;
-                if (!task_flag and !std.mem.eql(u8, flag, "--search") and !std.mem.eql(u8, flag, "--source") and !std.mem.eql(u8, flag, "--profile") and !std.mem.eql(u8, flag, "--timeout-ms")) return error.ConflictingFlags;
-                if (flag.len == args[j].len) j += 1;
-            }
+            if (!ranked_compatible or positional.items.len != 0 or self.ask != null or !flags or self.inventory) return error.ConflictingFlags;
+            if (self.explicit_threshold and self.source_task == null) return error.ConflictingFlags;
         }
         if (flags and positional.items.len == 1 and self.sources.items.len == 0 and self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and !self.jev_mode and self.ask == null) {
             const command = positional.items[0];
@@ -908,10 +922,6 @@ pub const Options = struct {
                 self.doctor = std.mem.eql(u8, command, "doctor");
                 positional.clearRetainingCapacity();
             }
-        }
-        if (self.jev_mode and self.ask == null) {
-            if (positional.items.len == 0 and !self.help and !self.version and self.generate == null and !self.pcre2_version) return error.InvalidQuestion;
-            if (positional.items.len > 0) self.ask = positional.orderedRemove(0);
         }
         if (self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and self.ask == null and self.search == null and !self.files and !self.type_list and !self.source_list and !self.help and !self.version and self.generate == null and !self.pcre2_version) {
             if (positional.items.len == 0) return error.MissingPattern;
@@ -949,6 +959,13 @@ pub const Options = struct {
         if (self.ask != null and self.pattern_files.items.len > 0) return error.ConflictingFlags;
     }
 };
+fn rankedOption(name: []const u8) bool {
+    for ([_][]const u8{ "--search", "--ask", "--answer", "--allow-live", "--source", "--profile", "--decider", "--generator", "--threshold", "--timeout-ms", "--json", "--no-config" }) |flag| {
+        if (std.mem.eql(u8, flag, name)) return true;
+    }
+    return false;
+}
+
 fn next(args: []const []const u8, i: *usize) ![]const u8 {
     i.* += 1;
     if (i.* >= args.len) return error.MissingFlagValue;
