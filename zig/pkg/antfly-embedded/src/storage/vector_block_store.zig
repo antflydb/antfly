@@ -3623,7 +3623,7 @@ pub const Opened = struct {
     /// The returned location is valid only while this Opened generation is
     /// retained; read methods reject accidental use with a different reader.
     pub fn locateHashed(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64) !LocatedLookup {
-        return self.locatePayload(key, hash, max_source_sequence, expected_revision, true, null);
+        return self.locatePayload(key, hash, max_source_sequence, expected_revision, true, null, null);
     }
 
     /// For a lagging posting reader, return only a current vector proven
@@ -3643,10 +3643,15 @@ pub const Opened = struct {
     }
 
     pub fn locateMatrixPayload(self: *const Opened, key: []const u8, hash: u64, redirects: ?*usize) !LocatedLookup {
-        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects);
+        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects, null);
     }
 
-    fn locatePayload(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64, comptime redirect: bool, redirects: ?*usize) !LocatedLookup {
+    pub fn locateMatrixWithDigest(self: *const Opened, key: []const u8, hash: u64, redirects: ?*usize, digest: *?[32]u8) !LocatedLookup {
+        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects, digest);
+    }
+
+    fn locatePayload(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64, comptime redirect: bool, redirects: ?*usize, digest: ?*?[32]u8) !LocatedLookup {
+        if (digest) |out| out.* = null;
         const found = try self.locateRawHashed(key, hash, max_source_sequence, expected_revision);
         if (found != .vector or self.external_payloads == null) return found;
         const encoding = switch (found.vector) {
@@ -3687,6 +3692,15 @@ pub const Opened = struct {
         if (builtin.is_test) if (frozen_payload_aliases) |aliases| {
             target.vector = try aliases.bind(source, target.vector);
         };
+        // Only a resolved immutable float32 payload can lend bytes for
+        // the lifetime of this generation. Never lend WAL or decoder scratch.
+        if (digest) |out| {
+            if (target.vector == .block) {
+                const loc = target.vector.block.location;
+                if (loc.encoding == .float32 and loc.scale == 1 and loc.dims == ref.dims)
+                    out.* = ref.bytes[0..32].*;
+            }
+        }
         return target;
     }
 
@@ -9674,7 +9688,7 @@ test "retained split matrix native lookup benchmark" {
     if (locations) |values| {
         var wal_rows: usize = 0;
         for (rows, values) |row, *location| {
-            const found = try refs.locatePayload(row.key, vector_block.keyHash(row.key), refs.store.covered_source_sequence, null, false, null);
+            const found = try refs.locatePayload(row.key, vector_block.keyHash(row.key), refs.store.covered_source_sequence, null, false, null, null);
             if (found != .vector) return error.MissingOracleMember;
             if (found.vector == .wal) {
                 if (row.load == 0) return error.ExpectedMappedFixture;
@@ -9795,7 +9809,7 @@ test "retained split matrix native lookup benchmark" {
                     else if (checkpoint)
                         try refs.locateMatrixPayload(rows[w.slot].key, w.hash, &redirected)
                     else
-                        try refs.locatePayload(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null, false, null);
+                        try refs.locatePayload(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null, false, null, null);
                     if (found != .vector) return error.MissingOracleMember;
                     r.* = .{ .located = found.vector, .slot = w.slot };
                 }
