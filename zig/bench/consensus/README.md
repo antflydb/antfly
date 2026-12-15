@@ -1541,6 +1541,15 @@ recovery, the new voter replays every identified increment receipt in the
 prefix and rejects changed payloads for all those keys. Both voters read the
 exact counter.
 
+The inherited receipt format passed this workload with current and mixed
+data-voter builds. The cold witness's WAL segment files totaled 33,309
+bytes on the current build and 41,604 bytes on the prior build. Both
+trials recovered 269 archived application receipts. Their application
+journal tails held three and four additional receipts respectively.
+The repeated replacement run also recovered all acknowledged writes across
+four successive replacements.
+[Hosted results and executable digests](results/hosted-packed-inherited-receipts-2026-12-15-macos-arm64.jsonl)
+
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 Two catalog voters concurrently submit competing plans for the second
 cutover while the original response to an identified increment remains
