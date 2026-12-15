@@ -2188,7 +2188,7 @@ def reconcile_native_repositories(
 
 
 def directory_envelope_members(root, *, track_payloads=False):
-    """Snapshot physical directories, envelopes, and QuePaxa enrollment markers."""
+    """Snapshot physical directories, envelopes and enrollment markers."""
     if root.resolve(strict=True) != root:
         raise ValueError("expected a physical directory envelope root")
     directories = [root]
@@ -2204,12 +2204,17 @@ def directory_envelope_members(root, *, track_payloads=False):
         with os.scandir(directory) as members:
             for item in members:
                 member = directory / item.name
-                protected_archive = (
-                    item.name == "wal.protection"
-                    and directory.name == "wal"
-                    and directory.parent.parent.name == "quepaxa-history-archives"
+                protected_wal = item.name == "wal.protection" and (
+                    (
+                        directory.name == "state-wal"
+                        and directory.parent.name == "raft-log"
+                    )
+                    or (
+                        directory.name == "wal"
+                        and directory.parent.parent.name == "quepaxa-history-archives"
+                    )
                 )
-                if protected_archive or item.name in (
+                if protected_wal or item.name in (
                     "directory.key",
                     "table-directory-key.enrolled",
                 ):
@@ -2221,7 +2226,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     generations[member] = file_generation(info)
                     if item.name == "directory.key":
                         envelopes.add(member)
-                    elif protected_archive:
+                    elif protected_wal:
                         required.add(directory / "directory.key")
                     else:
                         primary = directory / "table-db"

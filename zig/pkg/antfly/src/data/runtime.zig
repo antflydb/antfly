@@ -19573,7 +19573,7 @@ pub const DataServer = struct {
                 const host = raft.host.http_host.host;
                 if (host.cfg.local_node_id != node) return error.ManagedSnapshotPeerRejected;
                 if (raft.host.owned_wal_replica_provider) |provider| {
-                    if (provider.hasManagedWal(transfer.group)) return error.InvalidPrimaryKeyPolicyBinding;
+                    if (provider.hasPolicyBoundWal(transfer.group)) return error.InvalidPrimaryKeyPolicyBinding;
                 }
                 const state = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
                 break :stable try ManagedPeer.directoryMembership(transfer, role, placements, state, durable_version);

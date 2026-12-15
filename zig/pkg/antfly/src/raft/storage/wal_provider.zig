@@ -140,6 +140,13 @@ pub const WalReplicaProvider = struct {
     /// Read this before a group opens or while reconciliation holds the Raft lock.
     /// A null group asks whether the descriptor factory uses encrypted storage.
     pub fn hasManagedWal(self: *const WalReplicaProvider, group: ?u64) bool {
+        return self.cfg.node_wal != null or self.hasPolicyBoundWal(group);
+    }
+
+    /// Only policy-bound groups must reject the node transfer scope. An
+    /// ordinary encrypted voter uses its own local WAL key and the shared
+    /// node transfer scope for peer checkpoints.
+    pub fn hasPolicyBoundWal(self: *const WalReplicaProvider, group: ?u64) bool {
         if (self.cfg.controlled) |controlled| {
             if (group) |id| if (id != controlled.record.group_id) return false;
             return controlled.state.managed_wal;
@@ -511,6 +518,16 @@ test "wal replica provider wires host through WAL-backed local state" {
     var dummy_store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
     defer dummy_store.deinit();
     var base_factory = BaseFactory{ .alloc = std.testing.allocator, .dummy_store = &dummy_store };
+    {
+        var provider = try WalReplicaProvider.init(std.testing.allocator, .{
+            .root_dir = root,
+            .node_wal = .{ .root_incarnation = 1, .keyring_path = "unopened" },
+        }, base_factory.iface());
+        defer provider.deinit();
+        try std.testing.expect(provider.descriptorFactory().encrypted_wal);
+        try std.testing.expect(provider.hasManagedWal(501));
+        try std.testing.expect(!provider.hasPolicyBoundWal(501));
+    }
     {
         var provider = try WalReplicaProvider.init(std.testing.allocator, .{ .root_dir = root }, base_factory.iface());
         defer provider.deinit();

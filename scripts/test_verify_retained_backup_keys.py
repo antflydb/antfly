@@ -271,6 +271,7 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
         ("omitted", 2, "incomplete_directory_envelopes"),
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_archive", 2, "incomplete_directory_envelopes"),
+        ("missing_raft_wal", 2, "incomplete_directory_envelopes"),
         ("duplicate", 2, "incomplete_directory_envelopes"),
         ("changed", 2, "directory_envelope_contents_changed"),
         ("new_envelope", 2, "directory_envelope_contents_changed"),
@@ -307,6 +308,10 @@ def test_directory_envelope_coverage(
     ]
     if scenario == "omitted":
         entries.pop()
+    if scenario == "missing_raft_wal":
+        wal = group / "node-4" / "raft-log" / "state-wal"
+        wal.mkdir(parents=True)
+        (wal / "wal.protection").touch()
     if scenario == "missing_archive":
         archived = root / "quepaxa-history-archives" / "42-1" / "wal"
         archived.mkdir(parents=True)
@@ -387,6 +392,10 @@ def test_directory_envelope_coverage(
     if scenario == "omitted":
         assert coverage["unlisted_envelopes"] == [
             "group-1/table-db/change_journal/directory.key"
+        ]
+    if scenario == "missing_raft_wal":
+        assert coverage["missing_enrollment_envelopes"] == [
+            "group-1/node-4/raft-log/state-wal/directory.key"
         ]
     if scenario == "missing_archive":
         assert coverage["missing_enrollment_envelopes"] == [

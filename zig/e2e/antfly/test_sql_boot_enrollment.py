@@ -593,7 +593,11 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
 
 
 def _rewrap_replacement_primaries(cluster, node, groups):
-    from test_backup_restore import _table_directory_stores, _verify_directory_key
+    from test_backup_restore import (
+        _raft_wal_directories,
+        _table_directory_stores,
+        _verify_directory_key,
+    )
 
     replica = cluster.root / f"data-{node}-replicas"
     identity = (replica / "root_identity.checkpoint").read_bytes()
@@ -634,11 +638,9 @@ def _rewrap_replacement_primaries(cluster, node, groups):
             stores.add(current["store_id"])
     assert len(stores) == 4
     if cluster.backend == "raft":
-        group = groups[0]
-        directory = (
-            replica / f"group-{group}" / f"node-{node}" / "raft-log" / "state-wal"
+        ((directory, owner),) = _raft_wal_directories(
+            replica, node, groups[:1], identity
         )
-        owner = f"antfly/data-raft/wal/v1/{identity[12:28].hex()}/{group}/{node}"
         ring = Path(cluster.process_env["ANTFLY_RAFT_WAL_KEYRING"])
         _verify_directory_key(
             cluster.cli_binary,

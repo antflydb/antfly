@@ -93,6 +93,13 @@ def _raft_apply_directories(replica, groups, identity):
         yield replica / "data-apply-groups" / f"group-{group}", f"{scope}/group-{group}"
 
 
+def _raft_wal_directories(replica, node, groups, identity):
+    scope = f"antfly/data-raft/wal/v1/{identity[12:28].hex()}"
+    for group in groups:
+        voter = replica / f"group-{group}" / f"node-{node}"
+        yield voter / "raft-log" / "state-wal", f"{scope}/{group}/{node}"
+
+
 def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
     verified = subprocess.run(
         [
@@ -3528,7 +3535,8 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
     assert cluster.process_env["TMPDIR"] == str(volume)
     ring = cluster.process_env.get("ANTFLY_RAFT_PRIMARY_KEYRING")
     projection_ring = cluster.process_env.get("ANTFLY_RAFT_DATA_KEYRING")
-    if full_text or projection_ring:
+    wal_ring = cluster.process_env.get("ANTFLY_RAFT_WAL_KEYRING")
+    if full_text or projection_ring or wal_ring:
         assert ring
     observed = {}
     for node in cluster.data_node_ids:
@@ -3536,6 +3544,15 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
         if ring:
             identity = (replica / "root_identity.checkpoint").read_bytes()
             assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+        if wal_ring:
+            for path, owner in _raft_wal_directories(replica, node, groups, identity):
+                report = _verify_directory_key(
+                    cluster.cli_binary, path, owner, wal_ring, "test"
+                )
+                assert owner not in observed
+                observed[owner] = report["store_id"]
+            # Include inactive groups, snapshots and staging files.
+            _assert_markers_absent(replica, markers)
         if projection_ring:
             for path, owner in _raft_apply_directories(replica, groups, identity):
                 report = _verify_directory_key(
@@ -3566,7 +3583,11 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
         len(observed)
         == len(set(observed.values()))
         == len(cluster.data_node_ids)
-        * (2 * len(groups) + (1 + len(groups) if projection_ring else 0))
+        * (
+            2 * len(groups)
+            + (1 + len(groups) if projection_ring else 0)
+            + (len(groups) if wal_ring else 0)
+        )
     )
     return observed
 
@@ -4480,7 +4501,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
         rotate = outage and shards == 2
         rings = {}
         ids = {}
-        for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT"):
+        for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"):
             ids[role] = f"old-{role}" if rotate else "test"
             ring = work / f"{role}.json"
             ring.touch(mode=0o600)
@@ -4609,7 +4630,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
             markers += [base64.b64encode(marker) for marker in markers]
             stores = set()
-            stores_per_node = 1 + 3 * shards
+            stores_per_node = 1 + 4 * shards
 
             inventory = {}
             original_keys = {}
@@ -4620,6 +4641,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                 identity = (replica / "root_identity.checkpoint").read_bytes()
                 for role, dirs in (
                     ("DATA", _raft_apply_directories(replica, groups, identity)),
+                    ("WAL", _raft_wal_directories(replica, node, groups, identity)),
                     (
                         "PRIMARY",
                         (
@@ -4633,6 +4655,11 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                 ):
                     for path, owner in dirs:
                         assert path.stat().st_dev == work.stat().st_dev
+                        if role == "WAL" and rotate:
+                            # External snapshot payloads have their own wrapped
+                            # keys and cannot be cleared by a directory audit.
+                            snapshots = path.parent.parent / "snapshots"
+                            assert not any(p.is_file() for p in snapshots.rglob("*"))
                         report = _verify_directory_key(
                             binary, path, owner, rings[role], ids[role]
                         )
@@ -4642,7 +4669,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                         original_keys[path] = report
                         other = "PRIMARY" if role == "DATA" else "DATA"
                         _verify_directory_key(binary, path, owner, rings[other], None)
-                        _assert_markers_absent(path, markers)
+                _assert_markers_absent(replica, markers)
 
             if outage:
                 # A working replacement quorum does not release the old
@@ -4663,7 +4690,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                     monkeypatch.syspath_prepend(str(REPO_ROOT / "bench" / "consensus"))
                     from rotation_evidence import audit_rotation
 
-                    roles = ("PRIMARY", "DATA")
+                    roles = ("PRIMARY", "DATA", "WAL")
                     previous = {role: rings[role] for role in roles}
                     current = {}
                     rotated = {}
@@ -4768,12 +4795,14 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                                     binary, path, owner, current[role], f"next-{role}"
                                 )
                                 assert report["sha256"] == rotated[path]["sha256"]
-                                _assert_markers_absent(path, samples)
                                 reopened[path] = report
+                            _assert_markers_absent(
+                                cluster.root / f"data-{node}-replicas", samples
+                            )
                         reconcile(reopened)
 
-                    # The seven retained envelopes block clearance despite
-                    # successful quorum recovery with 21 replacement envelopes.
+                    # The nine retained envelopes block clearance despite
+                    # successful quorum recovery with 27 replacement envelopes.
                     recover(audit_stopped(previous, "retained-old"), "post-rotation")
                     rotate_stopped(outgoing)
                     # Re-audit all four disks. Clearance is limited to these
@@ -4813,6 +4842,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             root_parent=work,
             protect_primary=True,
             protect_raft_transfer=True,
+            protect_raft_wal=True,
             data_health=True,
             data_voters=data_voters,
         )
@@ -4887,7 +4917,33 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
                 recovered = cluster.data_procs[i]
                 recovered.kill()
                 recovered.wait(timeout=10)
+            markers = [
+                v["body"].encode() for v in docs.values() if len(v["body"]) == 64
+            ]
+            assert len(markers) == 41
+            markers += [base64.b64encode(marker) for marker in markers]
             for i in laggards:
+                node = cluster.data_node_ids[i]
+                replica = cluster.root / f"data-{node}-replicas"
+                identity = (replica / "root_identity.checkpoint").read_bytes()
+                ((wal, owner),) = _raft_wal_directories(
+                    replica, node, (group,), identity
+                )
+                _verify_directory_key(
+                    binary,
+                    wal,
+                    owner,
+                    cluster.process_env["ANTFLY_RAFT_WAL_KEYRING"],
+                    "test",
+                )
+                snapshots = list((wal.parent.parent / "snapshots").glob("state-*.snap"))
+                assert snapshots
+                for snapshot in snapshots:
+                    with snapshot.open("rb") as payload:
+                        assert payload.read(12) == b"AFRSPAY\0" + (3).to_bytes(
+                            4, "little"
+                        )
+                _assert_markers_absent(replica, markers)
                 cluster.restart_crashed_node(metadata=False, index=i)
             _assert_group_local_rows(cluster, topology, docs, voters=laggards)
             assert all(
@@ -4911,6 +4967,7 @@ def test_encrypted_raft_document_cold_majorities(monkeypatch, transition):
             root_parent=work,
             protect_primary=True,
             protect_raft_transfer=True,
+            protect_raft_wal=True,
             data_voters=5,
             automatic_split_bytes=32 * 1024 if transition == "split" else None,
         )
@@ -4954,6 +5011,7 @@ def test_encrypted_volume_raft_relational_index_cold_majorities(
             root_parent=work,
             protect_primary=protection != "volume",
             protect_raft_transfer=protection == "transfer",
+            protect_raft_wal=protection == "transfer",
             data_voters=data_voters,
             automatic_split_bytes=32 * 1024 if transition == "split" else None,
         )
@@ -7602,7 +7660,7 @@ def test_released_plaintext_raft_rolling_encrypted_transfer(
             storage_mode,
             volume_offline,
             raft_recipient=target_backend == "raft",
-            protect_apply=target_backend == "raft",
+            protect_raft_replica=target_backend == "raft",
             evolve_index=storage_mode == "document",
             released_raft_binary=released,
             roll_order=roll_order,
@@ -7665,7 +7723,7 @@ def test_released_plaintext_raft_to_keyed_raft(
             storage_mode,
             volume_offline,
             raft_recipient=True,
-            protect_apply=protection == "transfer",
+            protect_raft_replica=protection == "transfer",
             evolve_index=storage_mode == "document",
             released_raft_binary=released,
         )
@@ -7743,7 +7801,7 @@ def _cross_backend_table_recovery(
     volume_offline,
     *,
     raft_recipient=False,
-    protect_apply=False,
+    protect_raft_replica=False,
     evolve_index=False,
     released_raft_binary=None,
     roll_order=None,
@@ -7762,6 +7820,7 @@ def _cross_backend_table_recovery(
     # Never inherit a wrapping key from the invoking developer or CI job.
     for setting in (
         "ANTFLY_RAFT_PRIMARY_KEYRING",
+        "ANTFLY_RAFT_WAL_KEYRING",
         "ANTFLY_RAFT_DATA_KEYRING",
         "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING",
         "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE",
@@ -7935,7 +7994,8 @@ def _cross_backend_table_recovery(
             backend=target_backend,
             root_parent=work,
             protect_primary=raft_recipient,
-            protect_raft_transfer=protect_apply,
+            protect_raft_transfer=protect_raft_replica,
+            protect_raft_wal=protect_raft_replica,
         )
         try:
             if encrypted_export:
@@ -8114,16 +8174,29 @@ def _cross_backend_table_recovery(
                 if raft_recipient:
                     identity = (replica / "root_identity.checkpoint").read_bytes()
                     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
-                if protect_apply:
-                    projection_ring = target.process_env["ANTFLY_RAFT_DATA_KEYRING"]
-                    for path, owner in _raft_apply_directories(
-                        replica, topology[1], identity
+                if protect_raft_replica:
+                    for role, directories in (
+                        (
+                            "DATA",
+                            _raft_apply_directories(replica, topology[1], identity),
+                        ),
+                        (
+                            "WAL",
+                            _raft_wal_directories(replica, node, topology[1], identity),
+                        ),
                     ):
-                        receipt = _verify_directory_key(
-                            binary, path, owner, projection_ring, "test"
+                        ring = target.process_env[f"ANTFLY_RAFT_{role}_KEYRING"]
+                        for path, owner in directories:
+                            receipt = _verify_directory_key(
+                                binary, path, owner, ring, "test"
+                            )
+                            store_ids.add(receipt["store_id"])
+                    # Also scan sibling payloads and snapshot staging. A valid
+                    # envelope alone does not prove that a write used the WAL.
+                    for suffix in ("", "-replicas", "-snapshots"):
+                        _assert_markers_absent(
+                            target.root / f"data-{node}{suffix}", markers
                         )
-                        store_ids.add(receipt["store_id"])
-                        _assert_markers_absent(path, markers)
                 for group in topology[1]:
                     primary = replica / f"group-{group}" / "table-db"
                     if target_backend == "raft":
@@ -8143,11 +8216,12 @@ def _cross_backend_table_recovery(
                                 "migration",
                             )
                             store_ids.add(receipt["store_id"])
-                        _assert_markers_absent(primary, markers)
+                        if not protect_raft_replica:
+                            _assert_markers_absent(primary, markers)
             if raft_recipient:
                 expected = 2 * 3 * shard_count
-                if protect_apply:
-                    expected += 3 * (1 + shard_count)
+                if protect_raft_replica:
+                    expected += 3 * (1 + 2 * shard_count)
                 assert len(store_ids) == expected
 
             if volume_offline is not None:
