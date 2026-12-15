@@ -249,7 +249,8 @@ pub const Acceptance = struct {
         if (self.metadata_group_id != initialized.metadata_group_id or self.boot_generation > initialized.boot_generation)
             return error.InvalidRestoreStaging;
         if (self.boot_generation == initialized.boot_generation) {
-            if (!std.mem.eql(u8, &self.native_instance, &initialized.binding.native_instance) or
+            if (self.proof.reporter_incarnation != initialized.reporter_incarnation or
+                !std.mem.eql(u8, &self.native_instance, &initialized.binding.native_instance) or
                 !std.mem.eql(u8, &self.initialized_digest, &try initialized.binding.digest())) return error.InvalidRestoreStaging;
         } else if (initialized.kind != .adopted or std.mem.eql(u8, &self.native_instance, &initialized.binding.native_instance)) {
             return error.InvalidRestoreStaging;

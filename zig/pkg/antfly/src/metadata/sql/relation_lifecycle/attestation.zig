@@ -183,6 +183,7 @@ pub const SignedBinding = struct {
             return std.mem.eql(u8, &try self.digest(), &try first.digest());
         if (self.boot_generation < first.boot_generation or self.kind != .adopted or
             self.version < first.version or self.metadata_group_id != first.metadata_group_id or
+            std.mem.eql(u8, &self.binding.native_instance, &first.binding.native_instance) or
             !std.meta.eql(self.creation_scope, first.creation_scope) or
             !std.mem.eql(u8, &try self.identity.digest(), &try first.identity.digest()) or
             !self.binding.descriptor.eql(first.binding.descriptor) or
@@ -190,8 +191,7 @@ pub const SignedBinding = struct {
             !std.mem.eql(u8, &(self.previous_descriptor_fingerprint orelse return false), &try first.binding.descriptor.fingerprint()))
             return false;
         if (self.boot_generation - first.boot_generation == 1)
-            return !std.mem.eql(u8, &self.binding.native_instance, &first.binding.native_instance) and
-                std.mem.eql(u8, &(self.previous_binding_digest orelse return false), &try first.digest());
+            return std.mem.eql(u8, &(self.previous_binding_digest orelse return false), &try first.digest());
         return true;
     }
 

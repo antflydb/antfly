@@ -710,13 +710,14 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         try txn.put(try enrollment.nativeRestorePqRequiredKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &pq.key_id);
         // Both signatures remain valid. Reconcile the signed boot and
         // image with metadata before sealing the receipt into history.
-        for (0..4) |case| {
+        for (0..5) |case| {
             var changed = receipt;
             changed.native_restore_mldsa87 = null;
             switch (case) {
                 0 => changed.boot_generation += 1,
                 1 => changed.initialized_digest[0] ^= 1,
                 2 => changed.native_instance = adopted.binding.native_instance,
+                3 => changed.proof.reporter_incarnation += 1,
                 else => {
                     changed.boot_generation -= 1;
                     changed.native_instance = adopted.binding.native_instance;
@@ -746,6 +747,18 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         later = try later.sign(root);
         const later_sig = try later.signHybrid(root, &pq);
         try txn.put(try later.proofKey(&key), &later_sig);
+        // A second clean adoption can link to its immediate predecessor
+        // correctly and still reuse the original process identity. Check
+        // the retained image before replacing the current binding.
+        var reused = later;
+        reused.binding.native_instance = before.binding.native_instance;
+        reused = try reused.sign(root);
+        const reused_sig = try reused.signHybrid(root, &pq);
+        try txn.put(try reused.proofKey(&key), &reused_sig);
+        try reused.verifyRetainedPq(&txn, 1);
+        try @import("lifetimes.zig").requireAdoption(adopted, reused);
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, stageAdopted(a, &txn, 1, scope, reused));
+        try std.testing.expectEqualDeep(adopted, (try effectiveInitialized(a, &txn, 1, scope, table)).?);
         try std.testing.expect(try stageAdopted(a, &txn, 1, scope, later));
         try std.testing.expectEqualDeep(later, (try effectiveInitialized(a, &txn, 1, scope, table)).?);
         try receipt.requireRetainedImage(&adopted, receipt.attempt);
