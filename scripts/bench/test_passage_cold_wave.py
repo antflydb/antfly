@@ -112,6 +112,12 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             sparse = log.replace(
                 "passage_ordered_reads calls=2 bytes=512000 span=262144", marker
             )
+            for phase in ("false", "true"):
+                sparse = sparse.replace(
+                    f"PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm={phase}",
+                    f'passage_frozen_phases ordinal=0 warm={phase} profile={{"hbc_leaves_explored":96}}\n'
+                    f"PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm={phase}",
+                )
             for receipt, span in zip(paths, (262144, 1048576, 1048576, 262144)):
                 receipt.write_text(sparse.replace("span=262144", f"span={span}"))
 
@@ -132,6 +138,9 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 sparse.replace(marker, ""),
                 sparse.replace("mid_cap=96", "mid_cap=95"),
                 sparse.replace("span=262144", "span=1048576"),
+                sparse.replace('explored":96', 'explored":97', 1),
+                sparse.replace('explored":96', 'explored":0'),
+                sparse.replace("hbc_leaves_explored", "unknown"),
                 sparse + marker + "\n",
                 log + marker + "\n",
             ):

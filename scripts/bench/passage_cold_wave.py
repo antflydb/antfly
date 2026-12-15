@@ -528,6 +528,11 @@ def ordered_posting_trial(
             or "passage_ordered_reads " in log
         ):
             raise ValueError("invalid sparse posting control")
+        for wave in (cold, warm):
+            for caller in wave["caller_timings"]:
+                leaves = (caller["profile"] or {}).get("hbc_leaves_explored")
+                if type(leaves) is not int or not 0 < leaves <= sparse_cap:
+                    raise ValueError("missing or excessive sparse leaf count")
         traffic = dict(calls=0, bytes=0, span=span, sparse_cap=sparse_cap)
     warm_runs = re.findall(
         r"^passage_sustained width=(\d+) samples=(\d+) p50_ns=(\d+) "

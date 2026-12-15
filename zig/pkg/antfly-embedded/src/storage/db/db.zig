@@ -164176,6 +164176,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
     // Measure unprofiled single-request latency separately from the scheduled
     // waves. Each slot has already passed the cold and warm oracle checks.
     if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_WARM_ROUNDS")) |raw| {
+        if (platform.env.getenv("ANTFLY_SEARCH_WIDTH_MID_CAP")) |cap| {
+            const span: usize = if (platform.env.getenvBool("ANTFLY_BENCH_WIDE_POSTINGS")) 1024 * 1024 else 256 * 1024;
+            std.debug.print("passage_sparse_config mid_cap={s} span={d}\n", .{ cap, span });
+        }
         const rounds = try std.fmt.parseInt(usize, raw, 10);
         if (rounds == 0 or rounds > 10000 or precision == null or plan == null or
             use_filters or use_cover or writer or capture) return error.InvalidWarmTrial;

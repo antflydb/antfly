@@ -6566,3 +6566,21 @@ Ordered bytes were identical at each width (108,039,424 for one,
 GiB. Both wider runs beat both controls on device reads and slowest
 caller at each width. Eight-caller wave ranges overlap. Keep the wider
 span experimental until the scheduled wave and sparse controls pass.
+
+### Checking sparse posting bypass
+
+Repeat both widths and the same span order with
+`ANTFLY_SEARCH_WIDTH_MID_CAP=96` and
+`ANTFLY_BENCH_PASSAGE_WARM_ROUNDS=10`. Profile every query. Freeze
+the independent four-bit scoped oracle at this search width before
+comparing spans. A narrower search can change the shortlist.
+
+Pass `sparse_cap=96` to `compare_posting_trials` with those digests.
+The standalone benchmark records the configured cap and span once
+per process. Both cold and warm phases must show 1–96 explored leaves
+per caller and no ordered read records. Missing profiles, missing or
+duplicate configuration, changed candidate counts and unrelated
+projection or sharing treatments invalidate the comparison. Zero
+ordered calls means the planner was bypassed. Compare whole-device
+reads and bytes, wave and slowest-caller time, warm p95 and peak RSS
+to check for regressions. No speedup is expected on this path.
