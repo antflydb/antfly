@@ -10036,6 +10036,8 @@ kind load docker-image "$image" --name "$CLUSTER"
 python3 scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image"
 python3 scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image"
 python3 scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image"
+uv run --no-project --with cryptography python scripts/kind_encrypted_volumes.py \
+  --cluster "$CLUSTER" --image "$image"
 ```
 
 The [Lite drill](../scripts/kind_encrypted_recovery.py) writes an encrypted
@@ -10092,6 +10094,29 @@ separates `catalog_rotations` from data `rotations` and records the
 recovered catalog PVCs and table count in `cold_catalog`. This scenario
 retains the volumes, cluster credentials and snapshot transfer key. Loss
 of the volumes requires a separate backup restore.
+
+The [volume replacement drill](../scripts/kind_encrypted_volumes.py)
+runs the combined drill, then stops all six processes again. It uses
+read-only mounts in helper pods without database keys to capture the
+offline files with GNU tar and gzip. The local runner seals each copy
+with AES-256-GCM before writing it to a temporary directory outside
+Kubernetes. It binds the cluster incarnation, voter and source PVC UID
+to each copy. It authenticates and compares all six copies before
+deleting the synthetic claims. Each new PVC must have a new UID and
+bind to a different physical volume from every source. Restore helpers
+follow the same per-role pod anti-affinity as the database processes.
+This puts the three catalog volumes on distinct nodes and does the
+same for the three data volumes when using local-path storage.
+The drill verifies the extracted files against the authenticated copy
+before launching the catalog and then the data voters. It checks local
+reads and requires another write to reach all three projections.
+
+These physical copies are disposable test fixtures bounded to 128 MiB
+compressed per voter. The archive key lives only in the running test.
+The drill retains the namespace, services, identity Secrets and current
+keyrings. It tests loss of all six database volumes within that cluster.
+Portable backup compatibility, long-term key escrow and recovery in a
+new Kubernetes cluster require separate evidence.
 
 Stripped Linux arm64 Debug package `615c5863fcb1` passed the Lite drill
 and both rolling drills. The six catalog and fifteen data stores

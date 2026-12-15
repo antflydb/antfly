@@ -42,12 +42,7 @@ class DataDrill(Drill):
             profile.update(initial_placement=True, initial_placement_backend="quepaxa")
             keys["profile"] = json.dumps(profile)
         if kind == "Pod" and name in self.endpoints:
-            fields["metadata"]["labels"]["app"] = "data"
             spec = fields["spec"]
-            rule = spec["affinity"]["podAntiAffinity"][
-                "requiredDuringSchedulingIgnoredDuringExecution"
-            ][0]
-            rule["labelSelector"]["matchLabels"]["app"] = "data"
             container = spec["containers"][0]
             node = name.split("-")[1]
             host = self.endpoints[name]

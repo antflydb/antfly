@@ -61,6 +61,30 @@ def keyring(key_id):
     )
 
 
+def voter_scheduling(role):
+    # Local-path PVCs bind to the first pod that mounts them. Restore pods
+    # must use the same topology as the voters that will inherit the PVCs.
+    return {
+        "tolerations": [
+            {
+                "key": "node-role.kubernetes.io/control-plane",
+                "operator": "Exists",
+                "effect": "NoSchedule",
+            }
+        ],
+        "affinity": {
+            "podAntiAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": [
+                    {
+                        "labelSelector": {"matchLabels": {"app": role}},
+                        "topologyKey": "kubernetes.io/hostname",
+                    }
+                ]
+            }
+        },
+    }
+
+
 class Drill:
     diagnostic_nodes = NODES
 
@@ -204,28 +228,13 @@ class Drill:
             "--quepaxa-catalog",
             "/current/profile",
         ]
+        role = "catalog" if node in NODES else "data"
         spec = {
             "restartPolicy": "Never",
             "automountServiceAccountToken": False,
             "terminationGracePeriodSeconds": 5,
             "volumes": volumes,
-            "tolerations": [
-                {
-                    "key": "node-role.kubernetes.io/control-plane",
-                    "operator": "Exists",
-                    "effect": "NoSchedule",
-                }
-            ],
-            "affinity": {
-                "podAntiAffinity": {
-                    "requiredDuringSchedulingIgnoredDuringExecution": [
-                        {
-                            "labelSelector": {"matchLabels": {"app": "catalog"}},
-                            "topologyKey": "kubernetes.io/hostname",
-                        }
-                    ]
-                }
-            },
+            **voter_scheduling(role),
             "containers": [
                 {
                     **container,
@@ -262,7 +271,7 @@ class Drill:
         self.create(
             "Pod",
             name,
-            metadata={"labels": {"voter": name, "app": "catalog"}},
+            metadata={"labels": {"voter": name, "app": role}},
             spec=spec,
         )
 
