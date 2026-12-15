@@ -60610,6 +60610,61 @@ pub const DB = struct {
             // batched read that projects them. Artifacts require their own
             // membership proof and must retry through ordinary admission.
             for (keys) |id| if (internal_keys.isInternalUserKey(id)) return error.DenseSnapshotNeedsPrimary;
+            if (self.snapshot.entry.stores_fields and !req.include_all_fields and keys.len <= 512 and
+                req.document_authority_mode == .none and req.fields.len != 0 and
+                (self.schema_view == null or self.schema_view.?.storageMode() != .relational))
+            covered: {
+                const cover = @import("dense_stored.zig");
+                const manager = self.db.async_context.resource_manager orelse break :covered;
+                var reservation = manager.reserveWithoutReclaim(.dense_search_working_set, cover.readBudget(keys)) catch break :covered;
+                defer reservation.release();
+                var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+                defer arena.deinit();
+                var fallback: ?docstore_mod.DocStore.Txn = null;
+                defer if (fallback) |*txn| txn.abort();
+                const entry = self.snapshot.entry;
+                const covered_rows = get: {
+                    const scratch = arena.allocator();
+                    const partial = if (entry.projections) |directory| try directory.lookup(scratch, self.db.core.store, self.snapshot.projection_cut, entry.config, req.fields, keys) else null;
+                    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+                    if (partial) |rows| {
+                        for (keys, rows) |id, row| if (row.len == 0) {
+                            try missing.append(scratch, id);
+                        };
+                        if (missing.items.len == 0) break :get @as(?[]const []const u8, rows);
+                    }
+                    fallback = (try self.snapshot.documentReadTxn()).forkRead() catch |err| switch (err) {
+                        error.ReadSnapshotForkUnsupported => break :covered,
+                        else => return err,
+                    };
+                    const verified = (try cover.load(scratch, &fallback.?, entry.config, req.fields, if (partial != null) missing.items else keys)) orelse break :covered;
+                    if (partial) |rows| {
+                        var next: usize = 0;
+                        for (rows) |*row| if (row.len == 0) {
+                            row.* = verified[next];
+                            next += 1;
+                        };
+                        break :get @as(?[]const []const u8, rows);
+                    }
+                    break :get @as(?[]const []const u8, verified);
+                };
+                if (covered_rows) |rows| {
+                    const values = try alloc.alloc(?[]u8, rows.len);
+                    @memset(values, null);
+                    errdefer freeOptionalOwnedBytes(alloc, values);
+                    // A deferred HTTP encoder will project again. Limit its
+                    // input to requested top-level fields while retaining
+                    // number tokens until the final encoder runs.
+                    var projection = req;
+                    projection.defer_stored_projection = false;
+                    if (req.defer_stored_projection) projection.preserve_json_numbers = true;
+                    for (rows, keys, values) |row, id, *dst| {
+                        dst.* = try projectOwnedStoredBytesForSearch(self.db, alloc, projection, id, try alloc.dupe(u8, row));
+                    }
+                    if (builtin.is_test) cover.test_hits += rows.len;
+                    return values;
+                }
+            }
             return self.db.loadProjectedSearchDocumentManyAt(alloc, req, keys, .{
                 .txn = try self.snapshot.documentReadTxn(),
                 .schema = self.schema_view,
@@ -77759,6 +77814,9 @@ fn flushDensePrimaryVectorRebuildChunkContext(
     if (writes.items.len == 0) return;
     try checkAsyncRepairCancelled(ctx);
     try checkAsyncRepairCapacityBoundary(ctx);
+    if (ctx.index_manager.denseIndex(index_name)) |entry| {
+        if (entry.stores_fields) try @import("dense_stored.zig").rebuild(ctx.alloc, ctx.store, source_read, entry.config, writes.items);
+    }
     var source_scope = try ctx.index_manager.captureDenseRepairRead(index_name, source_read);
     defer source_scope.deinit();
     source_scope.activate();
@@ -78040,6 +78098,9 @@ fn flushDenseArtifactRebuildChunkContext(
     if (writes.items.len == 0) return;
     try checkAsyncRepairCancelled(ctx);
     try checkAsyncRepairCapacityBoundary(ctx);
+    if (ctx.index_manager.denseIndex(index_name)) |entry| {
+        if (entry.stores_fields) try @import("dense_stored.zig").rebuild(ctx.alloc, ctx.store, source_read, entry.config, writes.items);
+    }
     var source_scope = try ctx.index_manager.captureDenseRepairRead(index_name, source_read);
     defer source_scope.deinit();
     source_scope.activate();
@@ -163739,7 +163800,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
         try seed.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
-        try seed.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\",\"external\":true}" });
+        try seed.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = if (platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_STORED_FIELDS")) "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\",\"external\":true,\"stored_fields\":[\"page\"]}" else "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\",\"external\":true}" });
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -164130,6 +164191,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
             defer if (account_io) vectorindex_mod.hbc_index.passage_io.end(r.frozen_query.?.ordinal);
             const started = platform_time.monotonicNs();
             r.queued_ns = started - waiting;
+            const stored = @import("dense_stored.zig");
+            const covered_before = stored.test_served;
             var result: SearchWithDenseProfileResult = call: {
                 defer if (r.wave.admission) |*gate| gate.post(std.testing.io);
                 const request: types.SearchRequest = .{
@@ -164147,6 +164210,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
             r.finished_ns = platform_time.monotonicNs();
             r.elapsed = r.finished_ns - started;
             defer result.result.deinit();
+            if (r.frozen_query == null and platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_STORED_FIELDS")) {
+                try std.testing.expectEqual(@as(usize, 100), stored.test_served - covered_before);
+            }
             if (result.dense_profile) |profile| {
                 try std.testing.expect(profile.db_request_ns >= profile.total_ns);
                 if (profile.hbc_rerank_candidate_count > 0) {
@@ -184826,4 +184892,184 @@ test "capacity pressure follows named default root and filter text bindings" {
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "blocked", .query = .{ .prefix = .{ .field = "body", .prefix = "abc" } }, .primary_text_index_name = "ok" }));
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "vec", .filter_text = .match_all }));
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .full_text_queries = &.{.{ .name = "q", .index_name = "", .query = .match_all }} }));
+}
+
+test "filtered passage page projects top 100 stored fields preserve pinned versions and delete visibility" {
+    const a = std.testing.allocator;
+    const cover = @import("dense_stored.zig");
+    var tmp = try TestDirectory.init("dense-stored");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    resources.dense_query_snapshot = true;
+    const opts: OpenOptions = .{ .resource_manager = &resources, .start_optional_runtimes = false, .start_index_workers = false, .table_storage = .{ .dense_embeddings = .vector_store } };
+    const requested: types.IndexConfig = .{ .name = "vec", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":2,"metric":"l2_squared","external":true,"stored_fields":["page","tenant"]}
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const fields = &[_][]const u8{"page"};
+    const ids = &[_][]const u8{ "b", "a" };
+    {
+        var db = try DB.open(a, path, opts);
+        defer db.close();
+        try db.addIndex(requested);
+        const installed = db.core.denseIndex("vec").?;
+        try std.testing.expect(installed.stores_fields);
+        const cfg = installed.config;
+        try db.batch(.{ .writes = &.{
+            .{ .key = "a", .value =
+            \\{"tenant":"alpha","page":1,"body":"omit","_embeddings":{"vec":[1,0]}}
+            },
+            .{ .key = "b", .value =
+            \\{"tenant":"beta","page":2,"_embeddings":{"vec":[0,1]}}
+            },
+        }, .sync_level = .write });
+        try db.runUntilIdle();
+        var before = try db.core.store.beginReadTxn();
+        defer before.abort();
+        const rows = (try cover.load(scratch, &before, cfg, fields, ids)) orelse {
+            const prefix = internal_keys.globalReplayPrefix(.dense_stored_fields);
+            std.debug.print("cover rows={} frontier={} generation={}\n", .{ try before.countPrefix(&prefix), try before.hasPrefix(&internal_keys.primary_source_revision_key), cfg.coverage_generation });
+            return error.NoStoredFields;
+        };
+        try std.testing.expect(std.mem.indexOf(u8, rows[0], "\"page\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rows[1], "omit") == null);
+        try std.testing.expect(try cover.load(scratch, &before, cfg, &.{"body"}, ids) == null);
+        var other = cfg;
+        other.coverage_generation += 1;
+        try std.testing.expect(try cover.load(scratch, &before, other, fields, ids) == null);
+        cover.test_hits = 0;
+        cover.test_keyed = 0;
+        cover.test_served = 0;
+        var result = try db.searchDenseProfiledWithCapturedRequest(a, .{ .index_name = "vec", .include_stored = true, .include_all_fields = false, .fields = fields, .limit = 1, .filter_doc_ids = &.{"a"}, .filter_doc_ids_positive = true }, .{ .vector = &.{ 0, 1 }, .k = 1 });
+        defer result.profiled.result.deinit();
+        try std.testing.expectEqualStrings("a", result.profiled.result.hits[0].id);
+        try std.testing.expectEqualStrings("{\"page\":1}", result.profiled.result.hits[0].stored_data.?);
+        try std.testing.expectEqual(@as(usize, 1), cover.test_hits);
+        var deferred = try db.searchDenseProfiledWithCapturedRequest(a, .{ .index_name = "vec", .include_stored = true, .include_all_fields = false, .fields = fields, .limit = 1, .filter_doc_ids = &.{"b"}, .filter_doc_ids_positive = true, .defer_stored_projection = true }, .{ .vector = &.{ 1, 0 }, .k = 1 });
+        defer deferred.profiled.result.deinit();
+        try std.testing.expectEqualStrings("b", deferred.profiled.result.hits[0].id);
+        try std.testing.expectEqualStrings("{\"page\":2}", deferred.profiled.result.hits[0].stored_data.?);
+        try std.testing.expectEqual(@as(usize, 2), cover.test_hits);
+        try std.testing.expectEqual(@as(usize, 2), cover.test_served);
+        try std.testing.expectEqual(@as(usize, 0), cover.test_keyed);
+        var fallback = try db.searchDenseProfiledWithCapturedRequest(a, .{ .index_name = "vec", .include_stored = true, .include_all_fields = false, .fields = &.{"body"}, .limit = 1, .filter_doc_ids = &.{"a"}, .filter_doc_ids_positive = true }, .{ .vector = &.{ 0, 1 }, .k = 1 });
+        defer fallback.profiled.result.deinit();
+        try std.testing.expectEqualStrings("{\"body\":\"omit\"}", fallback.profiled.result.hits[0].stored_data.?);
+        try std.testing.expectEqual(@as(usize, 2), cover.test_hits);
+        try db.batch(.{ .writes = &.{.{ .key = "a", .value =
+            \\{"tenant":"alpha","page":3,"_embeddings":{"vec":[1,0]}}
+        }}, .deletes = &.{"b"}, .sync_level = .write });
+        try db.runUntilIdle();
+        const directory = installed.projections orelse return error.MissingStoredGeneration;
+        const cut = db.core.store.source_certificates.capture();
+        const updated = (try directory.read(scratch, db.core.store, cut, cfg, fields, &.{"a"})) orelse return error.MissingStoredOverride;
+        try std.testing.expect(std.mem.indexOf(u8, updated[0], "\"page\":3") != null);
+        try std.testing.expect(try directory.read(scratch, db.core.store, cut, cfg, fields, &.{"b"}) == null);
+        const old = (try cover.load(scratch, &before, cfg, fields, ids)).?;
+        try std.testing.expectEqualStrings(rows[1], old[1]);
+    }
+    var reopened = try DB.open(a, path, opts);
+    defer reopened.close();
+    var read = try reopened.core.store.beginReadTxn();
+    defer read.abort();
+    const cfg = reopened.core.denseIndex("vec").?.config;
+    try std.testing.expect(try cover.load(scratch, &read, cfg, fields, ids) == null);
+    const latest = (try cover.load(scratch, &read, cfg, fields, &.{"a"})) orelse return error.MissingReopenedCover;
+    try std.testing.expect(std.mem.indexOf(u8, latest[0], "\"page\":3") != null);
+    // Simulate a writer that advances document authority without updating
+    // the covering index. The new snapshot must decline the stale row.
+    const directory = reopened.core.denseIndex("vec").?.projections orelse return error.MissingReopenedGeneration;
+    const prior_cut = reopened.core.store.source_certificates.capture();
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, prior_cut, cfg, fields, &.{"a"}) != null);
+    const mixed = (try directory.lookup(scratch, reopened.core.store, prior_cut, cfg, fields, ids)).?;
+    try std.testing.expect(mixed[0].len == 0 and mixed[1].len != 0);
+    var different = cfg;
+    different.coverage_generation += 1;
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, prior_cut, different, fields, &.{"a"}) == null);
+    reopened.core.store.source_certificates.beginReplacement();
+    reopened.core.store.source_certificates.end();
+    const reset_cut = reopened.core.store.source_certificates.capture();
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, reset_cut, cfg, fields, &.{"a"}) == null);
+    directory.update(reopened.core.index_manager, reopened.core.store, cfg, &.{"a"});
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, reset_cut, cfg, fields, &.{"a"}) != null);
+    const physical = try internal_keys.documentKeyAlloc(scratch, "a");
+    try reopened.core.store.put(physical, "{\"page\":4}");
+    const current_cut = reopened.core.store.source_certificates.capture();
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, current_cut, cfg, fields, &.{"a"}) == null);
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, prior_cut, cfg, fields, &.{"a"}) == null);
+    var changed = try reopened.core.store.beginReadTxn();
+    defer changed.abort();
+    try std.testing.expect(try cover.load(scratch, &changed, cfg, fields, &.{"a"}) == null);
+    try std.testing.expect(try cover.load(scratch, &read, cfg, fields, &.{"a"}) != null);
+}
+
+test "filtered passage page projects top 100 stored fields preserve backfill and retirement" {
+    const a = std.testing.allocator;
+    const cover = @import("dense_stored.zig");
+    var tmp = try TestDirectory.init("dense-stored-build");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtimes = false, .table_storage = .{ .dense_embeddings = .vector_store } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value =
+        \\{"page":42,"embedding":[1,0],"other":true}
+    }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try db.addIndex(.{ .name = "by_page", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":2,"metric":"l2_squared","stored_fields":["page"]}
+    });
+    try db.runUntilIdle();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const cfg = try types.IndexConfig.clone(scratch, db.core.denseIndex("by_page").?.config);
+    var pinned = try db.core.store.beginReadTxn();
+    defer pinned.abort();
+    const rows = (try cover.load(scratch, &pinned, cfg, &.{"page"}, &.{"a"})) orelse return error.NoBackfilledCover;
+    try std.testing.expectEqualStrings("{\"page\":42}", rows[0]);
+    try std.testing.expect(try db.deleteIndex("by_page"));
+    // A scheduled owner can already be retiring the index. Join it
+    // instead of spending the entire progress budget spinning on busy.
+    db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
+    for (0..500) |_| {
+        switch (try db.advanceGeneratedArtifactCleanupPage("by_page")) {
+            .idle => break,
+            .progressed => {},
+            .busy => try std.testing.io.sleep(.fromMilliseconds(1), .awake),
+        }
+    } else return error.RetirementDidNotDrain;
+    var after = try db.core.store.beginReadTxn();
+    defer after.abort();
+    try std.testing.expect(try cover.load(scratch, &after, cfg, &.{"page"}, &.{"a"}) == null);
+    try std.testing.expect(try cover.load(scratch, &pinned, cfg, &.{"page"}, &.{"a"}) != null);
+}
+
+test "filtered passage page projects top 100 stored fields preserve managed external backfill" {
+    const a = std.testing.allocator;
+    const cover = @import("dense_stored.zig");
+    var tmp = try TestDirectory.init("dense-stored-managed");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtimes = false, .table_storage = .{ .dense_embeddings = .vector_store } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value =
+        \\{"page":17,"_embeddings":{"by_page":[1,0]},"body":"skip"}
+    }}, .sync_level = .write });
+    try db.runUntilIdle();
+    const repair = (try db.admitManagedIndex(.{ .name = "by_page", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":2,"metric":"l2_squared","external":true,"stored_fields":["page"]}
+    })) orelse return error.ExpectedBackfill;
+    for (0..20) |_| {
+        if ((try db.advanceIndexRepairIntent(a, repair, repair_completion_test_options)).repaired) break;
+    } else return error.UnfinishedBackfill;
+    try db.runUntilIdle();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const cfg = db.core.denseIndex("by_page").?.config;
+    var pinned = try db.core.store.beginReadTxn();
+    defer pinned.abort();
+    const rows = (try cover.load(arena.allocator(), &pinned, cfg, &.{"page"}, &.{"a"})) orelse return error.NoManagedCover;
+    try std.testing.expectEqualStrings("{\"page\":17}", rows[0]);
 }

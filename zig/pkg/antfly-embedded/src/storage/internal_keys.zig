@@ -148,6 +148,7 @@ pub const GlobalReplayKind = enum(u8) {
     hint_index_floor = 0x5a,
     journal_credit_lane_heads = 0x5b,
     journal_credit_totals_witness = 0x5c,
+    dense_stored_fields = 0x5d,
     latest_sequence = 0x03,
     replication_applied = 0x04,
     ordered_document_applied = 0x05,

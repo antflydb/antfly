@@ -3380,6 +3380,7 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
     if (root.get("summarizer") != null) return error.UnsupportedCreateTableRequest;
     const leann_algorithm = try denseAlgorithmIsLeann(root);
     if (sparse and leann_algorithm) return error.InvalidCreateTableRequest;
+    if (sparse and root.contains("stored_fields")) return error.InvalidCreateTableRequest;
     if (root.get("lake_bulk_build")) |algorithm| {
         if (algorithm != .null) {
             if (sparse or leann_algorithm or algorithm != .string) return error.InvalidCreateTableRequest;
@@ -3623,6 +3624,13 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
 
     // LEANN carries its code width inside its own config block.
     if (!leann_algorithm) try appendDenseQuantizationIfPresent(alloc, &out, root, dims);
+    if (root.get("stored_fields")) |fields| {
+        if (leann_algorithm or !@import("../storage/db/dense_stored.zig").valid(fields)) return error.InvalidCreateTableRequest;
+        try out.appendSlice(alloc, ",\"stored_fields\":");
+        const json = try std.json.Stringify.valueAlloc(alloc, fields, .{});
+        defer alloc.free(json);
+        try out.appendSlice(alloc, json);
+    }
     try appendExecutionObjectIfPresent(alloc, &out, root);
     try out.append(alloc, '}');
     return try out.toOwnedSlice(alloc);
@@ -13502,13 +13510,13 @@ test "managed embedder cold activation precedes default probe and query inferenc
 test "managed embedder forwards dense quantization settings" {
     const alloc = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
-        \\{"type":"embeddings","dimension":8,"external":true,"quantization_bits":4,"quantization_refine":"all"}
+        \\{"type":"embeddings","dimension":8,"external":true,"quantization_bits":4,"quantization_refine":"all","stored_fields":["page","document_id"]}
     , .{});
     defer parsed.deinit();
     const config_json = try translateEmbeddingsIndexConfigJson(alloc, "dense_q", parsed.value);
     defer alloc.free(config_json);
     try ant_json.testing.expectSubsetJsonText(alloc,
-        \\{"quantization_bits":4,"quantization_refine":"all"}
+        \\{"quantization_bits":4,"quantization_refine":"all","stored_fields":["page","document_id"]}
     , config_json);
 
     // One-bit codes still work at one dimension.
@@ -13520,6 +13528,12 @@ test "managed embedder forwards dense quantization settings" {
     alloc.free(one_dim_json);
 
     for ([_][]const u8{
+        \\{"type":"embeddings","dimension":8,"external":true,"stored_fields":["page","page"]}
+        ,
+        \\{"type":"embeddings","dimension":8,"external":true,"stored_fields":["_embeddings"]}
+        ,
+        \\{"type":"embeddings","dimension":8,"external":true,"stored_fields":["a.b"]}
+        ,
         \\{"type":"embeddings","dimension":8,"external":true,"quantization_bits":9}
         ,
         \\{"type":"embeddings","dimension":8,"external":true,"quantization_refine":"some"}

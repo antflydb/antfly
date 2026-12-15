@@ -2561,6 +2561,8 @@ pub const IndexManager = struct {
     };
 
     pub const DenseIndex = struct {
+        projections: ?*@import("../dense_stored.zig").Directory = null,
+        stores_fields: bool = false,
         snapshot_pins: DenseSnapshotPins = .{},
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -7666,6 +7668,7 @@ pub const IndexManager = struct {
     }
 
     fn deinitDenseIndexEntry(self: *IndexManager, entry: *DenseIndex, abandon_after_crash: bool) void {
+        if (entry.projections) |rows| rows.destroy(self.alloc);
         if (abandon_after_crash) {
             entry.index.abandonAfterCrash();
         } else {
@@ -15898,6 +15901,7 @@ pub const IndexManager = struct {
         // The durable cleanup tombstone prevents same-name admission until
         // finalization succeeds, so checkpoint and filesystem I/O need not hold
         // the catalog lock used by unrelated indexes.
+        if (self.primary_store) |primary| try @import("../dense_stored.zig").retire(self.alloc, primary, name);
         try apply_state.clearAppliedSequence(store, name);
         // A native-catalog text backend keeps its records in the database
         // file under each generation path's scope, not in the directories
@@ -20803,6 +20807,7 @@ pub const IndexManager = struct {
     /// transaction of a DB query. Activation is synchronous and thread-local;
     /// helper tasks only borrow immutable read requests and never this scope.
     pub const DenseReadSnapshot = struct {
+        projection_cut: ?@import("../../source_proof_registry.zig").Token = null,
         entry: *DenseIndex,
         pin_slot: usize,
         ann: hbc_mod.HBCIndex.QuerySnapshot,
@@ -20969,6 +20974,7 @@ pub const IndexManager = struct {
         // scoring policy. getTxn and lookupDocKey still forbid primary vector
         // fallbacks in native-only mode. Ordinary native queries keep the
         // short probe and never clone an unused primary metadata view.
+        const projection_cut = if (entry.projections != null) store.source_certificates.capture() else null;
         var txn = if (retain_primary) try store.beginReadTxn() else try store.beginProbeTxn();
         var txn_owned = true;
         defer if (txn_owned) txn.abort();
@@ -20985,6 +20991,7 @@ pub const IndexManager = struct {
         return .{
             .entry = entry,
             .pin_slot = pin_slot,
+            .projection_cut = projection_cut,
             .ann = ann,
             .source = .{
                 .context = context,
@@ -26075,6 +26082,7 @@ pub const IndexManager = struct {
                 errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
 
                 var entry = DenseIndex{
+                    .stores_fields = dense_cfg.stores_fields,
                     .apply_mutex = apply_mutex,
                     .capture_incarnation = self.allocateDenseCaptureIncarnation(),
                     .config = try types.IndexConfig.clone(self.alloc, cfg),
@@ -26128,6 +26136,9 @@ pub const IndexManager = struct {
                         .open_ns = elapsedSince(started_ns) -| backfill_ns,
                         .backfill_ns = backfill_ns,
                     });
+                }
+                if (entry.stores_fields) {
+                    if (self.primary_store) |primary| entry.projections = @import("../dense_stored.zig").Directory.create(self, primary, entry.config) catch null;
                 }
                 return .{ .dense_vector = entry };
             },
@@ -29528,9 +29539,12 @@ pub const IndexManager = struct {
             defer pending_mappings.deinit(self.alloc);
             var metadata_presence_memo = DenseVectorMetadataPresenceMemo{};
             defer metadata_presence_memo.deinit(self.alloc);
+            var covering_rows = std.heap.ArenaAllocator.init(self.alloc);
+            defer covering_rows.deinit();
             var mapping_batch = try runtime_store.store.beginBatch();
             errdefer mapping_batch.abort();
 
+            const covered = entry.stores_fields and try @import("../dense_stored.zig").backfillPage(covering_rows.allocator(), &mapping_batch, entry.config, page.items);
             for (page.items) |doc| {
                 if (!visibleBaseDocumentRowKey(self, doc.key)) continue;
                 const raw_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(self.alloc, doc.key)) orelse continue;
@@ -29577,6 +29591,8 @@ pub const IndexManager = struct {
             if (items.items.len > 0) {
                 try self.insertDenseItems(entry, items.items);
                 try self.commitDenseVectorMappingsWithRollback(&mapping_batch, &mapping_batch, entry, entry.config.name, pending_mappings.items);
+            } else if (covered) {
+                try mapping_batch.commit();
             } else {
                 mapping_batch.abort();
             }
@@ -30424,7 +30440,7 @@ pub const IndexManager = struct {
         return (try decodeDenseVectorMapping(raw)).vector_id;
     }
 
-    fn lookupDenseVectorMappingsTxnAlloc(
+    pub fn lookupDenseVectorMappingsTxnAlloc(
         self: *IndexManager,
         txn: anytype,
         index_name: []const u8,
@@ -31352,6 +31368,19 @@ pub const IndexManager = struct {
 
         try self.applyDenseItemsWithOptions(entry, items.items, replacement_deletes.items, batch_options, all_vector_ids_new, store_txn);
         try self.commitDenseVectorMappingsWithRollback(&store_batch, store_txn, entry, entry.config.name, pending_mappings.items);
+        self.refreshStoredFields(entry, pending_mappings.items);
+    }
+
+    fn refreshStoredFields(self: *IndexManager, entry: *DenseIndex, pending: anytype) void {
+        const directory = entry.projections orelse return;
+        const primary = self.primary_store orelse return;
+        var ids: [128][]const u8 = undefined;
+        var start: usize = 0;
+        while (start < pending.len) : (start += ids.len) {
+            const page = pending[start..@min(start + ids.len, pending.len)];
+            for (page, 0..) |item, i| ids[i] = item.doc_key;
+            directory.update(self, primary, entry.config, ids[0..page.len]);
+        }
     }
 
     fn deleteDenseBatchEntry(
@@ -32888,6 +32917,8 @@ pub const IndexManager = struct {
                 );
             }
             try store_batch.commit();
+            // An unchanged embedding can still have new projected fields.
+            self.refreshStoredFields(entry, writes);
             return;
         }
 
@@ -32918,6 +32949,7 @@ pub const IndexManager = struct {
             }
         }
         try self.commitDenseVectorMappingsWithRollback(&store_batch, store_txn, entry, entry.config.name, pending_mappings.items);
+        self.refreshStoredFields(entry, writes);
     }
 
     const PendingDenseArtifactLoad = struct {
@@ -38685,6 +38717,7 @@ test "index catalog preserves malformed vector config for quarantine" {
 }
 
 const DenseConfig = struct {
+    stores_fields: bool = false,
     field_name: []u8,
     dims: u32,
     metric: vector_mod.DistanceMetric,
@@ -39673,6 +39706,9 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const dims = root.object.get("dims") orelse return error.InvalidIndexConfig;
     const metric = root.object.get("metric");
     const leann = try parseLeannDenseOptions(root.object);
+    if (root.object.get("stored_fields")) |fields| {
+        if (leann != null or !@import("../dense_stored.zig").valid(fields)) return error.InvalidIndexConfig;
+    }
 
     const embedding_names = try parseArtifactSourcesAlloc(alloc, root.object);
     errdefer {
@@ -39692,6 +39728,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
             null,
         .embedding_names = embedding_names,
         .leann = leann,
+        .stores_fields = root.object.contains("stored_fields"),
         .external = if (root.object.get("external")) |value|
             switch (value) {
                 .bool => value.bool,
