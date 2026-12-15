@@ -32,9 +32,9 @@ passage_scheduled_maintenance repair_turns=1 max_turn_ns=5
 split_reuse members=10 decoded=8 exact_suffix=2
 split_matching members=10 guarded=true groups=4 prefix=8 requested=3
 split_diagnostic matching_rows
-PASSAGE_REPLACEMENT batches=128 rows=16384 dims=768 frozen_shard=true accumulated=true applied_at_ack=20 writes_ns=1000 overlapping_reads=3 target=22 targeted_ns=108 catch_up_ns=110 broad_rank_one_ns=113
+PASSAGE_REPLACEMENT batches=128 rows=16384 dims=768 frozen_shard=true accumulated=true applied_at_ack=20 writes_ns=1000 overlapping_reads=3 target=148 targeted_ns=108 catch_up_ns=110 broad_rank_one_ns=113
 passage_write_acks batch_ns=[{",".join(["1"] * 128)}] p95_ns=1 p99_ns=1 max_ns=1
-passage_replay_progress initial=20 last=22 target=22 advances=1 observed_ns=110 active_reads_to_last_advance=4
+passage_replay_progress initial=20 last=148 target=148 advances=1 observed_ns=110 active_reads_to_last_advance=4
 passage_freshness_probe kind=targeted_read attempts=2 first_match_ns=108
 passage_freshness_probe kind=applied_sequence attempts=3 first_match_ns=110
 passage_freshness_probe kind=broad_read attempts=2 first_match_ns=113
@@ -42,7 +42,7 @@ passage_active_reader successes=5 error=none
 passage_replacement_verified projected_hits=100
 passage_replay_io reads=123 bytes=503808
 passage_process_close evicted_pages=10
-passage_process_reopen open_ns=15 document_ns=10 applied=22 ordered_hbc_hits=100 default_hits=100
+passage_process_reopen open_ns=15 document_ns=10 applied=148 ordered_hbc_hits=100 default_hits=100
 {summary}
 {summary}
 """
@@ -56,9 +56,6 @@ def images(control):
             "split_exact_routing members=10",
         )
         .replace("split_diagnostic matching_rows", "")
-        .replace("target=22", "target=148")
-        .replace("last=22", "last=148")
-        .replace("applied=22", "applied=148")
     )
     if control:
         for t in ("108", "110", "113"):
@@ -251,7 +248,7 @@ class AuditTest(unittest.TestCase):
         for bad in (
             sample,
             repeat.replace("reads=124", "reads=245"),
-            repeat.replace("22", "23"),
+            repeat.replace("148", "149"),
             repeat.replace("frozen_shard", "cold_reopen=true frozen_shard"),
             repeat.replace("guarded=true groups=4", "guarded=false groups=10").replace(
                 "requested=3", "requested=0"
@@ -267,17 +264,19 @@ class AuditTest(unittest.TestCase):
 
     def test_validate_primary_cut_when_present(self):
         sample = trial()
-        cuts = "passage_replay_cuts pre_dispatch=20 ack=21 after_resume=22\n"
+        cuts = "passage_replay_cuts pre_dispatch=20 ack=148 after_resume=148\n"
+        with self.assertRaisesRegex(ValueError, "insufficient replay window"):
+            audit(sample.replace("148", "147"), "matching_rows")
         self.assertIsNone(audit(sample, "matching_rows")["primary_cuts"])
         self.assertEqual(
-            audit(sample + cuts, "matching_rows")["primary_cuts"]["ack"], 21
+            audit(sample + cuts, "matching_rows")["primary_cuts"]["ack"], 148
         )
         for bad in (
             cuts + cuts,
             cuts.replace("=20", "=19"),
-            cuts.replace("=21", "=20"),
-            cuts.replace("=21", "=23"),
-            cuts.replace("=22", "=21"),
+            cuts.replace("ack=148", "ack=147"),
+            cuts.replace("ack=148", "ack=149"),
+            cuts.replace("after_resume=148", "after_resume=149"),
         ):
             with self.assertRaises(ValueError):
                 audit(sample + bad, "matching_rows")
@@ -285,9 +284,9 @@ class AuditTest(unittest.TestCase):
     def test_committed_writes_must_fit_replay_boundaries(self):
         log = (
             trial()
-            .replace("target=22", "target=155")
-            .replace("last=22", "last=155")
-            .replace("applied=22", "applied=155")
+            .replace("target=148", "target=155")
+            .replace("last=148", "last=155")
+            .replace("applied=148", "applied=155")
         )
         cuts = "passage_replay_cuts pre_dispatch=20 ack=152 after_resume=155\n"
         seq = [*range(22, 86), *range(88, 152)]
@@ -350,10 +349,10 @@ class AuditTest(unittest.TestCase):
 
     def test_fail_closed(self):
         for before, after in [
-            ("last=22", "last=21"),
+            ("last=148", "last=21"),
             ("replacement_seed", "other"),
             ("repair_turns=1", "repair_turns=0"),
-            ("applied=22", "applied=20"),
+            ("applied=148", "applied=20"),
             ("overlapping_reads=3", "overlapping_reads=0"),
             ("active_reads_to_last_advance=4", "active_reads_to_last_advance=0"),
             ("error=none", "error=timeout"),

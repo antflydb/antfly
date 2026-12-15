@@ -109,15 +109,23 @@ def _verify(text, mode, *, late_control, images=False):
     for field in ("cold_reopen", "supplied_plan"):
         if field in run:
             require(run[field] in ("true", "false"), "invalid " + field)
+    # The worker stays paused through acknowledgement. Each successful
+    # foreground batch consumes a distinct primary sequence, even in older
+    # runs without the per-batch profile. Gaps can only widen the window.
+    require(
+        type(run["applied_at_ack"]) is int
+        and type(run["target"]) is int
+        and run["target"] - run["applied_at_ack"] >= run["batches"],
+        "insufficient replay window for acknowledged batches",
+    )
     cuts = None
     if "passage_replay_cuts" in text:
         cuts = record("passage_replay_cuts")
         require(
-            run["applied_at_ack"]
-            <= cuts["pre_dispatch"]
-            < cuts["ack"]
-            <= cuts["after_resume"]
-            == run["target"],
+            all(type(cuts[k]) is int for k in ("pre_dispatch", "ack", "after_resume"))
+            and run["applied_at_ack"] <= cuts["pre_dispatch"]
+            and cuts["ack"] - cuts["pre_dispatch"] >= run["batches"]
+            and cuts["ack"] <= cuts["after_resume"] == run["target"],
             "inconsistent write and resume boundaries",
         )
     foreground = None
