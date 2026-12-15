@@ -246,9 +246,13 @@ pub const FsStore = struct {
     }
 
     pub fn openArtifacts(a: Allocator, directory: []const u8, path: []const u8, namespace: [32]u8) !FsStore {
+        return openArtifactsWithMount(a, directory, path, namespace, null);
+    }
+
+    pub fn openArtifactsWithMount(a: Allocator, directory: []const u8, path: []const u8, namespace: [32]u8, mount: ?*@import("antfly_local_sources").common_secret_keyring.KmsMount) !FsStore {
         var impl = threadedIo();
         defer impl.deinit();
-        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path };
+        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path, .kms_mount = mount };
         var root = try openProtected(a, directory, .{ .owner = artifact_owner, .provider = ring.provider() });
         errdefer root.deinit();
         if (!std.meta.eql(root.objectNamespace(), namespace)) return error.InvalidArtifactKey;

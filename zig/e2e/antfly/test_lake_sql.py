@@ -7105,6 +7105,24 @@ def _protected_lake_cluster(binary, backend, config):
     ],
 )
 def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
+    _exercise_lake_recovery(tmp_path, mode)
+
+
+@pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
+def test_lake_kms_mount_reuses_authenticated_unwrap(tmp_path, monkeypatch, tls_mode):
+    tests = Path(__file__).resolve().parents[3] / "py/packages/embedded/tests"
+    monkeypatch.syspath_prepend(str(tests))
+    from kms_fixture import WRITER, kms_server
+
+    with kms_server(tmp_path, monkeypatch, mode=tls_mode) as (ring, calls, denied, *_):
+        keyring = ring("lake-kms", WRITER)
+        _exercise_lake_recovery(tmp_path, "kms", (keyring, calls, denied, WRITER))
+        if tls_mode == "strict_pq":
+            log = (tmp_path / "hybrid-tls.log").read_text()
+            assert log.count("POST SecP384r1MLKEM1024") == len(calls)
+
+
+def _exercise_lake_recovery(tmp_path, mode, kms=None):
     from retained_root import check_retained_root
 
     plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
@@ -7141,6 +7159,8 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
             [binary, "storage", action, directory, *args], text=True, timeout=20
         ).strip()
 
+    if kms:
+        current, calls, denied, arn = kms
     namespace = (
         None
         if plaintext_upgrade
@@ -7216,6 +7236,13 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
             },
         )
 
+        query = {
+            "full_text_search": {"field": "label", "match": "prefix"},
+            "full_text_index": "labels",
+            "limit": 5,
+            "fields": ["label"],
+        }
+
         def search(after=0):
             deadline = time.monotonic() + 60
             while True:
@@ -7231,16 +7258,7 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
                     server.debug_logs(),
                 )
                 time.sleep(0.1)
-            result = call(
-                "POST",
-                "/tables/events/query",
-                {
-                    "full_text_search": {"field": "label", "match": "prefix"},
-                    "full_text_index": "labels",
-                    "limit": 5,
-                    "fields": ["label"],
-                },
-            )
+            result = call("POST", "/tables/events/query", query)
             if "responses" in result:
                 result = result["responses"][0]
             hits = result["hits"]["hits"]
@@ -7250,6 +7268,46 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
             return status["published_revision"], [hit["_id"] for hit in hits]
 
         before = search()
+        if kms:
+            # Each query rechecks index readiness and opens independent
+            # readers. They share one authenticated mount for this owner.
+            initial = list(calls)
+            assert ("TrentService.Decrypt", arn) in initial
+            for _ in range(5):
+                assert search() == before
+            assert calls == initial, (initial, calls)
+            # A keyring replacement invalidates the slot even with the
+            # same ARN. Exercise concurrent opens after the replacement.
+            from concurrent.futures import ThreadPoolExecutor
+
+            replacement = tmp_path / "reload.json"
+            replacement.write_bytes(current.read_bytes() + b"\n")
+            replacement.replace(current)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                assert list(pool.map(lambda _: search(), range(4))) == [before] * 4
+            assert calls[len(initial) :] == [("TrentService.Decrypt", arn)], calls
+            # A failed refresh must neither reuse the prior entry nor cache
+            # the failure. Re-authorizing the same ring must retry KMS.
+            denied.add(arn)
+            replacement.write_bytes(current.read_bytes() + b"\n")
+            replacement.replace(current)
+            rejected_at = len(calls)
+            reply = _request_with_idle_ddl_retry(
+                server, "POST", "/tables/events/query", query
+            )
+            assert not reply.ok and "prefix-" not in reply.text, reply.text
+            assert ("TrentService.Decrypt", arn) in calls[rejected_at:]
+            denied.remove(arn)
+            retry_at = len(calls)
+            assert search() == before
+            assert calls[retry_at:] == [("TrentService.Decrypt", arn)], calls
+            server.pause(crash=True)
+            reopened = len(calls)
+            server.resume()
+            assert search() == before
+            assert ("TrentService.Decrypt", arn) in calls[reopened:]
+            failed = False
+            return
         server.pause(crash=True)
         if plaintext_upgrade:
             original = server.root / "artifacts"

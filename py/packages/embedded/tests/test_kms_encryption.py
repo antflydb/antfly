@@ -15,9 +15,7 @@
 
 """Exercise the native AWS KMS wire protocol through an encrypted database."""
 
-import base64
 import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -25,55 +23,14 @@ import shutil
 import ssl
 import subprocess
 import sys
-import threading
-from contextlib import ExitStack
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import pytest
+from kms_fixture import BACKUP, RECOVERY, WRITER, kms_server
 from test_file_encryption import write_ring
 from test_protected_tables import _proof
 
 import antfly_embedded as af
-
-REGION = "us-east-1"
-ARN_PREFIX = f"arn:aws:kms:{REGION}:123456789012:key/"
-WRITER = ARN_PREFIX + "10000000-aaaa-bbbb-cccc-000000000001"
-BACKUP = ARN_PREFIX + "20000000-aaaa-bbbb-cccc-000000000002"
-RECOVERY = ARN_PREFIX + "30000000-aaaa-bbbb-cccc-000000000003"
-
-
-def verify_signature(headers, body, credentials):
-    auth = headers["Authorization"].removeprefix("AWS4-HMAC-SHA256 ")
-    parts = dict(field.split("=", 1) for field in auth.split(", "))
-    access, date, region, service, terminal = parts["Credential"].split("/")
-    assert (region, service, terminal) == (REGION, "kms", "aws4_request")
-    secret, token = credentials[access]
-    assert headers["X-Amz-Security-Token"] == token
-    digest = hashlib.sha256(body).hexdigest()
-    assert headers.get("X-Amz-Content-Sha256", digest) == digest
-    signed = parts["SignedHeaders"]
-    required_headers = {
-        "content-type",
-        "host",
-        "x-amz-date",
-        "x-amz-security-token",
-        "x-amz-target",
-    }
-    if "X-Amz-Content-Sha256" in headers:
-        required_headers.add("x-amz-content-sha256")
-    assert required_headers.issubset(signed.split(";"))
-    assert headers["Content-Type"] == "application/x-amz-json-1.1"
-    block = "".join(f"{name}:{headers[name]}\n" for name in signed.split(";"))
-    request = f"POST\n/\n\n{block}\n{signed}\n{digest}".encode()
-    scope = "/".join((date, region, service, terminal))
-    to_sign = f"AWS4-HMAC-SHA256\n{headers['X-Amz-Date']}\n{scope}\n{hashlib.sha256(request).hexdigest()}".encode()
-    derived = ("AWS4" + secret).encode()
-    for step in (date, region, service, terminal):
-        derived = hmac.digest(derived, step.encode(), "sha256")
-    assert hmac.compare_digest(hmac.new(derived, to_sign, "sha256").hexdigest(), parts["Signature"])
-    return access
 
 
 @pytest.fixture
@@ -81,180 +38,10 @@ def kms_reject():
     return []
 
 
-def _start_kms_tls_proxy(stack, tmp_path, upstream, *, classical=False):
-    proxy = os.environ.get("ANTFLY_KMS_TEST_TLS_PROXY")
-    settings = [os.environ.get(f"ANTFLY_KMS_TEST_TLS_{name}") for name in ("CERT", "KEY", "CA")]
-    if not proxy or not all(settings):
-        pytest.skip("set the KMS test TLS proxy, certificate, key, and CA paths")
-    cert, key, ca = map(Path, settings)
-    log = tmp_path / ("classical-tls.log" if classical else "hybrid-tls.log")
-    stream = stack.enter_context(log.open("w"))
-    process = subprocess.Popen(
-        [
-            proxy,
-            "--upstream",
-            upstream,
-            "--cert",
-            str(cert),
-            "--key",
-            str(key),
-            *(["--classical"] if classical else []),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=stream,
-        text=True,
-    )
-
-    def stop():
-        if process.poll() is None:
-            process.terminate()
-        process.wait(timeout=15)
-        process.stdout.close()
-
-    stack.callback(stop)
-    endpoint = process.stdout.readline().strip()
-    assert endpoint.startswith("https://localhost:"), log.read_text()
-    return endpoint, ca.resolve()
-
-
 @pytest.fixture
 def kms(tmp_path, monkeypatch, request, kms_reject):
-    mode = getattr(request, "param", None)
-    strict_pq = mode == "strict_pq"
-    # Trust a per-run loopback certificate and provision only synthetic credentials.
-    cert, private = tmp_path / "cert.pem", tmp_path / "server.key"
-    if not strict_pq:
-        config = tmp_path / "tls.conf"
-        config.write_text(
-            "[req]\ndistinguished_name=dn\nx509_extensions=server\n[dn]\n[server]\n"
-            "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n"
-        )
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-config",
-                str(config),
-                "-subj",
-                "/CN=localhost",
-                "-keyout",
-                str(private),
-                "-out",
-                str(cert),
-            ],
-            capture_output=True,
-            check=True,
-            timeout=30,
-        )
-    secret, token = secrets.token_hex(32), secrets.token_hex(12)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", secret)
-    monkeypatch.setenv("AWS_SESSION_TOKEN", token)
-    recovery_secret, recovery_token = secrets.token_hex(32), secrets.token_hex(12)
-    credentials = {"fixture": (secret, token), "recovery": (recovery_secret, recovery_token)}
-    recovery_env = {
-        **os.environ,
-        "AWS_ACCESS_KEY_ID": "recovery",
-        "AWS_SECRET_ACCESS_KEY": recovery_secret,
-        "AWS_SESSION_TOKEN": recovery_token,
-    }
-    wrapped, calls, failures, denied = {}, [], [], set()
-    reply_key, bindings = {}, {}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            try:
-                assert self.path == "/"
-                raw = self.rfile.read(int(self.headers["Content-Length"]))
-                assert self.headers.get_all("Host") == [authority]
-                access = verify_signature(self.headers, raw, credentials)
-                request = json.loads(raw)
-                operation = self.headers["X-Amz-Target"]
-                key_id = request["KeyId"]
-                assert key_id in (WRITER, BACKUP, RECOVERY)
-                assert request["EncryptionAlgorithm"] == "SYMMETRIC_DEFAULT"
-                context = request["EncryptionContext"]
-                assert set(context) == {"antfly-envelope-v1"}
-                assert len(bytes.fromhex(context["antfly-envelope-v1"])) == 32
-                calls.append((operation, key_id))
-                if key_id in denied or (access == "recovery" and key_id == WRITER):
-                    self.send_error(403)
-                    return
-                if any(reject(operation, key_id) for reject in kms_reject):
-                    self.send_error(403)
-                    return
-                bindings.setdefault(key_id, set()).add(context["antfly-envelope-v1"])
-                response = {"KeyId": reply_key.get(key_id, key_id), "EncryptionAlgorithm": "SYMMETRIC_DEFAULT"}
-                if operation == "TrentService.Encrypt":
-                    plain = base64.b64decode(request["Plaintext"], validate=True)
-                    assert len(plain) == 32
-                    blob = base64.b64encode(secrets.token_bytes(160)).decode()
-                    wrapped[blob] = (key_id, context, request["Plaintext"])
-                    response["CiphertextBlob"] = blob
-                else:
-                    assert operation == "TrentService.Decrypt"
-                    original, binding, value = wrapped[request["CiphertextBlob"]]
-                    if original != key_id or context != binding:
-                        self.send_error(400)
-                        return
-                    response["Plaintext"] = value
-                payload = json.dumps(response).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/x-amz-json-1.1")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-            except Exception as exc:
-                failures.append(type(exc).__name__)
-                self.send_error(500)
-
-        def log_message(self, *args):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, ExitStack() as proxies:
-        endpoint = f"https://127.0.0.1:{server.server_port}"
-        if strict_pq:
-            upstream = f"http://127.0.0.1:{server.server_port}"
-            endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream)
-            classical_endpoint, _ = _start_kms_tls_proxy(proxies, tmp_path, upstream, classical=True)
-        else:
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.minimum_version = ssl.TLSVersion.TLSv1_2
-            if mode is not None:
-                tls.maximum_version = mode
-            tls.load_cert_chain(cert, private)
-            server.socket = tls.wrap_socket(server.socket, server_side=True)
-        authority = urlsplit(endpoint).netloc
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-
-        def ring(name, arn, *, cipher=None, classical=False):
-            path = tmp_path / f"{name}.json"
-            assert not classical or strict_pq
-            options = {
-                "endpoint": classical_endpoint if classical else endpoint,
-                "ca_file": str(cert),
-            }
-            if strict_pq:
-                options["tls_key_exchange"] = "require_mlkem1024_mldsa87"
-            entry = {"id": arn, "aws_kms": options}
-            if cipher is not None:
-                entry["cipher"] = cipher
-            path.write_text(json.dumps({"active": arn, "keys": [entry]}))
-            return path
-
-        try:
-            yield ring, calls, denied, reply_key, bindings, recovery_env
-        finally:
-            server.shutdown()
-            thread.join()
-        assert not failures
+    with kms_server(tmp_path, monkeypatch, kms_reject, getattr(request, "param", None)) as fixture:
+        yield fixture
 
 
 @pytest.mark.parametrize("kms", [ssl.TLSVersion.TLSv1_2], indirect=True)

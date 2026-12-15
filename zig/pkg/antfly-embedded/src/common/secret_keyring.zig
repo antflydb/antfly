@@ -30,7 +30,47 @@ const aes_wrapped_len = aes_cipher_end + Aes.tag_length;
 const aes_nonce: [Aes.nonce_length]u8 = @splat(0);
 
 const kms = @import("antfly_credentials").kms;
+/// One KMS unwrap per mounted owner and exact wrapping context. Each open
+/// still loads the current keyring and authenticates the complete record.
+/// The owner joins all borrowers before clearing this slot.
+pub const KmsMount = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    binding: ?[32]u8 = null,
+    key: record.DataKey = @splat(0),
+
+    pub fn deinit(self: *KmsMount) void {
+        std.crypto.secureZero(u8, &self.key);
+        self.binding = null;
+    }
+
+    fn unwrap(self: *KmsMount, ring: *Keyring, loaded: *const Keyring.Loaded, associated: []const u8, bytes: []const u8, out: *record.DataKey) !void {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/kms-mount/v1\x00");
+        for ([_][]const u8{ ring.path, loaded.raw, associated, bytes }) |field| {
+            hash.update(&std.mem.toBytes(@as(u64, field.len)));
+            hash.update(field);
+        }
+        const binding = hash.finalResult();
+        // Coalesce simultaneous cold opens. No lock is held during object I/O.
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.binding) |old| {
+            if (std.crypto.timing_safe.eql([32]u8, old, binding)) {
+                out.* = self.key;
+                return;
+            }
+            self.deinit();
+        }
+        errdefer std.crypto.secureZero(u8, out);
+        try kms.unwrap(ring.alloc, ring.io, loaded.entry.aws_kms.?, loaded.entry.id, associated, bytes, out);
+        self.key = out.*;
+        self.binding = binding;
+    }
+};
+
 pub const Keyring = struct {
+    kms_mount: ?*KmsMount = null,
     alloc: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
@@ -199,6 +239,7 @@ pub const Keyring = struct {
         defer self.alloc.free(associated);
         if (loaded.entry.aws_kms) |options| {
             if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
+            if (self.kms_mount) |mount| return mount.unwrap(self, &loaded, associated, bytes, key);
             return kms.unwrap(self.alloc, self.io, options, loaded.entry.id, associated, bytes, key);
         }
         errdefer std.crypto.secureZero(u8, key);

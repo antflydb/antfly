@@ -58,7 +58,7 @@ pub fn openNativeArtifactObjectStoreWithTransportAlloc(alloc: Allocator, node_co
             defer alloc.free(path);
             const policy = node_config.storage.artifact_protection orelse return error.NativeArtifactStorageUnauthorized;
             const Fs = @import("artifacts/fs_store.zig").FsStore;
-            var mounted = try Fs.openArtifacts(alloc, path, policy.keyring_path, try policy.identity());
+            var mounted = try Fs.openArtifactsWithMount(alloc, path, policy.keyring_path, try policy.identity(), if (transport) |t| t.artifact_kms_mount else null);
             defer mounted.deinit();
             break :blk try object_store_support.OpenedObjectStore.initFileRoot(alloc, path, bucket, "", .{ .ensure_bucket = !read_only }, &mounted.mount.?.key);
         },

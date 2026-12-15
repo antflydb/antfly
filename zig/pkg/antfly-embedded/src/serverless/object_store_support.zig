@@ -21,6 +21,7 @@ const remote_uri = @import("remote_uri.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Transport = struct {
+    artifact_kms_mount: ?*@import("../common/secret_keyring.zig").KmsMount = null,
     io: ?std.Io = null,
     requests: ?*@import("httpx").RequestLimit = null,
     query_requests: ?*@import("httpx").RequestLimit = null,

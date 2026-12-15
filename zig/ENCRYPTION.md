@@ -3170,6 +3170,30 @@ one pass. Conditional reads and verified index ranges authenticate the
 metadata and requested pages on the same open file. The artifact read
 allowance covers physical reads including partial pages and tags.
 
+The API server's lake provider transport holds one unwrapped KMS data
+key in memory for the filesystem root record. Readers share that key
+only when the keyring path, complete keyring bytes, associated data
+and wrapped key match. Each open still loads the keyring, authenticates
+the marker and checks its namespace. Concurrent opens share a successful
+unwrap. A changed binding wipes the previous entry before contacting KMS.
+A denied unwrap fails the request and the next open can retry. Other
+transport owners and standalone tools perform their own unwraps.
+
+**Revocation requires stopping all owners of the mounted key.** Changing
+IAM permissions or credentials alone leaves keys already held in memory
+usable. Shutdown clears the entry after borrowers finish. A cold restart
+requires access to KMS again.
+
+With the [lake recovery test](e2e/antfly/test_lake_sql.py), five warm
+readiness checks paired with ranked searches issued 30 additional KMS
+decrypt requests before reuse and zero afterward. Four concurrent
+readers after a keyring rewrite issued one decrypt. These are request
+counts from stripped Debug builds on macOS arm64 using a local signed
+KMS emulator. To repeat both HTTPS and strict post-quantum cases, set
+`ANTFLY_BIN` to the CLI and use the same `ANTFLY_KMS_TEST_TLS_*` settings
+as the packaged KMS test. Run `test_lake_kms_mount_reuses_authenticated_unwrap`
+in the lake recovery suite.
+
 The artifact adapter discovers the filesystem provider from the mounted
 object client. Owned and borrowed clients use the same setup for local
 inventory and authenticated reads. Custom transports keep their own I/O

@@ -5634,6 +5634,7 @@ pub const ApiHttpServer = struct {
         }
         if (self.lake_transport) |transport| {
             std.debug.assert(@atomicLoad(u32, &transport.requests.active, .acquire) == 0);
+            transport.artifact_kms_mount.deinit();
             transport.io.deinit();
             self.owner_alloc.destroy(transport);
         }
@@ -6040,6 +6041,7 @@ pub const ApiHttpServer = struct {
     // occupied by synchronous query/build callers.
     const LakeProviderTransport = struct {
         io: std.Io.Threaded,
+        artifact_kms_mount: @import("antfly_local_sources").common_secret_keyring.KmsMount,
         // HTTP/1 reserves up to six nested request/connect/socket tasks. Eight
         // admitted requests leave sixteen workers of completion headroom.
         requests: @import("httpx").RequestLimit = .{ .capacity = 8, .max_bytes = 64 * 1024 * 1024 },
@@ -6054,10 +6056,11 @@ pub const ApiHttpServer = struct {
         if (self.index_installation_closing.load(.acquire)) return error.Canceled;
         if (self.lake_transport == null) {
             const transport = try self.owner_alloc.create(LakeProviderTransport);
-            transport.* = .{ .io = std.Io.Threaded.init(self.owner_alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(64) }) };
+            transport.* = .{ .io = std.Io.Threaded.init(self.owner_alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(64) }), .artifact_kms_mount = undefined };
+            transport.artifact_kms_mount = .{ .io = transport.io.io() };
             self.lake_transport = transport;
         }
-        return .{ .io = self.lake_transport.?.io.io(), .requests = &self.lake_transport.?.requests };
+        return .{ .io = self.lake_transport.?.io.io(), .requests = &self.lake_transport.?.requests, .artifact_kms_mount = &self.lake_transport.?.artifact_kms_mount };
     }
 
     /// Shared API executor. Borrowers must not outlive this server.
