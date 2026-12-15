@@ -2162,32 +2162,43 @@ def assert_native_owner_recovery(
     print("Retired a hidden native FK after a clean restart before first provision.")
 
     gateway = current_sql_endpoint()
-    statement = "CREATE TABLE forward_fk_parent (id BIGINT PRIMARY KEY)"
+    statement = "CREATE TABLE IF NOT EXISTS forward_fk_parent (id BIGINT PRIMARY KEY)"
     deadline = time.monotonic() + 25
     while True:
         status, reply = native_sql(gateway, statement)
         if status in (200, 202):
             break
-        assert ddl_not_admitted(status, reply) and time.monotonic() < deadline, (
-            status,
-            reply,
-        )
-        time.sleep(0.25)
-    while True:
-        status, reply = native_sql(gateway, "INSERT INTO forward_fk_parent VALUES (1)")
-        if status == 200:
-            assert reply["rows_affected"] == 1, reply
-            break
         assert (
-            status == 503 or reply.get("code") == "42P01"
+            ddl_not_admitted(status, reply)
+            or (
+                status == 409
+                and reply.get("code") == "40001"
+                and reply.get("retryable") is True
+                and reply.get("transaction_status") == "idle"
+            )
         ) and time.monotonic() < deadline, (status, reply)
         time.sleep(0.25)
+    # Wait for the parent shard to serve a read before issuing the seed write.
+    # A pending placement can leave the outcome of a write ambiguous.
+    while True:
+        status, reply = native_sql(gateway, "SELECT id FROM forward_fk_parent")
+        if status == 200:
+            assert reply["rows"] == [], reply
+            break
+        assert (
+            status == 503
+            or reply.get("code") == "42P01"
+            or (reply.get("code") == "40001" and reply.get("retryable") is True)
+        ) and time.monotonic() < deadline, (status, reply)
+        time.sleep(0.25)
+    status, reply = native_sql(gateway, "INSERT INTO forward_fk_parent VALUES (1)")
+    assert status == 200 and reply["rows_affected"] == 1, (status, reply)
 
     fk_faults.pause_publish.set()
     try:
         statement = (
             "CREATE UNLOGGED TABLE forward_fk_child "
-            "(id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES forward_fk_parent(id))"
+            "(id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES forward_fk_parent(id) ON UPDATE CASCADE)"
         )
         deadline = time.monotonic() + 25
         while True:
@@ -2310,8 +2321,29 @@ def assert_native_owner_recovery(
             )
         else:
             assert status == 200, (statement, status, reply)
+    status, reply = native_sql(endpoint, "INSERT INTO forward_fk_child VALUES (4, 1)")
+    assert status in (200, 202) and reply["rows_affected"] == 1, (status, reply)
+    status, reply = native_sql(
+        endpoint, "UPDATE forward_fk_child SET parent_id = 9 WHERE id = 4"
+    )
+    assert status != 200 and reply["code"] == "23503", (status, reply)
+    status, reply = native_sql(
+        endpoint, "UPDATE forward_fk_parent SET id = 5 WHERE id = 1"
+    )
+    assert status in (200, 202) and reply["rows_affected"] == 1, (status, reply)
+    deadline = time.monotonic() + 15
+    while True:
+        status, reply = native_sql(
+            endpoint, "SELECT id, parent_id FROM forward_fk_child ORDER BY id"
+        )
+        if status == 200 and reply["rows"] == [["2", "5"], ["4", "5"]]:
+            break
+        assert time.monotonic() < deadline, (status, reply)
+        time.sleep(0.25)
+    status, reply = native_sql(endpoint, "DELETE FROM forward_fk_parent WHERE id = 5")
+    assert status != 200 and reply["code"] == "23503", (status, reply)
     print(
-        "Resumed a native FK after owner loss with the separate parent changes intact."
+        "Resumed an FK with committed parent changes and verified stateless writes across the native child and replicated parent."
     )
 
 

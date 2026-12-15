@@ -300,21 +300,21 @@ pub fn requiresMutationCoordination(a: std.mem.Allocator, backend: catalog.Backe
 
 const MutationAdmission = struct {
     guarded: bool = false,
-    native: bool = false,
+    command_scope: bool = false,
 };
 
-pub fn mutationAdmission(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement, discover_native: bool) anyerror!MutationAdmission {
+pub fn mutationAdmission(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement, discover_command_scope: bool) anyerror!MutationAdmission {
     const target: ast.Name = switch (statement) {
         .insert => |v| v.table,
         .update => |v| v.table,
         .delete => |v| v.table,
         .merge => |v| v.table,
         .effect_block => |block| {
-            if (!discover_native) return .{};
-            if ((try mutationAdmission(a, backend, block.statement.*, true)).native) return .{ .native = true };
+            if (!discover_command_scope) return .{};
+            if ((try mutationAdmission(a, backend, block.statement.*, true)).command_scope) return .{ .command_scope = true };
             for (block.definitions) |definition| switch (definition.body) {
                 .query => {},
-                .mutation => |mutation| if ((try mutationAdmission(a, backend, mutation.*, true)).native) return .{ .native = true },
+                .mutation => |mutation| if ((try mutationAdmission(a, backend, mutation.*, true)).command_scope) return .{ .command_scope = true },
             };
             return .{};
         },
@@ -322,7 +322,24 @@ pub fn mutationAdmission(a: std.mem.Allocator, backend: catalog.Backend, stateme
     };
     const action: catalog.Action = if (statement == .merge or @import("mutation_policy.zig").selectRequired(statement)) .read_write else .write;
     const table = try backend.vtable.resolve(backend.ptr, a, target, action);
-    return .{ .guarded = @import("statement_effects.zig").requiresCoordination(table), .native = discover_native and table.sql_persistence != null };
+    const effects = @import("statement_effects.zig");
+    const changes_parent_rows = switch (statement) {
+        .insert => |insert| if (insert.conflict) |conflict| conflict.assignments.len != 0 else false,
+        else => true,
+    };
+    const native_target = table.sql_persistence != null;
+    const native_foreign_key = discover_command_scope and native_target and
+        for (table.constraints) |constraint| {
+            if (constraint.kind == .foreign_key) break true;
+        } else false;
+    // Native FK targets need a transaction even when the statement has no
+    // triggers or incoming effects to bind into the ordered statement graph.
+    // An incoming stamp proves coverage without identifying child storage.
+    return .{
+        .guarded = effects.requiresCoordination(table) or native_foreign_key,
+        .command_scope = discover_command_scope and
+            (native_target or (changes_parent_rows and effects.mayHaveIncomingForeignKeys(table))),
+    };
 }
 
 pub fn bind(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {
@@ -2319,12 +2336,14 @@ test "SQL protected mutation admission resolves actual source before session sel
         }
     };
     const a = std.testing.allocator;
-    for ([_][]const u8{
-        "INSERT INTO things(id) VALUES(1)",
-        "UPDATE things SET id=id+1",
-        "DELETE FROM things",
-    }) |sql| {
-        var compiled = try compiler.compile(a, sql, .{});
+    for ([_]struct { sql: []const u8, changes_parent_rows: bool }{
+        .{ .sql = "INSERT INTO things(id) VALUES(1)", .changes_parent_rows = false },
+        .{ .sql = "INSERT INTO things(id) VALUES(1) ON CONFLICT (id) DO NOTHING", .changes_parent_rows = false },
+        .{ .sql = "INSERT INTO things(id) VALUES(1) ON CONFLICT (id) DO UPDATE SET id=2", .changes_parent_rows = true },
+        .{ .sql = "UPDATE things SET id=id+1", .changes_parent_rows = true },
+        .{ .sql = "DELETE FROM things", .changes_parent_rows = true },
+    }) |scenario| {
+        var compiled = try compiler.compile(a, scenario.sql, .{});
         defer compiled.deinit();
         for (0..5) |mode| {
             var probe: Probe = .{ .table = .{ .id = 19, .physical_name = "things", .schema_version = 7, .columns = &.{}, .has_triggers = mode == 1, .has_incoming_foreign_keys = mode == 2, .trigger_functions_active = mode >= 3, .incoming_foreign_keys = if (mode == 4) .{ .coverage_revision = 1, .stamp = .{ .revision = 1, .count = 0, .active_count = 0 } } else null } };
@@ -2334,6 +2353,20 @@ test "SQL protected mutation admission resolves actual source before session sel
             probe.deny = true;
             try std.testing.expectError(error.Forbidden, requiresMutationCoordination(a, backend, compiled.statement));
         }
+        const base: catalog.Table = .{ .id = 19, .physical_name = "things", .schema_version = 7, .columns = &.{} };
+        var probe: Probe = .{ .table = base };
+        const backend: catalog.Backend = .{ .ptr = &probe, .vtable = &.{ .resolve = Probe.resolve, .scan = undefined, .mutate = undefined, .checkpoint = Probe.checkpoint } };
+        try std.testing.expectEqual(MutationAdmission{}, try mutationAdmission(a, backend, compiled.statement, true));
+
+        probe.table.has_incoming_foreign_keys = true;
+        try std.testing.expectEqual(MutationAdmission{ .guarded = true, .command_scope = scenario.changes_parent_rows }, try mutationAdmission(a, backend, compiled.statement, true));
+
+        probe.table = base;
+        probe.table.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(1), .data_generation = 1 };
+        try std.testing.expectEqual(MutationAdmission{ .command_scope = true }, try mutationAdmission(a, backend, compiled.statement, true));
+        probe.table.constraints = &.{.{ .name = "fk", .kind = .foreign_key }};
+        try std.testing.expectEqual(MutationAdmission{ .guarded = true, .command_scope = true }, try mutationAdmission(a, backend, compiled.statement, true));
+        try std.testing.expectEqual(MutationAdmission{}, try mutationAdmission(a, backend, compiled.statement, false));
     }
 }
 

@@ -958,10 +958,10 @@ pub const Adapter = struct {
             });
         }
         const ephemeral = @import("../session/ephemeral_command.zig");
-        var native_scope: ephemeral.Scope = .{};
-        defer native_scope.deinit();
-        var native_binding: ?ephemeral.Scope.Binding = null;
-        defer if (native_binding) |binding| binding.restore(self);
+        var ephemeral_scope: ephemeral.Scope = .{};
+        defer ephemeral_scope.deinit();
+        var ephemeral_binding: ?ephemeral.Scope.Binding = null;
+        defer if (ephemeral_binding) |binding| binding.restore(self);
         var coordinator = session_api.Coordinator{ .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
         var owner = session_api.Adapter{ .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failed else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
         var session = sessions.Session{ .owner = owner.owner(), .scope = .{ .principal = http_server.transactionPrincipal(self.identity.*) orelse "", .database = self.database, .namespace = self.session_namespace orelse self.namespace } };
@@ -1131,7 +1131,7 @@ pub const Adapter = struct {
         // whether this command needs the existing transaction-owned read set.
         // Resolve through the same authenticated/prepared-name backend used
         // by describe; no candidate/default/VM effect occurs before admission.
-        const needs_native_discovery = ephemeral.eligible(self) and self.server.txn_sessions.durable != null;
+        const discover_command_scope = ephemeral.eligible(self) and self.server.txn_sessions.durable != null;
         const mutation_admission = admission: {
             var probe = std.heap.ArenaAllocator.init(alloc);
             defer probe.deinit();
@@ -1158,7 +1158,7 @@ pub const Adapter = struct {
                 self.sql_authority = previous_authority;
                 self.collect_prepared_bindings = previous_collector;
             }
-            break :admission @import("antfly_local_sources").sql_describe.mutationAdmission(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement, needs_native_discovery) catch |err| {
+            break :admission @import("antfly_local_sources").sql_describe.mutationAdmission(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement, discover_command_scope) catch |err| {
                 zig017_return_error = err;
                 return err;
             };
@@ -1177,9 +1177,9 @@ pub const Adapter = struct {
                 zig017_return_error = error.SqlRangeTrackingRequired;
                 break :zig017_failure error.SqlRangeTrackingRequired;
             };
-            if (mutation_admission.native) {
-                try native_scope.start(self, alloc, compiled.statement, parameters);
-                native_binding = native_scope.attach(self);
+            if (mutation_admission.command_scope) {
+                try ephemeral_scope.start(self, alloc, compiled.statement, parameters);
+                ephemeral_binding = ephemeral_scope.attach(self);
                 coordinator.context = self.context;
                 owner.command_fence = self.context.sql_command_fence;
                 owner.connection_id = self.connection_id;
@@ -1223,7 +1223,7 @@ pub const Adapter = struct {
                 var failure = err;
                 if (implicit_guarded) {
                     failure = implicit_scope.failure(err);
-                    if (native_binding != null) native_scope.failed(self.identity.*, failure);
+                    if (ephemeral_binding != null) ephemeral_scope.failed(self.identity.*, failure);
                 } else if (err != error.SqlWriteCapacityUnavailable) {
                     failure = transactionStatementFailure(&session, err);
                 }
@@ -1231,7 +1231,7 @@ pub const Adapter = struct {
                 return failure;
             };
             errdefer result.deinit();
-            if (native_binding != null) native_scope.finish() catch return error.SqlMutationOutcomeUnknown;
+            if (ephemeral_binding != null) ephemeral_scope.finish() catch return error.SqlMutationOutcomeUnknown;
             return result;
         }
         // Allocate no transaction until a transaction-scoped effect actually
