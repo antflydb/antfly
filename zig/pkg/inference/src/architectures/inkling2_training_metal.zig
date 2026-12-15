@@ -359,10 +359,12 @@ pub fn run(model: *decoder.Decoder, p: *const Parameters, tokens: []const u32, t
         break :blk sum / @as(f64, @floatFromInt(supervised));
     };
     if (training) {
-        var idx: usize = model.schedule.len;
-        while (idx > 0) {
-            idx -= 1;
-            const op = model.schedule[idx];
+        // The Metal tape always adds into zero-initialized gradient
+        // slots, including the first reverse visit to a tied layer.
+        var adjoint = checkpoint.Visit.Adjoint{ .pending = &model.schedule };
+        while (try adjoint.next()) |instruction| {
+            const idx = instruction.ordinal;
+            const op = instruction.visit;
             const rec = records[idx];
             var t = T.init(rt, true);
             defer t.deinit();

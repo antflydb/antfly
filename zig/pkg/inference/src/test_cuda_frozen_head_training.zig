@@ -96,6 +96,23 @@ fn checkGradients(softcap: bool) !void {
     var trainer = try training.Trainer.initWithProjection(allocator, &ctx, &blas, if (softcap) device_head else widened, hidden, vocab, rank, rows, if (softcap) .{ .softcapped_bf16 = cap } else .uncapped_f32, 7);
     defer trainer.deinit();
 
+    // Norm reductions reuse the BLAS workspace. An extra gradient can
+    // span several chunks, and must not overwrite the two head norms.
+    const extra_values = try allocator.alloc(f32, 65537);
+    defer allocator.free(extra_values);
+    @memset(extra_values, 0);
+    extra_values[0] = 3;
+    extra_values[65536] = 4;
+    var extra = try cuda.DeviceBuffer.alloc(&ctx, extra_values.len * 4);
+    defer extra.free(&ctx);
+    try extra.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values));
+    try trainer.a.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.a.gradient.len]);
+    try trainer.b.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.b.gradient.len]);
+    const initial_norms = try trainer.gradientNorms(extra);
+    try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 18)), initial_norms.head, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 5), initial_norms.extra, 1e-6);
+    try std.testing.expectEqual(initial_norms.head, try trainer.gradientNorm());
+
     var a: [rank * hidden]f32 = undefined;
     var b: [vocab * rank]f32 = undefined;
     for (&a, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) / 32;
@@ -128,6 +145,7 @@ fn checkGradients(softcap: bool) !void {
         // adapter VJP must be identical for a quantized decoder's cached logits.
         var cached = try training.Trainer.init(allocator, &ctx, &blas, null, hidden, vocab, rank, rows, cap, 7);
         defer cached.deinit();
+        try std.testing.expectEqual(0, cached.base_logits.len);
         try cached.replaceWeights(std.mem.asBytes(&a), std.mem.asBytes(&b));
         const projected: training.Batch = .{ .f32 = batch.f32, .projected = trainer.base_logits, .targets = batch.targets, .rows = rows };
         try std.testing.expectError(error.InvalidShape, cached.evaluate(batch));

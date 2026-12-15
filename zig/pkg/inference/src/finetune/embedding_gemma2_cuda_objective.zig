@@ -191,18 +191,27 @@ pub fn run(compute: *CudaCompute, request: Request) !Result {
     const coefficient_elements = try mul(request.query_count, request.candidate_count);
     const loss_count = try mul(request.query_count, request.dimensions.len);
 
-    var normalized = try compute.allocEmbeddingGemma2TrainingBuffer(try mul(normalized_elements, @sizeOf(f32)));
-    defer compute.releaseEmbeddingGemma2TrainingBuffer(&normalized);
-    var coefficients = try compute.allocEmbeddingGemma2TrainingBuffer(try mul(coefficient_elements, @sizeOf(f32)));
-    defer compute.releaseEmbeddingGemma2TrainingBuffer(&coefficients);
-    var logits = try compute.allocEmbeddingGemma2TrainingBuffer(try mul(coefficient_elements, @sizeOf(f32)));
-    defer compute.releaseEmbeddingGemma2TrainingBuffer(&logits);
-    var normalized_gradients = try compute.allocEmbeddingGemma2TrainingBuffer(try mul(normalized_elements, @sizeOf(f32)));
-    defer compute.releaseEmbeddingGemma2TrainingBuffer(&normalized_gradients);
-    var valid = try compute.allocEmbeddingGemma2TrainingBuffer(request.valid.len);
-    defer compute.releaseEmbeddingGemma2TrainingBuffer(&valid);
-    var targets = try compute.allocEmbeddingGemma2TrainingBuffer(try mul(request.targets.len, @sizeOf(u32)));
-    defer compute.releaseEmbeddingGemma2TrainingBuffer(&targets);
+    // The coefficients consume all logits before either input VJP. Each
+    // dimension runs on one stream, so dNormalized can reuse their slot.
+    const norm_bytes = try mul(normalized_elements, @sizeOf(f32));
+    const coefficient_bytes = try mul(coefficient_elements, @sizeOf(f32));
+    const Slot = enum { normalized, reverse, coefficients, targets, valid };
+    const plan = try buffer_mod.WorkspaceLayout(Slot).initAligned(.init(.{
+        .normalized = norm_bytes,
+        .reverse = @max(norm_bytes, coefficient_bytes),
+        .coefficients = coefficient_bytes,
+        .targets = try mul(request.targets.len, @sizeOf(u32)),
+        .valid = request.valid.len,
+    }), 4);
+    var storage = try compute.allocEmbeddingGemma2TrainingBuffer(plan.bytes);
+    defer compute.releaseEmbeddingGemma2TrainingBuffer(&storage);
+    const views = try plan.bindNamed(storage);
+    const normalized = views.get(.normalized);
+    const coefficients = views.get(.coefficients);
+    const logits = try views.get(.reverse).borrowRange(0, coefficient_bytes);
+    const normalized_gradients = try views.get(.reverse).borrowRange(0, norm_bytes);
+    const valid = views.get(.valid);
+    const targets = views.get(.targets);
     var result = Result{
         .compute = compute,
         .embedding_gradients = try compute.allocEmbeddingGemma2TrainingBuffer(try mul(full_elements, @sizeOf(f32))),
@@ -228,10 +237,10 @@ pub fn run(compute: *CudaCompute, request: Request) !Result {
         const query_bytes = try mul(try mul(request.query_count, width), @sizeOf(f32));
         const candidate_elements = try mul(request.candidate_count, width);
         const candidate_bytes = try mul(candidate_elements, @sizeOf(f32));
-        const query_normalized = DeviceBuffer{ .ptr = normalized.ptr, .len = query_bytes };
-        const candidate_normalized = DeviceBuffer{ .ptr = normalized.ptr + query_bytes, .len = candidate_bytes };
-        const query_gradient = DeviceBuffer{ .ptr = normalized_gradients.ptr, .len = query_bytes };
-        const candidate_gradient = DeviceBuffer{ .ptr = normalized_gradients.ptr + query_bytes, .len = candidate_bytes };
+        const query_normalized = try normalized.borrowRange(0, query_bytes);
+        const candidate_normalized = try normalized.borrowRange(query_bytes, candidate_bytes);
+        const query_gradient = try normalized_gradients.borrowRange(0, query_bytes);
+        const candidate_gradient = try normalized_gradients.borrowRange(query_bytes, candidate_bytes);
         const loss_offset = try mul(try mul(dimension_index, request.query_count), @sizeOf(f32));
         const losses = DeviceBuffer{ .ptr = result.losses.ptr + loss_offset, .len = @as(usize, request.query_count) * @sizeOf(f32) };
         // Match eager cross_entropy's FP32 tensor boundaries: strict GEMM
@@ -250,9 +259,12 @@ pub fn run(compute: *CudaCompute, request: Request) !Result {
             .{ .queries = request.query_count, .candidates = request.candidate_count, .width = dimension, .temperature = request.temperature, .objective_weight = objective_weight },
             request.loss_scale,
         );
-        try cublas.matrix(ctx.stream, @ptrFromInt(query_gradient.ptr), @ptrFromInt(coefficients.ptr), @ptrFromInt(candidate_normalized.ptr), request.query_count, request.candidate_count, width, false, false, false);
+        const similarity = @import("ml").graph.training.Linear{ .rows = request.query_count, .inputs = width, .outputs = request.candidate_count };
+        const dq = similarity.inputGradient();
+        const dc = similarity.weightGradient();
+        try cublas.matrix(ctx.stream, @ptrFromInt(query_gradient.ptr), @ptrFromInt(coefficients.ptr), @ptrFromInt(candidate_normalized.ptr), dq.m, dq.k, dq.n, dq.transpose_left, false, false);
         module.noteCublasF32Matmul();
-        try cublas.matrix(ctx.stream, @ptrFromInt(candidate_gradient.ptr), @ptrFromInt(coefficients.ptr), @ptrFromInt(query_normalized.ptr), request.candidate_count, request.query_count, width, true, false, false);
+        try cublas.matrix(ctx.stream, @ptrFromInt(candidate_gradient.ptr), @ptrFromInt(coefficients.ptr), @ptrFromInt(query_normalized.ptr), dc.m, dc.k, dc.n, dc.transpose_left, false, false);
         module.noteCublasF32Matmul();
         try module.launchPrefixNormalizeVjp(compute.embeddingGemma2TrainingContext(), result.embedding_gradients, normalized_gradients, request.embeddings, .{ .rows = @intCast(rows), .width = dimension, .input_stride = 768 }, 1);
     }

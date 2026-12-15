@@ -78,13 +78,10 @@ pub fn place(allocator: std.mem.Allocator, events: []const Event, placements: *s
     for (events) |event| {
         if (event.produced) {
             if (event.bytes == 0 or live.contains(event.id)) continue;
-            var best: ?usize = null;
-            for (free_blocks.items, 0..) |block, i| {
-                if (block.bytes < event.bytes) continue;
-                if (best == null or block.bytes < free_blocks.items[best.?].bytes) best = i;
-            }
+            var fit = @import("ml").graph.passes.memory.BestFit{ .required = event.bytes };
+            for (free_blocks.items, 0..) |block, i| fit.consider(i, block.bytes);
             var offset: u64 = undefined;
-            if (best) |i| {
+            if (fit.index) |i| {
                 const block = &free_blocks.items[i];
                 offset = block.offset;
                 if (block.bytes == event.bytes) {
@@ -97,15 +94,15 @@ pub fn place(allocator: std.mem.Allocator, events: []const Event, placements: *s
                 // Grow the arena from its trailing free block.
                 const tail = free_blocks.pop().?;
                 offset = tail.offset;
-                result.arena_bytes = offset + event.bytes;
+                result.arena_bytes = try std.math.add(u64, offset, event.bytes);
             } else {
                 offset = result.arena_bytes;
-                result.arena_bytes += event.bytes;
+                result.arena_bytes = try std.math.add(u64, offset, event.bytes);
             }
             try live.put(allocator, event.id, .{ .offset = offset, .bytes = event.bytes });
             try placements.append(allocator, .{ .id = event.id, .offset = offset, .bytes = event.bytes });
             result.values += 1;
-            result.total_bytes += event.bytes;
+            result.total_bytes = try std.math.add(u64, result.total_bytes, event.bytes);
             live_bytes += event.bytes;
             result.peak_live_bytes = @max(result.peak_live_bytes, live_bytes);
         } else if (live.fetchRemove(event.id)) |entry| {

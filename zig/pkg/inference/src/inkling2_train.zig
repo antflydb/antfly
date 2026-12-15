@@ -26,7 +26,7 @@ const state = @import("finetune/inkling2_training_state.zig");
 const full = @import("finetune/inkling2_lora_cuda.zig");
 const attention = @import("architectures/inkling2_attention_weights.zig");
 const controls = @import("finetune/training_controls.zig");
-const GradientWindow = @import("finetune/cuda_gradient_window.zig").Window(3);
+const GradientWindow = full.GradientWindow;
 const checkpoint_io = @import("finetune/cuda_lora_checkpoint.zig");
 const saveAndVerify = checkpoint_io.saveAndVerify;
 const writeResult = @import("finetune/cuda_lora_checkpoint.zig").writeResult;
@@ -469,23 +469,13 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
         const index = finished - completed;
         const step = finished + 1;
         const rate = config.rate(opts.rate, step);
-        var local_sum: f64 = 0;
-        var input_tokens: usize = 0;
-        var supervised: usize = 0;
+        var region = full.UpdateRegion{ .trainer = &trainer, .examples = train, .config = config, .window = &window, .step = step, .rate = rate };
         const start = now();
-        for (0..config.accumulation_steps) |micro| {
-            const row = config.row(finished, micro, world.size, world.rank, train.len);
-            const example = train[row];
-            input_tokens += example.inputs.len;
-            supervised += example.targets.len;
-            local_sum += try trainer.localBackward(example.inputs, example.targets);
-            try window.add(ctx, trainer.gradients(), micro, config.accumulation_steps);
-        }
-        const local_loss = local_sum / @as(f64, @floatFromInt(config.accumulation_steps));
-        const result = try trainer.finishBackward(local_loss);
-        const scale = try config.clipScale(result.gradient_norm);
-        try window.scale(ctx, trainer.gradients(), scale);
-        try trainer.applyUpdate(step, rate);
+        const result = try region.execute();
+        const scale = result.scale;
+        const local_loss = result.loss;
+        const input_tokens = region.input_tokens;
+        const supervised = region.supervised;
         timings[index] = elapsed(start);
         phases.updates += timings[index];
         const global_loss = if (head.group) |group| try group.meanLoss(ctx, local_loss) else local_loss;
@@ -494,7 +484,7 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
         finished = step;
         if (trace_output) |dir| try captureTrajectoryStep(io, dir, &trainer, step);
         if (index == 0) if (qualification) |capture| try capture.capture(arena.allocator(), &trainer);
-        std.debug.print("step {d} loss={d:.6} grad_norm={d:.6} attention_grad_norm={d:.6} input_tokens={d} supervised_tokens={d} seconds={d:.4}\n", .{ step, global_loss, result.gradient_norm, result.attention_gradient_norm, input_tokens, supervised, timings[index] });
+        std.debug.print("step {d} loss={d:.6} grad_norm={d:.6} attention_grad_norm={d:.6} input_tokens={d} supervised_tokens={d} seconds={d:.4}\n", .{ step, global_loss, result.gradient_norm, region.attention_gradient_norm, input_tokens, supervised, timings[index] });
         try metrics.log(.{
             .event = "update",
             .rank = world.rank,
@@ -506,7 +496,7 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
             .global_loss = global_loss,
             .learning_rate = rate,
             .grad_norm = result.gradient_norm,
-            .attention_grad_norm = result.attention_gradient_norm,
+            .attention_grad_norm = region.attention_gradient_norm,
             .clip_scale = scale,
             .input_tokens = input_tokens,
             .supervised_tokens = supervised,

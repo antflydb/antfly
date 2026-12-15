@@ -80,6 +80,10 @@ pub const Encoder = struct {
     training_plan: training.TrainingPlan,
     adapters: *session_mod.ResidentAdapterState,
     limits: planning.Limits,
+    tape_storage: buffer_mod.ResidentWorkspace(cuda_compute) = .{},
+    forward_storage: buffer_mod.ResidentWorkspace(cuda_compute) = .{},
+    backward_storage: buffer_mod.ResidentWorkspace(cuda_compute) = .{},
+    blas_storage: buffer_mod.ResidentWorkspace(cuda_compute) = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -112,34 +116,14 @@ pub const Encoder = struct {
     pub fn encode(self: *Encoder, input: PaddedInput, control: ?InferenceExecutionControl) !ResidentOutput {
         try self.checkInput(input, control);
         const rows = try checkedMul(input.batch, input.sequence);
-        var tape = try tape_mod.ResidentTape.init(self.compute, input.batch, input.sequence);
-        defer tape.deinit();
+        var tape = try tape_mod.ResidentTape.bind(self.compute, &self.tape_storage, input.batch, input.sequence);
         var scratch = try ForwardScratch.init(self, rows, input.batch, input.sequence);
-        defer scratch.deinit();
         errdefer self.compute.synchronizeEmbeddingGemma2Training() catch {};
         try scratch.uploadInput(self, input, try tape.layerCheckpoint(0));
-        var segment: u32 = 0;
-        while (segment < 12) : (segment += 1) {
-            if (control) |value| try value.check();
-            var view = try tape.rewind(segment * 2);
-            const checkpoint = (try tape.layerCheckpoint(segment)).buffer;
-            try forwardLayer(self, &scratch, &view, 0, segment * 2, checkpoint, (try tape.layerCheckpoint(0)).buffer);
-            const second_input = (try view.slot(0, .layer_output_after_scalar)).buffer;
-            try forwardLayer(self, &scratch, &view, 1, segment * 2 + 1, second_input, (try tape.layerCheckpoint(0)).buffer);
-            const layer_output = (try view.slot(1, .layer_output_after_scalar)).buffer;
-            const next = (try tape.layerCheckpoint(segment + 1)).buffer;
-            try next.copyFromDevice(self.compute.embeddingGemma2TrainingContext(), layer_output, next.len);
-        }
-        const final_hidden = (try tape.layerCheckpoint(12)).buffer;
+        var execution = LayerExecutor{ .encoder = self, .scratch = &scratch, .tape = &tape, .control = control };
+        try execution.project();
         const module = try self.compute.encoderMultimodalModule();
         const ctx = self.compute.embeddingGemma2TrainingContext();
-        try module.launchTrainingRmsNorm(ctx, scratch.final_norm, final_hidden, try self.compute.embeddingGemma2Bf16Weight(arch.WeightNames.final_norm), @intCast(rows), 512, self.config.rms_norm_eps);
-        try projection.forward(self.compute, self.adapters, embedding_projection_adapter_index, arch.WeightNames.output_projection, scratch.final_norm, rows, 512, 768, self.training_plan.alpha, .{
-            .output_bf16 = scratch.projected,
-            .low_rank_bf16 = scratch.low_rank,
-            .delta_bf16 = scratch.delta,
-            .workspace = scratch.workspace,
-        });
         var output = ResidentOutput{
             .buffer = try self.compute.allocEmbeddingGemma2TrainingBuffer(try checkedBytes(input.batch, 768, @sizeOf(f32))),
             .batch = input.batch,
@@ -159,41 +143,30 @@ pub const Encoder = struct {
         const rows = try checkedMul(input.batch, input.sequence);
         if (d_embedding_f32.ptr == 0 or d_embedding_f32.len < try checkedBytes(input.batch, 768, @sizeOf(f32)))
             return error.InvalidEmbeddingGemma2EncoderGradient;
-        var tape = try tape_mod.ResidentTape.init(self.compute, input.batch, input.sequence);
-        defer tape.deinit();
+        var tape = try tape_mod.ResidentTape.bind(self.compute, &self.tape_storage, input.batch, input.sequence);
         var forward = try ForwardScratch.init(self, rows, input.batch, input.sequence);
-        defer forward.deinit();
         var backward = try BackwardScratch.init(self, rows, input.batch, input.sequence);
-        defer backward.deinit();
         errdefer self.compute.synchronizeEmbeddingGemma2Training() catch {};
         try forward.uploadInput(self, input, try tape.layerCheckpoint(0));
-        try buildCheckpoints(self, &forward, &tape, control);
+        var execution = LayerExecutor{ .encoder = self, .scratch = &forward, .tape = &tape, .control = control, .backward = &backward };
+        try execution.project();
         const module = try self.compute.encoderMultimodalModule();
         const ctx = self.compute.embeddingGemma2TrainingContext();
-        const final_hidden = (try tape.layerCheckpoint(12)).buffer;
-        try module.launchTrainingRmsNorm(ctx, forward.final_norm, final_hidden, try self.compute.embeddingGemma2Bf16Weight(arch.WeightNames.final_norm), @intCast(rows), 512, self.config.rms_norm_eps);
-        try projection.forward(self.compute, self.adapters, embedding_projection_adapter_index, arch.WeightNames.output_projection, forward.final_norm, rows, 512, 768, self.training_plan.alpha, .{ .output_bf16 = forward.projected, .low_rank_bf16 = forward.low_rank, .delta_bf16 = forward.delta, .workspace = forward.workspace });
+        const final_hidden = try execution.load(schedule.count);
         try module.launchMeanL2Vjp(ctx, backward.g[0], d_embedding_f32, forward.projected, forward.mask, input.batch, input.sequence, 768);
-        try projection.backward(self.compute, self.adapters, embedding_projection_adapter_index, arch.WeightNames.output_projection, forward.final_norm, forward.low_rank, backward.g[0], rows, 512, 768, self.training_plan.alpha, backward.projectionBuffers(1, 2, 3, 4, 5, 6, forward.workspace));
+        try projection.backward(self.compute, self.adapters, embedding_projection_adapter_index, arch.WeightNames.output_projection, forward.final_norm, forward.low_rank, backward.g[0], rows, 512, 768, self.training_plan.alpha, backward.projectionBuffers(1, 2, 3, 4, 5, forward.workspace));
         try module.launchTrainingRmsNormInputVjp(ctx, backward.g[0], backward.g[1], final_hidden, try self.compute.embeddingGemma2Bf16Weight(arch.WeightNames.final_norm), @intCast(rows), 512, self.config.rms_norm_eps);
-        var segment: i32 = 11;
-        while (segment >= 0) : (segment -= 1) {
-            if (control) |value| try value.check();
-            const start: u32 = @intCast(segment * 2);
-            var view = try tape.rewind(start);
-            const checkpoint = (try tape.layerCheckpoint(@intCast(segment))).buffer;
-            try forwardLayer(self, &forward, &view, 0, start, checkpoint, (try tape.layerCheckpoint(0)).buffer);
-            try forwardLayer(self, &forward, &view, 1, start + 1, (try view.slot(0, .layer_output_after_scalar)).buffer, (try tape.layerCheckpoint(0)).buffer);
-            const immutable = (try tape.layerCheckpoint(0)).buffer;
-            try backwardLayer(self, &forward, &backward, &view, 1, start + 1, immutable, backward.g[0]);
-            try backwardLayer(self, &forward, &backward, &view, 0, start, immutable, backward.g[0]);
-        }
+        try schedule.backward(&execution);
         try self.compute.synchronizeEmbeddingGemma2Training();
         if (control) |value| try value.check();
     }
 
     pub fn deinit(self: *Encoder) void {
         self.compute.synchronizeEmbeddingGemma2Training() catch {};
+        self.blas_storage.deinit(self.compute);
+        self.backward_storage.deinit(self.compute);
+        self.forward_storage.deinit(self.compute);
+        self.tape_storage.deinit(self.compute);
         self.* = undefined;
     }
 
@@ -204,44 +177,76 @@ pub const Encoder = struct {
     }
 };
 
-fn buildCheckpoints(encoder: *Encoder, scratch: *ForwardScratch, tape: *tape_mod.ResidentTape, control: ?InferenceExecutionControl) !void {
-    var segment: u32 = 0;
-    while (segment < 12) : (segment += 1) {
-        if (control) |value| try value.check();
-        var view = try tape.rewind(segment * 2);
-        try forwardLayer(encoder, scratch, &view, 0, segment * 2, (try tape.layerCheckpoint(segment)).buffer, (try tape.layerCheckpoint(0)).buffer);
-        try forwardLayer(encoder, scratch, &view, 1, segment * 2 + 1, (try view.slot(0, .layer_output_after_scalar)).buffer, (try tape.layerCheckpoint(0)).buffer);
-        const next = (try tape.layerCheckpoint(segment + 1)).buffer;
-        try next.copyFromDevice(encoder.compute.embeddingGemma2TrainingContext(), (try view.slot(1, .layer_output_after_scalar)).buffer, next.len);
-    }
+const schedule = @import("ml").graph.checkpoint.Segments.init(24, .{ .layer_interval = tape_mod.segment_layers }) catch unreachable;
+comptime {
+    if (schedule.count + 1 != tape_mod.checkpoint_count) @compileError("checkpoint layout mismatch");
 }
 
-const BackwardScratch = struct {
+// Typed device lowering for the graph's checkpointed chain. Only device
+// views cross layer boundaries. The immutable input also feeds skip paths.
+const LayerExecutor = struct {
     encoder: *Encoder,
-    owned: std.ArrayListUnmanaged(DeviceBuffer) = .empty,
-    g: [10]DeviceBuffer = @splat(.{}),
-    score: DeviceBuffer = .{},
+    scratch: *ForwardScratch,
+    tape: *tape_mod.ResidentTape,
+    control: ?InferenceExecutionControl,
+    backward: ?*BackwardScratch = null,
+
+    pub fn rewind(self: *LayerExecutor, start: u32) !tape_mod.SegmentView {
+        if (self.control) |value| try value.check();
+        return self.tape.rewind(start);
+    }
+
+    pub fn load(self: *LayerExecutor, boundary: u32) !DeviceBuffer {
+        return (try self.tape.layerCheckpoint(boundary)).buffer;
+    }
+
+    pub fn save(self: *LayerExecutor, boundary: u32, value: DeviceBuffer) !void {
+        const dest = try self.load(boundary);
+        try dest.copyFromDevice(self.encoder.compute.embeddingGemma2TrainingContext(), value, dest.len);
+    }
+
+    pub fn forward(self: *LayerExecutor, view: *tape_mod.SegmentView, relative: u32, layer: u32, input: DeviceBuffer) !DeviceBuffer {
+        try forwardLayer(self.encoder, self.scratch, view, relative, layer, input, try self.load(0));
+        return (try view.slot(relative, .layer_output_after_scalar)).buffer;
+    }
+
+    pub fn vjp(self: *LayerExecutor, view: *tape_mod.SegmentView, relative: u32, layer: u32) !void {
+        const grad = self.backward orelse return error.MissingBackwardScratch;
+        try backwardLayer(self.encoder, self.scratch, grad, view, relative, layer, try self.load(0), grad.g[0]);
+    }
+
+    fn project(self: *LayerExecutor) !void {
+        try schedule.forward(self);
+        const final_hidden = (try self.tape.layerCheckpoint(schedule.count)).buffer;
+        const module = try self.encoder.compute.encoderMultimodalModule();
+        const ctx = self.encoder.compute.embeddingGemma2TrainingContext();
+        try module.launchTrainingRmsNorm(ctx, self.scratch.final_norm, final_hidden, try self.encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.final_norm), @intCast(self.scratch.rows), 512, self.encoder.config.rms_norm_eps);
+        try projection.forward(self.encoder.compute, self.encoder.adapters, embedding_projection_adapter_index, arch.WeightNames.output_projection, self.scratch.final_norm, self.scratch.rows, 512, 768, self.encoder.training_plan.alpha, .{
+            .output_bf16 = self.scratch.projected,
+            .low_rank_bf16 = self.scratch.low_rank,
+            .delta_bf16 = self.scratch.delta,
+            .workspace = self.scratch.workspace,
+        });
+    }
+};
+
+const BackwardScratch = struct {
+    g: [10]DeviceBuffer,
+    score: DeviceBuffer,
 
     fn init(encoder: *Encoder, rows: usize, batch: u32, sequence: u32) !BackwardScratch {
-        var self = BackwardScratch{ .encoder = encoder };
-        errdefer self.deinit();
-        for (&self.g) |*value| value.* = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(f32)));
-        self.score = try self.alloc(try checkedBytes(try checkedMul(try checkedMul(batch, 4), sequence), sequence, @sizeOf(f32)));
-        return self;
+        const stride = try checkedBytes(rows, 2048, @sizeOf(f32));
+        const score = try checkedBytes(try checkedMul(try checkedMul(batch, 4), sequence), sequence, @sizeOf(f32));
+        const Slot = enum { planes, score };
+        const plan = try buffer_mod.WorkspaceLayout(Slot).init(.init(.{ .planes = try checkedMul(10, stride), .score = score }));
+        const storage = try encoder.backward_storage.acquire(encoder.compute, plan.bytes);
+        const views = try plan.bindNamed(storage);
+        var g: [10]DeviceBuffer = undefined;
+        for (&g, 0..) |*plane, i| plane.* = try views.get(.planes).borrowRange(i * stride, stride);
+        return .{ .g = g, .score = views.get(.score) };
     }
-    fn alloc(self: *BackwardScratch, bytes: usize) !DeviceBuffer {
-        var value = try self.encoder.compute.allocEmbeddingGemma2TrainingBuffer(bytes);
-        errdefer self.encoder.compute.releaseEmbeddingGemma2TrainingBuffer(&value);
-        try self.owned.append(self.encoder.allocator, value);
-        return value;
-    }
-    fn projectionBuffers(self: *BackwardScratch, dx: usize, scaled: usize, dy_bf16: usize, input: usize, low_rank: usize, dz: usize, workspace: DeviceBuffer) projection.BackwardBuffers {
-        return .{ .dx_f32 = self.g[dx], .dy_scaled_f32 = self.g[scaled], .dy_bf16 = bf16View(self.g[dy_bf16]), .input_f32 = self.g[input], .low_rank_f32 = self.g[low_rank], .dz_f32 = self.g[dz], .workspace = workspace };
-    }
-    fn deinit(self: *BackwardScratch) void {
-        self.encoder.compute.synchronizeEmbeddingGemma2Training() catch {};
-        for (self.owned.items) |*value| self.encoder.compute.releaseEmbeddingGemma2TrainingBuffer(value);
-        self.owned.deinit(self.encoder.allocator);
+    fn projectionBuffers(self: *BackwardScratch, dx: usize, scaled: usize, dy_bf16: usize, input: usize, low_rank: usize, workspace: DeviceBuffer) projection.BackwardBuffers {
+        return .{ .dx_f32 = self.g[dx], .dy_scaled_f32 = self.g[scaled], .dy_bf16 = bf16View(self.g[dy_bf16]), .input_f32 = self.g[input], .low_rank_f32 = self.g[low_rank], .workspace = workspace };
     }
 };
 
@@ -285,10 +290,10 @@ fn backwardLayer(encoder: *Encoder, forward: *ForwardScratch, backward: *Backwar
     try module.launchResidualVjp(ctx, backward.g[3], backward.g[4], backward.g[2], null, count, 1, 0);
     try module.launchTrainingRmsNormInputVjp(ctx, backward.g[5], backward.g[4], ffn_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
     try module.launchTrainingRmsNorm(ctx, forward.a, ffn_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "pre_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try loraBackward(encoder, forward, backward, layer, .down_proj, (try segment.slot(relative, .gate_post_activation)).buffer, backward.g[5], rows, 2048, 512, 6, .{ 4, 7, 8, 2, 9 }, &name);
+    try loraBackward(encoder, forward, backward, layer, .down_proj, (try segment.slot(relative, .gate_post_activation)).buffer, backward.g[5], rows, 2048, 512, 6, .{ 4, 7, 8, 2 }, &name);
     try module.launchGeluMulVjp(ctx, backward.g[4], backward.g[5], backward.g[6], (try segment.slot(relative, .gate_pre_activation)).buffer, (try segment.slot(relative, .up_projection)).buffer, @intCast(rows * 2048));
-    try loraBackward(encoder, forward, backward, layer, .gate_proj, forward.a, backward.g[4], rows, 512, 2048, 6, .{ 7, 8, 9, 2, 4 }, &name);
-    try loraBackward(encoder, forward, backward, layer, .up_proj, forward.a, backward.g[5], rows, 512, 2048, 7, .{ 8, 9, 2, 4, 5 }, &name);
+    try loraBackward(encoder, forward, backward, layer, .gate_proj, forward.a, backward.g[4], rows, 512, 2048, 6, .{ 7, 8, 9, 2 }, &name);
+    try loraBackward(encoder, forward, backward, layer, .up_proj, forward.a, backward.g[5], rows, 512, 2048, 7, .{ 8, 9, 2, 4 }, &name);
     try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[6], backward.g[7], count);
     try module.launchTrainingRmsNormInputVjp(ctx, backward.g[7], backward.g[6], ffn_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "pre_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
     try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[3], backward.g[7], count);
@@ -297,7 +302,7 @@ fn backwardLayer(encoder: *Encoder, forward: *ForwardScratch, backward: *Backwar
     const attention_branch = (try segment.slot(relative, .attention_residual)).buffer;
     try module.launchResidualVjp(ctx, backward.g[8], backward.g[5], backward.g[3], null, count, 1, 0);
     try module.launchTrainingRmsNormInputVjp(ctx, backward.g[6], backward.g[5], attention_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_attention_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try loraBackward(encoder, forward, backward, layer, .o_proj, (try segment.slot(relative, .attention_context)).buffer, backward.g[6], rows, qw, 512, 7, .{ 3, 9, 1, 2, 6 }, &name);
+    try loraBackward(encoder, forward, backward, layer, .o_proj, (try segment.slot(relative, .attention_context)).buffer, backward.g[6], rows, qw, 512, 7, .{ 3, 9, 1, 2 }, &name);
     const shape = attention.Shape{ .batch = forward.batch, .sequence = forward.sequence, .kv_heads = geometry.kv_heads, .head_dim = geometry.head_dim, .local_radius = if (geometry.kind == .sliding_attention) 512 else 0 };
     try attention.backward(encoder.compute, (try segment.slot(relative, .q_post_rope)).buffer, (try segment.slot(relative, .k_post_rope)).buffer, (try segment.slot(relative, .v_post_norm)).buffer, (try segment.slot(relative, .attention_probabilities)).buffer, backward.g[7], shape, .{ .q_packed_f32 = forward.q_packed, .k_packed_f32 = forward.k_packed, .v_packed_f32 = forward.v_packed, .dcontext_packed_f32 = forward.context_packed, .dprobabilities_f32 = forward.scores, .dscores_f32 = backward.score, .dq_packed_f32 = backward.g[1], .dk_packed_f32 = backward.g[2], .dv_packed_f32 = backward.g[3], .dq_f32 = backward.g[4], .dk_f32 = backward.g[5], .dv_f32 = backward.g[6], .workspace = forward.workspace });
     const layer_config = try encoder.config.layer(layer);
@@ -306,9 +311,9 @@ fn backwardLayer(encoder: *Encoder, forward: *ForwardScratch, backward: *Backwar
     try module.launchTrainingRmsNormInputVjp(ctx, backward.g[4], backward.g[2], (try segment.slot(relative, .k_pre_norm)).buffer, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.k_norm.weight")), @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
     try loraForward(encoder, forward, layer, .v_proj, normed, forward.d, rows, 512, kvw, &name);
     try module.launchTrainingRmsNormInputVjp(ctx, backward.g[5], backward.g[6], forward.d, null, @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
-    try loraBackward(encoder, forward, backward, layer, .q_proj, normed, backward.g[3], rows, 512, qw, 6, .{ 1, 2, 7, 9, 3 }, &name);
-    try loraBackward(encoder, forward, backward, layer, .k_proj, normed, backward.g[4], rows, 512, kvw, 7, .{ 1, 2, 9, 3, 4 }, &name);
-    try loraBackward(encoder, forward, backward, layer, .v_proj, normed, backward.g[5], rows, 512, kvw, 9, .{ 1, 2, 3, 4, 5 }, &name);
+    try loraBackward(encoder, forward, backward, layer, .q_proj, normed, backward.g[3], rows, 512, qw, 6, .{ 1, 2, 7, 9 }, &name);
+    try loraBackward(encoder, forward, backward, layer, .k_proj, normed, backward.g[4], rows, 512, kvw, 7, .{ 1, 2, 9, 3 }, &name);
+    try loraBackward(encoder, forward, backward, layer, .v_proj, normed, backward.g[5], rows, 512, kvw, 9, .{ 1, 2, 3, 4 }, &name);
     // Eager autograd schedules the shared Q/K/V projection input in reverse
     // forward order: V, K, then Q. BF16 addition is non-associative, so retain
     // the measured `(V + K) + Q` grouping rather than `(Q + K) + V`.
@@ -319,14 +324,15 @@ fn backwardLayer(encoder: *Encoder, forward: *ForwardScratch, backward: *Backwar
     if (dout.ptr != backward.g[8].ptr) try dout.copyFromDevice(ctx, backward.g[8], try checkedBytes(rows, 512, @sizeOf(f32)));
 }
 
-const ProjectionTemps = [5]usize;
+const ProjectionTemps = [4]usize;
 
 fn loraBackward(encoder: *Encoder, forward: *ForwardScratch, backward: *BackwardScratch, layer: u32, target: training.Target, input: DeviceBuffer, dy: DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize, dx: usize, temps: ProjectionTemps, name_buffer: []u8) !void {
     const specs = try training.projectionSpecs(layer);
     const spec = specs[@backingInt(target)];
     const name = try spec.name(name_buffer, layer);
-    try projection.forward(encoder.compute, encoder.adapters, try layerAdapterIndex(layer, target), name, input, rows, in_dim, out_dim, encoder.training_plan.alpha, .{ .output_bf16 = forward.d, .low_rank_bf16 = forward.low_rank, .delta_bf16 = forward.delta, .workspace = forward.workspace });
-    try projection.backward(encoder.compute, encoder.adapters, try layerAdapterIndex(layer, target), name, input, forward.low_rank, dy, rows, in_dim, out_dim, encoder.training_plan.alpha, backward.projectionBuffers(dx, temps[0], temps[1], temps[2], temps[3], temps[4], forward.workspace));
+    const index = try layerAdapterIndex(layer, target);
+    try projection.replayRank(encoder.compute, encoder.adapters, index, input, forward.low_rank, forward.workspace, rows, in_dim);
+    try projection.backward(encoder.compute, encoder.adapters, index, name, input, forward.low_rank, dy, rows, in_dim, out_dim, encoder.training_plan.alpha, backward.projectionBuffers(dx, temps[0], temps[1], temps[2], temps[3], forward.workspace));
 }
 
 fn bf16View(buffer: DeviceBuffer) DeviceBuffer {
@@ -334,11 +340,9 @@ fn bf16View(buffer: DeviceBuffer) DeviceBuffer {
 }
 
 const ForwardScratch = struct {
-    encoder: *Encoder,
     batch: u32,
     sequence: u32,
     rows: usize,
-    owned: std.ArrayListUnmanaged(DeviceBuffer) = .empty,
     mask: DeviceBuffer,
     ids: DeviceBuffer,
     workspace: DeviceBuffer,
@@ -357,37 +361,50 @@ const ForwardScratch = struct {
     projected: DeviceBuffer,
 
     fn init(encoder: *Encoder, rows: usize, batch: u32, sequence: u32) !ForwardScratch {
-        var self = ForwardScratch{ .encoder = encoder, .batch = batch, .sequence = sequence, .rows = rows, .mask = .{}, .ids = .{}, .workspace = .{}, .low_rank = .{}, .delta = .{}, .a = .{}, .b = .{}, .c = .{}, .d = .{}, .q_packed = .{}, .k_packed = .{}, .v_packed = .{}, .scores = .{}, .context_packed = .{}, .final_norm = .{}, .projected = .{} };
-        errdefer self.deinit();
-        self.mask = try self.alloc(try checkedBytes(rows, 1, @sizeOf(i64)));
-        self.ids = try self.alloc(try checkedBytes(rows, 1, @sizeOf(i64)));
-        self.workspace = try self.alloc(32 * 1024 * 1024);
-        self.low_rank = try self.alloc(try checkedBytes(rows, encoder.training_plan.rank, @sizeOf(u16)));
-        self.delta = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(u16)));
-        self.a = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(u16)));
-        self.b = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(u16)));
-        self.c = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(u16)));
-        self.d = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(u16)));
-        self.q_packed = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(f32)));
-        self.k_packed = try self.alloc(try checkedBytes(rows, 512, @sizeOf(f32)));
-        self.v_packed = try self.alloc(try checkedBytes(rows, 512, @sizeOf(f32)));
-        self.scores = try self.alloc(try checkedBytes(try checkedMul(try checkedMul(batch, 4), sequence), sequence, @sizeOf(f32)));
-        self.context_packed = try self.alloc(try checkedBytes(rows, 2048, @sizeOf(f32)));
-        self.final_norm = try self.alloc(try checkedBytes(rows, 512, @sizeOf(u16)));
-        self.projected = try self.alloc(try checkedBytes(rows, 768, @sizeOf(u16)));
-        return self;
-    }
-
-    fn alloc(self: *ForwardScratch, bytes: usize) !DeviceBuffer {
-        var value = try self.encoder.compute.allocEmbeddingGemma2TrainingBuffer(bytes);
-        errdefer self.encoder.compute.releaseEmbeddingGemma2TrainingBuffer(&value);
-        try self.owned.append(self.encoder.allocator, value);
-        return value;
-    }
-    fn deinit(self: *ForwardScratch) void {
-        self.encoder.compute.synchronizeEmbeddingGemma2Training() catch {};
-        for (self.owned.items) |*value| self.encoder.compute.releaseEmbeddingGemma2TrainingBuffer(value);
-        self.owned.deinit(self.encoder.allocator);
+        const Slot = enum { a, b, c, d, delta, q_packed, k_packed, v_packed, context_packed, scores, mask, low_rank };
+        const wide = try checkedBytes(rows, 2048, @sizeOf(u16));
+        const packed_bytes = try checkedBytes(rows, 2048, @sizeOf(f32));
+        const kv = try checkedBytes(rows, 512, @sizeOf(f32));
+        const plan = try buffer_mod.WorkspaceLayout(Slot).init(.init(.{
+            .a = wide,
+            .b = wide,
+            .c = wide,
+            .d = wide,
+            .delta = wide,
+            .q_packed = packed_bytes,
+            .k_packed = kv,
+            .v_packed = kv,
+            .context_packed = packed_bytes,
+            .scores = try checkedBytes(try checkedMul(try checkedMul(batch, 4), sequence), sequence, @sizeOf(f32)),
+            .mask = try checkedBytes(rows, 1, @sizeOf(i64)),
+            .low_rank = try checkedBytes(rows, encoder.training_plan.rank, @sizeOf(u16)),
+        }));
+        const storage = try encoder.forward_storage.acquire(encoder.compute, plan.bytes);
+        const views = try plan.bindNamed(storage);
+        const workspace = try encoder.blas_storage.acquire(encoder.compute, 32 * 1024 * 1024);
+        // Lookup precedes every layer. The output projection and its VJP
+        // finish before any layer replay. Both can borrow layer scratch.
+        return .{
+            .batch = batch,
+            .sequence = sequence,
+            .rows = rows,
+            .a = views.get(.a),
+            .b = views.get(.b),
+            .c = views.get(.c),
+            .d = views.get(.d),
+            .mask = views.get(.mask),
+            .workspace = workspace,
+            .low_rank = views.get(.low_rank),
+            .delta = views.get(.delta),
+            .q_packed = views.get(.q_packed),
+            .k_packed = views.get(.k_packed),
+            .v_packed = views.get(.v_packed),
+            .context_packed = views.get(.context_packed),
+            .scores = views.get(.scores),
+            .ids = try views.get(.a).borrowRange(0, views.get(.mask).len),
+            .final_norm = try views.get(.a).borrowRange(0, try checkedBytes(rows, 512, @sizeOf(u16))),
+            .projected = try views.get(.b).borrowRange(0, try checkedBytes(rows, 768, @sizeOf(u16))),
+        };
     }
     fn uploadInput(self: *ForwardScratch, encoder: *Encoder, input: PaddedInput, checkpoint: tape_mod.TypedView) !void {
         const ctx = encoder.compute.embeddingGemma2TrainingContext();

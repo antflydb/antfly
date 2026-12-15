@@ -172,18 +172,10 @@ pub const Tape = struct {
             .a_grad = adapter * weights.lora_projection_weights.len,
             .b_grad = adapter * weights.lora_projection_weights.len,
         });
-        offset = 0;
-        var starts: std.EnumArray(Temp, usize) = undefined;
-        for (std.enums.values(Temp)) |id| {
-            offset = std.mem.alignForward(usize, offset, 256);
-            starts.set(id, offset);
-            offset = try std.math.add(usize, offset, sizes.get(id));
-        }
-        var scratch = try Buffer.alloc(ctx, offset);
+        const plan = try cuda.WorkspaceLayout(Temp).init(sizes);
+        var scratch = try Buffer.alloc(ctx, plan.bytes);
         errdefer scratch.free(ctx);
-        var regions: std.EnumArray(Temp, Buffer) = undefined;
-        for (std.enums.values(Temp)) |id|
-            regions.set(id, try scratch.borrowRange(starts.get(id), sizes.get(id)));
+        const regions = try plan.bindNamed(scratch);
         return .{
             .ctx = ctx,
             .rows = rows,

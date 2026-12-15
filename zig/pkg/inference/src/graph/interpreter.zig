@@ -3290,7 +3290,7 @@ pub fn executeNode(
         // This opt-in backward profile requires the resident executor's
         // admitted FP32 reduction kernel. CPU/Metal default VJPs remain
         // decomposed; do not silently replace requested fused arithmetic.
-        .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
+        .fused_training, .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
 
         .fused_softmax => |attrs| {
             const input_ct = V.get(ins[0]);

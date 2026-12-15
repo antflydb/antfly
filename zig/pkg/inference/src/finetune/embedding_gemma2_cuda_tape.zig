@@ -116,7 +116,7 @@ pub const SegmentView = struct {
         if (planned.byte_offset > self.arena.len or planned.byte_len > self.arena.len - planned.byte_offset)
             return error.InvalidEmbeddingGemma2TapeView;
         return .{
-            .buffer = .{ .ptr = self.arena.ptr + planned.byte_offset, .len = planned.byte_len },
+            .buffer = try self.arena.borrowRange(planned.byte_offset, planned.byte_len),
             .dtype = planned.dtype,
             .elements = planned.elements,
         };
@@ -158,24 +158,17 @@ pub const ArenaPlan = struct {
 };
 
 pub const ResidentTape = struct {
-    compute: *CudaCompute,
     plan: ArenaPlan,
     segment_buffer: DeviceBuffer,
     checkpoint_buffer: DeviceBuffer,
     current_start_layer: ?u32 = null,
 
-    pub fn init(compute: *CudaCompute, batch: u32, sequence: u32) !ResidentTape {
+    pub fn bind(compute: *CudaCompute, workspace: *buffer_mod.ResidentWorkspace(cuda_compute), batch: u32, sequence: u32) !ResidentTape {
         const plan = try ArenaPlan.init(batch, sequence);
-        var result = ResidentTape{
-            .compute = compute,
-            .plan = plan,
-            .segment_buffer = .{},
-            .checkpoint_buffer = .{},
-        };
-        errdefer result.deinit();
-        result.segment_buffer = try compute.allocEmbeddingGemma2TrainingBuffer(plan.max_segment_bytes);
-        result.checkpoint_buffer = try compute.allocEmbeddingGemma2TrainingBuffer(plan.checkpoint_bytes);
-        return result;
+        const layout = try buffer_mod.WorkspaceLayout(2).init(.{ plan.max_segment_bytes, plan.checkpoint_bytes });
+        const storage = try workspace.acquire(compute, layout.bytes);
+        const views = try layout.bind(storage);
+        return .{ .plan = plan, .segment_buffer = views[0], .checkpoint_buffer = views[1] };
     }
 
     /// Reuse the consolidated segment arena for the requested two-layer pair.
@@ -186,7 +179,7 @@ pub const ResidentTape = struct {
         self.current_start_layer = start_layer;
         return .{
             .layout = layout,
-            .arena = .{ .ptr = self.segment_buffer.ptr, .len = layout.total_bytes },
+            .arena = try self.segment_buffer.borrowRange(0, layout.total_bytes),
         };
     }
 
@@ -201,16 +194,7 @@ pub const ResidentTape = struct {
         const bytes = std.math.mul(usize, elements, @sizeOf(u16)) catch return error.EmbeddingGemma2TapeOverflow;
         if (offset > self.checkpoint_buffer.len or bytes > self.checkpoint_buffer.len - offset)
             return error.InvalidEmbeddingGemma2TapeView;
-        return .{ .buffer = .{ .ptr = self.checkpoint_buffer.ptr + offset, .len = bytes }, .dtype = .bf16, .elements = elements };
-    }
-
-    /// Training kernels are asynchronous. Drain before releasing either slab
-    /// so an error path cannot recycle memory still referenced by the stream.
-    pub fn deinit(self: *ResidentTape) void {
-        self.compute.synchronizeEmbeddingGemma2Training() catch {};
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.checkpoint_buffer);
-        self.compute.releaseEmbeddingGemma2TrainingBuffer(&self.segment_buffer);
-        self.* = undefined;
+        return .{ .buffer = try self.checkpoint_buffer.borrowRange(offset, bytes), .dtype = .bf16, .elements = elements };
     }
 };
 
@@ -234,8 +218,7 @@ fn slotElements(slot: training.TapeSlot, batch: u32, sequence: u32, geometry: tr
 }
 
 fn alignForward(value: usize, boundary: usize) !usize {
-    const with_padding = std.math.add(usize, value, boundary - 1) catch return error.EmbeddingGemma2TapeOverflow;
-    return with_padding & ~(boundary - 1);
+    return @import("ml").graph.passes.memory.alignedBytes(value, boundary) catch error.EmbeddingGemma2TapeOverflow;
 }
 
 test "EmbeddingGemma2 CUDA tape uses exact local and global geometry" {

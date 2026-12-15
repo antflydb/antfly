@@ -1,5 +1,7 @@
 # Plan execution
 
+See [shared training graphs](training-graph.md) for semantic capture, differentiation and resident custom adjoints.
+
 Plan execution turns an eager model forward into a graph that an executor can
 rewrite and replay, without changing the forward. It follows ggml and
 llama.cpp: the model code rebuilds its graph on every call, each backend call
@@ -29,6 +31,7 @@ classified by its signature:
 |---|---|---|
 | lazy | tensors, plain values, slices and request structs in; `!CT` or `!?CT` out | Becomes a node; slices and requests are copied |
 | eager | anything the host reads (readbacks, shapes, non-tensor results) | Ends the segment, runs, wraps result tensors |
+| borrowed | residual variants, grouped segment attention, paged GQA | Ends the segment and translates nested tensor handles while caller metadata is live |
 | free | `freeTensor` | Records the end of a lifetime |
 | weight | `getWeight` | One shared handle per name; not a node, never ends a segment |
 | query | `traits.isQuery` (`backendKind`) | Answered by the wrapped backend at once; never ends a segment |
@@ -36,11 +39,13 @@ classified by its signature:
 
 A request struct is a `*const` struct whose fields are tensors, plain values or
 slices of plain values. The plan keeps its own copy, so a request built in a
-temporary can be deferred. Of the 326 top-level entries, 202 are deferred, 83
-run at once and 41 are unsupported (`compute.coverage`,
-`compute.unsupported_entries`): training entries, paged KV caches, whole
-decoder blocks and a few entries with nested requests. Entries inside
-`VTable.regions` are not wrapped; architecture code sees them as absent.
+temporary can be deferred. See `compute.coverage` and
+`compute.unsupported_entries` for the current top-level counts and gaps.
+Borrowed calls skip outcome prediction because their request state is not
+represented in a guide signature. Semantic capture also consumes host
+slices and requests synchronously to preserve runtime operand identity.
+Region entries are hidden by default. Semantic capture supplies a bridge
+for local relative audio attention.
 
 Entries in `traits.borrowsOperands` run eagerly, because their result aliases
 host memory the plan cannot keep alive.

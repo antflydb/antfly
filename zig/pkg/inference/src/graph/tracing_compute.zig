@@ -35,6 +35,7 @@ const Shape = ml.graph.Shape;
 const DType = ml.graph.DType;
 const OpCode = ml.graph.OpCode;
 
+const plan = @import("../plan/compute.zig");
 const CT = contracts.CT;
 const ComputeBackend = ops.ComputeBackend;
 const BackendKind = contracts.BackendKind;
@@ -191,11 +192,15 @@ pub const TracingCompute = struct {
     }
     pub fn namedRuntimeInput(cb: *const ops.ComputeBackend, name: []const u8, shape: Shape) !CT {
         if (cb.kind() != .graph) return error.UnsupportedProgramTransport;
-        const self = fromCtx(cb.ptr);
+        const recorder = plan.PlanCompute.fromBackend(cb);
+        const inner = if (recorder) |p| &p.inner else cb;
+        if (inner.vtable != &vtable) return error.UnsupportedProgramTransport;
+        const self = fromCtx(inner.ptr);
         for (self.runtime_inputs.items) |input| {
             if (!std.mem.eql(u8, self.graph.parameterName(self.graph.node(input.node)), name)) continue;
             if (!input.shape.eq(shape)) return error.InvalidInputShape;
-            return self.makeHandle(input.node);
+            const value = try self.makeHandle(input.node);
+            return if (recorder) |p| p.adopt(value) else value;
         }
         return error.MissingProgramInput;
     }
@@ -245,6 +250,29 @@ pub const TracingCompute = struct {
         const g = self.graph;
         self.graph = Graph.init(self.allocator);
         return g;
+    }
+
+    /// Use the same generated vtable and segment recorder as eager model
+    /// execution. Each segment lowers directly into this graph's Builder.
+    /// Device fusion belongs after differentiation/optimization. Guides
+    /// must be scoped to the same model, shape and tracing capabilities.
+    pub fn record(self: *TracingCompute, a: std.mem.Allocator, key: u64, guides: ?*plan.Guides) !*plan.PlanCompute {
+        const recorder = try plan.PlanCompute.create(a, self.backend(), .{
+            .preserve_host_identity = true,
+            .fuse = false,
+            .guides = guides,
+        });
+        // This nested region is outside the top-level operator vtable.
+        recorder.vtable.regions.audio_attention.localRelative = &recordLocalRelative;
+        recorder.begin(key);
+        return recorder;
+    }
+
+    fn recordLocalRelative(ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, scales: CT, valid: CT, params: ops.Gemma4AudioLocalAttentionParams) anyerror!?CT {
+        const recorder: *plan.PlanCompute = @ptrCast(@alignCast(ctx));
+        try recorder.flush();
+        const result = try localRelativeOp(recorder.inner.ptr, try recorder.borrow(q), try recorder.borrow(k), try recorder.borrow(v), try recorder.borrow(rel), try recorder.borrow(scales), try recorder.borrow(valid), params);
+        return if (result) |tensor| try recorder.adopt(tensor) else null;
     }
 
     /// Return the ComputeBackend interface wrapping this tracer.
@@ -2246,5 +2274,34 @@ test "model program F32 residual preserves small BF16 branch updates" {
         const values = try backend.toFloat32(output, a);
         defer a.free(values);
         try std.testing.expectEqual(value, values[0]);
+    }
+}
+
+test "plan compute graph recording preserves runtime embedding identity and guides" {
+    const a = std.testing.allocator;
+    var guides = plan.Guides.init(a);
+    defer guides.deinit();
+    for (0..2) |run| {
+        var tc = try TracingCompute.initWithWeights(a, &.{.{ .name = "table", .shape = Shape.init(.f32, &.{ 8, 4 }) }});
+        defer tc.deinit();
+        var ids = [_]i64{@intCast(run)};
+        tc.setRuntimeEmbeddingIds(&ids);
+        const recorder = try tc.record(a, 17, &guides);
+        defer recorder.destroy();
+        const cb = recorder.backend();
+        const weight = try cb.getWeight("table");
+        defer cb.free(weight);
+        const x = try cb.embeddingLookup(weight, &ids, 1, 4);
+        defer cb.free(x);
+        const y = try cb.relu(x);
+        defer cb.free(y);
+        try recorder.end();
+        _ = try tc.markOutput(try recorder.borrow(y));
+        var placeholders: usize = 0;
+        for (tc.getGraph().nodes.items) |node| if (node.op == .fused_from_float32) {
+            placeholders += 1;
+        };
+        try std.testing.expectEqual(1, placeholders);
+        try std.testing.expectEqual(1, guides.count());
     }
 }

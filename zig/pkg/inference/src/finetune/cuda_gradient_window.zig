@@ -22,6 +22,7 @@ const Math = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
 pub fn Window(comptime n: usize) type {
     return struct {
         const Self = @This();
+        storage: Buffer = .{},
         sums: [n]Buffer = @splat(.{}),
         blas: ?Blas = null,
         math: Math = .{},
@@ -31,7 +32,11 @@ pub fn Window(comptime n: usize) type {
             errdefer self.deinit(ctx);
             if (accumulate or clip) self.blas = try Blas.init(ctx.stream);
             if (accumulate) {
-                for (&self.sums, gradients) |*sum, g| sum.* = try Buffer.alloc(ctx, g.len);
+                var lengths: [n]usize = undefined;
+                for (&lengths, gradients) |*len, g| len.* = g.len;
+                const plan = try @import("../ops/cuda/buffer.zig").WorkspaceLayout(n).initAligned(lengths, 16);
+                self.storage = try Buffer.alloc(ctx, plan.bytes);
+                self.sums = try plan.bind(self.storage);
             }
             return self;
         }
@@ -42,7 +47,7 @@ pub fn Window(comptime n: usize) type {
                 blas.deinit();
             }
             self.math.deinit(ctx);
-            for (&self.sums) |*sum| sum.free(ctx);
+            self.storage.free(ctx);
         }
 
         pub fn scale(self: *Self, ctx: *Context, gradients: [n]Buffer, factor: f32) !void {

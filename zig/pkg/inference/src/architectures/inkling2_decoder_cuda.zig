@@ -548,11 +548,10 @@ pub const Decoder = struct {
             try tape.addResidualGradient(source, part);
         }
 
-        var visited: [checkpoint.layer_count]bool = @splat(false);
-        var ordinal: usize = self.schedule.len;
-        while (ordinal != 0) {
-            ordinal -= 1;
-            const visit = self.schedule[ordinal];
+        var adjoint = checkpoint.Visit.Adjoint{ .pending = &self.schedule };
+        while (try adjoint.next()) |instruction| {
+            const ordinal = instruction.ordinal;
+            const visit = instruction.visit;
             const id = visit.weight_layer;
             const layer = &self.layers[id];
             const captured = &tape.visits[ordinal];
@@ -602,7 +601,7 @@ pub const Decoder = struct {
             const shared = layer.attn.local and visit.pass == 0;
             const loop = self.text.loop_config;
             const shared_bf16 = shared and (id < loop.core_start or id >= loop.core_end);
-            const partials = try tape.pendingAdapters(id, visited[id]);
+            const partials = try tape.pendingAdapters(id, instruction.accumulate);
             const d_q = tape.get(.q_grad);
             const d_k = tape.get(.k_grad);
             const d_v = tape.get(.v_grad);
@@ -616,8 +615,7 @@ pub const Decoder = struct {
                 .publish_dynamic_stencil = reference,
                 .inputs = .{ .q = d_q, .k = d_k, .v = d_v },
             });
-            if (visited[id]) try tape.addAdapterGradients(id, partials);
-            visited[id] = true;
+            if (instruction.accumulate) try tape.addAdapterGradients(id, partials);
             if (id == 0) continue;
 
             if (!shared_bf16) {

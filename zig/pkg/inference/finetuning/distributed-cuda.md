@@ -1,5 +1,7 @@
 # Distributed CUDA training
 
+See the [training graph design and qualification](../../../../docs/design/inference/training-graph.md) for shared execution and local performance checks.
+
 Use one process per GPU. Each GPU holds the frozen base, trainable weights,
 optimizer and local activations. Choose a supported precision and adapter
 configuration that fits a single worker, leaving room for NCCL, CUDA and

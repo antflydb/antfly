@@ -872,3 +872,86 @@ test "applyCheckpointing no-op when all nodes checkpointed" {
     // an output marker after the gradient pass), so allow up to +1.
     try std.testing.expect(post_count <= pre_count + 1);
 }
+
+/// Lower a linear chain of fused layers that supply their own VJPs. Unlike
+/// primitive autodiff, the layer's saved values are opaque to the graph.
+/// Keep the boundary activations and reuse one segment arena for all visits.
+/// The same forward lowering runs on the original and recompute passes.
+pub const Segments = struct {
+    layers: u32,
+    width: u32,
+    count: u32,
+
+    pub fn init(layers: u32, config: CheckpointConfig) !Segments {
+        const width = config.layer_interval;
+        if (layers == 0 or width == 0 or config.strategy != .every_n_layers or
+            config.recursive_recompute_dependencies) return error.InvalidCheckpointSchedule;
+        return .{ .layers = layers, .width = width, .count = 1 + (layers - 1) / width };
+    }
+
+    fn replay(self: Segments, executor: anytype, index: u32, comptime reverse: bool) !void {
+        const start = index * self.width;
+        const len = @min(self.width, self.layers - start);
+        var view = try executor.rewind(start);
+        var value = try executor.load(index);
+        for (0..len) |i| {
+            const relative: u32 = @intCast(i);
+            value = try executor.forward(&view, relative, start + relative, value);
+        }
+        if (!reverse) return executor.save(index + 1, value);
+        var i = len;
+        while (i != 0) {
+            i -= 1;
+            try executor.vjp(&view, i, start + i);
+        }
+    }
+
+    pub fn forward(self: Segments, executor: anytype) !void {
+        for (0..self.count) |index| try self.replay(executor, @intCast(index), false);
+    }
+
+    pub fn backward(self: Segments, executor: anytype) !void {
+        var index = self.count;
+        while (index != 0) {
+            index -= 1;
+            try self.replay(executor, index, true);
+        }
+    }
+};
+
+test "resident graph recomputes a partial segment and visits each VJP in reverse" {
+    const Probe = struct {
+        checkpoints: [4]u32 = .{ 1, 0, 0, 0 },
+        visits: u32 = 0,
+        next: u32 = 5,
+        pub fn rewind(_: *@This(), _: u32) ![2]u32 {
+            return undefined;
+        }
+        pub fn load(p: *@This(), i: u32) !u32 {
+            return p.checkpoints[i];
+        }
+        pub fn save(p: *@This(), i: u32, value: u32) !void {
+            try std.testing.expectEqual(0, p.checkpoints[i]);
+            p.checkpoints[i] = value;
+        }
+        pub fn forward(p: *@This(), view: *[2]u32, i: u32, layer: u32, x: u32) !u32 {
+            p.visits += 1;
+            view[i] = x;
+            try std.testing.expectEqual(layer + 1, x);
+            return x + 1;
+        }
+        pub fn vjp(p: *@This(), view: *[2]u32, i: u32, layer: u32) !void {
+            try std.testing.expectEqual(p.next, view[i]);
+            p.next -= 1;
+            try std.testing.expectEqual(p.next, layer);
+        }
+    };
+    var probe = Probe{};
+    try std.testing.expectError(error.InvalidCheckpointSchedule, Segments.init(5, .{ .layer_interval = 0 }));
+    const plan = try Segments.init(5, .{ .layer_interval = 2 });
+    try plan.forward(&probe);
+    try plan.backward(&probe);
+    try std.testing.expectEqual(10, probe.visits);
+    try std.testing.expectEqual(0, probe.next);
+    try std.testing.expectEqual(6, probe.checkpoints[3]);
+}

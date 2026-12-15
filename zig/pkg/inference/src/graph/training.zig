@@ -467,6 +467,31 @@ pub const CompiledTrainSession = struct {
     cached_cuda_constants: std.AutoHashMapUnmanaged(NodeId, CT) = .empty,
     cached_cuda_constants_backend: ?*const ComputeBackend = null,
 
+    /// Compile a ComputeBackend forward once per model/shape. The caller
+    /// predeclares the runtime inputs on a fresh tracer and retains their
+    /// original node IDs for execute(). The session owns the differentiated
+    /// graph, so the tracer and recording can be released after this call.
+    pub fn initRecorded(
+        allocator: std.mem.Allocator,
+        tracer: *@import("tracing_compute.zig").TracingCompute,
+        key: u64,
+        guides: ?*@import("../plan/compute.zig").Guides,
+        model: anytype,
+        options: TrainStepOptions,
+    ) !CompiledTrainSession {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const recorder = try tracer.record(scratch.allocator(), key, guides);
+        defer recorder.destroy();
+        tracer.require_resident_outputs = true;
+        const cb = recorder.backend();
+        const loss = try model.forwardLoss(&cb);
+        defer cb.free(loss);
+        try recorder.end();
+        const id = try tracer.markOutput(try recorder.borrow(loss));
+        return init(allocator, tracer.getGraph(), id, options);
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         graph: *const Graph,
@@ -835,6 +860,9 @@ pub const CompiledTrainSession = struct {
             &mesh,
             .{
                 .runtime_inputs = runtime_inputs,
+                // Share inference's primitive command frames on the opt-in
+                // Metal executor, including partitions with no fused region.
+                .planned_device_execution = true,
                 .skip_metal_fused_patterns = trainingGraphExecutorSkipMetalFusedPatterns(),
                 .collect_partition_stats = false,
                 .preserve_runtime_input_residency = true,
@@ -1073,6 +1101,7 @@ pub const CompiledTrainSession = struct {
                 .runtime_inputs = runtime_inputs,
                 .cached_analysis = self.analysis,
                 .cached_buffer_plan = &cached.buffer_plan,
+                .planned_device_execution = true,
                 .skip_metal_fused_patterns = trainingGraphExecutorSkipMetalFusedPatterns(),
                 .collect_partition_stats = true,
                 .preserve_runtime_input_residency = true,
@@ -2873,4 +2902,47 @@ test "trainStep emits checkpoint summary when enabled" {
 
     try std.testing.expect(result.checkpoint_summary != null);
     try std.testing.expect(result.checkpoint_summary.?.recomputable_activations > 0);
+}
+
+test "plan compute graph runs a recorded training session twice with new bindings" {
+    const tracing = @import("tracing_compute.zig");
+    const Model = struct {
+        pub fn forwardLoss(_: @This(), cb: *const ComputeBackend) !CT {
+            const x = try tracing.TracingCompute.namedRuntimeInput(cb, "x", Shape.init(.f32, &.{2}));
+            defer cb.free(x);
+            const w = try tracing.TracingCompute.namedRuntimeInput(cb, "w", Shape.init(.f32, &.{2}));
+            defer cb.free(w);
+            const y = try cb.multiply(x, w);
+            defer cb.free(y);
+            return cb.primReduceSum(y, &.{0}, &.{2});
+        }
+    };
+    const a = std.testing.allocator;
+    var session = blk: {
+        var tracer = tracing.TracingCompute.init(a);
+        defer tracer.deinit();
+        for ([_][]const u8{ "x", "w" }, 0..) |name, i| {
+            try std.testing.expectEqual(i, try tracer.bindRuntimeInputShape(name, Shape.init(.f32, &.{2})));
+        }
+        break :blk try CompiledTrainSession.initRecorded(a, &tracer, 7, null, Model{}, .{ .trainable_params = &.{"w"} });
+    };
+    defer session.deinit();
+    var ws = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &ws, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const w = try cb.fromFloat32Shape(&.{ 3, 4 }, &.{2});
+    defer cb.free(w);
+    for ([_]f32{ 2, 5 }) |v| {
+        const x = try cb.fromFloat32Shape(&.{ 1, v }, &.{2});
+        defer cb.free(x);
+        var rt = std.AutoHashMapUnmanaged(NodeId, CT){};
+        defer rt.deinit(a);
+        try rt.put(a, 0, x);
+        try rt.put(a, 1, w);
+        var result = try session.execute(&cb, rt);
+        defer result.deinit();
+        try std.testing.expectEqual(3 + 4 * v, result.loss);
+        try std.testing.expectEqualSlices(f32, &.{ 1, v }, result.gradients.get("w").?);
+    }
 }

@@ -16,6 +16,8 @@
 //! Layer-scoped storage for checkpointed training. Frozen projections keep
 //! their inference layout. Only activations, cotangents and factors are F32.
 const std = @import("std");
+const graph = @import("ml").graph.training;
+const regions = graph.regions;
 const ops = @import("../ops.zig");
 const cuda = @import("cuda_compute.zig");
 const embedded = @import("embedded_module.zig");
@@ -30,10 +32,22 @@ pub const Device = struct {
     cb: *ops.ComputeBackend,
     compute: *cuda.CudaCompute,
     program: Program = .{},
+    heads_forward: regions.Program(regions.Heads),
+    heads_backward: regions.Program(regions.Heads),
+    delta_forward: regions.Program(regions.Delta),
+    delta_backward: regions.Program(regions.Delta),
 
     pub fn init(cb: *ops.ComputeBackend) !Device {
         if (!cb.isDirect(.cuda)) return error.ExpectedCudaBackend;
-        var d = Device{ .cb = cb, .compute = @ptrCast(@alignCast(cb.ptr)) };
+        const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        var d = Device{
+            .cb = cb,
+            .compute = compute,
+            .heads_forward = try regions.heads(compute.allocator, false),
+            .heads_backward = try regions.heads(compute.allocator, true),
+            .delta_forward = try regions.delta(compute.allocator, false),
+            .delta_backward = try regions.delta(compute.allocator, true),
+        };
         _ = try cuda.trainingBlas(d.compute);
         try d.program.init(&d.compute.ctx);
         return d;
@@ -215,12 +229,48 @@ pub const Frame = struct {
         const n = p.n;
         if (p.kv == 0 or p.heads % p.kv != 0 or p.rotary > p.dim or p.rotary % 4 != 0) return error.InvalidShape;
         try check(p.pos, n * (if (p.height < 0) @as(usize, 2) else 3));
-        const a = try f.layout(p, q, p.heads, p.rotary, false);
-        const b = try f.layout(p, k, p.kv, p.rotary, false);
-        const c = try f.layout(p, v, p.kv, 0, false);
-        const prob = try f.batched(a, b, p.heads, n, p.dim, n, false, true);
-        try f.softmax(p, prob, null);
-        return .{ .q = a, .k = b, .v = c, .prob = prob };
+        var reg = HeadRegisters.initUndefined();
+        reg.set(.raw_q, q);
+        reg.set(.raw_k, k);
+        reg.set(.raw_v, v);
+        try f.runHeads(p, &f.d.heads_forward, &reg);
+        return .{ .q = reg.get(.q), .k = reg.get(.k), .v = reg.get(.v), .prob = reg.get(.p) };
+    }
+
+    const HeadRegisters = std.EnumArray(regions.Heads, CT);
+    fn runHeads(f: *Frame, p: Attention, plan: *const regions.Program(regions.Heads), reg: *HeadRegisters) !void {
+        const shape = graph.Attention{ .rows = try size(p.n), .width = try size(p.dim) };
+        for (plan.steps()) |step| {
+            const x = reg.get(step.args[0]);
+            const y = switch (step.op) {
+                .rotary_heads, .rotary_heads_vjp => blk: {
+                    const h = switch (step.args[1]) {
+                        .q_layout, .context_layout => p.heads,
+                        .k_layout, .v_layout => p.kv,
+                        else => return error.InvalidTrainingGraph,
+                    };
+                    const rot = if (step.args[1] == .q_layout or step.args[1] == .k_layout) p.rotary else 0;
+                    break :blk try f.layout(p, x, h, rot, step.op == .rotary_heads_vjp);
+                },
+                .scaled_softmax, .scaled_softmax_vjp => blk: {
+                    try f.softmax(p, x, if (step.op == .scaled_softmax) null else reg.get(step.args[1]));
+                    break :blk x;
+                },
+                inline .attention_scores, .attention_dv, .attention_dp, .attention_dq, .attention_dk => |op| blk: {
+                    const product = shape.product(switch (op) {
+                        .attention_scores => .score,
+                        .attention_dv => .dv,
+                        .attention_dp => .dp,
+                        .attention_dq => .dq,
+                        .attention_dk => .dk,
+                        else => unreachable,
+                    });
+                    break :blk try f.batched(x, reg.get(step.args[1]), p.heads, product.m, product.k, product.n, product.transpose_left, product.transpose_right);
+                },
+                else => return error.InvalidTrainingGraph,
+            };
+            reg.set(step.dst, y);
+        }
     }
     fn softmax(f: *Frame, p: Attention, x: CT, prob: ?CT) !void {
         const factor = 1 / @sqrt(@as(f32, @floatFromInt(p.dim)));
@@ -230,13 +280,14 @@ pub const Frame = struct {
         return f.layout(p, try f.batched(h.prob, h.v, p.heads, p.n, p.n, p.dim, false, false), p.heads, 0, true);
     }
     pub fn attentionGrad(f: *Frame, p: Attention, h: Heads, dy: CT) ![3]CT {
-        const d = try f.layout(p, dy, p.heads, 0, false);
-        const dv = try f.batched(h.prob, d, p.heads, p.n, p.n, p.dim, true, false);
-        const dp = try f.batched(d, h.v, p.heads, p.n, p.dim, p.n, false, true);
-        try f.softmax(p, dp, h.prob);
-        const dq = try f.batched(dp, h.k, p.heads, p.n, p.n, p.dim, false, false);
-        const dk = try f.batched(dp, h.q, p.heads, p.n, p.n, p.dim, true, false);
-        return .{ try f.layout(p, dq, p.heads, p.rotary, true), try f.layout(p, dk, p.kv, p.rotary, true), try f.layout(p, dv, p.kv, 0, true) };
+        var reg = HeadRegisters.initUndefined();
+        reg.set(.q, h.q);
+        reg.set(.k, h.k);
+        reg.set(.v, h.v);
+        reg.set(.p, h.prob);
+        reg.set(.dy, dy);
+        try f.runHeads(p, &f.d.heads_backward, &reg);
+        return .{ reg.get(.out_q), reg.get(.out_k), reg.get(.out_v) };
     }
 
     pub const Delta = struct { n: usize, kh: usize, vh: usize, mixed: CT, z: CT, b: CT, a: CT, conv: CT, log_a: CT, bias: CT, w: CT, eps: f32 };
@@ -274,30 +325,50 @@ pub const Frame = struct {
         const rows = try size(n);
         const keys = try size(kh);
         const values = try size(vh);
-        try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(null), keys, values });
-        try f.launch(.delta_gates_f32, blocks(n * vh), 256, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), values, try size(n * vh) });
-        try f.launch(.delta128_innovation_f32, vh * 128, 32, .{ ptr(qkv), ptr(gates), ptr(core), ptr(residual), rows, keys, values });
-        const normed = try f.norm(core, p.w, null, null, 128, p.eps, 0);
-        const dz, const dn = try f.activate(.silu, p.z, normed, dy);
-        if (dy == null) return .{ .output = dz };
-        const dc = try f.norm(core, p.w, null, dn.?, 128, p.eps, 0);
-        const grad = try f.alloc(n, width);
-        const dg = try f.alloc(n * vh, 128);
-        const da = try f.alloc(n, vh);
-        const db = try f.alloc(n, vh);
-        const dx = try f.alloc(n, width);
-        const group = vh / kh;
-        const stripe = @min(kh, @max(1, (256 * 1024 * 1024) / (n * group * 128 * 128 * 4)));
-        const ds = try f.alloc(n * stripe * group, 128 * 128);
-        var start: usize = 0;
-        while (start < kh) : (start += stripe) {
-            const heads = @min(kh - start, stripe);
-            try f.launch(.delta128_value_adjoint_f32, heads * group * 128, 32, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(ds), ptr(grad), rows, keys, values, try size(start * group) });
-            try f.launch(.delta128_key_adjoint_f32, heads * 128, 128, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(residual), ptr(ds), ptr(grad), ptr(dg), rows, keys, values, try size(start * group) });
-        }
-        try f.launch(.delta128_gate_adjoint_f32, n * vh, 128, .{ ptr(p.a), ptr(p.log_a), ptr(p.bias), ptr(gates), ptr(residual), ptr(dg), ptr(grad), ptr(da), ptr(db), keys, values });
-        try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values });
-        try f.launch(.causal_depthwise4_f32_adjoint, blocks(n * width), 256, .{ ptr(grad), ptr(conv), ptr(dx), try size(width), try size(n * width) });
+        const plan = if (dy == null) &f.d.delta_forward else &f.d.delta_backward;
+        var dz: CT = undefined;
+        var dc: CT = undefined;
+        var grad: CT = undefined;
+        var dg: CT = undefined;
+        var da: CT = undefined;
+        var db: CT = undefined;
+        var dx: CT = undefined;
+        for (plan.steps()) |step| switch (step.op) {
+            .depthwise_l2 => try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(null), keys, values }),
+            .delta_gates => try f.launch(.delta_gates_f32, blocks(n * vh), 256, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), values, try size(n * vh) }),
+            .delta_scan => try f.launch(.delta128_innovation_f32, vh * 128, 32, .{ ptr(qkv), ptr(gates), ptr(core), ptr(residual), rows, keys, values }),
+            .gated_rms, .gated_rms_vjp => {
+                const normed = try f.norm(core, p.w, null, null, 128, p.eps, 0);
+                const result = try f.activate(.silu, p.z, normed, dy);
+                if (step.op == .gated_rms) return .{ .output = result[0] };
+                dz = result[0];
+                dc = try f.norm(core, p.w, null, result[1].?, 128, p.eps, 0);
+            },
+            .delta_scan_vjp => {
+                // One striped operation. Each key adjoint consumes its value
+                // adjoint before the next stripe reuses the state workspace.
+                grad = try f.alloc(n, width);
+                dg = try f.alloc(n * vh, 128);
+                da = try f.alloc(n, vh);
+                db = try f.alloc(n, vh);
+                dx = try f.alloc(n, width);
+                const group = vh / kh;
+                const stripe = @min(kh, @max(1, (256 * 1024 * 1024) / (n * group * 128 * 128 * 4)));
+                const ds = try f.alloc(n * stripe * group, 128 * 128);
+                var start: usize = 0;
+                while (start < kh) : (start += stripe) {
+                    const heads = @min(kh - start, stripe);
+                    try f.launch(.delta128_value_adjoint_f32, heads * group * 128, 32, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(ds), ptr(grad), rows, keys, values, try size(start * group) });
+                    try f.launch(.delta128_key_adjoint_f32, heads * 128, 128, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(residual), ptr(ds), ptr(grad), ptr(dg), rows, keys, values, try size(start * group) });
+                }
+            },
+            .delta_gates_vjp => try f.launch(.delta128_gate_adjoint_f32, n * vh, 128, .{ ptr(p.a), ptr(p.log_a), ptr(p.bias), ptr(gates), ptr(residual), ptr(dg), ptr(grad), ptr(da), ptr(db), keys, values }),
+            .depthwise_l2_vjp => {
+                try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values });
+                try f.launch(.causal_depthwise4_f32_adjoint, blocks(n * width), 256, .{ ptr(grad), ptr(conv), ptr(dx), try size(width), try size(n * width) });
+            },
+            else => return error.InvalidTrainingGraph,
+        };
         return .{ .grad = .{ dx, dz, db, da } };
     }
 };

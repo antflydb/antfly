@@ -17,6 +17,7 @@
 //! block boundaries survive the forward pass. Backward replays each block
 //! with the same projection, rotary, gating and interpolation operations.
 const std = @import("std");
+const graph = @import("ml").graph.training;
 const train = @import("glide_training.zig");
 const ops = @import("../ops/ops.zig");
 const parallel = @import("../ops/cuda/data_parallel.zig");
@@ -180,7 +181,8 @@ const Adapter = struct {
         return w;
     }
     fn accumulate(a: *Adapter, f: *Frame, x: CT, dy: CT, n: usize) !void {
-        const dw = try f.dot(dy, x, a.output, n, a.input, true, false);
+        const product = (graph.Linear{ .rows = n, .outputs = a.output, .inputs = a.input }).weightGradient();
+        const dw = try f.dot(dy, x, product.m, product.k, product.n, product.transpose_left, false);
         if (a.dense) |old| {
             const sum = try f.add(old, dw);
             f.d.cb.free(old);
@@ -207,6 +209,26 @@ const Projection = struct {
     fn backward(p: Projection, f: *Frame, x: CT, dy: CT) !CT {
         if (p.adapter) |a| try a.accumulate(f, x, dy, p.rows);
         return f.inputGrad(dy, p.weight, p.rows, p.input, p.output);
+    }
+};
+
+const DenseBlock = struct {
+    frame: *Frame,
+    expand: Projection,
+    project: Projection,
+    op: Frame.Activation,
+
+    pub fn linear(b: DenseBlock, comptime layer: graph.FeedForward.Layer, x: CT) !CT {
+        return @field(b, @tagName(layer)).forward(b.frame, x);
+    }
+    pub fn linearVjp(b: DenseBlock, comptime layer: graph.FeedForward.Layer, x: CT, dy: CT) !CT {
+        return @field(b, @tagName(layer)).backward(b.frame, x, dy);
+    }
+    pub fn activation(b: DenseBlock, x: CT) !CT {
+        return (try b.frame.activate(b.op, x, null, null))[0];
+    }
+    pub fn activationVjp(b: DenseBlock, x: CT, dy: CT) !CT {
+        return (try b.frame.activate(b.op, x, null, dy))[0];
     }
 };
 
@@ -247,17 +269,18 @@ const VisionLayer = struct {
         const fc1 = try l.projection(prefix ++ "linear_fc1", rows, k, size);
         const fc2 = try l.projection(prefix ++ "linear_fc2", rows, size, if (merge) l.c.hidden_size else h);
         const input = try f.reshape(try l.norm(x, name, null), rows, k);
-        const up = try fc1.forward(f, input);
-        const op: Frame.Activation = if (!merge and l.c.vision_use_gelu_tanh) .gelu_tanh else .gelu;
-        const act = (try f.activate(op, up, null, null))[0];
+        const block_ops = DenseBlock{
+            .frame = f,
+            .expand = fc1,
+            .project = fc2,
+            .op = if (!merge and l.c.vision_use_gelu_tanh) .gelu_tanh else .gelu,
+        };
         if (dy) |g| {
-            const dact = try fc2.backward(f, act, g);
-            const dup = (try f.activate(op, up, null, dact))[0];
-            const dx = try fc1.backward(f, input, dup);
+            const dx = try graph.FeedForward.run(.backward, block_ops, input, g);
             const grad = try l.norm(x, name, dx);
             return if (merge) grad else f.add(g, grad);
         }
-        const result = try fc2.forward(f, act);
+        const result = try graph.FeedForward.run(.forward, block_ops, input, {});
         return if (merge) result else f.add(x, result);
     }
     fn block(l: VisionLayer, x: CT, dy: ?CT) !CT {
@@ -747,4 +770,67 @@ test "GLiDE CUDA vision factor gradients cross the resident optimizer boundary" 
     try std.testing.expect(result.optimizer_stepped);
     try t.ensureHostState(null);
     for (t.owner.regular_params.items[1].weights) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.001), @abs(value), 1e-6);
+}
+
+test "GLiDE CUDA vision shared block matches directional derivatives for inputs and both adapter weights" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    try d.compute.enableResidentTrainingMath();
+    for ([_]Frame.Activation{ .gelu_tanh, .gelu }) |op| {
+        var f = Frame{ .d = &d };
+        defer f.deinit();
+        var expand = Adapter{ .name = "expand", .input = 8, .output = 16, .rank = 2, .scale = 1 };
+        var project = Adapter{ .name = "project", .input = 16, .output = 4, .rank = 2, .scale = 1 };
+        defer expand.clear(&cb);
+        defer project.clear(&cb);
+        const block = DenseBlock{
+            .frame = &f,
+            .op = op,
+            .expand = .{
+                .weight = try f.reshape(try testData(&f, 16 * 8, 1), 16, 8),
+                .bias = try testData(&f, 16, 2),
+                .adapter = &expand,
+                .rows = 3,
+                .input = 8,
+                .output = 16,
+            },
+            .project = .{
+                .weight = try f.reshape(try testData(&f, 4 * 16, 3), 4, 16),
+                .bias = try testData(&f, 4, 4),
+                .adapter = &project,
+                .rows = 3,
+                .input = 16,
+                .output = 4,
+            },
+        };
+        const x = try f.reshape(try testData(&f, 24, 5), 3, 8);
+        const dy = try f.reshape(try testData(&f, 12, 6), 3, 4);
+        const dx = try graph.FeedForward.run(.backward, block, x, dy);
+        // Perturb the effective weights directly. This isolates dW before
+        // the separate conversion to low-rank factor gradients.
+        for ([_]CT{ dx, expand.dense.?, project.dense.? }, 0..) |grad, i| {
+            const rows = [_]usize{ 3, 16, 4 };
+            const cols = [_]usize{ 8, 8, 16 };
+            const tangent = try f.reshape(try testData(&f, kernels.count(grad), 7 + i), rows[i], cols[i]);
+            const eps = 0.002;
+            var pair: [2]f64 = undefined;
+            for ([_]f32{ eps, -eps }, 0..) |sign, side| {
+                var trial = block;
+                var input = x;
+                const slot = switch (i) {
+                    0 => &input,
+                    1 => &trial.expand.weight,
+                    else => &trial.project.weight,
+                };
+                slot.* = try f.add(slot.*, try f.scale(tangent, sign));
+                pair[side] = try inner(&f, try graph.FeedForward.run(.forward, trial, input, {}), dy);
+            }
+            const numeric = (pair[0] - pair[1]) / (2 * eps);
+            try std.testing.expectApproxEqAbs(numeric, try inner(&f, grad, tangent), 0.001 + 0.003 * @abs(numeric));
+        }
+    }
 }

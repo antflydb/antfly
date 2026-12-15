@@ -682,12 +682,16 @@ fn assignSlotAllocation(
 
     const byte_size = tensorByteSize(slot.desc.shape);
     if (slot.reusable) {
-        for (allocations.items) |*allocation| {
+        var fit = ml.graph.passes.memory.BestFit{ .required = byte_size };
+        for (allocations.items, 0..) |allocation, i| {
             if (!allocation.reusable) continue;
             if (allocation.kind != .tensor) continue;
             if (allocation.backend != slot.backend or allocation.storage != slot.storage) continue;
-            if (allocation.byte_size < byte_size) continue;
             if (lifetimesOverlap(allocation.first_use, allocation.last_use, slot.first_use, slot.last_use)) continue;
+            fit.consider(i, allocation.byte_size);
+        }
+        if (fit.index) |index| {
+            const allocation = &allocations.items[index];
             allocation.first_use = @min(allocation.first_use, slot.first_use);
             allocation.last_use = @max(allocation.last_use, slot.last_use);
             allocation.slot_count += 1;

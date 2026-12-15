@@ -16,6 +16,7 @@
 //! Exact bounded resident attention forward/VJP for EG2 training (S <= 512).
 
 const std = @import("std");
+const Attention = @import("ml").graph.training.Attention;
 const cuda_compute = @import("../ops/cuda/cuda_compute.zig");
 const buffer_mod = @import("../ops/cuda/buffer.zig");
 const module_mod = @import("../ops/cuda/encoder_multimodal.zig");
@@ -127,23 +128,44 @@ fn backwardPacked(compute: *CudaCompute, q: DeviceBuffer, k: DeviceBuffer, v: De
     try module.launchTrainingPackBhsdBf16(ctx, packed_dc, dcontext, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, true);
     try module.launchTrainingPackBhsdBf16(ctx, packed_v, v, shape.batch, shape.sequence, shape.kv_heads, shape.query_heads, shape.head_dim, false);
     try module.launchF32ToBf16(ctx, packed_scores, probabilities, try count32(scores));
-    // P and dC are BF16; repeat_kv's VJP sums the BF16 per-head outputs
-    // in FP32 and casts only once when returning to the original KV tensor.
-    try lt.matmulEmbeddingGemma2Attention(ctx, packed_grad, packed_scores, packed_dc, buffers.workspace, shape.sequence, shape.head_dim, shape.sequence, shape.sequence, shape.head_dim, shape.head_dim, batches, score_stride, head_elements, head_elements, true, false, false, 1.0);
-    try module.launchTrainingUnpackBhsdBf16(ctx, buffers.dv_f32, packed_grad, shape.batch, shape.sequence, shape.query_heads, shape.kv_heads, shape.head_dim, true);
-    // P is dead after dV, so use its arena for dP and subsequently dS.
-    try lt.matmulEmbeddingGemma2Attention(ctx, packed_scores, packed_dc, packed_v, buffers.workspace, shape.sequence, shape.sequence, shape.head_dim, shape.head_dim, shape.head_dim, shape.sequence, batches, head_elements, head_elements, score_stride, false, true, false, 1.0);
-    try module.launchBf16ToF32(ctx, buffers.dprobabilities_f32, packed_scores, try count32(scores));
-    try module.launchTrainingSoftmaxVjp(ctx, buffers.dscores_f32, buffers.dprobabilities_f32, probabilities, attentionShape(shape));
-    try module.launchF32ToBf16(ctx, packed_scores, buffers.dscores_f32, try count32(scores));
-    // dC is dead. Reuse it for repeated K. Keep packed Q until dK finishes,
-    // then overwrite that dead Q with packed dQ and unpack to its final output.
-    try module.launchTrainingPackBhsdBf16(ctx, packed_dc, k, shape.batch, shape.sequence, shape.kv_heads, shape.query_heads, shape.head_dim, false);
-    try module.launchTrainingPackBhsdBf16(ctx, packed_q, q, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, false);
-    try lt.matmulEmbeddingGemma2Attention(ctx, packed_grad, packed_scores, packed_q, buffers.workspace, shape.sequence, shape.head_dim, shape.sequence, shape.sequence, shape.head_dim, shape.head_dim, batches, score_stride, head_elements, head_elements, true, false, false, 1.0);
-    try module.launchTrainingUnpackBhsdBf16(ctx, buffers.dk_f32, packed_grad, shape.batch, shape.sequence, shape.query_heads, shape.kv_heads, shape.head_dim, true);
-    try lt.matmulEmbeddingGemma2Attention(ctx, packed_q, packed_scores, packed_dc, buffers.workspace, shape.sequence, shape.head_dim, shape.sequence, shape.sequence, shape.head_dim, shape.head_dim, batches, score_stride, head_elements, head_elements, false, false, false, 1.0);
-    try module.launchTrainingUnpackBhsdBf16(ctx, buffers.dq_f32, packed_q, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, true);
+    // P -> dP -> dS share the score region. Load K over dC only after
+    // both consumers have run. Publish each repeated-head gradient before
+    // reusing its storage, reducing KV heads in F32 with a single cast.
+    const geometry = Attention{ .rows = shape.sequence, .width = shape.head_dim };
+    const reg = Attention.Registers(DeviceBuffer).init(.{
+        .q = packed_q,
+        .k = packed_dc,
+        .v = packed_v,
+        .dc = packed_dc,
+        .p = packed_scores,
+        .dp = packed_scores,
+        .ds = packed_scores,
+        .score = .{},
+        .dq = packed_q,
+        .dk = packed_grad,
+        .dv = packed_grad,
+    });
+    inline for (comptime Attention.backward(.reuse_query)) |dst| {
+        if (dst == .ds) {
+            try module.launchBf16ToF32(ctx, buffers.dprobabilities_f32, packed_scores, try count32(scores));
+            try module.launchTrainingSoftmaxVjp(ctx, buffers.dscores_f32, buffers.dprobabilities_f32, probabilities, attentionShape(shape));
+            try module.launchF32ToBf16(ctx, packed_scores, buffers.dscores_f32, try count32(scores));
+            try module.launchTrainingPackBhsdBf16(ctx, packed_dc, k, shape.batch, shape.sequence, shape.kv_heads, shape.query_heads, shape.head_dim, false);
+            try module.launchTrainingPackBhsdBf16(ctx, packed_q, q, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, false);
+        } else {
+            const op = geometry.product(dst);
+            try lt.matmulEmbeddingGemma2Attention(ctx, reg.get(dst), reg.get(op.left), reg.get(op.right), buffers.workspace, op.m, op.n, op.k, if (op.transpose_left) op.m else op.k, if (op.transpose_right) op.k else op.n, op.n, batches, if (dst == .dp) head_elements else score_stride, head_elements, if (dst == .dp) score_stride else head_elements, op.transpose_left, op.transpose_right, false, 1.0);
+            if (dst != .dp) {
+                const output = switch (dst) {
+                    .dv => buffers.dv_f32,
+                    .dk => buffers.dk_f32,
+                    .dq => buffers.dq_f32,
+                    else => unreachable,
+                };
+                try module.launchTrainingUnpackBhsdBf16(ctx, output, reg.get(dst), shape.batch, shape.sequence, shape.query_heads, if (dst == .dq) shape.query_heads else shape.kv_heads, shape.head_dim, true);
+            }
+        }
+    }
 }
 
 fn region(buffer: DeviceBuffer, offset: usize, bytes: usize) !DeviceBuffer {

@@ -255,15 +255,18 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             const started = clock.monotonicNs();
             try adapters.beginLogicalBatch(adapters.optimizer_step, adapters.microbatch_step);
             errdefer adapters.abortLogicalBatch();
-            try capture(ba, world, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
-            try capture(ba, world, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
-            if (group) |*active| try active.reduce(objective.embeddings.ptr, objective.embeddings.len / 4, .sum);
-            const loss = try objective.evaluate();
-            try replay(ba, world, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
-            try replay(ba, world, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
-            // The shared contrastive objective already normalized each row.
-            // Each replay contributes only its own rows, so SUM, never AVG.
-            if (group) |*active| try active.reduce(adapters.current_grad.ptr, @intCast(adapters.layout.total_parameter_elements), .sum);
+            var region = ObjectiveRegion{
+                .a = ba,
+                .world = world,
+                .group = if (group) |*active| active else null,
+                .encoder = &encoder,
+                .objective = &objective,
+                .sets = .{ batch.queries, candidates },
+                .limits = .{ c.query_max_tokens, c.document_max_tokens },
+                .micro = c.microbatch_size,
+                .control = control,
+            };
+            const loss = try graph.jointVjp(&region, region.sets.len);
             const lr = try job.learningRate(c, adapters.optimizer_step, total_steps);
             _ = try adapters.commitLogicalBatch(.{ .learning_rate = lr, .beta1 = c.optimizer.beta1, .beta2 = c.optimizer.beta2, .epsilon = c.optimizer.epsilon, .weight_decay = c.optimizer.weight_decay, .max_grad_norm = c.optimizer.max_grad_norm }, loss, control);
             try compute.synchronizeEmbeddingGemma2Training();
@@ -314,6 +317,39 @@ fn input(a: std.mem.Allocator, sequences: []const batch_mod.Sequence, maximum: u
     for (mask, padded.mask) |*dst, src| dst.* = src;
     return .{ .token_ids = ids, .attention_mask = mask, .batch = padded.batch, .sequence = padded.sequence };
 }
+
+const graph = @import("ml").graph.training;
+const ObjectiveRegion = struct {
+    a: std.mem.Allocator,
+    world: parallel.World,
+    group: ?*parallel.Group,
+    encoder: *encoder_mod.Encoder,
+    objective: *objective_mod.ResidentObjective,
+    sets: [2][]const batch_mod.Sequence,
+    limits: [2]u32,
+    micro: u32,
+    control: ?Control,
+
+    pub fn forward(self: *@This(), i: usize) !void {
+        try capture(self.a, self.world, self.encoder, self.objective, self.sets[i], self.limits[i], self.micro, i == 0, self.control);
+    }
+    pub fn join(self: *@This(), comptime op: graph.Reduction) !void {
+        if (op != .sum) @compileError("expected disjoint embeddings");
+        const buffer = self.objective.embeddings;
+        if (self.group) |group| try group.reduce(buffer.ptr, buffer.len / 4, .sum);
+    }
+    pub fn loss(self: *@This()) !f32 {
+        return self.objective.evaluate();
+    }
+    pub fn vjp(self: *@This(), i: usize) !void {
+        try replay(self.a, self.world, self.encoder, self.objective, self.sets[i], self.limits[i], self.micro, i == 0, self.control);
+    }
+    pub fn reduce(self: *@This(), comptime op: graph.Reduction) !void {
+        if (op != .sum) @compileError("joint objective already normalized");
+        const adapters = self.encoder.adapters;
+        if (self.group) |group| try group.reduce(adapters.current_grad.ptr, @intCast(adapters.layout.total_parameter_elements), .sum);
+    }
+};
 
 fn capture(a: std.mem.Allocator, world: parallel.World, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
     var start: usize = 0;

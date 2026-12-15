@@ -243,8 +243,8 @@ pub const Planner = struct {
         self.stats.buffer_bytes = 0;
     }
 
-    fn padded(self: *const Planner, bytes: usize) usize {
-        return std.mem.alignForward(usize, bytes, self.slot_alignment);
+    fn padded(self: *const Planner, bytes: usize) !usize {
+        return @import("ml").graph.passes.memory.alignedBytes(bytes, self.slot_alignment);
     }
 
     /// Where a replayed forward's next allocation goes, or null for the
@@ -271,7 +271,7 @@ pub const Planner = struct {
     fn placeSlot(self: *Planner, slot: Slot) ?u64 {
         if (!slot.planned or slot.offset == unplaced or slot.alignment > self.slot_alignment) return null;
         const offset: usize = @intCast(slot.offset);
-        const bytes = self.padded(slot.bytes);
+        const bytes = self.padded(slot.bytes) catch return null;
         if (offset + bytes > self.capacity) return null;
         for (self.live.items) |live| {
             if (offset < live.offset + live.bytes and live.offset < offset + bytes) return null;
@@ -294,7 +294,7 @@ pub const Planner = struct {
     fn recordOrFail(self: *Planner, address: u64, len: usize, alignment: usize) !void {
         const index: u32 = @intCast(self.recorded.items.len);
         try self.recorded.append(self.allocator, .{ .bytes = len, .alignment = alignment });
-        try self.events.append(self.allocator, .{ .id = index, .bytes = self.padded(len), .produced = true });
+        try self.events.append(self.allocator, .{ .id = index, .bytes = try self.padded(len), .produced = true });
         try self.open.put(self.allocator, address, index);
     }
 

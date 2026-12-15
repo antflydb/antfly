@@ -104,6 +104,12 @@ pub const Visit = struct {
     group: Group,
     slot: u16,
 
+    pub const Adjoint = @import("ml").graph.training.TiedVjp(Visit, layer_count, parameterSlot);
+
+    fn parameterSlot(self: Visit) usize {
+        return self.weight_layer;
+    }
+
     pub const PreludeAction = enum { none, save, restore };
 
     pub fn preludeAction(self: Visit, core_start: usize) PreludeAction {

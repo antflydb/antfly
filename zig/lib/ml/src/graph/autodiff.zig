@@ -1408,6 +1408,9 @@ fn applyVjp(
             try accumulate(b, adjoints, ins[0], grad_logits);
         },
 
+        // Already differentiated regions cannot supply higher derivatives.
+        .fused_training => return error.NoVjpRule,
+
         // ── Fused ops should not appear after lowering ───────────────
         else => {
             if (strict) return error.NoVjpRule;

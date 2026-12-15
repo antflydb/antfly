@@ -112,7 +112,12 @@ fn nodeHash(n: *const Node, redirect: []const NodeId) u64 {
     var h = std.hash.Wyhash.init(0xa7b3c1d9);
 
     // Hash the opcode (tag + payload bytes).
-    h.update(std.mem.asBytes(&n.op));
+    if (n.op == .fused_training) {
+        // The unused part of a tagged union is undefined. Hash only the
+        // active discriminator and its typed result for training regions.
+        std.hash.autoHash(&h, n.op.fused_training);
+        std.hash.autoHash(&h, n.output_shape);
+    } else h.update(std.mem.asBytes(&n.op));
 
     // Hash resolved inputs.
     for (n.getInputs()) |inp| {
@@ -128,7 +133,10 @@ fn nodesEqual(graph: *const Graph, a_id: NodeId, b_id: NodeId, redirect: []const
     const b = graph.node(b_id);
 
     // Same opcode (tag + attributes)?
-    if (!std.mem.eql(u8, std.mem.asBytes(&a.op), std.mem.asBytes(&b.op))) return false;
+    if (a.op == .fused_training or b.op == .fused_training) {
+        if (a.op != .fused_training or b.op != .fused_training or
+            a.op.fused_training != b.op.fused_training or !std.meta.eql(a.output_shape, b.output_shape)) return false;
+    } else if (!std.mem.eql(u8, std.mem.asBytes(&a.op), std.mem.asBytes(&b.op))) return false;
 
     // Same number of inputs?
     if (a.num_inputs != b.num_inputs) return false;

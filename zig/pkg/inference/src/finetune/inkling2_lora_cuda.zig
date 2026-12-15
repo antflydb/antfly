@@ -103,9 +103,6 @@ pub const Trainer = struct {
     head: *frozen.Trainer,
     parameters: frozen.Parameter,
     bindings: graph.Bindings,
-    partial: Buffer,
-    norm: Buffer,
-    host: cuda.HostBuffer,
     tape: ?graph.Tape = null,
     reference: ?ReferenceSchedule = null,
 
@@ -156,10 +153,6 @@ pub const Trainer = struct {
             };
             offset += a + b;
         };
-        var partial = try Buffer.alloc(ctx, ((count - 1) / 65536 + 1) * 4);
-        errdefer partial.free(ctx);
-        var norm = try Buffer.alloc(ctx, 4);
-        errdefer norm.free(ctx);
         var reference: ?ReferenceSchedule = if (arithmetic == .reference) try ReferenceSchedule.init(ctx) else null;
         errdefer if (reference) |*active| active.deinit(ctx);
         return .{
@@ -168,9 +161,6 @@ pub const Trainer = struct {
             .head = head,
             .parameters = params,
             .bindings = bindings,
-            .partial = partial,
-            .norm = norm,
-            .host = try cuda.HostBuffer.alloc(ctx, 4),
             .reference = reference,
         };
     }
@@ -180,9 +170,6 @@ pub const Trainer = struct {
         const ctx = self.model.ctx;
         ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         if (self.reference) |*active| active.deinit(ctx);
-        self.host.free(ctx);
-        self.norm.free(ctx);
-        self.partial.free(ctx);
         self.parameters.deinit(ctx);
     }
 
@@ -207,7 +194,9 @@ pub const Trainer = struct {
         const width = tape.width;
         const bytes = @as(usize, width) * 2;
         const supervised = try tape.features.borrowRange((tokens.len - targets.len) * bytes, targets.len * bytes);
-        return frozen.Batch.init(ctx, &tape.math, supervised, targets, width, self.head.vocab);
+        // These two planes are first written by the decoder VJP, after
+        // the readout consumed the supervised suffix and seeded feature_grad.
+        return frozen.Batch.borrow(ctx, &tape.math, supervised, targets, width, self.head.vocab, tape.get(.ffn_grad), tape.get(.attention_grad));
     }
 
     pub fn evaluate(self: *Trainer, tokens: []const u32, targets: []const u32) !f64 {
@@ -245,24 +234,27 @@ pub const Trainer = struct {
     }
 
     pub fn finishBackward(self: *Trainer, loss: f64) !Step {
-        const ctx = self.model.ctx;
+        try self.reduce(.mean);
+        return self.measure(loss);
+    }
+
+    fn reduce(self: *Trainer, comptime op: training.Reduction) !void {
+        if (op != .mean) @compileError("per-conversation gradients require equal rank weights");
         if (self.head.group) |group| try group.average(self.gradients());
-        const math = &self.head.math;
-        try math.launchNorm(ctx, .chunks, self.partial, self.parameters.gradient, self.parameters.gradient.len / 4);
-        try math.launchNorm(ctx, .finish, self.norm, self.partial, self.partial.len / 4);
-        try self.norm.copyToHost(ctx, self.host.bytes());
-        const head_norm = try self.head.gradientNorm();
-        const norm: f32 = @bitCast(std.mem.readInt(u32, self.host.constBytes()[0..4], .little));
-        if (!std.math.isFinite(norm)) return error.NonFiniteTrainingGradient;
-        const total = @sqrt(head_norm * head_norm + @as(f64, norm) * norm);
+    }
+
+    fn measure(self: *Trainer, loss: f64) !Step {
+        const measured = try self.head.gradientNorms(self.parameters.gradient);
+        const norm = measured.extra;
+        const total = @sqrt(measured.head * measured.head + norm * norm);
         return .{ .loss = loss, .gradient_norm = total, .attention_gradient_norm = norm };
     }
 
     pub fn train(self: *Trainer, tokens: []const u32, targets: []const u32, step: u32, rate: f64) !Step {
         if (step == 0 or step > 16777216 or !frozen.validLearningRate(rate)) return error.InvalidOptimizerState;
-        const result = try self.backward(tokens, targets);
-        try self.applyUpdate(step, rate);
-        return result;
+        var region = UpdateRegion{ .trainer = self, .examples = &.{.{ .inputs = tokens, .targets = targets }}, .step = step, .rate = rate };
+        const result = try training.Update.single(&region);
+        return .{ .loss = result.loss, .gradient_norm = result.gradient_norm, .attention_gradient_norm = region.attention_gradient_norm };
     }
 
     pub fn applyUpdate(self: *Trainer, step: u32, rate: f64) !void {
@@ -271,5 +263,55 @@ pub const Trainer = struct {
         try self.parameters.update(ctx, &self.head.optimizer, step, rate);
         try self.head.update(step, rate);
         try ctx.synchronize();
+    }
+};
+
+const training = @import("ml").graph.training;
+const controls = @import("training_controls.zig");
+const Example = @import("inkling2_examples.zig").Example;
+pub const GradientWindow = @import("cuda_gradient_window.zig").Window(3);
+
+pub const UpdateRegion = struct {
+    trainer: *Trainer,
+    examples: []const Example,
+    config: controls.Config = .{},
+    window: ?*GradientWindow = null,
+    step: u32,
+    rate: f64,
+    input_tokens: usize = 0,
+    supervised: usize = 0,
+    attention_gradient_norm: f64 = 0,
+
+    pub fn execute(self: *@This()) !training.Update.Result {
+        if (self.window == null or self.examples.len == 0 or self.step == 0) return error.InvalidOptimizerState;
+        const plan = training.Update{ .microbatches = self.config.accumulation_steps };
+        return plan.execute(self);
+    }
+    pub fn lossAndVjp(self: *@This(), micro: usize) !f64 {
+        const world = self.trainer.head.world;
+        const row = self.config.row(self.step - 1, micro, world.size, world.rank, self.examples.len);
+        const e = self.examples[row];
+        self.input_tokens += e.inputs.len;
+        self.supervised += e.targets.len;
+        return self.trainer.localBackward(e.inputs, e.targets);
+    }
+    pub fn accumulate(self: *@This(), micro: usize, count: u32) !void {
+        try self.window.?.add(self.trainer.model.ctx, self.trainer.gradients(), micro, count);
+    }
+    pub fn reduce(self: *@This(), comptime op: training.Reduction) !void {
+        try self.trainer.reduce(op);
+    }
+    pub fn norm(self: *@This()) !f64 {
+        const result = try self.trainer.measure(0);
+        self.attention_gradient_norm = result.attention_gradient_norm;
+        return result.gradient_norm;
+    }
+    pub fn clip(self: *@This(), value: f64) !f32 {
+        const scale = try self.config.clipScale(value);
+        try self.window.?.scale(self.trainer.model.ctx, self.trainer.gradients(), scale);
+        return scale;
+    }
+    pub fn apply(self: *@This()) !void {
+        try self.trainer.applyUpdate(self.step, self.rate);
     }
 };
