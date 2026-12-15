@@ -9376,32 +9376,33 @@ class SqlCatalogFixture:
         )
 
     def observe(self, voter, command):
+        return self.read_sql_catalog(voter, self.observation(command))
+
+    @staticmethod
+    def observation(command):
         mutation = command["mutation"]
         digest = hashlib.sha256(
             b"antfly:sql-catalog-command:v1"
             + json.dumps(command, separators=(",", ":")).encode()
         ).digest()
-        return self.read_sql_catalog(
-            voter,
-            {
-                "sql_catalog_outcome": {
-                    "admission": command["sql_catalog_admission"],
-                    "target": {
-                        key: mutation[key]
-                        for key in (
-                            "kind",
-                            "action",
-                            "database",
-                            "namespace",
-                            "name",
-                            "table_id",
-                        )
-                    },
-                    "expected_revision": command["expected_revision"],
-                    "digest": list(digest),
+        return {
+            "sql_catalog_outcome": {
+                "admission": command["sql_catalog_admission"],
+                "target": {
+                    key: mutation[key]
+                    for key in (
+                        "kind",
+                        "action",
+                        "database",
+                        "namespace",
+                        "name",
+                        "table_id",
+                    )
                 },
+                "expected_revision": command["expected_revision"],
+                "digest": list(digest),
             },
-        )
+        }
 
     def sql_catalog(self, voter, query):
         endpoint = self.cluster.cluster[str(voter)]["orchestration_url"]
@@ -9513,6 +9514,13 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
         snapshot_path = "/internal/v1/catalog/linearizable-snapshot"
         snapshot_status, body = request(cluster, solo, "POST", snapshot_path, {})
         assert snapshot_status in (503, 504), (snapshot_status, body[:300])
+        isolated_receipt_status, isolated_receipt_body, _ = catalog.sql_catalog(
+            solo, catalog.observation(committed)
+        )
+        assert isolated_receipt_status in (503, 504), (
+            isolated_receipt_status,
+            isolated_receipt_body[:300],
+        )
         status, body, headers = catalog.sql_catalog(
             solo, {"sql_catalog_mutate": pending}
         )
@@ -9566,13 +9574,7 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
         )
         for voter in survivors:
             verify_tables(voter)
-        # Raft's signed system-catalog route uses the leader preflight.
-        receipt_voters = (
-            (await_raft_metadata_leader(cluster),)
-            if metadata_backend == "raft"
-            else survivors
-        )
-        for voter in receipt_voters:
+        for voter in survivors:
             assert catalog.observe(voter, committed) == receipt
             assert catalog.observe(voter, pending) == retried
         print(
@@ -9588,7 +9590,9 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
                     "isolated_mutation_recovered_before_retry": pending_receipt
                     is not None,
                     "recovered_receipts": 2,
-                    "receipt_voters": receipt_voters,
+                    "receipt_voters": survivors,
+                    "isolated_receipt_status": isolated_receipt_status,
+                    "isolated_receipt_error": isolated_receipt_body.decode(),
                     "table_snapshot_voters": survivors,
                     "table_ids": [
                         committed["mutation"]["table_id"],

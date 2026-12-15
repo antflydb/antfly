@@ -2378,7 +2378,10 @@ pub const MetadataHttpServer = struct {
             null;
         const read_identity = if (identity_reader) |read| read(self.source.ptr) catch |err|
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err)) else null;
-        self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
+        // An exact catalog receipt is read behind the backend's linearizable
+        // read barrier. A follower can serve it without proposal authority.
+        if (input != .sql_catalog_outcome)
+            self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
         var submitted = false;
         context.sql_completion_submission = &submitted;
         var scope_supersession_ready = false;
