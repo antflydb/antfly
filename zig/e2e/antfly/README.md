@@ -282,6 +282,35 @@ the plaintext and classical endpoints to leave the destination
 unpublished before the strict endpoint recovers the table. The proxies
 log the TLS group for each request that reaches HTTP.
 
+### Strict post-quantum KMS recovery
+
+Use the same Go 1.27 proxy with the signed loopback KMS fixture. From
+`zig/`, with a stripped CLI installed in `zig-out/bin`, run
+
+```sh
+go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
+export ANTFLY_KMS_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+export ANTFLY_BINARY="$ANTFLY_BIN"
+export ANTFLY_E2E_QUEPAXA=1
+uv run --project e2e/antfly pytest -q -rs \
+  e2e/antfly/test_lake_sql.py::test_lake_cache_kms_rotation \
+  e2e/antfly/test_lake_sql.py::test_lake_kms_mount_reuses_authenticated_unwrap
+uv run --project e2e/antfly pytest -q -rs \
+  ../py/packages/embedded/tests/test_kms_encryption.py::test_packaged_kms_strict_pq_archive_cold_recovery
+```
+
+Expect eight lake cases and one archive case with no skips. Each strict
+test uses a fresh ML-DSA-87 CA and a one-hour localhost certificate.
+Both proxies share the server identity so only the offered key exchange
+changes. The fixture removes the generated files when the proxies stop.
+To supply an existing test identity, set `ANTFLY_KMS_TEST_TLS_CERT`,
+`ANTFLY_KMS_TEST_TLS_KEY` and `ANTFLY_KMS_TEST_TLS_CA` together.
+
+The strict checks cover the connection between Antfly and the TLS proxy.
+The proxy forwards signed requests over loopback HTTP to a synthetic KMS.
+Qualify the production endpoint, permissions and network path separately.
+
 ## Extension Runtime Qualification
 
 The default extension tests check package lifecycle and routes. Set

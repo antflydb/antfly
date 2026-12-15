@@ -13,28 +13,97 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The qualification proxy forwards loopback S3 requests without changing their
+// The qualification proxy forwards loopback S3 and KMS requests without changing their
 // signed Host or request target and records the negotiated TLS key exchange.
 package main
 
 import (
+	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"time"
 )
 
+// Generate a short-lived localhost identity for both proxy variants.
+// Never persist the CA signing key or replace an existing identity.
+func generateIdentity(dir string) error {
+	issuer, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		return err
+	}
+	leaf, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	ca := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "Antfly loopback test CA"},
+		NotBefore:    now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		BasicConstraintsValid: true, IsCA: true,
+		KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, issuer.Public(), issuer)
+	if err != nil {
+		return err
+	}
+	server := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    ca.NotBefore, NotAfter: ca.NotAfter,
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, server, ca, leaf.Public(), issuer)
+	if err != nil {
+		return err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leaf)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	for name, block := range map[string]*pem.Block{
+		"ca.pem":   {Type: "CERTIFICATE", Bytes: caDER},
+		"cert.pem": {Type: "CERTIFICATE", Bytes: certDER},
+		"key.pem":  {Type: "PRIVATE KEY", Bytes: keyDER},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(block), 0600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func main() {
+	identity := flag.String("generate-test-identity", "", "Create a new directory with an ML-DSA-87 localhost certificate, key and CA, then exit")
 	upstream := flag.String("upstream", "", "Loopback MinIO URL")
 	cert := flag.String("cert", "", "TLS server certificate PEM")
 	key := flag.String("key", "", "TLS private key PEM")
 	classical := flag.Bool("classical", false, "Offer only classical P-384 key exchange")
 	flag.Parse()
+	if *identity != "" {
+		if err := generateIdentity(*identity); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	target, err := url.Parse(*upstream)
 	if err != nil || target.Scheme != "http" || target.Hostname() != "127.0.0.1" || target.Port() == "" {
 		log.Fatal("expected an HTTP upstream on 127.0.0.1 with a port")

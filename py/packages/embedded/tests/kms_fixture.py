@@ -27,6 +27,7 @@ import threading
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import pytest
@@ -70,12 +71,23 @@ def verify_signature(headers, body, credentials):
     return access
 
 
-def _start_kms_tls_proxy(stack, tmp_path, upstream, *, classical=False):
+def _kms_tls_identity(stack, tmp_path):
     proxy = os.environ.get("ANTFLY_KMS_TEST_TLS_PROXY")
+    if not proxy:
+        pytest.skip("set ANTFLY_KMS_TEST_TLS_PROXY to the Go TLS fixture")
     settings = [os.environ.get(f"ANTFLY_KMS_TEST_TLS_{name}") for name in ("CERT", "KEY", "CA")]
-    if not proxy or not all(settings):
-        pytest.skip("set the KMS test TLS proxy, certificate, key, and CA paths")
-    cert, key, ca = map(Path, settings)
+    if any(settings):
+        if not all(settings):
+            pytest.fail("supply all three KMS TLS certificate, key and CA paths together")
+        return proxy, *map(Path, settings)
+    parent = stack.enter_context(TemporaryDirectory(dir=tmp_path))
+    identity = Path(parent) / "localhost"
+    subprocess.run([proxy, "--generate-test-identity", identity], check=True, timeout=30)
+    return proxy, identity / "cert.pem", identity / "key.pem", identity / "ca.pem"
+
+
+def _start_kms_tls_proxy(stack, tmp_path, upstream, identity, *, classical=False):
+    proxy, cert, key, ca = identity
     log = tmp_path / ("classical-tls.log" if classical else "hybrid-tls.log")
     stream = stack.enter_context(log.open("w"))
     process = subprocess.Popen(
@@ -209,8 +221,9 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
         endpoint = f"https://127.0.0.1:{server.server_port}"
         if strict_pq:
             upstream = f"http://127.0.0.1:{server.server_port}"
-            endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream)
-            classical_endpoint, _ = _start_kms_tls_proxy(proxies, tmp_path, upstream, classical=True)
+            identity = _kms_tls_identity(proxies, tmp_path)
+            endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream, identity)
+            classical_endpoint, _ = _start_kms_tls_proxy(proxies, tmp_path, upstream, identity, classical=True)
         else:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.minimum_version = ssl.TLSVersion.TLSv1_2

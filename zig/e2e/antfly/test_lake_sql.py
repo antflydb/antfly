@@ -7040,11 +7040,9 @@ def _assert_lake_recovery_fails_closed(server, directory, keyring, prior, prior_
 
 @dataclass
 class _LakeCacheKms:
-    replacement: Path
-    key_id: str
+    rings: list[tuple[Path, str, Path | None]]
     calls: list
     reject_decrypt: set
-    classical: Path | None
 
 
 def _write_cache_ring(path, key_id, cipher):
@@ -7100,14 +7098,14 @@ def _audit_lake_cache_retirement(binary, root, ring, pin, option, value, code):
 def _check_lake_cache_keys(binary, caches, source, cache_kms):
     names = set()
     owners = set()
-    for cache in caches:
+    for index, cache in enumerate(caches):
         root = Path(cache["root"])
         ring = Path(cache["keyring_path"])
         directory = root / "encrypted-v1"
         marker = directory / "lake-range.key"
         original = marker.read_bytes()
 
-        def inspect(action, *rings):
+        def inspect(action, *rings, root=root):
             return json.loads(
                 subprocess.check_output(
                     [binary, "storage", action, root, *rings], timeout=20
@@ -7134,33 +7132,34 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
             assert source.as_uri().encode() not in wire
             entries[entry] = hashlib.sha256(wire).digest()
         assert entries
+        required = _audit_lake_cache_retirement(
+            binary, root, ring, before, "--retiring-key", "cache", 1
+        )
+        assert required["status"] == "requires_key"
+        assert required["wrapping_key_id"] == "cache"
         if cache_kms:
-            replacement, target_id = cache_kms.replacement, cache_kms.key_id
+            replacement, target_id, classical = cache_kms.rings[index]
+            start = len(cache_kms.calls)
             # Encryption permission alone cannot prove recovery. Withhold
             # Decrypt and require the original envelope to survive intact.
             cache_kms.reject_decrypt.add(target_id)
             with pytest.raises(subprocess.CalledProcessError):
                 inspect("rewrap-lake-cache-key", ring, replacement)
-            assert cache_kms.calls == [
+            assert cache_kms.calls[start:] == [
                 ("TrentService.Encrypt", target_id),
                 ("TrentService.Decrypt", target_id),
             ]
             assert marker.read_bytes() == original
             cache_kms.reject_decrypt.clear()
         else:
-            required = _audit_lake_cache_retirement(
-                binary, root, ring, before, "--retiring-key", "cache", 1
-            )
-            assert required["status"] == "requires_key"
-            assert required["wrapping_key_id"] == "cache"
             target_id = "cache-next"
             replacement = ring.with_suffix(".next")
             _write_cache_ring(replacement, target_id, "aes256-gcm")
         after = inspect("rewrap-lake-cache-key", ring, replacement)
-        if cache_kms and cache_kms.classical:
+        if cache_kms and classical:
             count = len(cache_kms.calls)
             with pytest.raises(subprocess.CalledProcessError):
-                inspect("verify-lake-cache-key", cache_kms.classical)
+                inspect("verify-lake-cache-key", classical)
             assert len(cache_kms.calls) == count
         assert after == inspect("verify-lake-cache-key", replacement)
         assert after["sha256"] == hashlib.sha256(marker.read_bytes()).hexdigest()
@@ -7175,34 +7174,44 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
             for path, digest in entries.items()
         )
         replacement.replace(ring)
-        if not cache_kms:
-            # Use the working replacement ring for both pins so the stale
-            # inventory fails independently of access to the retired key.
-            stale = _audit_lake_cache_retirement(
-                binary, root, ring, before, "--retiring-key", "cache", 2
+        if cache_kms:
+            cache_kms.reject_decrypt.add(target_id)
+            start = len(cache_kms.calls)
+            denied = _audit_lake_cache_retirement(
+                binary, root, ring, after, "--retiring-key", "cache", 2
             )
-            assert stale["status"] == "unverified"
-            cleared = _audit_lake_cache_retirement(
-                binary, root, ring, after, "--retiring-key", "cache", 0
-            )
-            assert cleared["status"] == "verified_other_key"
-            for field in ("owner", "scope", "revision"):
-                assert cleared[field] == after[field]
-            assert cleared["wrapping_key_id"] == target_id
-            assert cleared["envelope_cipher"] == "aes256-gcm"
-            assert cleared["payload_cipher"] == "xchacha20-poly1305"
-            assert cleared["recovery"] == "disposable"
-            payload = _audit_lake_cache_retirement(
-                binary,
-                root,
-                ring,
-                after,
-                "--retiring-archive-cipher",
-                "xchacha20-poly1305",
-                1,
-            )
-            assert payload["status"] == "uses_retiring_archive_cipher"
-            assert payload["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+            assert denied["status"] == "unverified"
+            assert "wrapping_key_id" not in denied
+            assert cache_kms.calls[start:] == [("TrentService.Decrypt", target_id)]
+            cache_kms.reject_decrypt.clear()
+            assert after["sha256"] == hashlib.sha256(marker.read_bytes()).hexdigest()
+        # Use the working replacement ring for both pins so the stale
+        # inventory fails independently of access to the retired key.
+        stale = _audit_lake_cache_retirement(
+            binary, root, ring, before, "--retiring-key", "cache", 2
+        )
+        assert stale["status"] == "unverified"
+        cleared = _audit_lake_cache_retirement(
+            binary, root, ring, after, "--retiring-key", "cache", 0
+        )
+        assert cleared["status"] == "verified_other_key"
+        for field in ("owner", "scope", "revision"):
+            assert cleared[field] == after[field]
+        assert cleared["wrapping_key_id"] == target_id
+        assert cleared["envelope_cipher"] == "aes256-gcm"
+        assert cleared["payload_cipher"] == "xchacha20-poly1305"
+        assert cleared["recovery"] == "disposable"
+        payload = _audit_lake_cache_retirement(
+            binary,
+            root,
+            ring,
+            after,
+            "--retiring-archive-cipher",
+            "xchacha20-poly1305",
+            1,
+        )
+        assert payload["status"] == "uses_retiring_archive_cipher"
+        assert payload["matched_archive_ciphers"] == ["xchacha20-poly1305"]
 
 
 def _protected_lake_cluster(binary, backend, config, cache_configs):
@@ -7313,10 +7322,24 @@ def test_lake_kms_mount_reuses_authenticated_unwrap(tmp_path, monkeypatch, tls_m
 
 
 @pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
-def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode):
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "encrypted-cache",
+        "raft-cache",
+        pytest.param(
+            "quepaxa-cache",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+)
+def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode, mode):
     tests = Path(__file__).resolve().parents[3] / "py/packages/embedded/tests"
     monkeypatch.syspath_prepend(str(tests))
-    from kms_fixture import RECOVERY, kms_server
+    from kms_fixture import BACKUP, RECOVERY, WRITER, kms_server
 
     reject_decrypt = set()
 
@@ -7328,19 +7351,19 @@ def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode):
         calls,
         *_,
     ):
-        replacement = ring("cache-recovery", RECOVERY, cipher="aes256-gcm")
-        _exercise_lake_recovery(
-            tmp_path,
-            "encrypted-cache",
-            cache_kms=_LakeCacheKms(
-                replacement,
-                RECOVERY,
-                calls,
-                reject_decrypt,
-                ring("cache-classical", RECOVERY, cipher="aes256-gcm", classical=True)
+        keys = (RECOVERY,) if mode == "encrypted-cache" else (RECOVERY, BACKUP, WRITER)
+        rings = [
+            (
+                ring(f"cache-recovery-{i}", key, cipher="aes256-gcm"),
+                key,
+                ring(f"cache-classical-{i}", key, cipher="aes256-gcm", classical=True)
                 if tls_mode == "strict_pq"
                 else None,
-            ),
+            )
+            for i, key in enumerate(keys)
+        ]
+        _exercise_lake_recovery(
+            tmp_path, mode, cache_kms=_LakeCacheKms(rings, calls, reject_decrypt)
         )
         if tls_mode == "strict_pq":
             log = (tmp_path / "hybrid-tls.log").read_text()
@@ -7817,10 +7840,10 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
             check_readers(cold=True)
             if cache_kms:
                 for _ in range(5):
-                    assert search() == before
-                assert cache_kms.calls[start_calls:] == [
-                    ("TrentService.Decrypt", cache_kms.key_id)
-                ]
+                    check_readers(cold=True)
+                assert sorted(cache_kms.calls[start_calls:]) == sorted(
+                    ("TrentService.Decrypt", key) for _, key, _ in cache_kms.rings
+                )
         else:
             assert search() == before
 

@@ -1322,11 +1322,10 @@ emulator.
 
 To run this packaged case, set `ANTFLY_BINARY` and
 `ANTFLY_KMS_TEST_TLS_PROXY` to the built CLI and
-[TLS proxy](e2e/antfly/README.md#objectstore-integration). Set
-`ANTFLY_KMS_TEST_TLS_CERT`, `ANTFLY_KMS_TEST_TLS_KEY`, and
-`ANTFLY_KMS_TEST_TLS_CA` to the test server certificate, seed-only key,
-and CA files. The test starts both proxy variants against the same signed
-KMS emulator.
+[TLS proxy](e2e/antfly/README.md#strict-post-quantum-kms-recovery).
+The fixture generates an ML-DSA-87 localhost certificate and CA for each
+strict test unless all three test identity paths are supplied. Both proxy
+variants share that identity and forward to the same signed KMS emulator.
 
 To exercise a deployment, set `ANTFLY_QUALIFY_AWS_KMS=1` and supply three
 dedicated ARNs in `ANTFLY_TEST_KMS_WRITER_ARN`, `ANTFLY_TEST_KMS_ARCHIVE_ARN`
@@ -3399,13 +3398,20 @@ XChaCha20-Poly1305. After the artifact key was also rewrapped, each
 reader returned the original ranked results, recorded a disk hit and
 reported zero mapping hits. The external Parquet source stayed online.
 
-The `test_lake_cache_kms_rotation` cases used the local signed KMS
-emulator over HTTPS and strict hybrid TLS. Denying Decrypt while
-allowing Encrypt left the old envelope intact. Once authorized, a cold
-restart and six ranked searches needed one cache-key decrypt in total.
-The strict case used ML-DSA-87 certificates and SecP384r1MLKEM1024.
-The classical-only endpoint received no key request. These tests use
-synthetic identities. Verify production IAM and mount access separately.
+The six [KMS cache rotation cases](e2e/antfly/README.md#strict-post-quantum-kms-recovery)
+passed on the same stripped Debug CLI in standalone, Raft and QuePaxa
+modes over HTTPS and strict hybrid TLS. Each clustered reader used a
+distinct KMS key. Denying Decrypt while allowing Encrypt left the old
+envelope intact. Denying Decrypt after rotation made the retirement
+audit return `unverified`. With access restored, the audit cleared the old
+local key and retained the payload cipher dependency.
+
+After a cold restart, six ranked searches per reader produced disk hits
+and exactly one KMS decrypt per reader across the restart and searches.
+Strict runs used ML-DSA-87 certificates and SecP384r1MLKEM1024 for every
+KMS request. The classical-only proxy received no key request. These
+tests use synthetic identities and a loopback KMS emulator. Verify
+production IAM and mount access separately.
 
 #### Diagnosing a failed artifact mount
 
