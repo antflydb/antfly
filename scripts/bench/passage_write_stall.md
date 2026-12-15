@@ -7253,3 +7253,50 @@ text remained at 8651 with CapacityUnavailable. The final vector missed both
 600-second windows. A separate diagnostic reproduced the miss, released disk
 space and observed text reach 8770 with targeted and broad rank one in the
 same process. Record that as diagnostic evidence separately from qualification.
+
+### Four-bit insertion qualification at eed4d259f5
+
+The Linux ReleaseFast executable had SHA-256
+`57b22f82e7fbd3b4898697a3e1759028a6cc550641b3adebb52b5066fa5f504d`.
+This run predates the ordered delta writer. The matched VM used 4 vCPUs,
+8 GiB and 300 read IOPS. The original four-bit snapshot already contained
+the insertions. Rebuilding to the pre-write boundary yielded 290,936
+serving rows and 1,095,680 replacement rows, both 768-dimensional with
+four-bit codes. Wait for both starting indexes before scheduling requests.
+The initial build required a separate drain. Exclude it from serving times.
+
+| Window | Successful / scheduled | Skipped | p50 ms | p95 ms | p99 ms | Max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold serving | 367 / 408 | 41 | 384.50 | 6631.62 | 16046.90 | 17508.20 |
+| During writes | 65 / 65 | 0 | 226.29 | 749.05 | 1264.10 | 1264.10 |
+| Write acknowledgement | 128 / 128 | 0 | 217.15 | 556.30 | 1672.11 | 4793.69 |
+
+The reader scheduled two arrivals per second with eight outstanding.
+Latencies cover issued requests. Every completed search returned 100
+scoped hits. The 25 common successful slots had identical ordered results.
+The separate scoped shortlist oracle covers the frozen opening fixture.
+The HTTP schedule does not independently establish exact recall for all
+408 slots. Writes acknowledged 16,384 supplied vectors in 37.57 seconds
+(436.05 rows/s) at write sync.
+
+Of 47 profiled cold requests, the slowest took 14.62 seconds end to end.
+DB execution accounted for 13.81 seconds, including 12.74 seconds inside
+HBC. Leaf lookup took 7.60 seconds. Reranking took 4.72 seconds including
+3.42 seconds resolving metadata and 1.28 seconds reading artifacts. The
+0.81 seconds outside the DB includes both sides of the call. The maximum
+17.51-second request had no such breakdown.
+
+The same process reached dense sequence 8770 at 147.10 seconds after the
+last acknowledgement. All 1,198 continuing reads succeeded. Six transport
+resets preceded the first correct authorized document 1.05 seconds after
+restart. All 300 isolation checks and 1,172 subsequent continuing reads
+passed. Neither 600-second window produced a targeted hit. Broad rank was
+unobserved because the checker waited for that hit. Both windows failed
+freshness. Retain the separate disk recovery result above as a diagnostic.
+
+To isolate the two dependencies, run the paired Zig cases from `zig/` with
+`zig-out/bin/passage-replacement-bench --require-no-skips --suite-filter 'passage replacement distinguishes'`.
+Each interrupts one replay worker while the other reaches the final write.
+Both require the incumbent's scoped projection throughout the pause and
+targeted visibility and broad rank one after both workers catch up. This
+models the blocked worker without filling a filesystem.
