@@ -389,6 +389,13 @@ fn verifyFrames(a: A, opened: *Open) !Verification {
         std.crypto.secureZero(u8, app);
         a.free(app);
     }
+    return finishAudit(opened);
+}
+
+/// The streaming path calls this after BodyReader.finish has checked the logical receipt.
+pub fn finishAudit(opened: *const Open) !Verification {
+    const audit = opened.audit orelse return error.InvalidSnapshot;
+    if (audit.frames == null) return error.InvalidSnapshot;
     if (!std.crypto.timing_safe.eql([32]u8, audit.frames.?.finalResult(), opened.h.ciphertext_digest))
         return error.SnapshotPayloadChecksumMismatch;
     if (try opened.file.length(opened.io) != opened.h.fileSize()) return error.SnapshotPayloadSizeMismatch;

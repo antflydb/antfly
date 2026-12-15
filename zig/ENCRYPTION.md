@@ -6666,8 +6666,37 @@ In a version 1 local retirement inventory, list every snapshot as
 Pass the voter directory or a covering ancestor to
 `--directory-envelope-root`. Include the WAL's `directory.key` in the
 same inventory. The audit checks each filename separately, including
-retained links. The outer envelope check does not qualify transfer-key
-retirement, payload cipher migration or catalog-managed cohort rotation.
+retained links. The default check covers the outer envelope alone.
+
+For transfer-key retirement, pin the original deployment scope and
+supply a recovery keyring containing the historical transfer keys.
+
+```sh
+antfly storage verify-raft-snapshot "$snapshot" "$owner" "$wal_ring" "$index" "$term" \
+  --transfer-keyring "$transfer_ring" --transfer-scope "$scope"
+```
+
+Use the 32 lowercase hex digits from `ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE`.
+The verifier derives the group from the WAL owner. In one pass it checks
+the WAL envelope, scoped transfer frames, native file hashes and footer,
+and any sealed witness. It authenticates the primary and optional frozen
+store envelopes against their respective manifests. If either needs a
+different key ID from the transfer payload, verification stops. A witness
+may have its own key. The receipt adds `transfer_scope`, `payload_key_id`
+and `witness_key_id`. An absent witness has a null ID.
+
+Set `transfer_scope` on every live `raft_snapshot` in the inventory,
+including retained links. Pass `--snapshot-transfer-keyring` to
+`scripts/verify_retained_backup_keys.py` or set a separate
+`transfer_recovery_profile` on each copy. Both local and fleet decisions
+include the transfer key IDs. Once one live snapshot opts in, the fleet
+verifier rejects WAL-only evidence for any other live snapshot in the
+plan, including unrelated cuts on offline voters. An entirely WAL-only
+plan cannot establish transfer-key retirement. Keep the original
+keys until all dependent cuts have expired or been replaced and the
+replacement has passed a recovery drill. WAL rewrap preserves the
+transfer ciphertext. These checks do not qualify payload cipher
+migration or catalog-managed cohort rotation.
 
 Stripped Debug CLI `a825065b8893` passed the three- and five-voter
 [checkpoint recovery drills](e2e/antfly/test_backup_restore.py) on
@@ -6687,8 +6716,16 @@ activated the new one. After 40 additional writes and at least two
 compactions, each returning voter installed a checkpoint with only the
 replacement transfer and WAL keys. Each served all 84 rows after another
 unclean stop without a new installation. This verifies recovery from a
-fresh cut. Older retained cuts still need an independent dependency audit
-before retiring the previous transfer key.
+fresh cut.
+
+Stripped Debug CLI `f7bc71c43234` repeated both drills with distinct
+WAL and transfer key IDs. The local and fleet audits tracked the transfer
+key on current and retained cuts before and after WAL rewrap. They still
+reported that key after the WAL dependency cleared. A wrong scope and
+wrong key material under the original ID failed verification. A fresh
+checkpoint verified with the replacement transfer key alone. The focused
+native test separately rejected a donor-bound primary and a witness
+copied from an earlier materialization.
 
 #### Replacing an encrypted QuePaxa data voter
 

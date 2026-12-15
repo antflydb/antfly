@@ -302,6 +302,16 @@ pub const RetainedEvidence = struct {
     }
 };
 
+pub const TransferKeys = struct {
+    payload_key_id: []u8,
+    witness_key_id: ?[]u8 = null,
+
+    pub fn deinit(self: TransferKeys, a: Allocator) void {
+        a.free(self.payload_key_id);
+        if (self.witness_key_id) |id| a.free(id);
+    }
+};
+
 pub const Authority = struct {
     scope: [16]u8,
     provider: record.KeyProvider,
@@ -479,6 +489,74 @@ pub const Authority = struct {
         return encoded;
     }
 
+    /// Audit the transfer stream independently of the outer WAL key.
+    /// The caller verifies the Raft receipt and the exact encrypted size.
+    pub fn verifyTransferKeys(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+        if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
+        var name_buf: [96]u8 = undefined;
+        const expected = payloadIdentity(try self.name(&name_buf, group, index));
+        var keys: TransferKeys = .{ .payload_key_id = undefined };
+        var frames = try codec.Opener.initScopedWithKeyId(a, self.provider, reader, expected, @min(max_bytes, payload_limit), &keys.payload_key_id);
+        defer frames.deinit(a);
+        errdefer keys.deinit(a);
+        if (frames.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
+        var input = FrameInput{ .frames = &frames };
+        const format = @import("../../replication/native_snapshot_delegate.zig");
+        if (!try input.matches(format.snapshot_magic.len, format.snapshot_magic)) return error.InvalidGroupStateSnapshot;
+        const version = try input.int(u8);
+        if (version != 3 and version != format.native_version) return error.UnsupportedSnapshotFormat;
+        try input.skipBytes();
+        try input.skipBytes();
+        if (version == format.native_version) {
+            if (try input.int(u8) != 0) return error.InvalidGroupStateSnapshot;
+        } else {
+            if (witness.len != 0) return error.InvalidSnapshot;
+            try input.skipEntries();
+        }
+        try input.skipEntries();
+        if (version == format.native_version) {
+            const size = try input.int(u64);
+            const total = try std.math.add(u64, input.position, size);
+            if (total > @min(max_bytes, payload_limit)) return error.SnapshotPayloadTooLarge;
+            var prefix: [native_snapshot.max_identity_prefix]u8 = undefined;
+            defer std.crypto.secureZero(u8, &prefix);
+            const header = prefix[0..native_snapshot.header_size];
+            try input.read(header);
+            if (!std.mem.startsWith(u8, header, native_snapshot.managed_magic)) return error.UnsupportedSnapshotFormat;
+            const n = try native_snapshot.identityPrefixSize(header, size);
+            try input.read(prefix[header.len..n]);
+            const identity = try native_snapshot.identityPrefix(prefix[0..n], size);
+            if (identity.group_id != group or identity.through_index != index or identity.native_term > term) return error.InvalidSnapshot;
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(prefix[0..n]);
+            var scope: PortableNativeScope = undefined;
+            const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, true);
+            try input.checkpointKeys(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary, keys.payload_key_id);
+            if (native.frozen) |frozen| {
+                var count: [8]u8 = undefined;
+                try input.read(&count);
+                hash.update(&count);
+                try input.checkpointKeys(a, &hash, std.mem.readInt(u64, &count, .little), frozen, keys.payload_key_id);
+            }
+            const digest = hash.finalResult();
+            if (!try input.matches(digest.len, &digest) or input.position != total) return error.InvalidSnapshot;
+            if (witness.len != 0) {
+                var buf: [144]u8 = undefined;
+                const binding = try self.witnessIdentity(&buf, group, index, frames.manifest.bytes[0..16].*);
+                var clear = try record.open(a, self.provider, binding, witness);
+                defer clear.deinit(a);
+                const parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
+                defer parsed.deinit();
+                try parsed.value.requireFor(group, index, term, total);
+                if (parsed.value.native_size != size or !std.meta.eql(parsed.value.stream.identity, identity) or
+                    !std.mem.eql(u8, &parsed.value.stream.footer_digest, &digest)) return error.InvalidSnapshot;
+                keys.witness_key_id = try a.dupe(u8, (try record.decode(witness)).key_id);
+            }
+        }
+        try input.finish();
+        return keys;
+    }
+
     /// Validate the complete retained ciphertext, its projected range and the
     /// real native stream receipt before using it for a source proof. Only one
     /// frame from each encryption layer and the bounded identity are resident.
@@ -573,6 +651,62 @@ const FrameInput = struct {
             pos += bytes.len;
         }
         return result;
+    }
+
+    fn skipBytes(self: *FrameInput) !void {
+        _ = try self.matches(try self.int(u32), "");
+    }
+
+    fn skipEntries(self: *FrameInput) !void {
+        while (true) switch (try self.int(u8)) {
+            0 => return,
+            1 => {
+                try self.skipBytes();
+                try self.skipBytes();
+            },
+            else => return error.InvalidGroupStateSnapshot,
+        };
+    }
+
+    /// Validate the NRSP4 controls and file digests without staging any runs.
+    /// A mixed-key checkpoint cannot be represented by a single payload ID.
+    fn checkpointKeys(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey, payload_id: []const u8) !void {
+        const format = local.storage_lsm_backend.checkpoint_format;
+        if (count < 2 or count > native_snapshot.max_files) return error.InvalidSnapshot;
+        var manifest: []u8 = &.{};
+        defer a.free(manifest);
+        var previous: u64 = 0;
+        for (0..@intCast(count)) |i| {
+            var header: [16]u8 = undefined;
+            try self.read(&header);
+            overall.update(&header);
+            const id = std.mem.readInt(u64, header[0..8], .little);
+            const size = std.mem.readInt(u64, header[8..16], .little);
+            if ((i < 2 and id != 0) or (i >= 2 and id <= previous) or size > payload_limit) return error.InvalidSnapshot;
+            previous = id;
+            if ((i == 0 and size > format.max_manifest_bytes) or (i == 1 and size > format.max_managed_key_bytes)) return error.InvalidSnapshot;
+            const control = if (i < 2) try a.alloc(u8, @intCast(size)) else null;
+            if (i == 0) manifest = control.?;
+            defer if (i == 1) a.free(control.?);
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            var pos: usize = 0;
+            while (pos < size) {
+                const part = try self.take(@intCast(size - pos));
+                if (control) |bytes| @memcpy(bytes[pos..][0..part.len], part);
+                overall.update(part);
+                hash.update(part);
+                pos += part.len;
+            }
+            const digest = hash.finalResult();
+            if (!try self.matches(digest.len, &digest)) return error.InvalidSnapshot;
+            overall.update(&digest);
+            if (i == 1) {
+                try format.verifyManagedControls(a, owner, control.?, manifest);
+                if (!std.mem.eql(u8, (try record.decode(control.?)).key_id, payload_id)) return error.UnsupportedSnapshotFormat;
+                a.free(manifest);
+                manifest = &.{};
+            }
+        }
     }
 
     fn requireNativeProjection(self: *FrameInput, a: Allocator, group: u64, byte_range: shard_state.AppliedDataRange, witness: native_snapshot.MaterializationWitness) !void {
@@ -715,3 +849,44 @@ pub const Opened = struct {
         self.* = undefined;
     }
 };
+
+test "data raft apply store verifies transfer keys only after the complete scoped payload" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"transfer","keys":[{"id":"transfer","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(path);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = path };
+    const authority: Authority = .{ .scope = @splat(0x41), .provider = ring.provider() };
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    var sealed = try authority.start(a, io, 17, 29, &output.writer);
+    defer sealed.stream.deinit(a);
+    const body = try shard_state.encodeGroupStateSnapshot(a, .{ .start = "a", .end = "z" }, &.{.{ .key = "k", .value = "row" }}, &.{});
+    defer a.free(body);
+    try sealed.stream.interface.writeAll(body);
+    try sealed.stream.finish();
+    const encoded = output.written();
+    var reader: std.Io.Reader = .fixed(encoded);
+    const keys = try authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len);
+    defer keys.deinit(a);
+    try std.testing.expectEqualStrings("transfer", keys.payload_key_id);
+    try std.testing.expect(keys.witness_key_id == null);
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 18, 29, 3, &reader, "", encoded.len));
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 17, 30, 3, &reader, "", encoded.len));
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", 1));
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.InvalidSnapshot, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "extra", encoded.len));
+    reader = .fixed(encoded[0 .. encoded.len - 1]);
+    try std.testing.expectError(error.EndOfStream, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len));
+    encoded[encoded.len - 1] ^= 1;
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.InvalidEncryptedBackup, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len));
+}

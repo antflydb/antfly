@@ -42,14 +42,34 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         const replacement = if (rewrap_snapshot) iterator.next() orelse return error.InvalidArguments else null;
         const index = try readPositiveId(iterator);
         const term = try readPositiveId(iterator);
+        var limit: ?u64 = null;
+        var ring: ?[]const u8 = null;
+        var scope: ?[16]u8 = null;
+        while (iterator.next()) |flag| {
+            if (std.mem.eql(u8, flag, "--max-input-bytes") and limit == null) {
+                limit = try readPositiveId(iterator);
+            } else if (!rewrap_snapshot and std.mem.eql(u8, flag, "--transfer-keyring") and ring == null) {
+                ring = iterator.next() orelse return error.InvalidArguments;
+                if (ring.?.len == 0) return error.InvalidArguments;
+            } else if (!rewrap_snapshot and std.mem.eql(u8, flag, "--transfer-scope") and scope == null) {
+                const hex = iterator.next() orelse return error.InvalidArguments;
+                var raw: [16]u8 = undefined;
+                if (hex.len != 32) return error.InvalidArguments;
+                _ = std.fmt.hexToBytes(&raw, hex) catch return error.InvalidArguments;
+                if (std.mem.allEqual(u8, &raw, 0) or !std.mem.eql(u8, hex, &std.fmt.bytesToHex(raw, .lower))) return error.InvalidArguments;
+                scope = raw;
+            } else return error.InvalidArguments;
+        }
+        if ((ring == null) != (scope == null)) return error.InvalidArguments;
         const report = try @import("../raft/storage/snapshot_rotation.zig").run(init.gpa, init.io, .{
+            .transfer = if (ring) |path_ring| .{ .keyring = path_ring, .scope = scope.? } else null,
             .path = path,
             .owner = owner,
             .keyring = keyring,
             .replacement = replacement,
             .index = index,
             .term = term,
-            .max_bytes = try parseInputLimit(iterator),
+            .max_bytes = limit orelse @import("antfly_local_sources").common_backup_files.default_input_limit,
         });
         defer init.gpa.free(report);
         return printVerification(init.io, report);
@@ -698,7 +718,7 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 }
 
 fn printUsage() void {
-    std.debug.print("Usage: antfly storage verify-raft-snapshot <snapshot> <owner> <keyring> <index> <term> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-snapshot <snapshot> <owner> <keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});

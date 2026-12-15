@@ -230,6 +230,14 @@ def match_history_pin(copy, row):
             raise ValueError("QuePaxa history replay differs from inventory")
 
 
+def valid_transfer_scope(scope):
+    return (
+        isinstance(scope, str)
+        and re.fullmatch("[0-9a-f]{32}", scope)
+        and int(scope, 16) != 0
+    )
+
+
 def inventory(raw):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
@@ -290,8 +298,21 @@ def inventory(raw):
             or not copy["control_ref"].strip()
         ):
             raise ValueError(f"invalid index WAL control reference at index {i}")
+        if "transfer_scope" in copy and (
+            fmt != "raft_snapshot"
+            or "disposition" in copy
+            or not valid_transfer_scope(copy["transfer_scope"])
+        ):
+            raise ValueError(f"invalid Raft snapshot transfer scope at index {i}")
+        if (
+            fmt == "raft_snapshot"
+            and "transfer_recovery_profile" in copy
+            and "transfer_scope" not in copy
+        ):
+            raise ValueError(f"missing Raft snapshot transfer scope at index {i}")
         for key, formats in {
             "transfer_recovery_profile": (
+                "raft_snapshot",
                 "raft_cohort_snapshot",
                 *RAFT_DIRECTORY_FORMATS,
             ),
@@ -503,6 +524,14 @@ def inventory(raw):
             raise ValueError(
                 f"native recovery profile supplies the policy at index {i}"
             )
+    # Do not let retained links silently fall back to outer-only evidence.
+    transfer_modes = {
+        "transfer_scope" in copy
+        for copy in copies
+        if copy["format"] == "raft_snapshot" and "disposition" not in copy
+    }
+    if len(transfer_modes) > 1:
+        raise ValueError("incomplete Raft snapshot transfer coverage")
     controls = {
         copy["ref"]
         for copy in copies
@@ -1391,6 +1420,12 @@ RAFT_ARTIFACT_FIELDS = {
 }
 
 
+def snapshot_transfer_keyring(args, profile):
+    if profile is None:
+        return args.snapshot_transfer_keyring
+    return args.keyring_profiles.get(profile, {}).get("keyring")
+
+
 def verify_raft_retention_artifact(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
@@ -1409,11 +1444,7 @@ def verify_raft_retention_artifact(
         command.extend((keyring, field, *(copy[field_name] for field_name in fields)))
         recovery_paths.append(Path(field))
     elif fmt == "raft_cohort_snapshot":
-        transfer_keyring = (
-            args.keyring_profiles.get(transfer_profile, {}).get("keyring")
-            if transfer_profile is not None
-            else args.snapshot_transfer_keyring
-        )
+        transfer_keyring = snapshot_transfer_keyring(args, transfer_profile)
         if transfer_keyring is None:
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
         command.extend(
@@ -1588,11 +1619,7 @@ def verify_physical_generation(
     transfer_profile = None
     if not ordinary or descriptor["snapshots"]:
         transfer_profile = copy.get("transfer_recovery_profile")
-        transfer = (
-            args.keyring_profiles.get(transfer_profile, {}).get("keyring")
-            if transfer_profile is not None
-            else args.snapshot_transfer_keyring
-        )
+        transfer = snapshot_transfer_keyring(args, transfer_profile)
         if transfer is None:
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
         command.append(transfer)
@@ -1838,6 +1865,23 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
     }
 
 
+RAFT_TRANSFER_FIELDS = ("transfer_scope", "payload_key_id", "witness_key_id")
+
+
+def raft_transfer_keys(receipt):
+    """A logical snapshot can lack a witness. Its payload always has a key."""
+    if not any(field in receipt for field in RAFT_TRANSFER_FIELDS):
+        return ()
+    if not valid_transfer_scope(receipt.get("transfer_scope")):
+        raise ValueError("invalid Raft snapshot transfer scope")
+    keys = (receipt["payload_key_id"],)
+    if receipt["witness_key_id"] is not None:
+        keys += (receipt["witness_key_id"],)
+    if any(not isinstance(key, str) or not key.strip() for key in keys):
+        raise ValueError("invalid Raft snapshot transfer key evidence")
+    return keys
+
+
 def match_raft_snapshot(item, receipt):
     """Pin the authenticated WAL owner and Raft cut, including retained hard links."""
     if (
@@ -1857,6 +1901,9 @@ def match_raft_snapshot(item, receipt):
         or not receipt["wrapping_key_id"].strip()
     ):
         raise ValueError("invalid Raft snapshot evidence")
+    if item.get("transfer_scope") != receipt.get("transfer_scope"):
+        raise ValueError("Raft snapshot transfer scope differs from inventory")
+    return raft_transfer_keys(receipt)
 
 
 def verify(copy, args, verified_sources, blob_reports=None):
@@ -1947,6 +1994,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
     command = [args.antfly]
+    transfer_keyring = None
     if fmt == "raft_snapshot":
         command.extend(
             (
@@ -1959,6 +2007,24 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 str(copy["term"]),
             )
         )
+        if "transfer_scope" in copy:
+            transfer_profile = copy.get("transfer_recovery_profile")
+            transfer_keyring = snapshot_transfer_keyring(args, transfer_profile)
+            if transfer_profile is not None and transfer_keyring is not None:
+                profile_generation = args.keyring_profiles_generation
+            if transfer_keyring is None:
+                return {
+                    "status": "unverified",
+                    "reason": "missing_recovery_configuration",
+                }
+            command.extend(
+                (
+                    "--transfer-keyring",
+                    transfer_keyring,
+                    "--transfer-scope",
+                    copy["transfer_scope"],
+                )
+            )
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
     elif fmt == "directory_key":
@@ -2003,6 +2069,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
         ]
         if profile_generation is not None:
             observed.append(profile_generation)
+        if transfer_keyring is not None:
+            observed.append(recovery_generation(Path(transfer_keyring)))
         history = copy.get("quepaxa_history")
         if history is not None:
             root = source_path.parent.parent.absolute()
@@ -2056,15 +2124,14 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 or report["size_bytes"] != initial.st_size
             ):
                 return {"status": "unverified", "reason": "invalid_snapshot_receipt"}
-            match_raft_snapshot(copy, report)
+            transfer_keys = match_raft_snapshot(copy, report)
             key = report["wrapping_key_id"]
-            # This is the local frame suite. The nested checkpoint and
-            # transfer keys have separate evidence requirements.
+            # The local frame suite cannot establish the nested cipher suite.
             if wants_cipher:
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
             verified_sources[copy["ref"]] = observed
             return {
-                **retirement_result(args, [key], []),
+                **retirement_result(args, [key, *transfer_keys], []),
                 **{
                     field: report[field]
                     for field in (
@@ -2076,6 +2143,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         "size_bytes",
                         "wrapping_key_id",
                         "cipher",
+                        *(RAFT_TRANSFER_FIELDS if transfer_keys else ()),
                     )
                 },
             }
@@ -2608,7 +2676,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--snapshot-transfer-keyring",
-        help="authorized managed Raft snapshot transfer keyring",
+        help="authorized Raft snapshot transfer keyring",
     )
     parser.add_argument(
         "--field-keyring", help="authorized managed Raft primary field keyring"

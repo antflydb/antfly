@@ -23,7 +23,15 @@ const Dir = std.Io.Dir;
 const File = std.Io.File;
 const A = std.mem.Allocator;
 
+const apply_snapshot = @import("../../data/storage/managed_apply_snapshot.zig");
+
+pub const Transfer = struct {
+    keyring: []const u8,
+    scope: [16]u8,
+};
+
 pub const Input = struct {
+    transfer: ?Transfer = null,
     path: []const u8,
     owner: []const u8,
     keyring: []const u8,
@@ -49,7 +57,7 @@ fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *Fil
     return file;
 }
 
-fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64) ![]u8 {
+fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferKeys) ![]u8 {
     return std.json.Stringify.valueAlloc(a, .{
         .format = "raft_snapshot",
         .owner = input.owner,
@@ -62,18 +70,62 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64) 
         .ciphertext_digest = std.fmt.bytesToHex(result.ciphertext_digest, .lower),
         .cipher = result.cipher,
         .changed = result.changed,
-    }, .{});
+        .transfer_scope = if (input.transfer) |transfer| std.fmt.bytesToHex(transfer.scope, .lower) else null,
+        .payload_key_id = if (keys) |ids| ids.payload_key_id else null,
+        .witness_key_id = if (keys) |ids| ids.witness_key_id else null,
+    }, .{ .emit_null_optional_fields = keys != null });
+}
+
+fn groupFromOwner(owner: []const u8) !u64 {
+    const prefix = "antfly/data-raft/wal/v1/";
+    if (!std.mem.startsWith(u8, owner, prefix)) return error.InvalidSnapshot;
+    var parts = std.mem.splitScalar(u8, owner[prefix.len..], '/');
+    const root = parts.first();
+    if (root.len != 32 or std.mem.allEqual(u8, root, '0')) return error.InvalidSnapshot;
+    for (root) |ch| if (!std.ascii.isHex(ch) or std.ascii.isUpper(ch)) return error.InvalidSnapshot;
+    const group = try std.fmt.parseUnsigned(u64, parts.next() orelse return error.InvalidSnapshot, 10);
+    const node = try std.fmt.parseUnsigned(u64, parts.next() orelse return error.InvalidSnapshot, 10);
+    var canonical: [128]u8 = undefined;
+    if (group == 0 or node == 0 or !std.mem.eql(u8, owner, try std.fmt.bufPrint(&canonical, prefix ++ "{s}/{d}/{d}", .{ root, group, node }))) return error.InvalidSnapshot;
+    return group;
+}
+
+fn verifyTransfer(a: A, io: std.Io, file: File, input: Input, current: encrypted.Config, transfer: Transfer, before: File.Stat) ![]u8 {
+    const group = try groupFromOwner(input.owner);
+    var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring };
+    const authority: apply_snapshot.Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
+    var audit: encrypted.CiphertextAudit = .{};
+    var opened = try encrypted.Open.initAudited(a, file, io, input.index, input.term, current, &audit);
+    var transferred = false;
+    defer if (!transferred) opened.deinit();
+    audit.frames = .init(.{});
+    const witness = try opened.manifest(a);
+    defer {
+        std.crypto.secureZero(u8, witness);
+        a.free(witness);
+    }
+    const stream = try encrypted.BodyReader.fromOpened(a, opened, witness, .{});
+    transferred = true;
+    defer stream.deinit();
+    const keys = try authority.verifyTransferKeys(a, io, group, input.index, input.term, &stream.interface, witness, input.max_bytes);
+    defer keys.deinit(a);
+    try stream.finish();
+    const verified = try encrypted.finishAudit(&stream.opened);
+    try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
+    return encode(a, input, &verified, before.size, keys);
 }
 
 pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
+    if (input.transfer != null and input.replacement != null) return error.InvalidArguments;
     const current: encrypted.Config = .{ .owner = input.owner, .keyring_path = input.keyring };
     const replacement = input.replacement orelse {
         var before: File.Stat = undefined;
         const file = try openSource(.cwd(), io, input.path, input.max_bytes, &before);
         defer file.close(io);
+        if (input.transfer) |transfer| return verifyTransfer(a, io, file, input, current, transfer, before);
         const verified = try encrypted.verify(a, io, file, input.index, input.term, current);
         try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        return encode(a, input, &verified, before.size);
+        return encode(a, input, &verified, before.size, null);
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -137,5 +189,5 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     // Retry both directory barriers even if a previous rename succeeded.
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
-    return encode(a, input, &result, if (result.changed) candidate.size else original.size);
+    return encode(a, input, &result, if (result.changed) candidate.size else original.size, null);
 }

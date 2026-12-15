@@ -4251,6 +4251,26 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     const sealed_false = try authority.sealWitness(a, io, 31, cut, opened.materialization, false_receipt);
     defer a.free(sealed_false);
     try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, sealed_false, 2));
+
+    // A valid scoped payload alone does not qualify a donor-bound primary.
+    var donor_reader: std.Io.Reader = .fixed(wire);
+    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 31, cut, 2, &donor_reader, native_file.application_manifest, wire.len));
+    const donor = try sender.managed_keys.?.directory(a, 31);
+    defer a.free(donor.owner);
+    var scope: apply_snapshot.Authority.PortableNativeScope = undefined;
+    try capture.capture.makePortable(.{ .primary = donor }, try authority.transferNativeKeys(io, 31, cut, false, &scope, true));
+    with_native.native.?.size = try capture.capture.encodedSize();
+    var portable: std.Io.Writer.Allocating = .init(a);
+    defer portable.deinit();
+    const proof = try with_native.writeProtectedTo(a, authority, &portable.writer);
+    defer a.free(proof);
+    var reader: std.Io.Reader = .fixed(portable.written());
+    const keys = try authority.verifyTransferKeys(a, io, 31, cut, 2, &reader, proof, portable.written().len);
+    defer keys.deinit(a);
+    try std.testing.expectEqualStrings("k", keys.payload_key_id);
+    try std.testing.expectEqualStrings("k", keys.witness_key_id.?);
+    reader = .fixed(portable.written());
+    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 31, cut, 2, &reader, native_file.application_manifest, portable.written().len));
 }
 
 /// Model the activated peer format, which the current consensus command gate

@@ -480,6 +480,14 @@ pub const Opener = struct {
         return initHeader(alloc, input, try Header.readScoped(alloc, provider, input, null, expected), max_plaintext_bytes);
     }
 
+    /// The caller owns the wrapping ID and must verify the final frame and
+    /// EOF before using it as evidence for the complete stream.
+    pub fn initScopedWithKeyId(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: record.Identity, max_plaintext_bytes: u64, key_id: *[]u8) !Opener {
+        const header = try Header.readScoped(alloc, provider, input, key_id, expected);
+        errdefer alloc.free(key_id.*);
+        return initHeader(alloc, input, header, max_plaintext_bytes);
+    }
+
     fn initHeader(alloc: Allocator, input: *std.Io.Reader, owned_header: Header, max_plaintext_bytes: u64) !Opener {
         var header = owned_header;
         errdefer header.key.deinit(alloc);

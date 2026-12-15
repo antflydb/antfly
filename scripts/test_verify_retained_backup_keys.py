@@ -3200,3 +3200,138 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         )
         with pytest.raises(ValueError):
             fleet.local_dependencies(report["copies"][-1], True)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("payload", 1),
+        ("witness", 1),
+        ("logical", 0),
+        ("named", 0),
+        ("unknown_profile", 2),
+        ("missing_keyring", 2),
+        ("missing_witness", 2),
+        ("invalid_witness", 2),
+        ("invalid_payload", 2),
+        ("wrong_scope", 2),
+        ("outer_only", 2),
+        ("changed_keyring", 2),
+        ("changed_profile", 2),
+    ],
+)
+def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expected):
+    snapshot = tmp_path / "state-27-2.snap"
+    snapshot.write_bytes(b"encrypted snapshot")
+    wal = tmp_path / "wal.json"
+    transfer = tmp_path / "transfer.json"
+    profiles = tmp_path / "profiles.json"
+    wal.touch()
+    transfer.touch()
+    profiles.write_text(json.dumps({"next": {"keyring": transfer.name}}))
+    identity = {
+        "format": "raft_snapshot",
+        "owner": f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4",
+        "index": 27,
+        "term": 2,
+        "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+    }
+    scope = "cd" * 16
+    copy = dict(**identity, ref="cut", path=snapshot.name, transfer_scope=scope)
+    inventory = tmp_path / "inventory.json"
+    args = [str(inventory), "--retiring-key", "old", "--directory-keyring", str(wal)]
+    if change != "missing_keyring":
+        args.extend(["--snapshot-transfer-keyring", str(transfer)])
+    if change in ("named", "unknown_profile", "changed_profile"):
+        copy["transfer_recovery_profile"] = (
+            "bad" if change == "unknown_profile" else "next"
+        )
+        args[-1] = str(wal)
+        args.extend(["--keyring-profiles", str(profiles)])
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+
+    def verify(command, timeout):
+        assert timeout > 0 and change not in ("missing_keyring", "unknown_profile")
+        assert command[1:8] == [
+            "storage",
+            "verify-raft-snapshot",
+            snapshot,
+            identity["owner"],
+            str(wal),
+            "27",
+            "2",
+        ]
+        assert list(map(str, command[8:])) == [
+            "--transfer-keyring",
+            str(transfer),
+            "--transfer-scope",
+            scope,
+        ]
+        receipt = dict(
+            **identity,
+            changed=False,
+            wrapping_key_id="wal",
+            size_bytes=snapshot.stat().st_size,
+            digest="ab" * 32,
+            ciphertext_digest="cc" * 32,
+            cipher="aes256-gcm",
+        )
+        if change != "outer_only":
+            receipt.update(
+                transfer_scope=scope if change != "wrong_scope" else "ef" * 16,
+                payload_key_id="old" if change == "payload" else "new",
+                witness_key_id="old" if change == "witness" else None,
+            )
+        if change == "missing_witness":
+            del receipt["witness_key_id"]
+        if change == "invalid_witness":
+            receipt["witness_key_id"] = False
+        if change == "invalid_payload":
+            receipt["payload_key_id"] = " "
+        if change == "changed_keyring":
+            transfer.write_text("changed")
+        if change == "changed_profile":
+            profiles.write_text("changed")
+        return receipt
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    assert retention.main(args) == expected
+    report = json.loads(capsys.readouterr().out)
+    row = report["copies"][0]
+    if expected == 2:
+        assert row["status"] == "unverified"
+    else:
+        fleet.match_local_inventory(inventory.read_bytes(), report)
+        references, _, _ = fleet.local_dependencies(row, False)
+        assert (
+            references
+            == {
+                "payload": {"wal", "old"},
+                "witness": {"wal", "old", "new"},
+                "logical": {"wal", "new"},
+                "named": {"wal", "new"},
+            }[change]
+        )
+
+
+def test_raft_snapshot_transfer_inventory_requires_complete_scopes():
+    copy = {
+        "ref": "cut",
+        "path": "state-27-2.snap",
+        "format": "raft_snapshot",
+        "owner": f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4",
+        "index": 27,
+        "term": 2,
+        "sha256": "ab" * 32,
+    }
+    for fields in [
+        {"transfer_scope": value}
+        for value in ("00" * 16, "DD" * 16, "ab" * 15, None, False)
+    ] + [{"transfer_recovery_profile": "next"}]:
+        with pytest.raises(ValueError, match="transfer scope"):
+            retention.inventory(
+                json.dumps({"version": 1, "copies": [{**copy, **fields}]})
+            )
+    link = {**copy, "ref": "link", "path": "retained.snap", "transfer_scope": "ef" * 16}
+    with pytest.raises(ValueError, match="transfer coverage"):
+        retention.inventory(json.dumps({"version": 1, "copies": [copy, link]}))

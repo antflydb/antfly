@@ -3387,6 +3387,11 @@ def test_missing_snapshot_audit_preserves_known_dependencies(snapshot_plan):
     ("change", "status"),
     [
         ("hidden_dependency", evidence.DEPENDENCY),
+        ("transfer_payload", evidence.DEPENDENCY),
+        ("transfer_witness", evidence.DEPENDENCY),
+        ("transfer_mismatch", evidence.UNVERIFIED),
+        ("transfer_omission", evidence.UNVERIFIED),
+        ("transfer_scope", evidence.UNVERIFIED),
         ("rewrapped", evidence.CLEAR),
         ("changed_cut", evidence.UNVERIFIED),
         ("changed_payload", evidence.UNVERIFIED),
@@ -3453,6 +3458,22 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
                     size_bytes=777 if link else 762,
                 )
             )
+            if change.startswith("transfer_"):
+                document["copies"][-1]["transfer_scope"] = "ba" * 16
+                row = local["copies"][-1]
+                row.update(
+                    transfer_scope="ba" * 16,
+                    payload_key_id="previous"
+                    if change == "transfer_payload"
+                    else "current",
+                    witness_key_id="previous" if change == "transfer_witness" else None,
+                )
+                if link and change == "transfer_mismatch":
+                    row["witness_key_id"] = "other"
+                if link and change == "transfer_omission":
+                    del row["witness_key_id"]
+                if change == "transfer_scope":
+                    row["transfer_scope"] = "af" * 16
         if change == "wrong_owner":
             local["copies"][-1]["owner"] = owner[:-1] + "2"
         if change == "changed_cut":
@@ -3472,3 +3493,36 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
         assert previous["dependencies"] == [
             {"scope_id": "local", "ref": "link", "format": "raft_snapshot"}
         ]
+
+
+def test_fleet_rejects_outer_only_offline_voter_even_at_a_different_cut():
+    targets = {"old-transfer"}
+    reports = {}
+    results = {}
+    for index, name in enumerate(("live", "offline"), 1):
+        snapshot = {
+            "format": "raft_snapshot",
+            "status": "verified_other_key",
+            "owner": f"antfly/data-raft/wal/v1/{'ab' * 16}/17/{index}",
+            "index": index,
+            "term": 1,
+            "expected_sha256": f"{index:02x}" * 32,
+            "digest": f"{index + 2:02x}" * 32,
+            "ciphertext_digest": f"{index + 4:02x}" * 32,
+            "cipher": "aes256-gcm",
+            "wrapping_key_id": "current",
+            "size_bytes": 800,
+        }
+        if name == "live":
+            snapshot.update(
+                transfer_scope="ab" * 16, payload_key_id="new", witness_key_id=None
+            )
+        reports[name] = (
+            {"audit": evidence.LOCAL, "inventory": name},
+            {"copies": [snapshot]},
+            evidence.FleetEvidence(targets),
+        )
+        results[name] = {"status": evidence.CLEAR}
+    fleet = evidence.fleet_status(targets, reports, results)
+    assert fleet["keys"][0]["status"] == evidence.UNVERIFIED
+    assert set(fleet["unverified_scopes"]) == {"live", "offline"}

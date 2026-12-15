@@ -82,6 +82,7 @@ from verify_retained_backup_keys import (
     native_primary_owner_groups,
     physical_wrapper_locations,
     raft_snapshot_members,
+    raft_transfer_keys,
     reconcile_index_control_members,
     recovery_generation,
     unique_fields,
@@ -446,7 +447,9 @@ def local_dependencies(copy, check_ciphers):
             suite(copy.get("control_cipher"), WAL_CIPHERS.values())
         elif fmt == "directory_index_artifact":
             suite(copy.get("index_cipher"), RUN_CIPHERS.values())
-        elif fmt not in ("directory_key", "raft_snapshot"):
+        elif fmt == "raft_snapshot":
+            references.extend(raft_transfer_keys(copy))
+        elif fmt != "directory_key":
             raise ValueError("unknown local artifact format")
 
     if check_ciphers and fmt in (
@@ -619,6 +622,9 @@ def retained_bindings(entry, report, scan):
                     yield (field, copy["expected_sha256"]), copy[field]
             continue
         if local and fmt == "raft_snapshot":
+            # An offline voter can retain a different cut. A fleet cannot
+            # clear a transfer key if any such inventory checked only WALs.
+            yield ("raft_snapshot_transfer_coverage",), "transfer_scope" in copy
             identity = (
                 fmt,
                 copy["owner"],
@@ -626,6 +632,9 @@ def retained_bindings(entry, report, scan):
                 copy["term"],
                 copy["digest"],
                 copy["cipher"],
+                copy.get("transfer_scope"),
+                copy.get("payload_key_id"),
+                copy.get("witness_key_id"),
             )
             yield (
                 copy["expected_sha256"],
