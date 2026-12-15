@@ -133,6 +133,11 @@ def markdown_fields(line):
     return fields
 
 
+def prose_words(lines):
+    for line in lines:
+        yield from re.sub(r"^#{1,6}[ \t]+", "", line).split()
+
+
 def markdown_tables(text, words=None):
     """Check widths and preserve cell boundaries for comparisons."""
     tables = []
@@ -164,7 +169,7 @@ def markdown_tables(text, words=None):
         while i < len(lines):
             row = lines[i].strip()
             if not row or re.match(
-                r"^(?:>|#{1,6}(?:\s|$)|[-+*]\s|\d{1,9}[.)]\s|!\[|\x60{3}|~~~|<table\b)",
+                r"^(?:>|#{1,6}(?:\s|$)|[-+*](?:\s|$)|-{3,}$|\*{3,}$|_{3,}$|\d{1,9}[.)]\s|!\[[^\]]+\]\(\s*\d+\s*(?:,\s*\d+\s*){3}\)$|\x60{3}|~~~|<table(?=[\s>/]|$))",
                 row,
                 re.I,
             ):
@@ -174,15 +179,13 @@ def markdown_tables(text, words=None):
             table.append(fields)
             i += 1
         if words is not None:
-            for line in lines[last:start]:
-                words.extend(line.split())
+            words.extend(prose_words(lines[last:start]))
             words.extend(
                 word for fields in table for field in fields for word in field.split()
             )
             last = i
     if words is not None:
-        for line in lines[last:]:
-            words.extend(line.split())
+        words.extend(prose_words(lines[last:]))
     return tables
 
 
@@ -202,10 +205,9 @@ def flat_grid(text, columns=None):
 
 def comparison_view(text):
     # Keep plain text (including literal redaction markers) out of HTMLParser.
-    text = re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.M)
     words = []
     tables = markdown_tables(text, words)
-    grid = flat_grid(text)
+    grid = flat_grid(re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.M))
     require(not (tables and grid.tables), "mixed table markup")
     if grid.tables:
         return grid.words, grid.layout
@@ -371,7 +373,7 @@ def check(image, response, required, rows=0, columns=0):
 def load_response(path):
     try:
         return json.loads(path.read_bytes())
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, OSError):
         return None
 
 

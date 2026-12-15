@@ -162,6 +162,11 @@ class PilotEvidence(unittest.TestCase):
         self.assertEqual(
             compare(reply(md), reply(md + "\n\nTotal 41")), "different_text"
         )
+        footer = reply(md + "\n# Footer")
+        self.assertEqual(compare(footer, footer), "exact_text")
+        self.assertEqual(
+            compare(footer, reply(md + "\n\nFooter")), "same_words_and_cells"
+        )
         self.assertEqual(compare(source, reply("")), "needs_review")
         self.assertEqual(compare(reply("<REDACTED> 42"), reply("42")), "different_text")
 

@@ -53,14 +53,7 @@ fn span(tag: xml.Tag, name: []const u8) !usize {
     return value orelse 1;
 }
 
-fn tableOpening(bytes: []const u8) ?usize {
-    var pos: usize = 0;
-    while (std.ascii.findIgnoreCase(bytes[pos..], "<table")) |offset| {
-        pos += offset + "<table".len;
-        if (pos == bytes.len or bytes[pos] == '>' or bytes[pos] == '/' or std.ascii.isWhitespace(bytes[pos])) return pos - "<table".len;
-    }
-    return null;
-}
+const tableOpening = markdown.tableOpening;
 
 pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
     if (tableOpening(bytes) == null and std.mem.indexOfScalar(u8, bytes, '|') == null) return false;
@@ -121,7 +114,7 @@ fn validate(a: A, raw: []const u8) !void {
     var in_row = false;
     var active = false;
     while (try parser.next()) |tok| switch (tok) {
-        .text => {},
+        .text => |s| if (in_row and !active and !emptyTranscript(s)) return error.InvalidDocumentTable,
         .tag => |tag| {
             const name = tag.local();
             if (std.ascii.eqlIgnoreCase(name, "tr")) {
@@ -223,6 +216,9 @@ test "OCR validation bounds span work and does not materialize Markdown cells" {
     try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan>A</td></tr></table>"));
     try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan=65536 rowspan=16>A</td></tr>" ++ "<tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr>" ++ "</table>"));
     try std.testing.expect(try hasInvalidTable(a, "Caption <table"));
+    try std.testing.expect(try hasInvalidTable(a, "<table><tr><td>A</td>orphan</tr></table>"));
+    try std.testing.expect(try hasInvalidTable(a, "A|B\n---|---\n|<tableau>|"));
+    try std.testing.expect(!try hasInvalidTable(a, "A|B\n---|---\n|<tableau>|ok|"));
     try std.testing.expect(!try hasInvalidTable(std.testing.failing_allocator, "x|y\n---|---\n" ++ "1|2\n3|4\n"));
     try std.testing.expect(try unresolvedOcr(a, "\u{feff}\u{00a0}\u{3000}\u{200b}"));
     try std.testing.expect(!try unresolvedOcr(a, "\u{3000}文"));

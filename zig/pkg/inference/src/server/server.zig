@@ -23782,7 +23782,14 @@ pub const Node = struct {
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
             const page = reply.items[0];
-            result.* = .{ .object = "read", .status = switch (try imageCompletion(alloc, page.text, page.completion)) {
+            // Charge temporary column occupancy to the same live-byte limit
+            // as the hosted replies. Release it before sizing the response.
+            const completion = imageCompletion(wire_allocator, page.text, page.completion) catch |err| {
+                if (err == error.OutOfMemory and wire_quota.exceeded)
+                    return ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" });
+                return err;
+            };
+            result.* = .{ .object = "read", .status = switch (completion) {
                 .complete => "complete",
                 .length => "truncated",
                 .unresolved => "unresolved",
