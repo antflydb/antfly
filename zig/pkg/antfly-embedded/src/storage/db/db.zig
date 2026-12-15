@@ -149165,6 +149165,7 @@ test "document write progresses while vector writer waits for WAL capacity" {
         Fixture.resume_work.store(false, .release);
         source.checkpoint_test_hook = Fixture.pause;
         defer source.checkpoint_test_hook = null;
+        const before = db.core.nextDerivedSequence();
         var checkpoint_error: ?anyerror = null;
         var vector_error: ?anyerror = null;
         var document_error: ?anyerror = null;
@@ -149190,6 +149191,14 @@ test "document write progresses while vector writer waits for WAL capacity" {
         if (checkpoint_error) |err| return err;
         if (vector_error) |err| return err;
         if (document_error) |err| return err;
+        // The first vector attempt reserved a position before deferring
+        // payload admission. The plain writer committed while it waited.
+        // Only the retry publishes the vector, with a fresh sequence.
+        const after = db.core.nextDerivedSequence();
+        const report = try PassageReplayInventory.inspect(&db, before, after, &.{after});
+        try std.testing.expectEqual(@as(usize, 1), report.missing);
+        try std.testing.expectEqual(@as(usize, 1), report.other);
+        try std.testing.expectEqual(@as(usize, 1), report.foreground);
     }
     var reopened = try DB.open(alloc, path, options);
     defer reopened.close();
