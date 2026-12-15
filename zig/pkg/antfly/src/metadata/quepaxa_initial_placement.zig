@@ -17,7 +17,6 @@ const std = @import("std");
 const state = @import("state.zig");
 const placement = @import("placement_planner.zig");
 const manager = @import("table_manager.zig");
-const storage = @import("storage/mod.zig");
 const initial = @import("initial_placement.zig");
 const fk = @import("fk_generation_publication.zig");
 const relations = @import("antfly_local_sources").system_catalog_relation_reconciliation;
@@ -177,7 +176,7 @@ fn CaptureFor(comptime Store: type) type {
 /// Replicas may compute the same pure plan. Only the proposer whose complete
 /// observed prefix remains current may publish. Any loss of authority leaves
 /// the next round free to plan from the durable projection.
-pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
+pub fn run(group: anytype, previous: ?u64, backend: initial.Backend, comptime publish: anytype) !?u64 {
     const cfg = group.peer.log.config;
     var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
     defer arena.deinit();
@@ -322,10 +321,4 @@ fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, d
         }
     }
     return true;
-}
-
-fn publish(group: anytype, cut: anytype, command: storage.TransitionCommand) !void {
-    const entropy: std.Random.IoSource = .{ .io = group.peer.io };
-    const receipt = try group.proposeAfter(cut, entropy.interface().int(u128) | 1, command);
-    _ = try group.waitForApplied(receipt);
 }

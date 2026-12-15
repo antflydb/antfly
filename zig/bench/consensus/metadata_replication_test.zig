@@ -162,6 +162,7 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     } } });
     _ = try first.waitForApplied(indexed);
 
+    const receipt_count = first.peer.log.first_requests.count();
     var prefer_gc = false;
     for (0..32) |_| {
         const result = first.reconcileRelations(&prefer_gc, antfly.platform_time.monotonicNs()) catch |err| switch (err) {
@@ -170,6 +171,9 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
         };
         if (result == .idle) break;
     } else return error.TestRelationCatalogDidNotSettle;
+    try std.testing.expect(first.peer.log.committed > indexed.index);
+    try std.testing.expectEqual(receipt_count, first.peer.log.first_requests.count());
+    try std.testing.expectEqual(indexed.index, (try first.waitForApplied(indexed)).applied_index);
     const owners = try first_store.resolveSystemCatalogIdentities(tmp, group, .{ .relations = &.{.{ .name = table.name }} });
     const bound = owners.relations[0] orelse return error.TestMissingRelation;
     const prepare: Call = .{ .constraint_name_prepare = .{
@@ -1939,8 +1943,10 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
             .live = true,
         } });
     }
+    const before_placement_receipts = first.peer.log.first_requests.count();
     try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa));
     try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa));
+    try std.testing.expectEqual(before_placement_receipts, first.peer.log.first_requests.count());
     const donor = record.donor_group_id;
     try std.testing.expect((try first_store.quepaxaPlacementGenesis(temp, group, donor)) != null);
     const request: metadata.QuePaxaReplicaAdmissionRequest = .{
@@ -2162,7 +2168,11 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
         } },
     }, maintenance);
     const enrolling = try feed_port.read(tmp, feed_id, maintenance);
+    const before_handoff = try second.readCut();
+    const before_handoff_receipts = second.peer.log.first_requests.count();
     const successor = try second.claimWork(initial.generation);
+    try std.testing.expectEqual(before_handoff.index + 1, successor.generation);
+    try std.testing.expectEqual(before_handoff_receipts, second.peer.log.first_requests.count());
     const expire = antfly.metadata.quepaxa_catalog_http.expireChangefeeds;
     try std.testing.expectError(error.NotLeader, expire(&first, initial, 20, null, maintenance));
     try std.testing.expectEqualStrings(enrolling, try feed_port.read(tmp, feed_id, maintenance));

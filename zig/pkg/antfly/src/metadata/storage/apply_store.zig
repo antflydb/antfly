@@ -11988,7 +11988,6 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
             const Cut = struct { index: u64 };
             const Peer = struct {
                 alloc: std.mem.Allocator,
-                io: std.Io,
                 log: struct { config: struct { group: u64 } },
             };
 
@@ -12005,20 +12004,15 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
                 return error.TestUnexpectedResult;
             }
 
-            pub fn proposeAfter(self: *@This(), cut: Cut, _: u128, transition: TransitionCommand) !u64 {
+            fn publish(self: *@This(), cut: Cut, transition: TransitionCommand) !void {
                 try std.testing.expectEqual(@as(u64, 1), cut.index);
                 try self.store.applyStandaloneCommand(self.peer.log.config.group, transition);
-                return cut.index + 1;
-            }
-
-            pub fn waitForApplied(_: *@This(), receipt: u64) !u64 {
-                return receipt;
             }
         };
-        const peer: Driver.Peer = .{ .alloc = alloc, .io = std.testing.io, .log = .{ .config = .{ .group = group_id } } };
+        const peer: Driver.Peer = .{ .alloc = alloc, .log = .{ .config = .{ .group = group_id } } };
         var driver: Driver = .{ .peer = &peer, .store = &store };
         for (0..16) |_| {
-            _ = try @import("../quepaxa_initial_placement.zig").run(&driver, null, .quepaxa);
+            _ = try @import("../quepaxa_initial_placement.zig").run(&driver, null, .quepaxa, Driver.publish);
             if (try store.quepaxaPlacementGenesis(alloc, group_id, shard)) |found| {
                 var placed = found;
                 placed.deinit();

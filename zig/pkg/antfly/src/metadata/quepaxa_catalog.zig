@@ -335,13 +335,12 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .a = arena.allocator(), .store = self.store, .group = self.peer.log.config.group };
             const cut = try self.captureReadCut(&capture);
             const command = capture.pending orelse return;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.publishWorkAfter(owner, cut, entropy.interface().int(u128) | 1, command);
-            _ = try self.waitForApplied(receipt);
+            try self.requireWorkAfter(owner, cut);
+            try self.applyObservedAfter(cut, command);
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
-            return @import("quepaxa_initial_placement.zig").run(self, previous, backend);
+            return @import("quepaxa_initial_placement.zig").run(self, previous, backend, applyObservedAfter);
         }
 
         /// Reserve one plan per predecessor epoch. The receipt of a catalog
@@ -414,9 +413,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn completeReallocationAt(self: *Self, cut: ReadCut, request_id: u128) !void {
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
-            _ = try self.waitForApplied(receipt);
+            try self.applyObservedAfter(cut, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
         }
 
         fn commitSuccessorAt(self: *Self, cut: ReadCut, plan: successor.Plan, digest: [32]u8) !void {
@@ -425,9 +422,7 @@ pub fn Group(comptime Peer: type) type {
             const a = self.peer.alloc;
             const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
             defer a.free(bytes);
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .reserve_quepaxa_successor = bytes });
-            _ = try self.waitForApplied(receipt);
+            try self.applyObservedAfter(cut, .{ .reserve_quepaxa_successor = bytes });
             const installed = (try self.reservedSuccessorDigest(plan.group, plan.predecessor_epoch)) orelse
                 return error.SuccessorPlanNotApplied;
             if (!std.meta.eql(digest, installed)) return error.ConflictingSuccessorPlan;
@@ -445,7 +440,6 @@ pub fn Group(comptime Peer: type) type {
         pub fn recordSuccessorReadinessWithWork(self: *Self, evidence: successor.Readiness, work: ?jobs.WorkToken) !successor.ReadyCut {
             const a = self.peer.alloc;
             const ready = evidence.ready;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             for (0..4) |_| {
                 const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
                 const plan = (try self.store.getQuePaxaSuccessorPlan(a, cut.group, ready.group, ready.predecessor_epoch)) orelse
@@ -460,11 +454,11 @@ pub fn Group(comptime Peer: type) type {
                 }
                 const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
                 defer a.free(bytes);
-                const receipt = self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .record_quepaxa_successor_readiness = bytes }) catch |err| switch (err) {
+                const index = self.commitObservedAfter(cut, .{ .record_quepaxa_successor_readiness = bytes }) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
-                _ = try self.waitForApplied(receipt);
+                try self.applyCommitted(index);
                 const installed = (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
                     return error.SuccessorReadinessNotApplied;
                 if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
@@ -484,7 +478,6 @@ pub fn Group(comptime Peer: type) type {
 
         pub fn activateSuccessorWithWork(self: *Self, ready: successor.ReadyCut, work: ?jobs.WorkToken) !successor.ReadyCut {
             const a = self.peer.alloc;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             for (0..4) |_| {
                 const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
                 if (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) |current| {
@@ -496,11 +489,11 @@ pub fn Group(comptime Peer: type) type {
                 if (!std.meta.eql(ready, recorded)) return error.ConflictingSuccessorReadiness;
                 const bytes = try std.json.Stringify.valueAlloc(a, ready, .{});
                 defer a.free(bytes);
-                const receipt = self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .activate_quepaxa_successor = bytes }) catch |err| switch (err) {
+                const index = self.commitObservedAfter(cut, .{ .activate_quepaxa_successor = bytes }) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
-                _ = try self.waitForApplied(receipt);
+                try self.applyCommitted(index);
                 const installed = (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
                     return error.SuccessorPlacementChanged;
                 if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
@@ -551,12 +544,10 @@ pub fn Group(comptime Peer: type) type {
             if (current != null and topologyActivationDecoder(current.?.version) == null) return error.TableTopologyProtocolUpgradeRequired;
             const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
             const a = self.peer.alloc;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             if (current == null or !current.?.satisfies(required)) {
                 const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
                 defer a.free(bytes);
-                const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .activate_topology_protocol = bytes });
-                _ = try self.waitForApplied(receipt);
+                try self.applyObservedAfter(cut, .{ .activate_topology_protocol = bytes });
                 return .advanced;
             }
             const command = switch (try worker.plan(self.store, capture.work, group, required, prefer_gc.*, now_ns)) {
@@ -566,8 +557,7 @@ pub fn Group(comptime Peer: type) type {
             };
             const bytes = try command.encodeAlloc(a);
             defer a.free(bytes);
-            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .apply_relation_reconciliation = bytes });
-            _ = try self.waitForApplied(receipt);
+            try self.applyObservedAfter(cut, .{ .apply_relation_reconciliation = bytes });
             prefer_gc.* = command != .garbage;
             return .advanced;
         }
@@ -585,16 +575,18 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeAfterWithAuthority(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
+            try self.requireReadCut(cut);
+            return self.proposeUserAt(cut.index, request_id, command, owns_work);
+        }
+
+        fn requireReadCut(self: *Self, cut: ReadCut) !void {
             const cfg = self.peer.log.config;
             if (cut.group != cfg.group or cut.index == 0 or
                 !std.mem.eql(u8, &cut.incarnation, &cfg.incarnation.?)) return error.WrongCatalogCut;
-            {
-                try self.peer.mutex.lock(self.peer.io);
-                defer self.peer.mutex.unlock(self.peer.io);
-                if (cut.index > self.peer.log.committed) return error.PrefixChanged;
-                if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
-            }
-            return self.proposeUserAt(cut.index, request_id, command, owns_work);
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            if (cut.index > self.peer.log.committed) return error.PrefixChanged;
+            if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
         }
 
         const Ownership = struct {
@@ -642,13 +634,12 @@ pub fn Group(comptime Peer: type) type {
             const next: Owner = .{ .node = local, .generation = try std.math.add(u64, observed.index, 1), .previous = expected_generation };
             const bytes = next.encode();
             const prior_hash = if (observed.holder) |holder| jobs.digest(&holder.encode()) else undefined;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAt(observed.index, entropy.interface().int(u128) | 1, .{ .compare_and_set_job_state = .{
+            const index = try self.commitObservedAt(observed.index, .{ .compare_and_set_job_state = .{
                 .key = owner_key,
                 .expected_hash = if (observed.holder != null) &prior_hash else "",
                 .value = &bytes,
             } });
-            _ = try self.waitForApplied(receipt);
+            try self.applyCommitted(index);
             const installed = (try self.store.getJobState(self.peer.alloc, self.peer.log.config.group, owner_key)) orelse return error.CatalogOwnerChanged;
             defer self.peer.alloc.free(installed);
             if (!std.mem.eql(u8, installed, &bytes)) return error.CatalogOwnerChanged;
@@ -754,10 +745,14 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn publishWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            try self.requireWorkAfter(token, cut);
+            return self.proposeAfterWithAuthority(cut, request_id, command, true);
+        }
+
+        fn requireWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut) !void {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
             if (cut.index != observed.index) return error.PrefixChanged;
-            return self.proposeAfterWithAuthority(cut, request_id, command, true);
         }
 
         fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
@@ -856,13 +851,12 @@ pub fn Group(comptime Peer: type) type {
             }
             try self.peer.requireDecoderVersion(version);
             const previous_digest = if (previous) |bytes| jobs.digest(bytes) else undefined;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAt(cut.index, entropy.interface().int(u128) | 1, .{ .compare_and_set_job_state = .{
+            const index = try self.commitObservedAfter(cut, .{ .compare_and_set_job_state = .{
                 .key = key,
                 .expected_hash = if (previous != null) &previous_digest else "",
                 .value = &expected,
             } });
-            _ = try self.waitForApplied(receipt);
+            try self.applyCommitted(index);
             if (!try self.decoderCapabilityReady(key, version)) return error.ApplicationDecoderUnavailable;
             return true;
         }
@@ -873,8 +867,8 @@ pub fn Group(comptime Peer: type) type {
             try self.peer.requireDecoderQuorum(version);
         }
 
-        fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            if (request_id == activation_request or command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
+        fn encodeProposalAt(self: *Self, prefix: ?u64, command: storage.TransitionCommand) ![]u8 {
+            if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             try storage.validateTransitionCommandDataGroupIds(command);
@@ -1042,8 +1036,36 @@ pub fn Group(comptime Peer: type) type {
                     topology_protocol.quepaxa_successor_activation_version);
             }
             const encoded = try storage.encodeTransitionCommand(self.peer.alloc, command);
-            defer self.peer.alloc.free(encoded);
+            errdefer self.peer.alloc.free(encoded);
             if (command == .apply_table_topology and encoded.len > topology_protocol.max_transition_command_bytes) return error.MetadataTopologyCommandTooLarge;
+            return encoded;
+        }
+
+        fn applyObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !void {
+            try self.applyCommitted(try self.commitObservedAfter(cut, command));
+        }
+
+        /// Only for internal transitions whose caller recovers by inspecting
+        /// durable catalog state and taking a fresh cut. No request receipt
+        /// is issued for a slot-bound command.
+        fn commitObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !u64 {
+            try self.requireReadCut(cut);
+            return self.commitObservedAt(cut.index, command);
+        }
+
+        fn commitObservedAt(self: *Self, prefix: u64, command: storage.TransitionCommand) !u64 {
+            const encoded = try self.encodeProposalAt(prefix, command);
+            defer self.peer.alloc.free(encoded);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            return self.peer.submitSlotBoundAfter(prefix, random.int(u64), encoded, random, self.max_rounds);
+        }
+
+        fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            if (request_id == activation_request) return error.ReservedCatalogActivation;
+            const cfg = self.peer.log.config;
+            const encoded = try self.encodeProposalAt(prefix, command);
+            defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const index = if (prefix) |cut|
@@ -1072,9 +1094,14 @@ pub fn Group(comptime Peer: type) type {
                 _ = try self.readBarrier();
                 if (!try self.hasReceipt(receipt)) return error.CatalogReceiptUnavailable;
             }
-            try self.peer.applyThrough(receipt.index, self, self.max_entries);
-            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            try self.applyCommitted(receipt.index);
             return .{ .applied_index = receipt.index };
+        }
+
+        fn applyCommitted(self: *Self, index: u64) !void {
+            const cfg = self.peer.log.config;
+            try self.peer.applyThrough(index, self, self.max_entries);
+            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
         }
 
         fn hasReceipt(self: *Self, receipt: CommittedReceipt) !bool {
