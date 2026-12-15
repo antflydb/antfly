@@ -160,13 +160,11 @@ pub fn verifyRetainedEnvelopeJson(alloc: std.mem.Allocator, managed: Managed, en
     defer material.deinit();
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return view.reportJson(alloc, .directory, .{
         .format = "directory_key",
         .size_bytes = encoded.len,
         .sha256 = std.fmt.bytesToHex(digest, .lower)[0..],
         .store_id = std.fmt.bytesToHex(material.store_id, .lower)[0..],
-        .wrapping_key_id = view.key_id,
-        .envelope_cipher = view.cipher.name(),
         .index_format = @tagName(material.index_format),
         .required_wal_cipher = if (material.required_wal_cipher) |suite| suite.name() else null,
     }, .{});
@@ -213,6 +211,10 @@ test "managed directory key binds the owner and preserves store identity across 
     var report = try std.json.parseFromSlice(std.json.Value, alloc, report_bytes, .{});
     defer report.deinit();
     try std.testing.expectEqualStrings("a", report.value.object.get("wrapping_key_id").?.string);
+    const descriptor = report.value.object.get("key_dependency").?.object;
+    try std.testing.expectEqualStrings(old.owner, descriptor.get("member").?.string);
+    try std.testing.expectEqualStrings("directory", descriptor.get("role").?.string);
+    try std.testing.expectEqualStrings(report.value.object.get("envelope_cipher").?.string, descriptor.get("cipher").?.string);
     try std.testing.expectEqualStrings(&std.fmt.bytesToHex(material.store_id, .lower), report.value.object.get("store_id").?.string);
     try std.testing.expect(std.mem.indexOf(u8, report_bytes, &std.fmt.bytesToHex(material.key, .lower)) == null);
     var expected_digest: [32]u8 = undefined;

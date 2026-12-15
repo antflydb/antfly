@@ -392,13 +392,11 @@ const Verification = struct {
     format: []const u8 = "directory_primary_checkpoint",
     sha256: [64]u8,
     store_id: [32]u8,
-    wrapping_key_id: []const u8,
     size_bytes: u64,
     manifest_cipher: []const u8,
     aes256_gcm_runs: usize = 0,
     chacha20_poly1305_runs: usize = 0,
     envelope_sha256: [64]u8,
-    envelope_cipher: []const u8,
     lsm_scope: ?wal.IndexLsmScope = null,
     index_name: ?[]const u8 = null,
 };
@@ -467,8 +465,6 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     var result: Verification = .{
         .sha256 = undefined,
         .store_id = std.fmt.bytesToHex(material.store_id, .lower),
-        .wrapping_key_id = dependency.key_id,
-        .envelope_cipher = dependency.cipher.name(),
         .envelope_sha256 = std.fmt.bytesToHex(control_digest, .lower),
         .size_bytes = cost,
         .manifest_cipher = if (checkpoint.isAesVersion(checkpoint.version(encoded))) "aes256-gcm" else "xchacha20-poly1305",
@@ -535,7 +531,7 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     try statUnchanged(io, source, "manifest.bin", manifest_stat);
     try statUnchanged(io, .cwd(), path, root_stat);
     result.sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    return std.json.Stringify.valueAlloc(a, result, .{ .emit_null_optional_fields = false });
+    return dependency.reportJson(a, .directory, result, .{ .emit_null_optional_fields = false });
 }
 
 /// Populate an empty private directory. Its enclosing generation owner must

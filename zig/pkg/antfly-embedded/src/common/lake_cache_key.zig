@@ -78,14 +78,11 @@ fn report(a: std.mem.Allocator, dependency: record.KeyDependency, encoded: []con
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
     const fingerprint = std.fmt.bytesToHex(digest, .lower);
-    return std.json.Stringify.valueAlloc(a, .{
+    return dependency.reportJson(a, .cache_envelope, .{
         .scope = dependency.identity.scope,
         .owner = dependency.identity.key,
         .revision = dependency.identity.revision,
-        .wrapping_key_id = dependency.key_id,
-        .cipher = dependency.cipher.name(),
         .sha256 = @as([]const u8, &fingerprint),
-        .recovery = "disposable",
     }, .{});
 }
 
@@ -213,6 +210,12 @@ test "external lake range cache offline rewrap requires an existing stopped owne
     const after = try audit(a, io, root, new, null);
     defer a.free(after);
     try std.testing.expectEqualStrings(rotated, after);
+    var evidence = try std.json.parseFromSlice(std.json.Value, a, after, .{});
+    defer evidence.deinit();
+    const descriptor = evidence.value.object.get("key_dependency").?.object;
+    try std.testing.expectEqualStrings("new", descriptor.get("key_reference").?.string);
+    try std.testing.expectEqualStrings("aes256-gcm", descriptor.get("cipher").?.string);
+    try std.testing.expectEqualStrings("disposable", descriptor.get("recovery").?.string);
     var reopened: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &reopened);
     try mount(a, io, dir, new, &reopened);

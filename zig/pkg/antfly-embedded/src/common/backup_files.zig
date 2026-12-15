@@ -29,6 +29,26 @@ pub const Verification = struct {
     archive: codec.Verification,
     size_bytes: u64,
     sha256: [64]u8,
+
+    /// Only verify() constructs this evidence, after the unscoped archive
+    /// identity, terminal frame, EOF and source generation all verify.
+    pub fn reportJson(self: *const Verification, alloc: Allocator) ![]u8 {
+        const dependency: @import("secret_record.zig").KeyDependency = .{
+            .identity = codec.keyIdentity(&self.archive.stream_id),
+            .key_id = self.archive.wrapping_key_id,
+            .cipher = self.archive.envelope_cipher,
+        };
+        return dependency.reportJson(alloc, .backup_stream, .{
+            .format = "afe",
+            .size_bytes = self.size_bytes,
+            .sha256 = self.sha256[0..],
+            .stream_id = self.archive.stream_id[0..],
+            .cipher = self.archive.cipher.name(),
+            .manifest_bytes = self.archive.manifest_bytes,
+            .payload_bytes = self.archive.payload_bytes,
+            .payload_format = @tagName(self.archive.payload_format),
+        }, .{});
+    }
 };
 
 fn verifySourcePath(io: std.Io, path: []const u8, initial: std.Io.File.Stat) !void {
@@ -182,7 +202,7 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
     var input = artifact.file.reader(io, &buffer);
     const verified = try directory_wal.verifyRetainedSegment(alloc, &input.interface, artifact.file_stat.size, &artifact.protection, request.lane, request.segment);
     try artifact.recheck(io, request);
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return artifact.dependency.reportJson(alloc, .directory, .{
         .format = "directory_wal_segment",
         .lane = @tagName(request.lane),
         .segment = request.segment,
@@ -192,8 +212,6 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.dependency.key_id,
-        .envelope_cipher = artifact.dependency.cipher.name(),
         .aes256_gcm_records = verified.aes256_gcm_records,
         .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
     }, .{ .emit_null_optional_fields = false });
@@ -242,7 +260,7 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         },
     };
     try artifact.recheck(io, request);
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return artifact.dependency.reportJson(alloc, .directory, .{
         .format = "directory_index_wal",
         .kind = request.kind,
         .generation = request.generation,
@@ -252,8 +270,6 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.dependency.key_id,
-        .envelope_cipher = artifact.dependency.cipher.name(),
         .aes256_gcm_records = verified.aes256_gcm_records,
         .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
     }, .{ .emit_null_optional_fields = false });
@@ -340,7 +356,7 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
         },
     };
     try artifact.recheck(io, request);
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return artifact.dependency.reportJson(alloc, .directory, .{
         .format = "directory_index_control",
         .kind = request.kind,
         .index_name = request.index_name,
@@ -352,8 +368,6 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
         .sha256 = std.fmt.bytesToHex(digest, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.dependency.key_id,
-        .envelope_cipher = artifact.dependency.cipher.name(),
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -382,7 +396,7 @@ pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: Direc
     const name = @tagName(request.control_name);
     const verified = try @import("../storage/source_vector_control.zig").inspect(&source, name, wire);
     try artifact.recheck(io, request);
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return artifact.dependency.reportJson(alloc, .directory, .{
         .format = "directory_source_control",
         .control_name = name,
         .control_cipher = verified.suite.name(),
@@ -390,8 +404,6 @@ pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: Direc
         .sha256 = std.fmt.bytesToHex(digest, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.dependency.key_id,
-        .envelope_cipher = artifact.dependency.cipher.name(),
     }, .{});
 }
 
@@ -427,7 +439,7 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
         ),
     };
     try artifact.recheck(io, request);
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return artifact.dependency.reportJson(alloc, .directory, .{
         .format = "directory_manifest_artifact",
         .kind = @tagName(request.kind),
         .manifest_id = request.manifest_id,
@@ -438,8 +450,6 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
         .sha256 = std.fmt.bytesToHex(evidence.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.dependency.key_id,
-        .envelope_cipher = artifact.dependency.cipher.name(),
         .aes256_gcm_frames = evidence.aes256_gcm_frames,
         .chacha20_poly1305_frames = evidence.chacha20_poly1305_frames,
     }, .{ .emit_null_optional_fields = false });
@@ -540,7 +550,7 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
     const verified = try sorted_run.Reader.verifyCiphertextAndChecksums(source, &protection, request.artifact_id, scan, checksum_start);
     if (verified.checksums) |checksums| admission_checksum = checksums.tail;
     try artifact.recheck(io, request);
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return artifact.dependency.reportJson(alloc, .directory, .{
         .format = "directory_index_artifact",
         .kind = @tagName(request.kind),
         .artifact_id = request.artifact_id,
@@ -554,8 +564,6 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.dependency.key_id,
-        .envelope_cipher = artifact.dependency.cipher.name(),
         .index_cipher = switch (verified.suite) {
             .aes_256_gcm => "aes256-gcm",
             .chacha20_poly1305 => "chacha20-poly1305",
@@ -816,6 +824,15 @@ test "backup preflight retained archive verification rejects replacement during 
     try encrypt(alloc, io, input, path, keyring);
     const expected = try verify(alloc, io, path, keyring, 4096, 4096);
     defer expected.archive.deinit(alloc);
+    const report_bytes = try expected.reportJson(alloc);
+    defer alloc.free(report_bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, report_bytes, .{});
+    defer parsed.deinit();
+    const descriptor = parsed.value.object.get("key_dependency").?.object;
+    try std.testing.expectEqualStrings("restore_and_read", descriptor.get("recovery").?.string);
+    try std.testing.expectEqualStrings("a", descriptor.get("key_reference").?.string);
+    try std.testing.expectEqualStrings(&expected.archive.stream_id, descriptor.get("member").?.string);
+    try std.testing.expectEqualStrings(expected.archive.envelope_cipher.name(), descriptor.get("cipher").?.string);
     // Even a byte-for-byte copy represents another inventory generation.
     const copy = try Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
     defer alloc.free(copy);

@@ -200,17 +200,12 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
     var data_key_id: Digest = undefined;
     std.crypto.auth.hmac.sha2.HmacSha256.create(&data_key_id, "antfly/artifact-data-key-id/v1", &fs.mount.?.key);
     const data_key_label = "artifact-data:v1:" ++ std.fmt.bytesToHex(&data_key_id, .lower);
-    return std.json.Stringify.valueAlloc(a, .{
+    return dependency.reportJson(a, .root_envelope, .{
         .data_key_id = &data_key_label,
         .format = if (spool) @as([]const u8, "pgwire_spool") else "artifact_root",
         .namespace = &std.fmt.bytesToHex(&namespace, .lower),
         .sha256 = &std.fmt.bytesToHex(tree.finalResult(), .lower),
         .envelope_sha256 = &std.fmt.bytesToHex(&envelope, .lower),
-        .wrapping_key_id = dependency.key_id,
-        .envelope_cipher = @as([]const u8, switch (dependency.cipher) {
-            .aes256_gcm => "aes256-gcm",
-            .xchacha20_poly1305 => "xchacha20-poly1305",
-        }),
         .verified_object_count = counts.aes + counts.chacha,
         .file_count = leaves.items.len,
         .logical_bytes = counts.logical,

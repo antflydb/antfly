@@ -177,18 +177,7 @@ pub fn runVerify(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Ar
         cli.argumentError("backup verify requires an encrypted archive, its keyring and positive size limits; use antfly backup verify --help", .{});
     const result = try encrypted.verify(allocator, io, opts.input_path.?, opts.keyring.?, opts.max_input_bytes, opts.max_expanded_bytes);
     defer result.archive.deinit(allocator);
-    const json = try std.json.Stringify.valueAlloc(allocator, .{
-        .format = "afe",
-        .size_bytes = result.size_bytes,
-        .sha256 = result.sha256[0..],
-        .stream_id = result.archive.stream_id[0..],
-        .cipher = result.archive.cipher.name(),
-        .envelope_cipher = result.archive.envelope_cipher.name(),
-        .wrapping_key_id = result.archive.wrapping_key_id,
-        .manifest_bytes = result.archive.manifest_bytes,
-        .payload_bytes = result.archive.payload_bytes,
-        .payload_format = @tagName(result.archive.payload_format),
-    }, .{});
+    const json = try result.reportJson(allocator);
     defer allocator.free(json);
     try cli.output.writeJsonArtifact(allocator, io, json);
 }

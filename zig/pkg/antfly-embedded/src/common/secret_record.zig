@@ -246,6 +246,81 @@ pub const KeyDependency = struct {
     identity: Identity,
     key_id: []const u8,
     cipher: Cipher,
+
+    pub const Role = enum { directory, cache_envelope, root_envelope, backup_stream, file, field };
+    pub const Recovery = enum { cold_reopen_and_read, restore_and_read, disposable };
+
+    /// Borrowed inventory projection. Only the authenticated envelope cipher
+    /// belongs here. A rewrap need not change any payload or page cipher.
+    pub const Descriptor = struct {
+        version: u8 = 1,
+        role: Role,
+        scope: []const u8,
+        member: []const u8,
+        revision: contract.Revision,
+        key_reference: []const u8,
+        // AFSE stores the concrete provider ID as one opaque string. Never
+        // reinterpret the object's revision as a provider key version.
+        key_version: ?[]const u8 = null,
+        cipher: []const u8,
+        recovery: Recovery,
+    };
+
+    pub fn describe(self: KeyDependency, role: Role) Descriptor {
+        return .{
+            .role = role,
+            .scope = self.identity.scope,
+            .member = self.identity.key,
+            .revision = self.identity.revision,
+            .key_reference = self.key_id,
+            .cipher = self.cipher.name(),
+            .recovery = switch (role) {
+                .cache_envelope => .disposable,
+                .backup_stream => .restore_and_read,
+                .directory, .root_envelope, .file, .field => .cold_reopen_and_read,
+            },
+        };
+    }
+
+    /// All single-envelope inventory reports share a wire contract. Preserve
+    /// flat CLI fields by projecting the same descriptor in one serialization.
+    pub fn reportJson(self: KeyDependency, a: std.mem.Allocator, comptime role: Role, fields: anytype, comptime options: std.json.Stringify.Options) ![]u8 {
+        const Fields = @TypeOf(fields);
+        const legacy_cipher = if (role == .cache_envelope) "cipher" else "envelope_cipher";
+        comptime {
+            for (.{ "key_dependency", "wrapping_key_id", legacy_cipher }) |reserved| {
+                if (@hasField(Fields, reserved)) @compileError("duplicate key dependency field: " ++ reserved);
+            }
+        }
+        const Report = struct {
+            dependency: Descriptor,
+            details: Fields,
+            pub fn jsonStringify(report: @This(), stream: anytype) @TypeOf(stream.*).Error!void {
+                try stream.beginObject();
+                stream.options = options;
+                inline for (@typeInfo(Fields).@"struct".field_names) |name| {
+                    const value = @field(report.details, name);
+                    if (options.emit_null_optional_fields or @typeInfo(@TypeOf(value)) != .optional or value != null) {
+                        try stream.objectField(name);
+                        try stream.write(value);
+                    }
+                }
+                stream.options = .{};
+                try stream.objectField("key_dependency");
+                try stream.write(report.dependency);
+                try stream.objectField("wrapping_key_id");
+                try stream.write(report.dependency.key_reference);
+                try stream.objectField(legacy_cipher);
+                try stream.write(report.dependency.cipher);
+                if (role == .cache_envelope) {
+                    try stream.objectField("recovery");
+                    try stream.write(report.dependency.recovery);
+                }
+                try stream.endObject();
+            }
+        };
+        return std.json.Stringify.valueAlloc(a, Report{ .dependency = self.describe(role), .details = fields }, .{});
+    }
 };
 
 fn authenticate(provider: KeyProvider, expected: Identity, view: View, out: []u8) !void {
@@ -478,5 +553,42 @@ test "secret record storage key envelope set rejects gaps and wipes unused capac
     const result = try envelope.unlock(encoded, &out);
     try std.testing.expectEqual(4, result.len);
     try std.testing.expectEqualStrings("1234\x00\x00", &out);
+    try std.testing.expectEqual(1, backend.unwrap_calls);
+}
+
+test "backup preflight secret record dependency architecture shares one versioned envelope projection across lifecycle roles" {
+    const a = std.testing.allocator;
+    var backend: TestProvider = .{};
+    const envelope: KeyEnvelope(32, error.BadKeySize) = .{ .provider = backend.provider(), .identity = test_identity };
+    const payload: DataKey = @splat(12);
+    const encoded = try envelope.wrap(a, std.testing.io, &payload);
+    defer a.free(encoded);
+    var out: DataKey = undefined;
+    defer std.crypto.secureZero(u8, &out);
+    const dependency = try envelope.unlock(encoded, &out);
+    backend.unavailable = true;
+    inline for (std.enums.values(KeyDependency.Role)) |role| {
+        const raw = try dependency.reportJson(a, role, .{ .extra = @as(?u8, null), .counter = @as(u32, 42) }, .{ .emit_null_optional_fields = false });
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const report = parsed.value.object;
+        const descriptor = report.get("key_dependency").?.object;
+        try std.testing.expectEqual(1, descriptor.get("version").?.integer);
+        try std.testing.expectEqualStrings(@tagName(role), descriptor.get("role").?.string);
+        try std.testing.expectEqualStrings(test_identity.scope, descriptor.get("scope").?.string);
+        try std.testing.expectEqualStrings(test_identity.key, descriptor.get("member").?.string);
+        try std.testing.expectEqual(42, descriptor.get("revision").?.integer);
+        try std.testing.expect(descriptor.get("key_version").? == .null);
+        try std.testing.expectEqualStrings("test-key-1", descriptor.get("key_reference").?.string);
+        try std.testing.expectEqualStrings(descriptor.get("key_reference").?.string, report.get("wrapping_key_id").?.string);
+        try std.testing.expectEqualStrings(descriptor.get("cipher").?.string, report.get(if (role == .cache_envelope) "cipher" else "envelope_cipher").?.string);
+        try std.testing.expect(!report.contains("extra") and report.get("counter").?.integer == 42);
+        try std.testing.expectEqualStrings(switch (role) {
+            .backup_stream => "restore_and_read",
+            .cache_envelope => "disposable",
+            else => "cold_reopen_and_read",
+        }, descriptor.get("recovery").?.string);
+    }
     try std.testing.expectEqual(1, backend.unwrap_calls);
 }

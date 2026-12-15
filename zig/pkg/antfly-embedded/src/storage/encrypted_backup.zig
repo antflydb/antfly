@@ -100,7 +100,7 @@ test "encrypted backup stream cipher prefix identifies the declared archive suit
     try std.testing.expectError(error.UnsupportedBackupEncryption, declaredCipher(&prefix));
 }
 
-fn keyIdentity(id: []const u8) record.Identity {
+pub fn keyIdentity(id: []const u8) record.Identity {
     return .{ .scope = "antfly/backup-stream-key/v1", .key = id, .revision = 1 };
 }
 

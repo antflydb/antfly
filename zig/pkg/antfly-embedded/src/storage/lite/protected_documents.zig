@@ -315,14 +315,18 @@ pub const ReplicaKeyAudit = struct {
 /// Read only after the generation has authenticated both file key layers.
 /// The scope key identifier borrows the generation envelope.
 const FileProtection = struct {
-    key_id: []const u8,
+    dependency: record.KeyDependency,
     envelope_cipher: record.Cipher,
-    scope_cipher: record.Cipher,
 
     fn fromAuthenticated(envelope: []const u8) !FileProtection {
         const outer = try record.decode(envelope);
         const inner = try record.decode(outer.wrapped_key);
-        return .{ .key_id = inner.key_id, .envelope_cipher = outer.cipher, .scope_cipher = inner.cipher };
+        // The outer ID identifies the table binding. Only the inner
+        // authenticated envelope names the actual provider key.
+        return .{
+            .dependency = .{ .identity = inner.identity, .key_id = inner.key_id, .cipher = inner.cipher },
+            .envelope_cipher = outer.cipher,
+        };
     }
 };
 
@@ -370,13 +374,13 @@ pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAud
     defer std.crypto.secureZero(u8, &material);
     const view = try owner.unlock(field, &material);
     const protection = try FileProtection.fromAuthenticated(generation.envelope);
-    const file_key = try a.dupe(u8, protection.key_id);
+    const file_key = try a.dupe(u8, protection.dependency.key_id);
     errdefer a.free(file_key);
     return .{
         .file_key = file_key,
         .file_cipher = generation.cipher.suite,
         .file_envelope_cipher = protection.envelope_cipher,
-        .file_scope_cipher = protection.scope_cipher,
+        .file_scope_cipher = protection.dependency.cipher,
         .field_value_cipher = value_suite,
         .field_key = try a.dupe(u8, view.key_id),
         .field_cipher = view.cipher,
@@ -642,10 +646,14 @@ const State = struct {
     }
 
     fn fileWrappingId(envelope: []const u8) ![]const u8 {
-        return (try FileProtection.fromAuthenticated(envelope)).key_id;
+        return (try FileProtection.fromAuthenticated(envelope)).dependency.key_id;
     }
 
     fn authenticatedFieldRecord(s: *State) ![]u8 {
+        return s.authenticatedFieldRecordWithDependency(null);
+    }
+
+    fn authenticatedFieldRecordWithDependency(s: *State, dependency: ?*record.KeyDependency) ![]u8 {
         const provider = s.config.field_keys orelse return error.ProtectedFieldKeyRequired;
         const encoded = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
         errdefer s.alloc.free(encoded);
@@ -656,7 +664,8 @@ const State = struct {
         };
         var key: record.DataKey = undefined;
         defer std.crypto.secureZero(u8, &key);
-        _ = try s.fieldEnvelope(provider).unlock(encoded, &key);
+        const verified = try s.fieldEnvelope(provider).unlock(encoded, &key);
+        if (dependency) |out| out.* = verified;
         return encoded;
     }
 
@@ -2026,22 +2035,25 @@ pub const Table = opaque {
         defer s.mutex.unlock(s.io);
         var generation = try s.authenticatedGeneration();
         defer generation.deinit(s.alloc);
-        const field = try s.authenticatedFieldRecord();
+        var verified: record.KeyDependency = undefined;
+        const field = try s.authenticatedFieldRecordWithDependency(&verified);
         defer s.alloc.free(field);
         // Both file layers and the field record are already authenticated.
         // Read their metadata without another provider call.
         const protection = try FileProtection.fromAuthenticated(generation.envelope);
-        const field_record = try record.decode(field);
+        const file_record = protection.dependency.describe(.file);
+        const field_record = verified.describe(.field);
+        // Existing SDKs expect a flat, exact set of fields.
         return std.json.Stringify.valueAlloc(a, .{
             .file_id = std.fmt.bytesToHex(generation.cipher.file_id, .lower)[0..],
             .policy_id = std.fmt.bytesToHex(s.config.policy.id, .lower)[0..],
             .file_cipher = generation.cipher.suite.name(),
             .file_envelope_cipher = protection.envelope_cipher.name(),
-            .file_scope_cipher = protection.scope_cipher.name(),
+            .file_scope_cipher = file_record.cipher,
             .field_value_cipher = value_suite.name(),
-            .field_envelope_cipher = field_record.cipher.name(),
-            .file_wrapping_key_id = protection.key_id,
-            .field_wrapping_key_id = field_record.key_id,
+            .field_envelope_cipher = field_record.cipher,
+            .file_wrapping_key_id = file_record.key_reference,
+            .field_wrapping_key_id = field_record.key_reference,
         }, .{});
     }
 
@@ -3793,6 +3805,11 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     {
         const table = try Table.create(a, io, path, cfg);
         defer table.close();
+        const evidence_bytes = try table.keyDependenciesJson(scratch, signing);
+        const evidence = (try std.json.parseFromSliceLeaky(std.json.Value, scratch, evidence_bytes, .{})).object;
+        try std.testing.expectEqual(9, evidence.count());
+        try std.testing.expectEqualStrings("disk", evidence.get("file_wrapping_key_id").?.string);
+        try std.testing.expectEqualStrings("field", evidence.get("field_wrapping_key_id").?.string);
         try std.testing.expect(table.state().connection.db.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
         {
             var pinned = cfg;
