@@ -403,22 +403,26 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         defer if (baseline_vectors) |*cut| cut.deinit();
         var baseline_postings = if (seed != null) (try index.nativeBackupGeneration(a, 0)) orelse return error.InvalidNativeLakeDenseRoot else null;
         defer if (baseline_postings) |*cut| cut.deinit();
-        const spool_path = try std.fmt.allocPrint(ca, "{s}/bulk-spool", .{path});
-        const spool_dir = if (build_options != null) dir: {
-            if (local_stage == null) try std.Io.Dir.cwd().createDir(io, spool_path, .fromMode(0o700));
+        const spool_dir = if (build_options != null and local_stage == null) dir: {
+            const spool_path = try std.fmt.allocPrint(ca, "{s}/bulk-spool", .{path});
+            try std.Io.Dir.cwd().createDir(io, spool_path, .fromMode(0o700));
             break :dir try std.Io.Dir.cwd().openDir(io, spool_path, .{});
         } else null;
         defer if (spool_dir) |dir| dir.close(io);
-        var spool: hbc.HBCIndex.BulkSpool = .{ .dir = spool_dir orelse undefined, .io = io, .dims = dims };
+        var owned_spool = if (spool_dir) |dir| hbc.HBCIndex.BulkSpool.init(budget.allocator(), dir, io, dims) else null;
+        defer if (owned_spool) |*owner| owner.deinit();
+        // The fused producer retains the keys for its local partition and
+        // sample. A resumed remote cut starts a new scratch namespace.
+        const spool = if (local_stage) |stage| &stage.spool else if (owned_spool) |*owner| owner else null;
         var spool_buffer: [64 * 1024]u8 = undefined;
-        var spool_output = if (build_options != null and !resuming_source) try spool.create(&spool_buffer) else null;
-        defer if (spool_output) |*output| output.abort(spool);
+        var spool_output = if (build_options != null and !resuming_source) try spool.?.create(&spool_buffer) else null;
+        defer if (spool_output) |*output| output.abort();
         if (spool_output) |*output| try output.enableIdentityCensus(budget.allocator(), .{ .check = BuildCancellation.check, .context = &build_cancellation });
         if (source_work) |root| {
             if (local_stage == null and !root.index_complete) {
-                if (root.spool_from_exact) try bulk_work.rebuildPartition(budget.allocator(), store.*, root, &spool, provider, &index, &vectors, cancellation);
-                try bulk_work.restorePartition(budget.allocator(), store.*, root, &spool, provider.context, cancellation);
-            } else spool.next_file = 1;
+                if (root.spool_from_exact) try bulk_work.rebuildPartition(budget.allocator(), store.*, root, spool.?, provider, &index, &vectors, cancellation);
+                try bulk_work.restorePartition(budget.allocator(), store.*, root, spool.?, provider.context, cancellation);
+            } else spool.?.next_file = 1;
             index.rng.hi = root.rng_hi;
             index.rng.lo = root.rng_lo;
         }
@@ -550,7 +554,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             std.debug.print("PARQUET_BULK_INPUT {s}\n", .{report});
         }
         if (build_options != null and !(source_work != null and source_work.?.index_complete)) {
-            const root = if (spool_output) |*output| output.finish(io) catch |err| return if (err == error.DuplicateVectorId) error.NativeLakeVectorIdentityCollision else err else source_work.?.partition;
+            const root = if (spool_output) |*output| output.finish() catch |err| return if (err == error.DuplicateVectorId) error.NativeLakeVectorIdentityCollision else err else source_work.?.partition;
             spool_output = null;
             if (!resuming_source) {
                 try fresh_vectors.flush(&vectors);
@@ -567,14 +571,14 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
                     var phase_bytes: u64 = bulk_input_limit *| 3;
                     const phase_budget: files.OutputBudget = .{ .generation = &phase_bytes };
                     var generation = try files.publishCheckpointPaged(a, &cut, .{ .version = 2, .domain = store.upload_scope.?.domain }, "vectors/", store, cancellation, phase_budget, null);
-                    generation = try bulk_work.publishPartition(a, store, &spool, generation, spool_path, root, cancellation, phase_budget, true);
+                    generation = try bulk_work.publishPartition(a, store, spool.?, generation, root, cancellation, phase_budget, true);
                     source_work = .{ .spool_from_exact = true, .census_order = plan.selection != null, .binding = binding, .recipe = bulk_work.codecRecipe(recipe, index.config.quantization_bits), .dims = dims, .algorithm = @tagName(build_options.?.algorithm), .input_allowance = bulk_input_limit, .generation = generation, .partition = root, .file_directory = try plan.publishDirectory(a, store, generation.domain, cancellation), .rng_hi = index.rng.hi, .rng_lo = index.rng.lo };
                     try bulk_work.save(a, provider, store, wanted.name, source_work.?, cancellation);
                 }
             }
             const cluster_started = probe.start();
             defer probe.finish("dense_cluster", cluster_started);
-            index.bulkBuildSpool(&spool, root, build_options.?) catch |err| switch (err) {
+            index.bulkBuildSpool(spool.?, root, build_options.?) catch |err| switch (err) {
                 error.DuplicateVectorId => return error.NativeLakeVectorIdentityCollision,
                 else => return err,
             };

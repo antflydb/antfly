@@ -11438,7 +11438,7 @@ fn buildSpoolSubtree(
     };
     const encoded_bytes = std.math.add(u64, std.math.mul(u64, partition.count, @as(u64, self.config.dims) * 4 + 14) catch return error.InvalidBulkSpoolCount, partition.metadata_bytes) catch return error.InvalidBulkSpoolCount;
     if (spool.canonical == null and !partition.indirect and encoded_bytes <= options.compact_partition_bytes) {
-        canonical = try spool.dir.readFileAlloc(spool.io, &partition.name, self.alloc, .limited(options.compact_partition_bytes));
+        canonical = try spool.canonicalBytes(self.alloc, partition, @intCast(encoded_bytes));
         if (canonical.?.len != encoded_bytes) return error.InvalidBulkSpoolCount;
         spool.canonical = canonical;
         spool.read_bytes = std.math.add(u64, spool.read_bytes, encoded_bytes) catch return error.InvalidBulkSpoolCount;
@@ -11478,11 +11478,11 @@ fn buildSpoolLeaf(self: anytype, txn: anytype, spool: *bulk_spool.Spool, partiti
     const ids = try a.alloc(u64, partition.count);
     const key = try a.alloc(u8, spool_max_key);
     var reader = try spool.openInput(partition, try a.alloc(u8, spool_buffer_bytes));
-    defer reader.close(spool.io);
+    defer reader.close();
     for (inputs, ids, 0..) |*input, *id, i| {
         if (i % 256 == 0) try options.checkActive();
         const vector = matrix[i * dims ..][0..dims];
-        const row = try spool.readRow(partition, reader.reader(), key, vector, 0);
+        const row = try spool.readRow(partition, &reader, key, vector, 0);
         id.* = row.id;
         input.* = .{ .vector_id = row.id, .vector = vector, .transformed = vector, .metadata = try a.dupe(u8, row.key) };
     }
@@ -11531,17 +11531,17 @@ fn partitionBulkSpool(
     const read_buffer = try a.alloc(u8, spool_buffer_bytes);
     if (partition.sample_count >= sample_count) {
         var reader = try spool.openSample(partition, read_buffer);
-        defer reader.file.close(spool.io);
+        defer reader.close();
         for (points, 0..) |*point, row| {
             const value = sample[row * dims ..][0..dims];
-            point.* = .{ .stable_id = try bulk_spool.readSample(&reader.interface, value), .vector = value, .weight = 1 };
+            point.* = .{ .stable_id = try bulk_spool.readSample(&reader, value), .vector = value, .weight = 1 };
         }
     } else {
         var reader = try spool.openInput(partition, read_buffer);
-        defer reader.close(spool.io);
+        defer reader.close();
         for (0..partition.count) |i| {
             if (i % 256 == 0) try options.checkActive();
-            const row = try spool.readRow(partition, reader.reader(), key, vector, 0);
+            const row = try spool.readRow(partition, &reader, key, vector, 0);
             const slot = if (i < sample_count) i else self.rng.intN(i + 1);
             if (slot >= sample_count) continue;
             const value = sample[slot * dims ..][0..dims];
@@ -11594,7 +11594,7 @@ fn routeBulkSpool(
     var closed: usize = 0;
     errdefer {
         for (partitions[0..closed]) |child| spool.remove(child);
-        for (outputs[closed..opened]) |*output| output.abort(spool.*);
+        for (outputs[closed..opened]) |*output| output.abort();
     }
     var leaf_cursor: usize = 0;
     for (0..branches) |branch| {
@@ -11609,11 +11609,11 @@ fn routeBulkSpool(
     }
 
     var reader = try spool.openInput(partition, read_buffer);
-    defer reader.close(spool.io);
+    defer reader.close();
     var physical_offset: u64 = 0;
     for (0..partition.count) |i| {
         if (i % 256 == 0) try options.checkActive();
-        const row = try spool.readRow(partition, reader.reader(), key, vector, physical_offset);
+        const row = try spool.readRow(partition, &reader, key, vector, physical_offset);
         physical_offset += if (partition.indirect) 12 else 14 + row.key.len + dims * 4;
         var best: ?usize = null;
         var best_distance = std.math.inf(f32);
@@ -11630,7 +11630,7 @@ fn routeBulkSpool(
         if (balanced) remaining[branch] -= 1;
     }
     for (outputs[0..opened], partitions) |*output, *child| {
-        child.* = try output.finish(spool.io);
+        child.* = try output.finish();
         closed += 1;
     }
 

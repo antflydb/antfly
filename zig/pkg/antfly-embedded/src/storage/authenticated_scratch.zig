@@ -20,44 +20,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// One disposable key per logical scratch file. The owner must advance
-/// the version on every rewrite, including reuse after truncation. Offset
-/// and version occupy disjoint nonce fields. Neither is read from disk.
-pub const ScratchKey = struct {
-    const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
-    pub const tag_len = Aead.tag_length;
-    bytes: [Aead.key_length]u8,
-
-    pub fn init(io: std.Io) !ScratchKey {
-        var key: ScratchKey = undefined;
-        errdefer key.deinit();
-        try io.randomSecure(&key.bytes);
-        return key;
-    }
-
-    pub fn deinit(self: *ScratchKey) void {
-        std.crypto.secureZero(u8, &self.bytes);
-    }
-
-    fn nonce(offset: u64, version: u64) [Aead.nonce_length]u8 {
-        var result: [Aead.nonce_length]u8 = undefined;
-        result[0..8].* = "AFSCR001".*;
-        std.mem.writeInt(u64, result[8..16], offset, .little);
-        std.mem.writeInt(u64, result[16..24], version, .little);
-        return result;
-    }
-
-    pub fn seal(self: *const ScratchKey, offset: u64, version: u64, plaintext: []const u8, cipher: []u8) [tag_len]u8 {
-        var tag: [tag_len]u8 = undefined;
-        Aead.encrypt(cipher, &tag, plaintext, "", nonce(offset, version), self.bytes);
-        return tag;
-    }
-
-    pub fn open(self: *const ScratchKey, offset: u64, version: u64, cipher: []const u8, tag: [tag_len]u8, plaintext: []u8) error{AuthenticationFailed}!void {
-        errdefer std.crypto.secureZero(u8, plaintext);
-        try Aead.decrypt(plaintext, cipher, tag, "", nonce(offset, version), self.bytes);
-    }
-};
+pub const ScratchKey = @import("antfly_platform").scratch.ScratchKey;
 
 /// Supply the owning subsystem's errors for invalid or exhausted storage.
 /// Use the same allocator for the entire lifetime. The backing file must

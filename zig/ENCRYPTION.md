@@ -3002,11 +3002,12 @@ on-disk bytes.
 
 A [CI source check](../scripts/ci/test_zig_scratch_policy.py) flags new
 direct file writers and caller-controlled `protect_pages` settings in
-the covered SQL and lake operators. It counts reviewed writes by file,
-function and operation. It cannot follow arbitrary helper calls or prove
+the covered SQL and lake operators. It also checks bulk vector builders
+for direct file reads and writes. It counts reviewed operations by file
+and function. It cannot follow arbitrary helper calls or prove
 what reached disk. Physical spill tests check the stored bytes.
 
-[Authenticated scratch](pkg/antfly-embedded/src/storage/authenticated_scratch.zig)
+[Authenticated scratch](lib/platform/src/scratch.zig)
 owns disposable XChaCha20-Poly1305 keys and binds each write to its offset
 and version. The [artifact spool](pkg/antfly-embedded/src/storage/artifact_spool.zig)
 shares that primitive with SQL. It stores a 16-byte tag alongside each
@@ -3022,9 +3023,9 @@ wrapping key ID and cipher. The storage engine retains the data key for
 I/O and controls its own record encoding. The envelope does not grant
 field access, verify signatures or supply keys to pgcrypto.
 
-The [stream writer](pkg/antfly-embedded/src/storage/authenticated_stream.zig)
-handles buffering, flush and finalization for portable backups and Raft
-snapshot payloads. The framing mode is selected at compile time. Raft
+The [stream writer](lib/platform/src/authenticated_stream.zig)
+handles buffering, flush and finalization for portable backups, Raft
+snapshot payloads and sequential scratch files. The framing mode is selected at compile time. Raft
 holds partial blocks across flushes and verifies the expected total length.
 Backups allow short frames on flush and seal an empty terminal frame.
 An output error stops the stream even if it occurs during finalization.
@@ -3060,12 +3061,34 @@ lease. Lake integration tests checked the physical overlay file after
 copy, append and rename. They also resumed a fused vector build after
 interruptions at the source and clustering checkpoints.
 
-These guarantees cover writes routed through the candidate storage interface.
 [Bulk vector partitions and samples](lib/vectorindex/src/bulk_spool.zig)
-and the identity census use separate temporary files and still require
-encrypted volumes. Protect published lake objects independently. Extending
-the mounted context to every durable artifact and checkpoint owner and
-sharing streaming readers across engines remain open work.
+and [identity census runs](lib/vectorindex/src/bulk_identity.zig) use
+immutable sequential scratch files. Each file has a fresh key. Its owner
+holds the expected length and block size in memory. The writer reserves
+16 bytes per buffer for authentication and seals the final short block
+on finish. Sequential reads, compact routing and checkpoint publication
+authenticate the same blocks. File names and lengths remain visible.
+
+The fused source stage keeps the same scratch owner until clustering
+finishes. A remote resume authenticates the stored lake objects and
+writes fresh local ciphertext. No scratch key enters the checkpoint.
+Stripped Debug tests checked cross-attempt replay, truncated samples,
+identity corruption, cleanup and a 65,536-row build with 768-dimensional
+vectors under a 16 MiB tracked allocation limit.
+
+A stripped baseline ReleaseFast run of `bench_build_quality` with
+`spool_lloyd` built and published 32,768 synthetic 64-dimensional vectors
+in 265 ms with 23.2 MiB peak tracked allocation. The benchmark transforms
+raw input before spooling, as the lake producer does. At 512 probes it
+scored every vector for each of eight held-out queries and matched all
+800 exact L2 neighbors, including after a separate process reopened the
+index. This single run checks exhaustive scoring and persistence. It
+does not measure approximate recall or isolate encryption overhead.
+
+Local scratch protection ends at publication. Published lake objects
+still require independent storage protection. Extending the mounted
+context to every durable artifact and checkpoint owner and sharing
+streaming readers across engines remain open work.
 
 ## Proposed native protection
 

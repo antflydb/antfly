@@ -17,11 +17,12 @@
 //! consumed sequentially. Consumed parents are removed before descending
 //! into their children.
 const std = @import("std");
+const Files = @import("antfly_platform").scratch.Files;
 const identity = @import("bulk_identity.zig");
 const Crc32 = @import("antfly_hash").Crc32;
 
 pub const Spool = struct {
-    dir: std.Io.Dir,
+    files: Files,
     io: std.Io,
     dims: usize,
     next_file: u64 = 0,
@@ -44,26 +45,38 @@ pub const Spool = struct {
         identity_merge_inputs: u8 = 0,
     };
 
-    pub fn create(self: *Spool, buffer: []u8) !Output {
-        const name = std.fmt.bytesToHex(std.mem.asBytes(&self.next_file), .lower);
-        self.next_file += 1;
-        const file = try self.dir.createFile(self.io, &name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        return .{ .dir = self.dir, .partition = .{ .name = name }, .writer = file.writer(self.io, buffer), .dims = self.dims, .owner = self };
+    pub fn init(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, dims: usize) Spool {
+        return .{ .files = .{ .a = a, .dir = dir, .io = io }, .io = io, .dims = dims };
     }
 
-    pub fn open(self: Spool, partition: Partition, buffer: []u8) !std.Io.File.Reader {
-        const file = try self.dir.openFile(self.io, &partition.name, .{});
-        return file.reader(self.io, buffer);
+    pub fn deinit(self: *Spool) void {
+        self.files.deinit();
+    }
+
+    pub fn create(self: *Spool, buffer: []u8) !Output {
+        const name = std.fmt.bytesToHex(std.mem.asBytes(&self.next_file), .lower);
+        self.next_file = try std.math.add(u64, self.next_file, 1);
+        return .{ .partition = .{ .name = name }, .writer = try self.files.create(&name, buffer), .dims = self.dims, .owner = self };
     }
 
     pub const Input = struct {
-        file: ?std.Io.File.Reader = null,
+        file: ?Files.Reader = null,
         memory: std.Io.Reader = .fixed(&.{}),
-        pub fn reader(self: *Input) *std.Io.Reader {
-            return if (self.file) |*file| &file.interface else &self.memory;
+
+        fn readSliceAll(self: *Input, bytes: []u8) !void {
+            if (self.file) |*file| {
+                file.readSliceAll(bytes) catch |err| return if (err == error.AuthenticationFailed) error.CorruptBulkSpool else err;
+            } else try self.memory.readSliceAll(bytes);
         }
-        pub fn close(self: *Input, io: std.Io) void {
-            if (self.file) |file| file.file.close(io);
+
+        fn takeInt(self: *Input, comptime T: type, comptime endian: std.builtin.Endian) !T {
+            var bytes: [@sizeOf(T)]u8 = undefined;
+            try self.readSliceAll(&bytes);
+            return std.mem.readInt(T, &bytes, endian);
+        }
+
+        pub fn close(self: *Input) void {
+            if (self.file) |*file| file.close();
         }
     };
 
@@ -77,10 +90,10 @@ pub const Spool = struct {
         else
             std.math.add(u64, std.math.mul(u64, partition.count, self.dims * 4 + 14) catch return error.InvalidBulkSpoolCount, partition.metadata_bytes) catch return error.InvalidBulkSpoolCount;
         self.read_bytes = std.math.add(u64, self.read_bytes, bytes) catch return error.InvalidBulkSpoolCount;
-        return .{ .file = try self.open(partition, buffer) };
+        return .{ .file = try self.files.open(&partition.name, buffer) };
     }
 
-    pub fn readRow(self: Spool, partition: Partition, reader: *std.Io.Reader, key: []u8, vector: []f32, physical_offset: u64) !Row {
+    pub fn readRow(self: *const Spool, partition: Partition, reader: *Input, key: []u8, vector: []f32, physical_offset: u64) !Row {
         if (!partition.indirect) {
             var row = try read(reader, key, vector);
             row.offset = physical_offset;
@@ -101,7 +114,7 @@ pub const Spool = struct {
     /// Legacy/unverified spools get one sequential census before any index
     /// writes. Normal lake producers collect it while writing the root.
     pub fn verifyIdentities(self: *Spool, a: std.mem.Allocator, partition: Partition, options: identity.Options) !void {
-        const census = try identity.Census.create(a, self.dir, self.io, options);
+        const census = try identity.Census.create(a, self.files.dir, self.io, options);
         defer census.deinit();
         const buffer = try a.alloc(u8, 64 * 1024);
         defer a.free(buffer);
@@ -110,23 +123,27 @@ pub const Spool = struct {
         const vector = try a.alloc(f32, self.dims);
         defer a.free(vector);
         var input = try self.openInput(partition, buffer);
-        defer input.close(self.io);
+        defer input.close();
         for (0..partition.count) |i| {
             if (i % 256 == 0) if (options.check) |callback| try callback(options.context.?);
-            const row = try self.readRow(partition, input.reader(), key, vector, 0);
+            const row = try self.readRow(partition, &input, key, vector, 0);
             try census.append(row.id);
         }
         try census.finish(partition.count);
     }
 
-    pub fn remove(self: Spool, partition: Partition) void {
-        self.dir.deleteFile(self.io, &partition.name) catch {};
-        self.dir.deleteFile(self.io, &sampleName(partition)) catch {};
+    pub fn remove(self: *Spool, partition: Partition) void {
+        self.files.remove(&partition.name);
+        self.files.remove(&sampleName(partition));
     }
 
-    pub fn openSample(self: Spool, partition: Partition, buffer: []u8) !std.Io.File.Reader {
-        const file = try self.dir.openFile(self.io, &sampleName(partition), .{});
-        return file.reader(self.io, buffer);
+    pub fn openSample(self: *const Spool, partition: Partition, buffer: []u8) !Input {
+        return .{ .file = try self.files.open(&sampleName(partition), buffer) };
+    }
+
+    pub fn canonicalBytes(self: *const Spool, a: std.mem.Allocator, partition: Partition, size: usize) ![]u8 {
+        if (try self.files.fileSize(&partition.name) != size) return error.InvalidBulkSpoolCount;
+        return self.files.readFileRangeAlloc(a, &partition.name, 0, size);
     }
 };
 
@@ -142,17 +159,16 @@ const Sample = struct {
 };
 
 pub const Output = struct {
-    dir: std.Io.Dir,
     sample: ?Sample = null,
     partition: Spool.Partition,
-    writer: std.Io.File.Writer,
+    writer: Files.Writer,
     dims: usize,
     owner: *Spool,
     identity_census: ?*identity.Census = null,
 
     pub fn enableIdentityCensus(self: *Output, a: std.mem.Allocator, options: identity.Options) !void {
         if (self.partition.count != 0 or self.identity_census != null) return error.InvalidBulkBuildConfig;
-        self.identity_census = try identity.Census.create(a, self.dir, self.owner.io, options);
+        self.identity_census = try identity.Census.create(a, self.owner.files.dir, self.owner.io, options);
     }
 
     /// At most one bounded reservoir per open child, released on finish.
@@ -210,8 +226,8 @@ pub const Output = struct {
         self.partition.metadata_bytes += key.len;
     }
 
-    pub fn finish(self: *Output, io: std.Io) !Spool.Partition {
-        try self.writer.interface.flush();
+    pub fn finish(self: *Output) !Spool.Partition {
+        try self.writer.finish();
         if (self.identity_census) |census| {
             try census.finish(self.partition.count);
             self.partition.identity_read_bytes = census.read_bytes;
@@ -222,11 +238,9 @@ pub const Output = struct {
             self.partition.identities_verified = true;
         }
         if (self.sample) |*sample| {
-            const file = try self.dir.createFile(io, &sampleName(self.partition), .{ .exclusive = true, .permissions = .fromMode(0o600) });
-            defer file.close(io);
-            errdefer self.dir.deleteFile(io, &sampleName(self.partition)) catch {};
             var buffer: [64 * 1024]u8 = undefined;
-            var writer = file.writer(io, &buffer);
+            var writer = try self.owner.files.create(&sampleName(self.partition), &buffer);
+            defer writer.close();
             const count = @min(self.partition.count, sample.ids.len);
             for (sample.ids[0..count], 0..) |id, row| {
                 var header: [8]u8 = undefined;
@@ -239,22 +253,22 @@ pub const Output = struct {
                 try writer.interface.writeAll(bytes);
                 try writer.interface.writeInt(u32, checksum.final(), .little);
             }
-            try writer.interface.flush();
+            try writer.finish();
             self.partition.sample_count = count;
             sample.arena.deinit();
             self.sample = null;
         }
-        self.writer.file.close(io);
+        self.writer.close();
         return self.partition;
     }
 
-    pub fn abort(self: *Output, spool: Spool) void {
-        self.writer.file.close(spool.io);
+    pub fn abort(self: *Output) void {
+        self.writer.close();
         if (self.identity_census) |census| census.deinit();
         self.identity_census = null;
         if (self.sample) |*sample| sample.arena.deinit();
         self.sample = null;
-        spool.remove(self.partition);
+        self.owner.remove(self.partition);
     }
 };
 
@@ -264,7 +278,7 @@ pub const Row = struct {
     offset: u64 = 0,
 };
 
-pub fn read(reader: *std.Io.Reader, key: []u8, vector: []f32) !Row {
+pub fn read(reader: anytype, key: []u8, vector: []f32) !Row {
     var header: [10]u8 = undefined;
     try reader.readSliceAll(&header);
     const id = std.mem.readInt(u64, header[0..8], .little);
@@ -280,7 +294,7 @@ pub fn read(reader: *std.Io.Reader, key: []u8, vector: []f32) !Row {
     return .{ .id = id, .key = key[0..len] };
 }
 
-pub fn readSample(reader: *std.Io.Reader, vector: []f32) !u64 {
+pub fn readSample(reader: *Spool.Input, vector: []f32) !u64 {
     var header: [8]u8 = undefined;
     try reader.readSliceAll(&header);
     try reader.readSliceAll(std.mem.sliceAsBytes(vector));
@@ -289,4 +303,71 @@ pub fn readSample(reader: *std.Io.Reader, vector: []f32) !u64 {
     checksum.update(std.mem.sliceAsBytes(vector));
     if (try reader.takeInt(u32, .little) != checksum.final()) return error.CorruptBulkSpool;
     return std.mem.readInt(u64, &header, .little);
+}
+
+test "spooled bulk partitions and samples seal ranges and reject replay across attempts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const key = "private-vector-document-5fb1";
+    const vector = [_]f32{ 3.12345, -1.562, 6.95509, 2.5321 };
+    var previous: ?[]u8 = null;
+    defer if (previous) |bytes| a.free(bytes);
+    for (0..2) |attempt| {
+        var spool = Spool.init(a, tmp.dir, io, vector.len);
+        defer spool.deinit();
+        var buffer: [128]u8 = undefined;
+        var output = try spool.create(&buffer);
+        const partition = blk: {
+            errdefer output.abort();
+            try output.enableSample(a, 8, 1024, 1);
+            for (0..19) |i| try output.append(i + 1, key, &vector);
+            try std.testing.expectError(error.FileNotFound, spool.files.fileSize(&output.partition.name));
+            break :blk try output.finish();
+        };
+        const raw = try tmp.dir.readFileAlloc(io, &partition.name, a, .limited(2048));
+        defer a.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, key) == null);
+        const sample_name = sampleName(partition);
+        const sample = try tmp.dir.readFileAlloc(io, &sample_name, a, .limited(1024));
+        defer a.free(sample);
+        try std.testing.expect(std.mem.indexOf(u8, sample, std.mem.sliceAsBytes(&vector)) == null);
+        const size = 19 * (key.len + 14 + @sizeOf(@TypeOf(vector)));
+        const all = try spool.canonicalBytes(a, partition, size);
+        defer a.free(all);
+        const slice = try spool.files.readFileRangeAlloc(a, &partition.name, 109, 372);
+        defer a.free(slice);
+        try std.testing.expectEqualSlices(u8, all[109..][0..372], slice);
+        var actual: [vector.len]f32 = undefined;
+        {
+            var input = try spool.openInput(partition, &buffer);
+            defer input.close();
+            var name: [key.len]u8 = undefined;
+            for (0..19) |i| {
+                const row = try spool.readRow(partition, &input, &name, &actual, 0);
+                try std.testing.expectEqual(i + 1, row.id);
+                try std.testing.expectEqualStrings(key, row.key);
+                try std.testing.expectEqualSlices(f32, &vector, &actual);
+            }
+        }
+        var sample_buffer: [64 * 1024]u8 = undefined;
+        {
+            var input = try spool.openSample(partition, &sample_buffer);
+            defer input.close();
+            _ = try readSample(&input, &actual);
+            try std.testing.expectEqualSlices(f32, &vector, &actual);
+        }
+        if (attempt == 0) {
+            previous = try a.dupe(u8, raw);
+            try tmp.dir.writeFile(io, .{ .sub_path = &sample_name, .data = sample[0 .. sample.len - 1] });
+            try std.testing.expectError(error.AuthenticationFailed, spool.openSample(partition, &sample_buffer));
+        } else {
+            try std.testing.expect(!std.mem.eql(u8, previous.?, raw));
+            try tmp.dir.writeFile(io, .{ .sub_path = &partition.name, .data = previous.? });
+            try std.testing.expectError(error.AuthenticationFailed, spool.canonicalBytes(a, partition, size));
+        }
+    }
+    var iterator = tmp.dir.iterate();
+    try std.testing.expect(try iterator.next(io) == null);
 }

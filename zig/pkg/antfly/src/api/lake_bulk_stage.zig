@@ -34,7 +34,6 @@ pub const Stage = struct {
     arena: *std.heap.ArenaAllocator,
     budget: local.sql_memory_budget,
     path: [:0]u8,
-    spool_path: []const u8,
     io: std.Io,
     store: *stores.ArtifactStore,
     context: local.serverless_query_lake_read_context.Context,
@@ -112,7 +111,7 @@ pub const Stage = struct {
         errdefer dir.close(io);
         var plan = try state.Plan.initPaged(a, ca, provider, &.{}, null, false, false);
         errdefer plan.deinit();
-        self.* = .{ .a = a, .arena = arena, .budget = .{ .backing = a, .limit = 256 * 1024 * 1024 }, .path = path, .spool_path = spool_path, .io = io, .store = store, .context = provider.context, .token = token, .name = try ca.dupe(u8, wanted.name), .column = try ca.dupe(u8, wanted.build_spec.?.vector.vector_column), .config = try std.json.parseFromSliceLeaky(std.json.Value, ca, public, .{ .allocate = .alloc_always }), .binding = try std.json.parseFromSliceLeaky(@TypeOf(wanted.binding), ca, try std.json.Stringify.valueAlloc(ca, wanted.binding, .{}), .{ .allocate = .alloc_always }), .recipe = try state.recipe(ca, table, public, wanted.binding.column_bindings), .algorithm = try ca.dupe(u8, algorithm.string), .dims = dims, .allowance = allowance, .left = allowance, .plan = plan, .tracker = undefined, .candidate = undefined, .vectors = undefined, .fresh = undefined, .index = undefined, .dir = dir, .spool = .{ .dir = dir, .io = io, .dims = dims } };
+        self.* = .{ .a = a, .arena = arena, .budget = .{ .backing = a, .limit = 256 * 1024 * 1024 }, .path = path, .io = io, .store = store, .context = provider.context, .token = token, .name = try ca.dupe(u8, wanted.name), .column = try ca.dupe(u8, wanted.build_spec.?.vector.vector_column), .config = try std.json.parseFromSliceLeaky(std.json.Value, ca, public, .{ .allocate = .alloc_always }), .binding = try std.json.parseFromSliceLeaky(@TypeOf(wanted.binding), ca, try std.json.Stringify.valueAlloc(ca, wanted.binding, .{}), .{ .allocate = .alloc_always }), .recipe = try state.recipe(ca, table, public, wanted.binding.column_bindings), .algorithm = try ca.dupe(u8, algorithm.string), .dims = dims, .allowance = allowance, .left = allowance, .plan = plan, .tracker = undefined, .candidate = undefined, .vectors = undefined, .fresh = undefined, .index = undefined, .dir = dir, .spool = undefined };
         // The source phase uses exactly the serving binding, including its native
         // implementation epoch. No generated vector or expression bypasses it.
         self.binding.index_config_hash = try std.fmt.allocPrint(ca, "native-dense-checkpoint-v2:{s}", .{self.binding.index_config_hash});
@@ -137,8 +136,10 @@ pub const Stage = struct {
         try self.vectors.beginBulkIngestSession();
         self.source_session = true;
         errdefer self.vectors.abortBulkIngestSession();
+        self.spool = .init(self.budget.allocator(), dir, io, dims);
+        errdefer self.spool.deinit();
         self.output = try self.spool.create(&self.buffer);
-        errdefer self.output.?.abort(self.spool);
+        errdefer self.output.?.abort();
         try self.output.?.enableIdentityCensus(self.budget.allocator(), .{ .check = checkCensus, .context = self });
         try self.output.?.enableSample(self.budget.allocator(), 512, 8 * 1024 * 1024, self.index.rng.intN(std.math.maxInt(usize)));
         return self;
@@ -154,7 +155,7 @@ pub const Stage = struct {
         try self.context.ensureActive();
     }
     pub fn deinit(self: *Stage) void {
-        if (self.output) |*output| output.abort(self.spool);
+        if (self.output) |*output| output.abort();
         if (self.source_session) self.vectors.abortBulkIngestSession();
         if (!self.closed) {
             self.index.close();
@@ -164,6 +165,7 @@ pub const Stage = struct {
         self.candidate.deinit();
         self.tracker.deinit();
         self.plan.deinit();
+        self.spool.deinit();
         self.dir.close(self.io);
         std.Io.Dir.cwd().deleteTree(self.io, self.path) catch {};
         self.a.free(self.path);
@@ -200,7 +202,7 @@ pub const Stage = struct {
                     return err;
                 };
                 self.output.?.append(dense.vectorId(key), key, self.index.transformVector(vector, transformed)) catch |err| {
-                    probe.failure("spool_append", err, self.output.?.writer.err);
+                    probe.failure("spool_append", err, self.output.?.writer.failure);
                     return err;
                 };
             }
@@ -209,8 +211,8 @@ pub const Stage = struct {
     pub fn finish(self: *Stage, provider: *Provider) !void {
         const started = probe.start();
         defer probe.finish("bulk_receipt", started);
-        const partition = self.output.?.finish(self.io) catch |err| {
-            probe.failure("spool_finish", err, self.output.?.writer.err);
+        const partition = self.output.?.finish() catch |err| {
+            probe.failure("spool_finish", err, self.output.?.writer.failure);
             return if (err == error.DuplicateVectorId) error.NativeLakeVectorIdentityCollision else err;
         };
         self.output = null;
@@ -241,7 +243,7 @@ pub const Stage = struct {
         defer publication_io.deinit();
         if (provider.bulk_checkpoints) {
             generation = try probe.call("source_checkpoint_publish", files.publishCheckpointPaged, .{ self.a, &checkpoint, generation, "vectors/", self.store, self.token, budget, @as(?files.Reuse, null) });
-            generation = try probe.call("source_sample_publish", work.publishPartition, .{ self.a, self.store, &self.spool, generation, self.spool_path, partition, self.token, budget, true });
+            generation = try probe.call("source_sample_publish", work.publishPartition, .{ self.a, self.store, &self.spool, generation, partition, self.token, budget, true });
         }
         const root: work.Root = .{ .spool_from_exact = true, .binding = self.binding, .recipe = work.codecRecipe(self.recipe, self.index.config.quantization_bits), .dims = self.dims, .algorithm = self.algorithm, .input_allowance = self.allowance, .generation = generation, .partition = partition, .file_directory = try probe.call("source_identity_directory", state.Plan.publishDirectory, .{ &self.plan, self.a, self.store, generation.domain, self.token }), .rng_hi = self.index.rng.hi, .rng_lo = self.index.rng.lo };
         if (provider.bulk_checkpoints) try probe.call("source_receipt_save", work.save, .{ self.a, provider, self.store, self.name, root, self.token });

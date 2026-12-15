@@ -250,7 +250,14 @@ pub fn publishBytes(out: A, path: []const u8, bytes: []const u8, store: *stores.
     return .{ .path = try out.dupe(u8, path), .bytes = bytes.len, .chunks = chunks, .origin = if (reuse) |old| if (try old.lookup(store.*, path, cancellation)) |prior| prior.origin else null else null };
 }
 /// Mutable native WALs are captured only through their retained committed tip.
-pub fn publishPrefix(a: A, out: A, source: Storage, physical: []const u8, relative: []const u8, size: u64, store: *stores.ArtifactStore, cancellation: Cancellation, output_budget: anytype, reuse: ?Reuse) !File {
+/// Test source for reuse paths that must not issue a physical read.
+pub const NoReads = struct {
+    pub fn readFileRangeAlloc(_: NoReads, _: A, _: []const u8, _: u64, _: usize) ![]u8 {
+        return error.UnexpectedSourceRead;
+    }
+};
+
+pub fn publishPrefix(a: A, out: A, source: anytype, physical: []const u8, relative: []const u8, size: u64, store: *stores.ArtifactStore, cancellation: Cancellation, output_budget: anytype, reuse: ?Reuse) !File {
     const budget = OutputBudget.from(output_budget);
     if (!validPath(relative)) return error.InvalidNativeLakeFiles;
     const n = std.math.cast(usize, size / chunk_bytes + @intFromBool(size % chunk_bytes != 0)) orelse return error.NativeLakeFilesTooLarge;
@@ -1451,7 +1458,7 @@ test "external lake cumulative output charges new chunks while generation limits
     for (0..100) |_| {
         generation = payload.len;
         // No source read or put is possible with an exhausted work budget.
-        const next = try publishPrefix(a, out, undefined, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse);
+        const next = try publishPrefix(a, out, NoReads{}, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse);
         try std.testing.expectEqualStrings(first.chunks[0].artifact_id, next.chunks[0].artifact_id);
         try std.testing.expectEqual(@as(u64, 0), generation);
         generation = payload.len;
@@ -1459,7 +1466,7 @@ test "external lake cumulative output charges new chunks while generation limits
         try std.testing.expectEqual(@as(u64, 0), work);
     }
     generation = payload.len - 1;
-    try std.testing.expectError(error.ArtifactReadBudgetExceeded, publishPrefix(a, out, undefined, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse));
+    try std.testing.expectError(error.ArtifactReadBudgetExceeded, publishPrefix(a, out, NoReads{}, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse));
     generation = payload.len;
     try std.testing.expectError(error.ArtifactReadBudgetExceeded, publishBytes(out, "runs/2.tbl", payload, &store, .none, budget, reuse));
 }
@@ -1577,7 +1584,7 @@ test "external lake native publication chunk waves overlap preserve order reuse 
     const before_noop = fixture.puts.load(.acquire);
     generation = bytes.len;
     work = 0;
-    const unchanged = try publishPrefix(a, out, undefined, "unread", "manifest.bin", bytes.len, &store, .none, OutputBudget{ .generation = &generation, .work = &work }, .{ .root = paged });
+    const unchanged = try publishPrefix(a, out, NoReads{}, "unread", "manifest.bin", bytes.len, &store, .none, OutputBudget{ .generation = &generation, .work = &work }, .{ .root = paged });
     try std.testing.expect(prefix.chunk_root.?.eql(unchanged.chunk_root.?));
     try std.testing.expectEqual(before_noop, fixture.puts.load(.acquire));
     // Required inline publication retains the same chunk identities and order.

@@ -39497,18 +39497,19 @@ test "spooled bulk construction bounds leaves commits and preserves reopened nat
             defer index.close();
             index.setIo(io);
             index.setExternalVectorLoader(&source, Source.load);
-            var spool: HBCIndex.BulkSpool = .{ .dir = dir, .io = io, .dims = dims };
+            var spool: HBCIndex.BulkSpool = .init(a, dir, io, dims);
+            defer spool.deinit();
             var buffer: [4096]u8 = undefined;
             var output = try spool.create(&buffer);
             try output.enableIdentityCensus(a, .{ .rows = 7 });
             var output_open = true;
-            defer if (output_open) output.abort(spool);
+            defer if (output_open) output.abort();
             var transformed: [dims]f32 = undefined;
             for (0..count) |i| {
                 var key: [24]u8 = undefined;
                 try output.append(i + 1, try std.fmt.bufPrint(&key, "key-{d}", .{i}), index.transformVector(values[i * dims ..][0..dims], &transformed));
             }
-            const partition = try output.finish(io);
+            const partition = try output.finish();
             output_open = false;
             try std.testing.expect(partition.identities_verified);
             try index.bulkBuildSpool(&spool, partition, .{ .algorithm = if (case.emeans) .emeans else .lloyd, .commit_bytes = 1024, .sample_bytes = 4096, .terminal_bytes = 4096, .compact_partition_bytes = if (case.compact) 32 * 1024 * 1024 else 0, .prebind_parents = case.prebind });
@@ -39599,21 +39600,25 @@ test "spooled bulk failures close sessions and remove private partitions" {
         var index = try HBCIndex.open(a, path, .{ .dims = 2, .leaf_size = 4, .branching_factor = 4, .max_cached_nodes = 4, .max_cached_vectors = 0, .max_cached_metadata = 0 });
         defer index.close();
         index.setIo(io);
-        var spool: HBCIndex.BulkSpool = .{ .dir = dir, .io = io, .dims = 2 };
+        var spool: HBCIndex.BulkSpool = .init(a, dir, io, 2);
+        defer spool.deinit();
         var buffer: [4096]u8 = undefined;
         var output = try spool.create(&buffer);
         var output_open = true;
-        defer if (output_open) output.abort(spool);
+        defer if (output_open) output.abort();
         for (0..41) |i| {
             const vector = [_]f32{ @floatFromInt(i % 3), 1 };
             try output.append(if (failure == 0) 1 else i + 1, "key", &vector);
         }
-        var partition = try output.finish(io);
+        var partition = try output.finish();
         if (failure == 3) partition.count += 1;
         if (failure == 4) {
             const file = try dir.openFile(io, &partition.name, .{ .mode = .read_write });
             defer file.close(io);
-            try file.writePositionalAll(io, &.{1}, 13);
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(1, try file.readPositionalAll(io, &byte, 13));
+            byte[0] ^= 1;
+            try file.writePositionalAll(io, &byte, 13);
         }
         output_open = false;
         var check: Check = .{};
@@ -39651,14 +39656,15 @@ test "spooled bulk identical tiny forced-spill partitions always shrink" {
         var index = try HBCIndex.open(a, path, .{ .dims = 2, .leaf_size = 1, .branching_factor = 2, .use_quantization = false });
         defer index.close();
         index.setIo(io);
-        var spool: HBCIndex.BulkSpool = .{ .dir = dir, .io = io, .dims = 2 };
+        var spool: HBCIndex.BulkSpool = .init(a, dir, io, 2);
+        defer spool.deinit();
         var buffer: [4096]u8 = undefined;
         var output = try spool.create(&buffer);
         var open = true;
-        defer if (open) output.abort(spool);
+        defer if (open) output.abort();
         try output.enableSample(a, 512, 4096, 42);
         for (0..count) |row| try output.append(row + 1, "key", &.{ 1, 1 });
-        const partition = try output.finish(io);
+        const partition = try output.finish();
         open = false;
         try index.bulkBuildSpool(&spool, partition, .{ .terminal_bytes = 0 });
         try std.testing.expectEqual(@as(u64, @intCast(count)), index.stats().active_count);
@@ -39750,11 +39756,12 @@ test "spooled bulk private projection stays bounded across many immutable batche
     var index = try HBCIndex.openWithLsmOptions(ba, path, .{ .dims = 768, .leaf_size = 32, .branching_factor = 4, .max_cached_nodes = 4, .max_cached_vectors = 0, .max_cached_metadata = 0, .use_quantization = true }, .{ .cache = &cache, .backend_options = .{ .compact_threshold_runs = std.math.maxInt(usize), .l0_soft_limit_runs = std.math.maxInt(usize), .l0_hard_limit_runs = std.math.maxInt(usize) } });
     defer index.close();
     index.setIo(io);
-    var spool: HBCIndex.BulkSpool = .{ .dir = dir, .io = io, .dims = 768 };
+    var spool: HBCIndex.BulkSpool = .init(ba, dir, io, 768);
+    defer spool.deinit();
     var buffer: [4096]u8 = undefined;
     var output = try spool.create(&buffer);
     var output_open = true;
-    defer if (output_open) output.abort(spool);
+    defer if (output_open) output.abort();
     try output.enableIdentityCensus(ba, .{ .rows = 1024 });
     const count = 65536;
     var transformed: [768]f32 = undefined;
@@ -39765,7 +39772,7 @@ test "spooled bulk private projection stays bounded across many immutable batche
         std.mem.writeInt(u64, metadata[0..8], row, .little);
         try output.append(@as(u64, row) *% 0x9e3779b97f4a7c15, &metadata, index.transformVector(&vector, &transformed));
     }
-    const partition = try output.finish(io);
+    const partition = try output.finish();
     output_open = false;
     index.bulkBuildSpool(&spool, partition, .{ .commit_bytes = 64 * 1024, .sample_bytes = 64 * 1024, .terminal_bytes = 64 * 1024 }) catch |err| {
         const backend = index.env_owner.lsm.backend;

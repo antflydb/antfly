@@ -81,11 +81,8 @@ pub fn save(a: A, provider: *Provider, store: *stores.ArtifactStore, name: []con
     }
     try provider.checkpointWork(.{ .name = name, .manifest = .{ .kind = .doc_values, .metadata_version = 1, .artifact_id = uploaded.artifact_id, .checksum = uploaded.checksum, .byte_len = uploaded.byte_len } });
 }
-pub fn publishPartition(a: A, store: *stores.ArtifactStore, spool: *const local.storage_hbc_adapter.HBCIndex.BulkSpool, root: files.Root, path: []const u8, partition: local.storage_hbc_adapter.HBCIndex.BulkSpool.Partition, token: Token, budget: files.OutputBudget, sample_only: bool) !files.Root {
-    // Bulk partitions belong to the vector builder, outside the candidate
-    // LSM namespace. Read them using the same I/O owner as their writer.
-    var host = local.storage_lsm_backend_storage_io.IoStorage.init(spool.io);
-    const source = host.storage();
+pub fn publishPartition(a: A, store: *stores.ArtifactStore, spool: *const local.storage_hbc_adapter.HBCIndex.BulkSpool, root: files.Root, partition: local.storage_hbc_adapter.HBCIndex.BulkSpool.Partition, token: Token, budget: files.OutputBudget, sample_only: bool) !files.Root {
+    const source = &spool.files;
     var result = root;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -93,7 +90,7 @@ pub fn publishPartition(a: A, store: *stores.ArtifactStore, spool: *const local.
     for ([_]bool{ false, true }) |sample| {
         if ((!sample and sample_only) or (sample and partition.sample_count == 0)) continue;
         const relative = try std.fmt.allocPrint(out, "bulk-spool/{s}{s}", .{ partition.name, if (sample) ".sample" else "" });
-        const physical = try std.fmt.allocPrint(out, "{s}/{s}{s}", .{ path, partition.name, if (sample) ".sample" else "" });
+        const physical = try std.fmt.allocPrint(out, "{s}{s}", .{ partition.name, if (sample) ".sample" else "" });
         var file = try files.publishPrefix(a, out, source, physical, relative, try source.fileSize(physical), store, token, budget, null);
         file = try directory.pageFile(a, out, store, root.domain, file, token, budget.work);
         result = try directory.applyChanges(a, store, result, &.{.{ .path = relative, .file = file }}, token, budget.work);
@@ -110,10 +107,9 @@ pub fn restorePartition(a: A, store: stores.ArtifactStore, root: Root, spool: *l
         const physical = try std.fmt.allocPrint(a, "/bulk-work/bulk-spool/{s}", .{name});
         defer a.free(physical);
         const size = try reader.storage().fileSize(physical);
-        const file = try spool.dir.createFile(spool.io, name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        defer file.close(spool.io);
         var buffer: [64 * 1024]u8 = undefined;
-        var writer = file.writer(spool.io, &buffer);
+        var writer = try spool.files.create(name, &buffer);
+        defer writer.close();
         var offset: u64 = 0;
         while (offset < size) {
             try token.check();
@@ -123,7 +119,7 @@ pub fn restorePartition(a: A, store: stores.ArtifactStore, root: Root, spool: *l
             try writer.interface.writeAll(bytes);
             offset += bytes.len;
         }
-        try writer.interface.flush();
+        try writer.finish();
     }
     spool.next_file = 1; // source phase always owns the initial partition
 }
@@ -142,8 +138,8 @@ pub fn rebuildPartition(a: A, store: stores.ArtifactStore, root: Root, spool: *l
         var buffer: [64 * 1024]u8 = undefined;
         var empty = try spool.create(&buffer);
         var open = true;
-        defer if (open) empty.abort(spool.*);
-        _ = try empty.finish(spool.io);
+        defer if (open) empty.abort();
+        _ = try empty.finish();
         open = false;
         return;
     };
@@ -167,7 +163,7 @@ pub fn rebuildPartition(a: A, store: stores.ArtifactStore, root: Root, spool: *l
     var buffer: [64 * 1024]u8 = undefined;
     var output = try spool.create(&buffer);
     var output_open = true;
-    defer if (output_open) output.abort(spool.*);
+    defer if (output_open) output.abort();
     var loader: dense.VectorLoader = .{ .backend = vectors, .dims = root.dims, .context = provider.context };
     while (try keys.next(a, store, token)) |chunk| {
         defer a.free(chunk);
@@ -194,7 +190,7 @@ pub fn rebuildPartition(a: A, store: stores.ArtifactStore, root: Root, spool: *l
             first = end;
         }
     }
-    const rebuilt = try output.finish(spool.io);
+    const rebuilt = try output.finish();
     output_open = false;
     if (!std.mem.eql(u8, &rebuilt.name, &root.partition.name) or rebuilt.count != root.partition.count or rebuilt.metadata_bytes != root.partition.metadata_bytes) return error.InvalidBulkSpoolCount;
 }

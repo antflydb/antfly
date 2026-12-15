@@ -416,7 +416,7 @@ pub fn names(a: A, root: files.Root, store: stores.ArtifactStore, relative: []co
 
 /// The chunk tree keeps immutable prefixes by reference. Only a partial tail
 /// and appended blocks are read/uploaded; page edits are flushed in bounded waves.
-pub fn publishPrefix(a: A, out: A, source: local.storage_lsm_backend.Storage, physical: []const u8, relative: []const u8, size: u64, store: *stores.ArtifactStore, token: Token, budget: files.OutputBudget, reuse: ?files.Reuse) !files.File {
+pub fn publishPrefix(a: A, out: A, source: anytype, physical: []const u8, relative: []const u8, size: u64, store: *stores.ArtifactStore, token: Token, budget: files.OutputBudget, reuse: ?files.Reuse) !files.File {
     const count = std.math.cast(usize, size / files.chunk_bytes + @intFromBool(size % files.chunk_bytes != 0)) orelse return error.NativeLakeFilesTooLarge;
     if (count > files.max_chunks) return error.NativeLakeFilesTooLarge;
     try stores.chargeReadBudget(budget.generation, size);
@@ -638,7 +638,7 @@ test "external lake paged native generations retain chunk prefixes without repea
     var work: u64 = 0;
     for (0..8) |_| {
         var generation = length;
-        const same = try files.publishPrefix(a, out, undefined, "unread", "run", length, &store, .none, files.OutputBudget{ .generation = &generation, .work = &work }, .{ .root = paged });
+        const same = try files.publishPrefix(a, out, files.NoReads{}, "unread", "run", length, &store, .none, files.OutputBudget{ .generation = &generation, .work = &work }, .{ .root = paged });
         const before_finalize = Counter.calls;
         const next = try persist(a, out, &store, .{ .domain = legacy.domain, .files = &.{same} }, paged, .none, &work);
         try std.testing.expectEqual(before_finalize, Counter.calls);

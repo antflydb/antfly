@@ -38,16 +38,13 @@ REVIEWED = {
     ("antfly-embedded/src/sql/spill.zig", "create", "createFile"),  # sealed pages
     ("antfly/src/api/sql/copy/io.zig", "open", "createFile"),  # explicit COPY output
     ("antfly/src/api/lake_execution_qualification_support.zig", "set", "writeFile"),
-    # Lake staging still requires volume encryption.
-    ("antfly/src/api/lake_bulk_work.zig", "restorePartition", "createFile"),
-    ("antfly/src/api/lake_bulk_work.zig", "publishPartition", "IoStorage"),
     # Overlay forwards only to encrypted ScratchStorage.
     ("antfly/src/api/lake_index_native_files.zig", "write", "writeFileAbsolute"),
 }
 
 
-def operations(source):
-    if not any(name in source for name in WRITERS | {"protect_pages"}):
+def operations(source, methods=WRITERS):
+    if not any(name in source for name in methods | {"protect_pages"}):
         return
     ts = tokens(source)
     pairs = delimiter_pairs(ts)
@@ -65,7 +62,7 @@ def operations(source):
         if token.value == "fn" and i + 1 < len(ts) and ts[i + 1].kind == "identifier":
             function = ts[i + 1].value
         if token.value == "protect_pages" or (
-            i and ts[i - 1].value == "." and token.value in WRITERS
+            i and ts[i - 1].value == "." and token.value in methods
         ):
             yield function, token.value
 
@@ -95,6 +92,16 @@ class ScratchPolicy(unittest.TestCase):
             "Use authenticated scratch for operator spills. "
             f"New writes {actual - expected}. Removed {expected - actual}",
         )
+
+    def test_vector_spools_use_authenticated_io(self):
+        vector = ROOT.parent / "lib/vectorindex/src"
+        methods = WRITERS | {"openFile", "openFileAbsolute", "readFileAlloc"}
+        paths = [vector / "hbc_index.zig", *vector.glob("bulk*.zig")]
+        self.assertIn(vector / "bulk_spool.zig", paths)
+        self.assertIn(vector / "bulk_identity.zig", paths)
+        for path in paths:
+            with self.subTest(path=path.name):
+                self.assertEqual(list(operations(path.read_text(), methods)), [])
 
     def test_operator_examples(self):
         source = """

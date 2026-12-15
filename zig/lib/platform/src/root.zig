@@ -26,6 +26,8 @@ pub const process = @import("process.zig");
 pub const inference_settings = @import("inference_settings.zig");
 pub const resource_policy = @import("resource_policy.zig");
 pub const process_memory = @import("process_memory.zig");
+pub const scratch = @import("scratch.zig");
+pub const authenticated_stream = @import("authenticated_stream.zig");
 pub const sync = @import("sync.zig");
 pub const time = @import("time.zig");
 

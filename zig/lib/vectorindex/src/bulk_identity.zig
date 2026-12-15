@@ -18,6 +18,7 @@
 const std = @import("std");
 const Crc32 = @import("antfly_hash").Crc32;
 const A = std.mem.Allocator;
+const Files = @import("antfly_platform").scratch.Files;
 pub const Options = struct {
     rows: usize = 256 * 1024,
     check: ?*const fn (*anyopaque) anyerror!void = null,
@@ -28,8 +29,7 @@ const fan_in = 32;
 const buffer_bytes = 32 * 1024;
 pub const Census = struct {
     a: A,
-    dir: std.Io.Dir,
-    io: std.Io,
+    files: Files,
     options: Options,
     values: []u64,
     len: usize = 0,
@@ -41,7 +41,6 @@ pub const Census = struct {
     nonce: [16]u8,
     next: u64 = 0,
     runs: std.ArrayList(Run) = .empty,
-    names: std.ArrayList([37]u8) = .empty,
 
     pub fn create(a: A, dir: std.Io.Dir, io: std.Io, options: Options) !*Census {
         if (options.rows == 0 or (options.check != null and options.context == null)) return error.InvalidBulkBuildConfig;
@@ -49,13 +48,12 @@ pub const Census = struct {
         errdefer a.destroy(self);
         var random: [8]u8 = undefined;
         io.random(&random);
-        self.* = .{ .a = a, .dir = dir, .io = io, .options = options, .values = try a.alloc(u64, options.rows), .nonce = std.fmt.bytesToHex(random, .lower) };
+        self.* = .{ .a = a, .files = .{ .a = a, .dir = dir, .io = io }, .options = options, .values = try a.alloc(u64, options.rows), .nonce = std.fmt.bytesToHex(random, .lower) };
         return self;
     }
     pub fn deinit(self: *Census) void {
         const a = self.a;
-        for (self.names.items) |name| self.dir.deleteFile(self.io, &name) catch {};
-        self.names.deinit(a);
+        self.files.deinit();
         self.runs.deinit(a);
         a.free(self.values);
         a.destroy(self);
@@ -75,24 +73,15 @@ pub const Census = struct {
         self.next = try std.math.add(u64, self.next, 1);
         return .{ .name = name, .count = count };
     }
-    fn createRun(self: *Census, run: Run) !std.Io.File {
-        const file = try self.dir.createFile(self.io, &run.name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        errdefer {
-            file.close(self.io);
-            self.dir.deleteFile(self.io, &run.name) catch {};
-        }
-        try self.names.append(self.a, run.name);
-        return file;
-    }
     fn write(writer: *std.Io.Writer, id: u64) !void {
         var bytes: [12]u8 = undefined;
         std.mem.writeInt(u64, bytes[0..8], id, .little);
         std.mem.writeInt(u32, bytes[8..12], Crc32.hash(bytes[0..8]), .little);
         try writer.writeAll(&bytes);
     }
-    fn read(reader: *std.Io.Reader) !u64 {
+    fn read(reader: *Files.Reader) !u64 {
         var bytes: [12]u8 = undefined;
-        try reader.readSliceAll(&bytes);
+        reader.readSliceAll(&bytes) catch |err| return if (err == error.AuthenticationFailed) error.CorruptBulkSpool else err;
         if (std.mem.readInt(u32, bytes[8..12], .little) != Crc32.hash(bytes[0..8])) return error.CorruptBulkSpool;
         return std.mem.readInt(u64, bytes[0..8], .little);
     }
@@ -105,15 +94,14 @@ pub const Census = struct {
             self.duplicate = true;
         };
         const run = try self.newRun(values.len);
-        const file = try self.createRun(run);
-        defer file.close(self.io);
         var buffer: [buffer_bytes]u8 = undefined;
-        var writer = file.writer(self.io, &buffer);
+        var writer = try self.files.create(&run.name, &buffer);
+        defer writer.close();
         for (values, 0..) |id, i| {
             if (i % 4096 == 0) try self.check();
             try write(&writer.interface, id);
         }
-        try writer.interface.flush();
+        try writer.finish();
         self.written_bytes += @as(u64, @intCast(run.count)) * 12;
         try self.runs.append(self.a, run);
         self.len = 0;
@@ -126,15 +114,14 @@ pub const Census = struct {
         var total: usize = 0;
         for (inputs) |input| total = try std.math.add(usize, total, input.count);
         const result = try self.newRun(total);
-        const file = try self.createRun(result);
-        defer file.close(self.io);
         var output_buffer: [buffer_bytes]u8 = undefined;
-        var writer = file.writer(self.io, &output_buffer);
+        var writer = try self.files.create(&result.name, &output_buffer);
+        defer writer.close();
         const buffers = try self.a.alloc(u8, inputs.len * buffer_bytes);
         defer self.a.free(buffers);
-        var readers: [fan_in]std.Io.File.Reader = undefined;
+        var readers: [fan_in]Files.Reader = undefined;
         var opened: usize = 0;
-        defer for (readers[0..opened]) |reader| reader.file.close(self.io);
+        defer for (readers[0..opened]) |*reader| reader.close();
         var remaining: [fan_in]usize = undefined;
         var values: [fan_in]u64 = undefined;
         var heap = std.PriorityQueue(usize, *[fan_in]u64, less).initContext(&values);
@@ -142,11 +129,11 @@ pub const Census = struct {
         try heap.ensureTotalCapacity(self.a, inputs.len);
         for (inputs, 0..) |input, i| {
             if (input.count == 0) return error.CorruptBulkSpool;
-            const source = try self.dir.openFile(self.io, &input.name, .{});
-            readers[i] = source.reader(self.io, buffers[i * buffer_bytes ..][0..buffer_bytes]);
+            if (try self.files.fileSize(&input.name) != try std.math.mul(u64, input.count, 12)) return error.CorruptBulkSpool;
+            readers[i] = try self.files.open(&input.name, buffers[i * buffer_bytes ..][0..buffer_bytes]);
             opened += 1;
             remaining[i] = input.count - 1;
-            values[i] = try read(&readers[i].interface);
+            values[i] = try read(&readers[i]);
             try heap.push(self.a, i);
         }
         var previous: ?u64 = null;
@@ -160,14 +147,12 @@ pub const Census = struct {
             written += 1;
             if (remaining[i] != 0) {
                 remaining[i] -= 1;
-                values[i] = try read(&readers[i].interface);
+                values[i] = try read(&readers[i]);
                 try heap.push(self.a, i);
-            } else {
-                if (readers[i].interface.takeByte()) |_| return error.CorruptBulkSpool else |err| if (err != error.EndOfStream) return err;
             }
         }
         if (written != total) return error.CorruptBulkSpool;
-        try writer.interface.flush();
+        try writer.finish();
         self.read_bytes += @as(u64, @intCast(total)) * 12;
         self.written_bytes += @as(u64, @intCast(total)) * 12;
         return result;
@@ -187,7 +172,7 @@ pub const Census = struct {
                     try next.append(self.a, inputs[0]);
                 } else {
                     try next.append(self.a, try self.merge(inputs));
-                    for (inputs) |input| self.dir.deleteFile(self.io, &input.name) catch {};
+                    for (inputs) |input| self.files.remove(&input.name);
                 }
                 first += inputs.len;
             }
@@ -241,6 +226,8 @@ test "spooled bulk identity census validates checksums counts cancellation and c
             if (failure == 0) {
                 var bytes = try tmp.dir.readFileAlloc(io, &census.runs.items[0].name, a, .limited(1024));
                 defer a.free(bytes);
+                try std.testing.expectEqual(7 * 12 + 16, bytes.len);
+                try std.testing.expect(!std.mem.allEqual(u8, bytes[0..8], 0));
                 bytes[8] ^= 128;
                 const file = try tmp.dir.openFile(io, &census.runs.items[0].name, .{ .mode = .read_write });
                 defer file.close(io);
