@@ -48274,10 +48274,12 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     const calls = fake.commit_calls;
     var retained: ?integrity.Prepared = null;
     defer if (retained) |*prepared| prepared.deinit();
-    fake.read_failure = error.StorageReadTemporarilyUnavailable;
-    try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
-    try std.testing.expect(retained == null);
-    try std.testing.expectEqual(calls, fake.commit_calls);
+    for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress }) |read_failure| {
+        fake.read_failure = read_failure;
+        try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
+        try std.testing.expect(retained == null);
+        try std.testing.expectEqual(calls, fake.commit_calls);
+    }
     fake.read_failure = null;
     fake.commit_failure = error.CommitDecisionUnknown;
     try std.testing.expectError(error.CommitDecisionUnknown, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));

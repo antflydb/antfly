@@ -2541,7 +2541,18 @@ pub fn prepareWithCoverageControlled(alloc: Allocator, source: reads.TableReadSo
 /// the distributed commit call itself. Preserve that distinction at the API.
 pub fn preparationError(err: anyerror) anyerror {
     return switch (err) {
-        error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable => blk: {
+        error.ReadIndexTimeout,
+        error.CatalogRoutingSnapshotTimeout,
+        error.Timeout,
+        error.NotLeader,
+        error.GroupLeaderUnavailable,
+        error.LeaderUnavailable,
+        error.DistributedQueryUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.RestoreStagingInProgress,
+        error.ConcurrencyUnavailable,
+        error.ResourceTemporarilyUnavailable,
+        => blk: {
             if (preparation_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
                 std.log.warn("relational preparation read deferred class={s}", .{@errorName(err)});
             break :blk error.IntegrityCatalogUnavailable;
@@ -2563,7 +2574,7 @@ fn prepareWithCoverageOnce(alloc: Allocator, source: reads.TableReadSource, meta
 }
 
 test "distributed txn integrity preparation read barrier failure is precommit unavailability" {
-    inline for (.{ error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
+    inline for (.{ error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
         try std.testing.expectEqual(error.IntegrityCatalogUnavailable, preparationError(err));
     }
     try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, preparationError(error.DeadlineExceeded));
