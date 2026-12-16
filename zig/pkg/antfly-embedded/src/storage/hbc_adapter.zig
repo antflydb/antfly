@@ -5241,6 +5241,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     rebase_stage_ns: u64 = 0,
     source_capture_overlap_ns: u64 = 0,
     maintenance_capture_overlap_ns: u64 = 0,
+    counted_for_replay: bool = false,
     lock_deferrals_at_start: u64 = 0,
 
     fn allocator() Allocator {
@@ -5469,6 +5470,10 @@ const ExperimentalPostingCheckpointBuild = struct {
 
     pub fn deinit(self: *ExperimentalPostingCheckpointBuild) void {
         self.awaitCompletion();
+        if (self.counted_for_replay) {
+            const previous = self.resource_manager.?.dense_checkpoint_builders.fetchSub(1, .release);
+            std.debug.assert(previous > 0);
+        }
         if (comptime builtin.os.tag != .freestanding) {
             if (self.owned_io) |*io_impl| io_impl.deinit();
         }
@@ -10628,6 +10633,10 @@ pub const HBCIndex = struct {
             };
         }
         self.experimental_posting_checkpoint_build = build;
+        if (build.resource_manager) |manager| {
+            _ = manager.dense_checkpoint_builders.fetchAdd(1, .release);
+            build.counted_for_replay = true;
+        }
         self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s}", .{
@@ -29178,11 +29187,14 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         .use_quantization = true,
         .storage_backend = .lsm,
     };
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
     var loader_context: u8 = 0;
     {
         var idx = try HBCIndex.open(alloc, path, options);
         defer idx.close();
         idx.setIo(runtime.io());
+        idx.attachResourceManager(&manager);
         idx.setExternalVectorLoader(&loader_context, Fixture.load);
         idx.setExperimentalPostingAuthorityTransitionPermitted(true);
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
@@ -29302,10 +29314,13 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
 
         // Leave an optional full rewrite in flight at close. The sealed
         // tail must reopen with both the deletion and the latest insert.
+        try std.testing.expectEqual(0, manager.dense_checkpoint_builders.load(.acquire));
         idx.pause_checkpoint_for_close_test = true;
         try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(published, .full));
         try std.testing.expect(!idx.experimentalPostingCheckpointBuildCompleted());
+        try std.testing.expectEqual(1, manager.dense_checkpoint_builders.load(.acquire));
     }
+    try std.testing.expectEqual(0, manager.dense_checkpoint_builders.load(.acquire));
     var reopened = try HBCIndex.open(alloc, path, options);
     defer reopened.close();
     reopened.setIo(runtime.io());

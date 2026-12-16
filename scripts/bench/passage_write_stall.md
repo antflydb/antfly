@@ -7702,3 +7702,27 @@ For a separate shutdown probe, replace `--verify-replacement` with
 the last acknowledgement and stops without waiting for catch-up. Check
 the shutdown exit code and elapsed seconds. This deliberately incomplete
 run cannot establish convergence or restart correctness.
+
+### Checkpoint-aware replay
+
+On 856c0c469d the slowest completed posting checkpoint waited 272.128 s
+for publication. On that handoff, source capture overlapped 266.571 s,
+installation took 61 ms and the publication lane recorded zero lock
+deferrals. Separately, the longest build took 239.529 s. Of 9,395 arrivals,
+1,512 were skipped. All 7,883 completed responses had 100 hits and no
+reported scope errors. The replacement acknowledged 1,095,680 rows but
+reached only 678,272 indexed by the last sample in the 1,800 s window.
+Shutdown hit the watchdog. Wait sampling showed continuing file I/O
+without identifying the owner.
+
+Try `ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD=1` with
+`zig build antfly-storage-index-worker-lifecycle-test antfly-cold-split-test`.
+During a pending checkpoint this divides a background dense window into
+up to eight smaller applies. A completion notification lets the worker
+close the transaction at the next whole-record boundary. Other indexes
+sharing the same resource manager can also generate this scheduling hint.
+The normal capture lease and durable finish still govern coverage.
+Forced drains and explicitly multi-window plans retain their policy.
+Use `ANTFLY_EXPERIMENT_CAPTURE_STAGES=1` only for diagnostics. Check
+`slices`, `applied_windows` and `checkpoint_yield` alongside the actual
+handoff times. A notification alone does not establish publication.
