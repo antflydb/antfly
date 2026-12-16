@@ -101,3 +101,44 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(r["_embeddings"], {"vec": "abc"})
         self.assertIn("item987", r["body"])
         self.assertEqual(r, row(987, "abc"))
+
+    def test_full_preflight_pins_both_digests_before_container_creation(self):
+        import hashlib
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import vdb_scale
+        import vdb_scale_inputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "antfly"
+            binary.write_bytes(b"fixture")
+            args = SimpleNamespace(
+                output=root / "run",
+                binary=binary,
+                dataset=root,
+                arm="shipping",
+                rows=vdb_scale.N,
+                preload=65536,
+                batch=128,
+            )
+            with (
+                patch.dict("sys.modules", {"httpx": SimpleNamespace()}),
+                patch.object(vdb_scale_inputs, "stage") as stage,
+                patch.object(vdb_scale, "queries", return_value=[]),
+                patch.object(
+                    vdb_scale, "run_cmd", side_effect=RuntimeError("stop at creation")
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stop at creation"):
+                    vdb_scale.run(args)
+            stage.assert_called_once_with(root)
+            rec = json.loads((args.output / "summary.json").read_text())
+            self.assertEqual(
+                rec["binary_sha256"], hashlib.sha256(b"fixture").hexdigest()
+            )
+            self.assertEqual(
+                rec["input_manifest_sha256"],
+                hashlib.sha256(vdb_scale_inputs.MANIFEST.read_bytes()).hexdigest(),
+            )
+            self.assertFalse(rec["complete"])

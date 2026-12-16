@@ -27,7 +27,10 @@ MANIFEST = Path(__file__).with_name("vdb_scale_sha256.json")
 
 def digest(path):
     with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
+        while block := f.read(1024 * 1024):
+            h.update(block)
+        return h.hexdigest()
 
 
 def stage(root):
