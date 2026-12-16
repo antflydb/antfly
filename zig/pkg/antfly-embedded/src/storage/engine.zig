@@ -391,6 +391,8 @@ pub const VTable = struct {
     beginRelationalRows: *const fn (self: *DB, alloc: std.mem.Allocator, request: @import("read_reader_values.zig").Request) Outcome(session_contract.Handle),
     openDocumentReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     openRelationalReadSessionAtSnapshot: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, statement: ?session_contract.Handle) Outcome(session_contract.Handle),
+    statementFenceSequence: *const fn (self: *DB, fence: session_contract.Handle) Outcome(u64),
+
     tryStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     tryEmbeddedBackupReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     catchUpPendingDerivedReplay: *const fn (self: *DB) Outcome(void),

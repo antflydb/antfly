@@ -18349,10 +18349,60 @@ test "text doc id conversion resolves source ids to derived artifacts" {
     try std.testing.expectEqualSlices(u32, &.{0}, mapped);
 }
 
+/// Collect BM25 corpus statistics against the same retained postings,
+/// analyzer and deletion mask as the ranked statement. Only a resolved
+/// visibility filter can safely restrict the corpus without a live lookup.
+pub fn collectPinnedSearchRequestTextStats(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    source: *const PinnedTextSource,
+) ![]const distributed_stats_mod.TextFieldStats {
+    try checkSearchRequestDeadline(req);
+    if (req.full_text_queries.len > 1 or (req.full_text_queries.len != 0 and req.full_text != null) or
+        req.resolved_text_doc_filter != null or req.native_key_predicate != null or req.value_search_scope != null or
+        req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or
+        req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.filter_prefix.len != 0 or req.doc_filter_bindings.len != 0 or
+        req.authorization_filter_query_json.len != 0 or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
+        req.filter_text != null or req.exclusion_text != null) return error.UnsupportedQueryRequest;
+    const index = if (req.full_text_queries.len == 1 and req.full_text_queries[0].index_name.len != 0)
+        req.full_text_queries[0].index_name
+    else
+        req.index_name orelse source.name;
+    if (index.len != 0 and !std.mem.eql(u8, index, source.name)) return error.UnsupportedQueryRequest;
+    if (req.resolved_doc_filter) |raw| {
+        const filter: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
+        if (filter.hasLegacy()) return error.UnsupportedQueryRequest;
+        if ((filter.include == .ordinals or filter.include == .ordinal_bitmap or filter.exclude == .ordinals or filter.exclude == .ordinal_bitmap) and
+            !try source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+    }
+
+    const Control = struct {
+        request: *const types.SearchRequest,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try checkSearchRequestDeadline(self.request.*);
+        }
+        fn noLookup(_: ?*anyopaque, _: ?[]const u8) anyerror!?*index_manager_mod.IndexManager.TextIndex {
+            return error.UnsupportedQueryRequest;
+        }
+    };
+    var control = Control{ .request = &req };
+    return collectRequestStats(alloc, req, .{ .ctx = null, .text_index_entry = Control.noLookup, .checkpoint = .{ .ptr = &control, .call = Control.check } }, source);
+}
+
 pub fn collectSearchRequestTextStats(
     alloc: Allocator,
     req: types.SearchRequest,
     executor: SearchTextStatsExecutor,
+) ![]const distributed_stats_mod.TextFieldStats {
+    return collectRequestStats(alloc, req, executor, null);
+}
+
+fn collectRequestStats(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: SearchTextStatsExecutor,
+    pinned: ?*const PinnedTextSource,
 ) ![]const distributed_stats_mod.TextFieldStats {
     var stats_map = std.StringHashMapUnmanaged(SearchRequestTextStatEntry){};
     defer {
@@ -18367,7 +18417,14 @@ pub fn collectSearchRequestTextStats(
         stats_map.deinit(alloc);
     }
 
-    if (req.full_text_queries.len == 0) {
+    if (pinned) |source| {
+        const query = if (req.full_text_queries.len == 1) req.full_text_queries[0].query else req.full_text;
+        if (query) |term| {
+            try collectTextQueryTerms(alloc, &stats_map, source.name, term, source.text_analysis, source.runtime_schema);
+        } else if (isTextQuery(req.query) and !isDefaultMatchAll(req.query)) {
+            try collectQueryTerms(alloc, &stats_map, source.name, req.query, source.text_analysis, source.runtime_schema);
+        }
+    } else if (req.full_text_queries.len == 0) {
         if (req.full_text) |text_query| {
             const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return &.{};
             {
@@ -18411,23 +18468,19 @@ pub fn collectSearchRequestTextStats(
 
     if (stats_map.count() == 0) return &.{};
 
-    var requests = try alloc.alloc(ExplicitTextStatRequest, stats_map.count());
+    const requests = try alloc.alloc(ExplicitTextStatRequest, stats_map.count());
+    var request_index: usize = 0;
     defer {
-        for (requests) |request| {
-            for (request.terms) |term| alloc.free(term);
-            if (request.terms.len > 0) alloc.free(request.terms);
-        }
+        for (requests[0..request_index]) |request| alloc.free(request.terms);
         alloc.free(requests);
     }
-
-    var request_index: usize = 0;
     var it = stats_map.iterator();
     while (it.next()) |entry| {
         const terms = try alloc.alloc([]const u8, entry.value_ptr.terms.count());
         var term_index: usize = 0;
         var term_it = entry.value_ptr.terms.keyIterator();
         while (term_it.next()) |term| {
-            terms[term_index] = try alloc.dupe(u8, term.*);
+            terms[term_index] = term.*;
             term_index += 1;
         }
         requests[request_index] = .{
@@ -18439,13 +18492,22 @@ pub fn collectSearchRequestTextStats(
         request_index += 1;
     }
 
-    return try collectExplicitTextStats(alloc, requests, executor);
+    return collectExplicitStatsAt(alloc, requests, executor, pinned);
 }
 
 pub fn collectExplicitTextStats(
     alloc: Allocator,
     requests: []const ExplicitTextStatRequest,
     executor: SearchTextStatsExecutor,
+) ![]const distributed_stats_mod.TextFieldStats {
+    return collectExplicitStatsAt(alloc, requests, executor, null);
+}
+
+fn collectExplicitStatsAt(
+    alloc: Allocator,
+    requests: []const ExplicitTextStatRequest,
+    executor: SearchTextStatsExecutor,
+    pinned: ?*const PinnedTextSource,
 ) ![]const distributed_stats_mod.TextFieldStats {
     if (requests.len == 0) return &.{};
     const out = try alloc.alloc(distributed_stats_mod.TextFieldStats, requests.len);
@@ -18456,9 +18518,12 @@ pub fn collectExplicitTextStats(
     }
 
     for (requests, 0..) |request, i| {
-        const text_entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
-        const snapshot = text_entry.persistent.acquireSnapshot();
-        defer snapshot.release();
+        try executor.check();
+        const snapshot = if (pinned) |source| source.snapshot else current: {
+            const entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
+            break :current entry.persistent.acquireSnapshot();
+        };
+        defer if (pinned == null) snapshot.release();
         if (request.resolved_doc_filter) |filter| {
             out[i] = try collectFilteredExplicitTextStats(alloc, snapshot, request, filter, executor);
             initialized += 1;
@@ -18471,9 +18536,11 @@ pub fn collectExplicitTextStats(
             if (term_doc_freqs.len > 0) alloc.free(term_doc_freqs);
         }
         for (request.terms, 0..) |term, term_index| {
+            try executor.check();
+            const freq = try snapshot.termDocFreq(alloc, request.field, term);
             term_doc_freqs[term_index] = .{
                 .term = try alloc.dupe(u8, term),
-                .doc_freq = try snapshot.termDocFreq(alloc, request.field, term),
+                .doc_freq = freq,
             };
             initialized_terms += 1;
         }
@@ -18485,6 +18552,7 @@ pub fn collectExplicitTextStats(
         };
         initialized += 1;
     }
+    try executor.check();
     return out;
 }
 
@@ -18516,30 +18584,32 @@ fn collectFilteredExplicitTextStats(
     var selected_doc_keys = std.ArrayListUnmanaged([]const u8).empty;
     defer freeDocIdArrayList(alloc, &selected_doc_keys);
     var doc_offset: u32 = 0;
-    for (snapshot.segments, 0..) |_, segment_index| {
-        var segment_lease = try snapshot.leaseSegment(segment_index);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        try executor.check();
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            for (0..seg.reader.doc_count) |local_doc_usize| {
-                if (local_doc_usize % 256 == 0) try executor.check();
-                const local_doc: u32 = @intCast(local_doc_usize);
-                if (seg.shared.deleted) |deleted| {
-                    if (deleted.contains(local_doc)) continue;
+    if (executor.load_many_stored != null) {
+        for (snapshot.segments, 0..) |_, segment_index| {
+            var segment_lease = try snapshot.leaseSegment(segment_index);
+            defer segment_lease.deinit();
+            const seg = segment_lease.entry;
+            try executor.check();
+            {
+                seg.shared.lockDeletionShared();
+                defer seg.shared.unlockDeletionShared();
+                for (0..seg.reader.doc_count) |local_doc_usize| {
+                    if (local_doc_usize % 256 == 0) try executor.check();
+                    const local_doc: u32 = @intCast(local_doc_usize);
+                    if (seg.shared.deleted) |deleted| {
+                        if (deleted.contains(local_doc)) continue;
+                    }
+                    const doc_id = doc_offset + local_doc;
+                    identity_scratch.reset();
+                    if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter))) continue;
+                    global_doc_count += 1;
+                    identity_scratch.reset();
+                    const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
+                    try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
                 }
-                const doc_id = doc_offset + local_doc;
-                identity_scratch.reset();
-                if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter))) continue;
-                global_doc_count += 1;
-                identity_scratch.reset();
-                const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
-                try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
             }
+            doc_offset += seg.reader.doc_count;
         }
-        doc_offset += seg.reader.doc_count;
     }
 
     // Product text segments retain document IDs but intentionally omit the
@@ -18589,6 +18659,7 @@ fn collectFilteredExplicitTextStats(
                     }
                     identity_scratch.reset();
                     if (try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_offset + local_doc, filter)) {
+                        global_doc_count += 1;
                         try allowed_local_docs.add(local_doc);
                     }
                 }
@@ -18919,22 +18990,21 @@ fn appendFieldTerm(
     term: []const u8,
 ) !void {
     const map_key = try textStatsMapKeyAlloc(alloc, index_name, field);
-    errdefer alloc.free(map_key);
-
-    const gop = try stats_map.getOrPut(alloc, map_key);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = map_key;
-        gop.value_ptr.* = .{
-            .field = try alloc.dupe(u8, field),
-            .index_name = index_name,
-        };
-    } else {
+    if (stats_map.getPtr(map_key)) |entry| {
         alloc.free(map_key);
+        if (entry.terms.contains(term)) return;
+        const owned = try alloc.dupe(u8, term);
+        errdefer alloc.free(owned);
+        return entry.terms.putNoClobber(alloc, owned, {});
     }
-    const term_gop = try gop.value_ptr.terms.getOrPut(alloc, term);
-    if (!term_gop.found_existing) {
-        term_gop.key_ptr.* = try alloc.dupe(u8, term);
-    }
+    errdefer alloc.free(map_key);
+    var entry: SearchRequestTextStatEntry = .{ .field = try alloc.dupe(u8, field), .index_name = index_name };
+    errdefer alloc.free(entry.field);
+    errdefer entry.terms.deinit(alloc);
+    const owned = try alloc.dupe(u8, term);
+    errdefer alloc.free(owned);
+    try entry.terms.putNoClobber(alloc, owned, {});
+    try stats_map.putNoClobber(alloc, map_key, entry);
 }
 
 fn textStatsMapKeyAlloc(alloc: Allocator, index_name: ?[]const u8, field: []const u8) ![]u8 {
@@ -41079,6 +41149,43 @@ fn attachMemberArtifactRefs(alloc: Allocator, hits: []types.SearchHit) !void {
         hit.artifact_ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, hit.id)) orelse
             try artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id);
     }
+}
+
+test "native text stats fallback retains the statement deletion mask and visibility filter" {
+    const a = std.testing.allocator;
+    const bytes = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(a, &.{
+        .{ .id = "doc:a", .stored_data = "{}", .text_fields = &.{.{ .field_name = "body", .text = "alpha" }} },
+        .{ .id = "doc:b", .stored_data = "{}", .text_fields = &.{.{ .field_name = "body", .text = "alpha beta" }} },
+    }, &analysis_mod.default_analyzer, .{}, .{ .store_document_source = false });
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegmentWithIdData(1, .fromNative(.{ .contiguous = bytes }));
+    var pin = PinnedTextSource{ .snapshot = try writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = null };
+    defer pin.deinit();
+    try std.testing.expect(try writer.deleteById("doc:b"));
+    const query = types.TextQuery{ .match = .{ .field = "body", .text = "BETA" } };
+    const req = types.SearchRequest{ .index_name = "ft", .full_text = query };
+    const stats = try collectPinnedSearchRequestTextStats(a, req, &pin);
+    defer distributed_stats_mod.deinitTextFieldStats(a, stats);
+    try std.testing.expectEqual(@as(usize, 1), stats.len);
+    try std.testing.expectEqual(@as(u32, 2), stats[0].global_doc_count);
+    try std.testing.expectEqual(@as(u64, 3), stats[0].global_total_field_len);
+    try std.testing.expectEqualStrings("beta", stats[0].term_doc_freqs[0].term);
+    try std.testing.expectEqual(@as(u32, 1), stats[0].term_doc_freqs[0].doc_freq);
+    var filter = doc_set.ResolvedDocFilter{ .exclude = try doc_set.cloneDocKeysAlloc(a, &.{"doc:b"}) };
+    defer filter.deinit(a);
+    const scoped = try collectPinnedSearchRequestTextStats(a, .{
+        .full_text_queries = &.{.{ .name = "lexical", .index_name = "ft", .query = query }},
+        .resolved_doc_filter = &filter,
+    }, &pin);
+    defer distributed_stats_mod.deinitTextFieldStats(a, scoped);
+    try std.testing.expectEqual(@as(u32, 1), scoped[0].global_doc_count);
+    try std.testing.expectEqual(@as(u64, 1), scoped[0].global_total_field_len);
+    try std.testing.expectEqual(@as(u32, 0), scoped[0].term_doc_freqs[0].doc_freq);
+    try std.testing.expectError(error.UnsupportedQueryRequest, collectPinnedSearchRequestTextStats(a, .{ .index_name = "other", .full_text = query }, &pin));
+    try std.testing.expectError(error.UnsupportedQueryRequest, collectPinnedSearchRequestTextStats(a, .{ .full_text = query, .filter_doc_ids_positive = true }, &pin));
+    try std.testing.expectError(error.Timeout, collectPinnedSearchRequestTextStats(a, .{ .full_text = query, .execution_deadline_ns = 0 }, &pin));
 }
 
 test "native text stats fallback supports range-backed segments and filters" {

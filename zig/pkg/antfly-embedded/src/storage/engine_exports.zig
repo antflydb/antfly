@@ -798,6 +798,10 @@ fn openRelationalReadSessionAtSnapshot(self: *DB, alloc: std.mem.Allocator, from
     return .{ .value = read_sessions.openRelational(self, alloc, from_key, to_key, opts, statement) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn statementFenceSequence(self: *DB, fence: session_contract.Handle) engine.Outcome(u64) {
+    return .{ .value = read_sessions.fenceSequence(self, fence) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn tryStatementReadFence(self: *DB) engine.Outcome(?session_contract.Handle) {
     return .{ .value = read_sessions.tryFence(self, false) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

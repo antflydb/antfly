@@ -48,6 +48,10 @@ pub fn tryFence(db: anytype, allow_unresolved: bool) !?contract.Handle {
     owner.* = .{ .alloc = db.alloc, .value = value, .db = db, .capture = Capture.run };
     return issue(.statement_fence, owner);
 }
+pub fn fenceSequence(db: anytype, handle: contract.Handle) !u64 {
+    return db.statementFenceSequence(try resolveFence(handle, db));
+}
+
 pub fn resolveFence(handle: contract.Handle, db: *const anyopaque) !*const Backend.StatementReadFence {
     const owner = try handle.resolve(.statement_fence, FenceOwner);
     if (owner.db != db) return error.InvalidArgument;
