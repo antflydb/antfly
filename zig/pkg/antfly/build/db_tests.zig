@@ -949,6 +949,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "text late visibility",
             "text query drops hits",
             "published text query pins",
+            "published text query pins primary",
+            "passage replacement distinguishes a prior primary acknowledgement",
             "published view survives",
             "concurrent writes between ranking",
             "text live visibility",

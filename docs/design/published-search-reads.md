@@ -4,7 +4,17 @@
 
 A ranked read can be consistent and behind. The reader must see the same document versions during scoring, filtering, grouping, highlighting and projection. Source authorization is always current and is checked again before delivery.
 
-The embedded text executor can query a published pair of index snapshot and primary read transaction. The Go Sources adapter can consume a runtime proof. The ordinary server route still uses its existing read path. Keep capability negotiation off until the owner and the transport meet the following contract. A successful health check, a version string or support for retained cursors is insufficient evidence.
+The embedded text executor can query a published pair of index snapshot and primary read transaction. The Go Sources adapter can consume a runtime proof. The DB accepts explicit published reads for a narrow primary full-text path and for eligible snapshot-backed dense retrieval. The text path pins the primary transaction, schema and immutable text reader under the apply boundary and releases that boundary before scoring. It currently requires replay to have reached the current sequence. An explicit minimum revision waits outside the boundary until the request deadline, with a one-second default. The vector path reports a proof only for a compatible graph, block and primary snapshot. Neither path establishes a common hybrid frontier.
+
+The ordinary server default still uses its existing read path. In particular, a successful unfiltered primary query does not certify scoped Sources queries. Hierarchy, filters and authorization callbacks require their own compatible pins. Keep capability negotiation off until the owner and the transport meet the following contract. A successful health check, a version string or support for retained cursors is insufficient evidence.
+
+## Statement ownership
+
+Use the existing DocStore read transaction as the primary version authority. An ordinary query should acquire its compatible index readers with that transaction, pass them through every query operator and release them as one unit. A live probe or a second point-read transaction cannot hydrate a ranked hit. Identity visibility, schema and analyzer selection belong to the same statement. Revalidate revocable authorization at delivery. The engine owns the last compatible revision during replay. A separate registry per engine is unnecessary where the native transaction can reopen that revision.
+
+A reference on IndexSnapshot alone preserves physical readers but allows later deletions to change visibility. The primary text regression pauses a statement before scoring while a writer replaces a row and completes replay. The original statement must see the original projected field and a subsequent statement must see its replacement. The initial isolation strategy copies the per-segment visibility masks and retains the physical inventory. Its acquisition cost grows with segment count and tombstones. Prefer sharing immutable visibility cells across statements and forking changed masks at publication before making this the default.
+
+Start with the latest compatible revision. A searchable delta is a separate optimization that would also need consistent scoring statistics, duplicate suppression and deletion visibility. Reserve cross-request leases for explicit retained snapshots.
 
 ## Publication owner
 

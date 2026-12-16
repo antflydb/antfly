@@ -1720,6 +1720,7 @@ pub const IndexSnapshot = struct {
     /// The facade borrows the immutable inventory and pins its generation.
     /// Only selected payload readers acquire a query-local decoder/source.
     inventory_owner: ?*IndexSnapshot = null,
+    private_visibility: bool = false,
     read_context: ?*anyopaque = null,
     read_context_check: ?*const fn (*anyopaque) anyerror!void = null,
     read_context_io: ?std.Io = null,
@@ -2107,7 +2108,10 @@ pub const IndexSnapshot = struct {
             alloc.destroy(entry.*);
         }
         self.bound_segments.deinit(alloc);
-        if (self.inventory_owner == null) {
+        if (self.private_visibility) {
+            for (self.segments) |seg| SegmentEntry.destroyShared(alloc, seg.shared);
+            alloc.free(self.segments);
+        } else if (self.inventory_owner == null) {
             for (self.segments) |*seg| seg.releaseRef();
             alloc.free(self.segments);
         }
@@ -4590,6 +4594,39 @@ pub const IndexWriter = struct {
     /// Caller MUST call release() when done. Safe for concurrent use.
     /// Load+retain happens under snapshot_mu so a concurrent publish cannot
     /// release the loaded snapshot to zero before we retain it.
+    /// The caller fences replay while pairing this inventory with a primary
+    /// transaction. Writers may mutate deletion cells even on retained
+    /// segments. Keep the physical owner alive and isolate only visibility.
+    pub fn acquireStatementSnapshot(self: *IndexWriter) !*IndexSnapshot {
+        const old = self.acquireSnapshot();
+        errdefer old.release();
+        const a = self.alloc;
+        const entries = try a.dupe(SegmentEntry, old.segments);
+        errdefer a.free(entries);
+        var built: usize = 0;
+        errdefer for (entries[0..built]) |seg| SegmentEntry.destroyShared(a, seg.shared);
+        for (entries) |*entry| {
+            const cell = try a.create(SegmentShared);
+            errdefer a.destroy(cell);
+            const state = try entry.cloneDeletedState(a);
+            SegmentEntry.initShared(a, cell, entry.data, &.{});
+            cell.deleted = state.bitmap;
+            cell.deleted_count.store(state.count, .release);
+            entry.shared = cell;
+            built += 1;
+        }
+        const empty = try IndexWriter.init(a);
+        const view = empty.current;
+        view.segments = entries;
+        view.private_visibility = true;
+        view.inventory_owner = old;
+        view.global_total_field_len = old.global_total_field_len;
+        view.collection_doc_count = old.collection_doc_count;
+        view.collection_field_lens = old.collection_field_lens;
+        view.epoch = old.epoch;
+        return view;
+    }
+
     pub fn acquireSnapshot(self: *IndexWriter) *IndexSnapshot {
         const snap = self.acquireSnapshotRaw();
         self.maybeMaintainMappedResidency(snap, platform_time.monotonicNs());

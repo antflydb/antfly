@@ -55080,6 +55080,23 @@ pub const DB = struct {
             return .{ .request = snapshot_req, .result = result };
         }
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
+            if ((req.read_mode == .published or req.read_mode == .at_least) and (req.full_text != null or req.full_text_queries.len != 0)) {
+                if ((req.read_mode == .at_least) != (req.minimum_revision != null)) return error.InvalidQueryRequest;
+                const deadline = req.execution_deadline_ns orelse platform_time.monotonicNs() +| std.time.ns_per_s;
+                while (true) {
+                    try db_query_search.checkSearchRequestDeadline(req);
+                    return self.searchPublishedPrimaryText(alloc, req) catch |err| switch (err) {
+                        error.IndexRebuilding => {
+                            if (req.read_mode != .at_least) return err;
+                            const remaining = deadline -| platform_time.monotonicNs();
+                            if (remaining == 0) return error.Timeout;
+                            sleepNs(@min(std.time.ns_per_ms * 5, remaining));
+                            continue;
+                        },
+                        else => return err,
+                    };
+                }
+            }
             const snapshot_input = directSingleVectorRequest(req) orelse req;
             const dense = snapshot_input.dense orelse if (snapshot_input.query == .dense_knn) snapshot_input.query.dense_knn else null;
             if (dense) |query| if (try self.trySnapshotDenseSearch(alloc, snapshot_input, query, false)) |captured| {
@@ -60516,6 +60533,147 @@ pub const DB = struct {
         return self.core.denseIndex(index_name);
     }
 
+    const TextStatement = struct {
+        db: *DB,
+        txn: docstore_mod.DocStore.Txn,
+        schema: ?schema_registry_mod.SchemaView,
+        source: db_query_search.PinnedTextSource,
+        generation: u64,
+        revision: u64,
+        request: types.SearchRequest,
+
+        fn release(self: *@This()) void {
+            self.source.deinit();
+            self.txn.abort();
+            if (self.schema) |*schema| schema.release();
+            self.* = undefined;
+        }
+
+        fn from(ctx: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn acquire(ctx: ?*anyopaque, name: ?[]const u8) anyerror!?db_query_search.PinnedTextSource {
+            const source = from(ctx).source;
+            if (name) |n| if (!std.mem.eql(u8, n, source.name)) return error.IndexNotFound;
+            return try source.clone();
+        }
+        fn chunk(_: ?*anyopaque, _: Allocator, _: ?[]const u8) anyerror!bool {
+            return false;
+        }
+        fn all(ctx: ?*anyopaque, gen: ?u64) anyerror!bool {
+            return from(ctx).generation == gen;
+        }
+        fn matchAll(_: ?*anyopaque, _: Allocator, _: types.SearchRequest) anyerror!types.SearchResult {
+            return error.UnsupportedQueryRequest;
+        }
+        fn project(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: []const u8, _: []const u8) anyerror![]u8 {
+            return error.UnsupportedQueryRequest;
+        }
+        fn many(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, keys: []const []const u8) anyerror![]?[]u8 {
+            const reader = from(ctx);
+            for (keys) |key| if (internal_keys.isInternalUserKey(key)) return error.UnsupportedQueryRequest;
+            return reader.db.loadProjectedSearchDocumentManyAt(a, req, keys, .{ .txn = &reader.txn, .schema = reader.schema });
+        }
+        fn finish(ctx: ?*anyopaque, a: Allocator, request: types.SearchRequest, raw: types.SearchResult, chunked: bool) anyerror!types.SearchResult {
+            return db_query_result_shape.postprocessTextSearchResult(a, request, raw, chunked, .{
+                .ctx = ctx,
+                .is_visible = DenseSnapshotExecutor.visible,
+                .resolve_parent_id = DenseSnapshotExecutor.parent,
+                .load_parent_stored = DenseSnapshotExecutor.parentStored,
+                .load_stored = DenseSnapshotExecutor.stored,
+                .load_many_projected_stored = many,
+            });
+        }
+    };
+
+    // Admit only primary text with a complete visibility proof. No callback
+    // may consult mutable index state after releasing the acquisition fence.
+    fn searchPublishedPrimaryText(self: *DB, a: Allocator, req: types.SearchRequest) !SearchWithCapturedRequestResult {
+        if (req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
+            req.dense != null or req.query != .match_all or req.doc_filter_bindings.len != 0 or
+            req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.document_authority_mode != .none or
+            req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
+            req.primary_text_index_name != null or req.defer_stored_projection or req.offset != 0) return error.UnsupportedQueryRequest;
+        var shape = req;
+        shape.read_mode = .published;
+        shape.minimum_revision = null;
+        shape.full_text = null;
+        shape.full_text_queries = &.{};
+        if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
+        const name = if (req.full_text_queries.len == 1) req.full_text_queries[0].index_name else req.index_name orelse return error.UnsupportedQueryRequest;
+        if (req.index_name) |explicit| if (!std.mem.eql(u8, explicit, name)) return error.UnsupportedQueryRequest;
+        const term = if (req.full_text_queries.len == 1) req.full_text_queries[0].query else req.full_text.?;
+        if (term != .term and term != .phrase and term != .match) return error.UnsupportedQueryRequest;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var reader = try self.beginTextStatement(a, &arena, req, name);
+        defer reader.release();
+        if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
+        const request = reader.request;
+        var scoped = request;
+        scoped.index_name = name;
+        scoped.full_text_queries = &.{};
+        scoped.full_text = term;
+        var result = try db_query_search.searchTextQuery(a, scoped, term, .{
+            .ctx = &reader,
+            .acquire_text_source = TextStatement.acquire,
+            .text_index_entry = DenseSnapshotExecutor.text,
+            .text_index_is_chunk_backed = TextStatement.chunk,
+            .search_match_all = TextStatement.matchAll,
+            .project_stored_search = TextStatement.project,
+            .load_stored = DenseSnapshotExecutor.stored,
+            .load_projected_documents = TextStatement.many,
+            .postprocess = TextStatement.finish,
+            .all_docs_visible = TextStatement.all,
+        });
+        errdefer result.deinit();
+        try db_query_search.checkSearchRequestDeadline(request);
+        result.read_revision = reader.revision;
+        result.target_revision = reader.revision;
+        if (reader.source.selected_field) |field| result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+        return .{ .request = request, .result = result };
+    }
+
+    fn beginTextStatement(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, name: []const u8) !TextStatement {
+        const term = if (req.full_text_queries.len == 1) req.full_text_queries[0].query else req.full_text.?;
+        try self.lockApplySharedForPortableRuntime();
+        defer self.core.unlockApplyShared();
+        if (ttlDurationNs(self) != 0) return error.UnsupportedQueryRequest;
+        if (try @import("privacy_read.zig").capture(self, arena.allocator()) != null) return error.UnsupportedQueryRequest;
+        const request = try self.searchRequestAtCurrentIdentityGeneration(req);
+        const summary = self.core.identity_visibility.summary orelse return error.UnsupportedQueryRequest;
+        if (!doc_identity.allVisibleFromSummary(summary, request.identity_read_generation)) return error.UnsupportedQueryRequest;
+        try self.failIfIndexQuarantined(name);
+        const entry = self.core.textIndexEntry(name) orelse return error.IndexNotFound;
+        if (entry.source_artifact_names.len != 0 or entry.chunk_name != null or try self.core.textIndexIsChunkBacked(a, name)) return error.UnsupportedQueryRequest;
+        try self.proveTextQueryAccessPaths(a, name, term);
+        const seq = self.core.nextDerivedSequence();
+        const applied = try self.managedIndexAppliedSequence(a, name);
+        if (entry.backfill_active.load(.acquire) != 0 or applied < seq or seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
+        var schema = self.core.acquireSchemaView();
+        errdefer if (schema) |*v| v.release();
+        var txn = try self.core.store.beginReadTxn();
+        errdefer txn.abort();
+        const source: db_query_search.PinnedTextSource = blk: {
+            entry.lockAnalysisShared();
+            defer entry.unlockAnalysisShared();
+            var analysis = entry.text_analysis;
+            const fields = analysis.field_analyzers;
+            analysis.field_analyzers = &.{};
+            if (analysis.default_datetime_parser != null or analysis.field_datetime_parsers.len != 0 or analysis.datetime_parsers.len != 0 or analysis.char_filters.len != 0 or analysis.token_filters.len != 0 or analysis.tokenizers.len != 0 or analysis.analyzers.len != 0) return error.UnsupportedQueryRequest;
+            const scratch = arena.allocator();
+            const copies = try scratch.alloc(@TypeOf(fields[0]), fields.len);
+            for (fields, copies) |mapping, *copy| copy.* = .{ .field_name = try scratch.dupe(u8, mapping.field_name), .analyzer_name = try scratch.dupe(u8, mapping.analyzer_name) };
+            analysis.field_analyzers = copies;
+            if (entry.runtime_schema) |runtime| if (schema == null or runtime.version != schema.?.version()) return error.UnsupportedQueryRequest;
+            const field = if (entry.selected_field) |field| try arena.allocator().dupe(u8, field) else null;
+            var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = try entry.persistent.writer.acquireStatementSnapshot(), .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
+            errdefer pin.deinit();
+            break :blk try pin.share(a);
+        };
+        return .{ .db = self, .txn = txn, .schema = schema, .source = source, .generation = request.identity_read_generation.?, .revision = seq, .request = request };
+    }
+
     fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {
         if (req.document_authority_mode == .hydrate or (req.document_authority_mode == .candidates and req.document_authority_group == 0)) return "document_authority_mode";
         // The HTTP adapter defers ordinary field projection to the response
@@ -60541,6 +60699,9 @@ pub const DB = struct {
         remaining.response_table_name = null;
         if (req.graph_queries.len == 0) remaining.graph_owning_table = "";
         if (req.include_stored) remaining.fields = &.{};
+        // The ANN generation, vector store and primary cut agree at capture.
+        if (req.read_mode == .published and req.minimum_revision == null)
+            remaining.read_mode = null;
         const defaults: types.SearchRequest = .{};
         inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "public_query_started_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
             @field(remaining, field) = @field(defaults, field);
@@ -60744,6 +60905,10 @@ pub const DB = struct {
             result.profile.request_prepare_ns = started -| admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
             result.profile.search_route = if (captured.source.snapshot_native_only) "hbc_snapshot_native" else "hbc_snapshot";
+            if (req.read_mode == .published) {
+                result.result.read_revision = captured.ann.sourceSequence();
+                result.result.target_revision = captured.ann.sourceSequence();
+            }
             return .{ .request = snapshot_req, .result = result.result, .dense_profile = result.profile };
         }
         var result = db_query_search.searchDense(alloc, scope.req, dense, context.executor()) catch |err| switch (err) {
@@ -60762,6 +60927,10 @@ pub const DB = struct {
                 },
                 else => return err,
             };
+        if (req.read_mode == .published) {
+            result.read_revision = captured.ann.sourceSequence();
+            result.target_revision = captured.ann.sourceSequence();
+        }
         return .{ .request = snapshot_req, .result = result, .dense_profile = null };
     }
 
@@ -136216,6 +136385,71 @@ test "db removing one repair pin preserves pressure gate for another index" {
     try std.testing.expect(!db.async_context.index_repair_replay_pinned.load(.acquire));
 }
 
+test "published text query pins primary while a writer replaces it" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("published-pinned-text");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const scoped = struct {
+        db: *DB,
+        captured: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        outcome: anyerror!void = undefined,
+        timed_out: bool = false,
+
+        fn pause(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captured.set(std.testing.io);
+            self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } }) catch {
+                self.timed_out = true;
+            };
+        }
+        fn read(self: *@This()) void {
+            DB.test_snapshot_before_scoring = .{ .ctx = self, .pause = pause };
+            defer DB.test_snapshot_before_scoring = null;
+            self.outcome = verify(self.db, "before");
+        }
+        fn verify(database: *DB, expected: []const u8) !void {
+            var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1, .read_mode = .published };
+            if (std.mem.eql(u8, expected, "after")) {
+                request.read_mode = .at_least;
+                request.minimum_revision = database.core.nextDerivedSequence();
+            }
+            var result = try database.search(a, request);
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            const projection = try std.json.parseFromSlice(std.json.Value, a, result.hits[0].stored_data orelse return error.MissingPageProjection, .{});
+            defer projection.deinit();
+            try std.testing.expectEqualStrings(expected, projection.value.object.get("page").?.string);
+            if (request.minimum_revision) |minimum| try std.testing.expect(result.read_revision.? >= minimum);
+        }
+    };
+    try db.batch(.{ .writes = &.{
+        .{ .key = "ready", .value = "{\"page\":\"before\",\"tenant\":\"archive\"}" },
+        .{ .key = "foreign", .value = "{\"page\":\"unrelated\",\"tenant\":\"other\"}" },
+    }, .sync_level = .full_index });
+    scoped.verify(&db, "before") catch return error.InvalidInitialProjection;
+    var reader = scoped{ .db = &db };
+    const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
+    {
+        defer thread.join();
+        defer reader.release.set(std.testing.io);
+        try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"after\",\"tenant\":\"archive\"}" }}, .sync_level = .full_index });
+    }
+    try std.testing.expect(!reader.timed_out);
+    reader.outcome catch return error.InvalidPinnedProjection;
+    scoped.verify(&db, "after") catch return error.InvalidReplacementProjection;
+    try std.testing.expectError(error.Timeout, db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1, .read_mode = .at_least, .minimum_revision = std.math.maxInt(u64), .execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_ms }));
+}
+
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("passage-prior-row");
@@ -136250,6 +136484,7 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
         }
         fn broad(database: *DB, expected: []const u8, require_snapshot: bool) !void {
             var result = try database.searchDenseProfiledWithCapturedRequest(a, .{
+                .read_mode = if (require_snapshot) .published else null,
                 .index_name = "vec",
                 .primary_text_index_name = "text",
                 .filter_query_json = "{\"term\":{\"tenant\":\"archive\"}}",
@@ -136260,6 +136495,10 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
             }, .{ .vector = &.{ 0, 1 }, .k = 1 });
             defer result.profiled.result.deinit();
             if (require_snapshot) try std.testing.expectEqualStrings("hbc_snapshot", result.profiled.profile.search_route);
+            if (require_snapshot) {
+                try std.testing.expect(result.profiled.result.read_revision != null);
+                try std.testing.expectEqual(result.profiled.result.read_revision, result.profiled.result.target_revision);
+            }
             const hits = result.profiled.result.hits;
             try std.testing.expectEqual(@as(usize, 1), hits.len);
             if (!std.mem.eql(u8, expected, hits[0].id)) return error.WrongReplacementWinner;
@@ -136299,6 +136538,21 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
     });
     try scoped.expectHit(&db, "ready", true);
     try scoped.broad(&db, "ready", true);
+    {
+        var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"tenant"}, .limit = 1 };
+        var baseline = try db.search(a, request);
+        defer baseline.deinit();
+        try std.testing.expectEqual(@as(usize, 1), baseline.hits.len);
+        request.read_mode = .published;
+        var published = try db.search(a, request);
+        defer published.deinit();
+        try std.testing.expectEqual(baseline.hits.len, published.hits.len);
+        try std.testing.expectEqualStrings(baseline.hits[0].id, published.hits[0].id);
+        try std.testing.expectEqualStrings(baseline.hits[0].stored_data.?, published.hits[0].stored_data.?);
+        try std.testing.expectEqual(db.core.nextDerivedSequence(), published.read_revision.?);
+        request.filter_doc_ids_positive = true;
+        try std.testing.expectError(error.UnsupportedQueryRequest, db.search(a, request));
+    }
     var reader = scoped{ .db = &db };
     const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
     {

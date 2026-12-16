@@ -236,7 +236,7 @@ pub const PublishedText = struct {
     pub const Pool = @import("published_view.zig").PublishedViews(PublishedText, 16);
 
     pub fn compatible(self: *const PublishedText, rev: u64) bool {
-        return self.source.shared_owner != null and self.text_revision == rev and self.primary_revision == rev;
+        return self.source.shared_owner != null and self.source.snapshot.private_visibility and self.text_revision == rev and self.primary_revision == rev;
     }
     pub fn deinit(self: *PublishedText) void {
         self.primary.abort();
@@ -252,6 +252,7 @@ pub const PublishedText = struct {
         // decoding or remote reads on the publication path.
         for (snapshot.segments) |*segment| {
             bytes +|= @sizeOf(@TypeOf(segment.*));
+            bytes +|= @sizeOf(@TypeOf(segment.shared.*));
             bytes +|= segment.data.len();
         }
         return bytes;
@@ -35049,7 +35050,7 @@ fn testPublishedText(comptime use_lite: bool) !void {
                 replay.committed(revision);
                 if (revision % 8 != 2) continue;
                 try replay.capture(store);
-                var source = try (PinnedTextSource{ .snapshot = index.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
+                var source = try (PinnedTextSource{ .snapshot = try index.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
                 errdefer source.deinit();
                 try std.testing.expect(!try replay.completed(source, revision));
             }
@@ -35063,7 +35064,7 @@ fn testPublishedText(comptime use_lite: bool) !void {
             try replay.capture(h.store);
             try replay.capture(h.store);
             _ = try h.persistent.writer.deleteById("doc:b");
-            var source = try (PinnedTextSource{ .snapshot = h.persistent.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
+            var source = try (PinnedTextSource{ .snapshot = try h.persistent.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
             errdefer source.deinit();
             try std.testing.expectError(error.IncompatibleReadRevision, replay.completed(source, 1));
             try std.testing.expect(!try replay.completed(source, 2));
@@ -35101,7 +35102,7 @@ fn testPublishedText(comptime use_lite: bool) !void {
     try store.put("doc:b", "original");
     var pool: PublishedText.Pool = .{ .io = std.testing.io, .budget = 16 << 20 };
     defer pool.drain();
-    try pool.publish(0, 1, .{ .source = try (PinnedTextSource{ .snapshot = text_entry.persistent.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc), .primary = try store.beginReadTxn(), .text_revision = 1, .primary_revision = 1 }, 1);
+    try pool.publish(0, 1, .{ .source = try (PinnedTextSource{ .snapshot = try text_entry.persistent.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc), .primary = try store.beginReadTxn(), .text_revision = 1, .primary_revision = 1 }, 1);
     var harness = Harness{ .pool = &pool, .persistent = &text_entry.persistent, .store = &store };
     try std.testing.expectError(error.Timeout, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .at_least, .minimum_revision = 2, .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }, .match_all, null, &harness));
     try std.testing.expectError(error.InvalidQueryRequest, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .snapshot }, .match_all, null, &harness));
