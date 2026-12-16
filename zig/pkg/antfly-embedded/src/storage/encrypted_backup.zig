@@ -590,6 +590,7 @@ pub const IndexedFile = struct {
     file: std.Io.File,
     initial_stat: std.Io.File.Stat,
     owns_lock: bool = false,
+    binding: ?@import("../common/backup_generation.zig").Binding = null,
     header: Header,
     manifest: record.SecretBytes,
     size: u64 = 0,
@@ -759,9 +760,13 @@ pub const IndexedFile = struct {
     }
 
     pub fn checkUnchanged(self: *const IndexedFile) !void {
+        try self.checkDescriptor();
+        if (self.binding) |*binding| try binding.check(self.io, self.initial_stat);
+    }
+
+    fn checkDescriptor(self: *const IndexedFile) !void {
         const stat = try self.file.stat(self.io);
-        if (stat.size != self.initial_stat.size or !std.meta.eql(stat.mtime, self.initial_stat.mtime) or
-            !std.meta.eql(stat.ctime, self.initial_stat.ctime)) return error.SourceFileChanged;
+        if (!@import("../common/backup_generation.zig").localArtifactStatsEqual(stat, self.initial_stat)) return error.SourceFileChanged;
     }
 
     fn loadGroup(self: *IndexedFile, idx: usize) !void {
@@ -788,7 +793,7 @@ pub const IndexedFile = struct {
         const n: usize = @intCast(@min(out.len, self.size -| offset));
         if (n == 0) return 0;
         if (self.resident) |body| {
-            try self.checkUnchanged();
+            try self.checkDescriptor();
             @memcpy(out[0..n], body.bytes[@intCast(offset)..][0..n]);
             return n;
         }

@@ -3103,6 +3103,18 @@ Both commands publish a new file containing a consistent snapshot. Rewrap keeps 
 
 A portable `.afb` export contains plaintext. For encrypted portable archives, server input restore and offline inspection read the AFB and its table manifest from authenticated frames. Plaintext multi-shard bundles also use direct reads from the open archive. Multi-shard restore validates all logical shards before copying them into the backup repository, which needs its own at-rest encryption. Server input restore of a full native bundle verifies shard trees before writing files to the destination repository. Offline inspection reads ordinary and managed checkpoints through the same [bundle index](pkg/antfly-embedded/src/storage/backup_bundle_io.zig). AFE authenticates frames. For plaintext AFB2, the reader pins page digests during validation and rechecks each page on reload. Neither path extracts a plaintext scratch tree. Legacy logical shard inspection still uses a private database with a task-local data key. The single-table Lite CLI authenticates the source once and reopens bounded groups of encrypted frames as the AFB reader seeks. Native tests recovered a Go-produced AFB1 fixture and a released server AFB2 fixture through this path.
 
+Encrypted inspection, server preparation and Lite import share
+[openIndexed](pkg/antfly-embedded/src/common/backup_files.zig). The
+authenticated reader exposes the companion in memory and serves positional
+reads without writing a decrypted archive or sidecar. It checks the open
+descriptor and [selected file generations](pkg/antfly-embedded/src/common/backup_generation.zig)
+after authentication and at the caller's final validation boundary. Path
+checks cover the selected keyring and, for named inputs, the archive. Lite
+also checks the original selection across page-size retries and before
+renaming the destination. A projected keyring replacement requires a new
+attempt even when the replacement has identical contents. Positional reads
+use the opened keys without another keyring lookup.
+
 Lite promotion and single-file portable AFB restore pin the prepared
 image in [authenticated scratch](lib/platform/src/scratch.zig). A fresh
 in-memory key protects each attempt. The exporter computes the digest

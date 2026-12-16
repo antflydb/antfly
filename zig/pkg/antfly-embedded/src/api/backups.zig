@@ -2720,15 +2720,7 @@ pub fn hashLocalArtifactStat(
     hashArtifactI128(hasher, stat.ctime.toNanoseconds());
 }
 
-pub fn localArtifactStatsEqual(
-    lhs: std.Io.File.Stat,
-    rhs: std.Io.File.Stat,
-) bool {
-    return lhs.inode == rhs.inode and
-        lhs.size == rhs.size and
-        std.meta.eql(lhs.mtime, rhs.mtime) and
-        std.meta.eql(lhs.ctime, rhs.ctime);
-}
+pub const localArtifactStatsEqual = @import("../common/backup_generation.zig").localArtifactStatsEqual;
 
 pub fn createTableRequestFromManifest(alloc: std.mem.Allocator, manifest: *const TableBackupManifest) !tables_api.CreateTableRequest {
     if (manifest.read_schema_json.len > 0) return error.UnsupportedBackupMigrationState;

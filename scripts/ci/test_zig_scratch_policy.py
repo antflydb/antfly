@@ -791,6 +791,39 @@ class ScratchPolicy(unittest.TestCase):
             ],
         )
 
+    def test_backup_keyring_imports_share_generation_binding(self):
+        methods = {
+            "initForPortableImport",
+            "initForKeyInspection",
+            "initUnderSharedLock",
+        }
+        observed = []
+        for package in ("antfly", "antfly-embedded"):
+            for path in (ROOT / package / "src").rglob("*.zig"):
+                source = path.read_text()
+                if not any(method in source for method in methods):
+                    continue
+                observed.extend(
+                    (path.relative_to(ROOT).as_posix(), owner, method)
+                    for owner, method in operations(source, methods)
+                )
+        common = "antfly-embedded/src/common/backup_files.zig"
+        self.assertCountEqual(observed, [(common, "openIndexed", m) for m in methods])
+        # Only the final destination gets a file. There is no host staging
+        # directory for decoding an encrypted archive or its companion.
+        self.assertEqual(
+            list(operations((ROOT / common).read_text(), WRITERS)),
+            [("create", "createFile")],
+        )
+        staging = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"
+        self.assertCountEqual(
+            operations(staging.read_text(), {"openIndexed"}),
+            [
+                ("inspectInput", "openIndexed"),
+                ("stageAfbRestoreBackupWithOptions", "openIndexed"),
+            ],
+        )
+
     def test_native_bundle_inspection_and_restore_share_indexed_reads(self):
         storage = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"
         methods = {

@@ -51,23 +51,9 @@ pub const Verification = struct {
     }
 };
 
-fn verifySourcePath(io: std.Io, path: []const u8, initial: std.Io.File.Stat) !void {
-    // Backup rotation can replace the name while an open reader still has a
-    // complete authenticated old inode. Bind evidence to the selected path.
-    const current = Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SourceFileChanged,
-        else => return err,
-    };
-    if (!@import("../api/backups.zig").localArtifactStatsEqual(initial, current)) return error.SourceFileChanged;
-}
+const verifySourcePath = @import("backup_generation.zig").verifySourcePath;
 
-// Follow mounted secret projections, but check the selected keyring generation
-// again before reporting recovery evidence or publishing a rotated archive.
-fn keyringStat(io: std.Io, path: []const u8) !std.Io.File.Stat {
-    const initial = Dir.cwd().statFile(io, path, .{}) catch return error.Unavailable;
-    if (initial.kind != .file) return error.Unavailable;
-    return initial;
-}
+const keyringStat = @import("backup_generation.zig").keyringStat;
 
 pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64) !Verification {
     var source = try Dir.cwd().openFile(io, path, .{});
@@ -717,72 +703,34 @@ pub const StagedOutput = struct {
     }
 };
 
-pub const Input = struct {
-    path: []const u8,
-    directory: ?[]const u8 = null,
-
-    pub fn deinit(self: Input, alloc: Allocator, io: std.Io) void {
-        if (self.directory) |dir| {
-            Dir.cwd().deleteTree(io, dir) catch |err| std.log.err("cannot remove decrypted backup staging directory {s}: {s}", .{ dir, @errorName(err) });
-            alloc.free(self.path);
-            alloc.free(dir);
-        }
-    }
+pub const IndexedUse = union(enum) {
+    /// Acquire and own the shared lock. Descriptor-only imports have no path.
+    portable_import: ?[]const u8,
+    /// The caller holds the shared lock through deinit.
+    restore_locked: []const u8,
+    inspect_locked: struct { path: []const u8, cancellation: @import("antfly_cancellation").CancellationToken },
 };
 
-/// Decrypt only into an operator-controlled directory on a protected volume.
-/// No inspector or restore job gets the staged path until the terminal frame
-/// and physical EOF have authenticated, including when the archive is empty.
-pub fn prepare(alloc: Allocator, io: std.Io, input: []const u8, keyring_path: ?[]const u8, staging_dir: []const u8, max_input: u64, max_expanded: u64) !Input {
-    const cwd = Dir.cwd();
-    var source = try cwd.openFile(io, input, .{});
-    defer source.close(io);
-    const stat = try source.stat(io);
-    if (stat.kind != .file) return error.InvalidBackupRequest;
-    if (stat.size > max_input) return error.BackupInputLimitExceeded;
-    var prefix: [codec.magic.len]u8 = undefined;
-    const size = try source.readPositionalAll(io, &prefix, 0);
-    if (size != prefix.len or !std.mem.eql(u8, &prefix, codec.magic)) {
-        if (keyring_path != null or std.mem.endsWith(u8, input, ".afe")) return error.InvalidEncryptedBackup;
-        return .{ .path = input };
-    }
-    const key_path = keyring_path orelse return error.BackupKeyRequired;
-    const base = try std.fs.path.join(alloc, &.{ staging_dir, ".antfly-restore-" });
-    defer alloc.free(base);
-    const tmp = try randomName(alloc, io, base, "");
-    errdefer alloc.free(tmp);
-    try cwd.createDir(io, tmp, .fromMode(0o700));
-    errdefer cwd.deleteTree(io, tmp) catch |err| std.log.err("cannot remove decrypted backup staging directory {s}: {s}", .{ tmp, @errorName(err) });
-    const basename = std.fs.path.basename(input);
-    const stem = if (std.mem.endsWith(u8, basename, ".afe")) basename[0 .. basename.len - 4] else basename;
-    const path = try std.fmt.allocPrint(alloc, "{s}/{s}.afb", .{ tmp, stem });
-    errdefer alloc.free(path);
-    var file = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    defer file.close(io);
-    var rb: [8192]u8 = undefined;
-    var wb: [8192]u8 = undefined;
-    defer std.crypto.secureZero(u8, &wb);
-    var reader = source.reader(io, &rb);
-    var limit_buf: [8192]u8 = undefined;
-    var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
-    var extra: [1]u8 = undefined;
-    var writer = file.writer(io, &wb);
-    const ring_stat = try keyringStat(io, key_path);
-    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key_path };
-    var manifest = try codec.open(alloc, ring.provider(), &limited.interface, &writer.interface, max_expanded);
-    defer manifest.deinit(alloc);
-    if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
-    try writer.end();
-    if (manifest.bytes.len != 0) {
-        const companion = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{path});
-        defer alloc.free(companion);
-        var sidecar = try cwd.createFile(io, companion, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        defer sidecar.close(io);
-        try sidecar.writePositionalAll(io, manifest.bytes, 0);
-    }
-    try verifySourcePath(io, input, stat);
-    try verifySourcePath(io, key_path, ring_stat);
-    return .{ .path = path, .directory = tmp };
+/// Return a fully authenticated reader without ever materializing a plaintext
+/// file or companion. The descriptor and path strings must outlive the view.
+/// Recheck the selection with checkUnchanged before publishing the result.
+pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path: ?[]const u8, max_wire: u64, max_plain: u64, use: IndexedUse) !codec.IndexedFile {
+    const key = keyring_path orelse return error.BackupKeyRequired;
+    const binding = try @import("backup_generation.zig").Binding.capture(io, switch (use) {
+        .portable_import => |path| path,
+        .restore_locked => |path| path,
+        .inspect_locked => |options| options.path,
+    }, key);
+    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key };
+    var view = switch (use) {
+        .portable_import => try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain),
+        .restore_locked => try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, .none),
+        .inspect_locked => |options| try codec.IndexedFile.initForKeyInspection(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation),
+    };
+    errdefer view.deinit();
+    view.binding = binding;
+    try view.checkUnchanged();
+    return view;
 }
 
 /// Atomically publishes a fully synced temporary file without ever replacing
@@ -858,15 +806,17 @@ test "backup preflight retained archive verification rejects replacement during 
     try std.testing.expect(Swap.directory == null);
     const output = try std.fmt.allocPrint(alloc, "{s}.rotated", .{path});
     defer alloc.free(output);
-    const scratch = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    defer alloc.free(scratch);
     for ([_]enum { rewrap_key, rekey_data, restore }{ .rewrap_key, .rekey_data, .restore }) |operation| {
         try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = copy });
         Swap.directory = tmp.dir;
         switch (operation) {
             .rewrap_key => try std.testing.expectError(error.SourceFileChanged, rewrap(alloc, hooked, path, output, keyring, keyring)),
             .rekey_data => try std.testing.expectError(error.SourceFileChanged, rekey(alloc, hooked, path, output, keyring, keyring)),
-            .restore => try std.testing.expectError(error.SourceFileChanged, prepare(alloc, hooked, path, keyring, scratch, 4096, 4096)),
+            .restore => {
+                const file = try Dir.cwd().openFile(hooked, path, .{});
+                defer file.close(hooked);
+                try std.testing.expectError(error.SourceFileChanged, openIndexed(alloc, hooked, file, keyring, 4096, 4096, .{ .portable_import = path }));
+            },
         }
         try std.testing.expect(Swap.directory == null);
         try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, output, .{}));
@@ -893,7 +843,11 @@ test "backup preflight retained archive verification rejects replacement during 
             .inspect => try std.testing.expectError(error.SourceFileChanged, verify(alloc, hooked, path, keyring, 4096, 4096)),
             .rewrap_key => try std.testing.expectError(error.SourceFileChanged, rewrap(alloc, hooked, path, output, keyring, destination)),
             .rekey_data => try std.testing.expectError(error.SourceFileChanged, rekey(alloc, hooked, path, output, keyring, destination)),
-            .restore => try std.testing.expectError(error.SourceFileChanged, prepare(alloc, hooked, path, keyring, scratch, 4096, 4096)),
+            .restore => {
+                const file = try Dir.cwd().openFile(hooked, path, .{});
+                defer file.close(hooked);
+                try std.testing.expectError(error.SourceFileChanged, openIndexed(alloc, hooked, file, keyring, 4096, 4096, .{ .portable_import = path }));
+            },
         }
         try std.testing.expect(Swap.directory == null);
         try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, output, .{}));

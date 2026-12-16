@@ -54021,8 +54021,7 @@ pub const DB = struct {
 
     pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("importEncryptedPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, keyring_path, max_wire, max_plain, target_identity });
-        var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
-        var source = try @import("../encrypted_backup.zig").IndexedFile.initForPortableImport(alloc, io, file, keys.provider(), max_wire, max_plain);
+        var source = try @import("../../common/backup_files.zig").openIndexed(alloc, io, file, keyring_path, max_wire, max_plain, .{ .portable_import = null });
         defer source.deinit();
         var companion_arena = std.heap.ArenaAllocator.init(alloc);
         defer companion_arena.deinit();

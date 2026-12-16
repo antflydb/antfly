@@ -800,6 +800,12 @@ fn publishRestoreFromSourceFileLocked(
     else
         try std.Io.Dir.cwd().openFile(io, source_path, .{});
     defer source_file.close(io);
+    // Keep the original archive and keyring selection across page-size
+    // retries and through the last check before destination publication.
+    const binding = if (protection.archive_keyring) |path|
+        try @import("../common/backup_generation.zig").Binding.capture(io, source_path, path)
+    else
+        null;
     const source_stat = try source_file.stat(io);
     if (protection.archive_keyring == null) {
         if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
@@ -835,13 +841,13 @@ fn publishRestoreFromSourceFileLocked(
             const page_error = if (failure) |err| err == error.PageTooLarge else false;
             if (page_error or lite.backend.native_docstore.?.file.page_payload_overflow.load(.acquire)) {
                 page_size = antfly.lite.native.nextPageSize(page_size) orelse return failure orelse error.PageTooLarge;
-                try checkRestoreSourceUnchanged(io, source_file, source_stat);
+                try checkRestoreSourceUnchanged(io, source_file, source_stat, binding);
                 continue;
             }
             if (failure) |err| return err;
         }
 
-        try checkRestoreSourceUnchanged(io, source_file, source_stat);
+        try checkRestoreSourceUnchanged(io, source_file, source_stat, binding);
         try renameFilePath(io, staged.path, out_path);
         try confirmRestorePublicationDurability(io, out_path);
         writeJsonLine(io, json);
@@ -849,12 +855,9 @@ fn publishRestoreFromSourceFileLocked(
     }
 }
 
-fn checkRestoreSourceUnchanged(io: std.Io, file: std.Io.File, original: std.Io.File.Stat) !void {
-    const current = try file.stat(io);
-    if (current.size != original.size or
-        !std.meta.eql(current.mtime, original.mtime) or
-        !std.meta.eql(current.ctime, original.ctime))
-        return error.SourceFileChanged;
+fn checkRestoreSourceUnchanged(io: std.Io, file: std.Io.File, original: std.Io.File.Stat, binding: ?@import("../common/backup_generation.zig").Binding) !void {
+    if (!@import("../common/backup_generation.zig").localArtifactStatsEqual(try file.stat(io), original)) return error.SourceFileChanged;
+    if (binding) |selection| try selection.check(io, original);
 }
 
 fn confirmRestorePublicationDurability(io: std.Io, path: []const u8) !void {

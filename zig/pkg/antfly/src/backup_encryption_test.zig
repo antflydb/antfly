@@ -186,7 +186,7 @@ test "encrypted backup stream migrates legacy archives to AES and preserves the 
     try std.testing.expectError(error.InvalidEncryptedBackup, codec.verify(a, ring.provider(), &source, 4096));
 }
 
-test "encrypted backup stream stages bundled companion only after complete authentication" {
+test "encrypted backup stream exposes the authenticated companion without plaintext staging" {
     const files = @import("antfly_local_sources").common_backup_files;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -208,14 +208,18 @@ test "encrypted backup stream stages bundled companion only after complete authe
     try tmp.dir.writeFile(io, .{ .sub_path = "test.afb.manifest.json", .data = manifest });
     try files.encrypt(alloc, io, src, dst, key);
     try std.testing.expectError(error.PathAlreadyExists, files.encrypt(alloc, io, src, dst, key));
-    try std.testing.expectError(error.BackupKeyRequired, files.prepare(alloc, io, dst, null, root, 4096, 4096));
-    try std.testing.expectError(error.InvalidEncryptedBackup, files.prepare(alloc, io, src, key, root, 4096, 4096));
+    const sealed_file = try tmp.dir.openFile(io, "test.afe", .{});
+    defer sealed_file.close(io);
+    const plain_file = try tmp.dir.openFile(io, "test.afb", .{});
+    defer plain_file.close(io);
+    try std.testing.expectError(error.BackupKeyRequired, files.openIndexed(alloc, io, sealed_file, null, 4096, 4096, .{ .portable_import = dst }));
+    try std.testing.expectError(error.InvalidEncryptedBackup, files.openIndexed(alloc, io, plain_file, key, 4096, 4096, .{ .portable_import = src }));
     const wrong_config = try alloc.dupe(u8, config);
     defer alloc.free(wrong_config);
     const key_offset = std.mem.indexOf(u8, wrong_config, "abab").?;
     wrong_config[key_offset] = '0';
     try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = wrong_config });
-    try std.testing.expectError(error.CorruptInput, files.prepare(alloc, io, dst, key, root, 4096, 4096));
+    try std.testing.expectError(error.CorruptInput, files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = dst }));
     try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = config });
     const verified_export = try std.fs.path.join(alloc, &.{ root, "invalid.afe" });
     defer alloc.free(verified_export);
@@ -225,16 +229,17 @@ test "encrypted backup stream stages bundled companion only after complete authe
     std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
     try files.encryptArchive(alloc, io, src, verified_export, key, manifest, .{ .size = body.len, .sha256 = &std.fmt.bytesToHex(digest, .lower) });
     {
-        const opened = try files.prepare(alloc, io, dst, key, root, 4096, 4096);
-        defer opened.deinit(alloc, io);
-        const actual = try std.Io.Dir.cwd().readFileAlloc(io, opened.path, alloc, .limited(4096));
-        defer alloc.free(actual);
-        try std.testing.expectEqualStrings(body, actual);
-        const companion = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{opened.path});
-        defer alloc.free(companion);
-        const actual_manifest = try std.Io.Dir.cwd().readFileAlloc(io, companion, alloc, .limited(4096));
-        defer alloc.free(actual_manifest);
-        try std.testing.expectEqualStrings(manifest, actual_manifest);
+        var opened = try files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = dst });
+        defer opened.deinit();
+        var actual: [body.len]u8 = undefined;
+        try std.testing.expectEqual(body.len, try opened.readAt(&actual, 0));
+        try std.testing.expectEqualStrings(body, &actual);
+        try std.testing.expectEqualStrings(manifest, opened.manifest.bytes);
+        try opened.checkUnchanged();
+        // A projected key replacement can contain exactly the same bytes.
+        try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = config });
+        try tmp.dir.rename("replacement", tmp.dir, "key", io);
+        try std.testing.expectError(error.SourceFileChanged, opened.checkUnchanged());
     }
     const sealed = try tmp.dir.readFileAlloc(io, "test.afe", alloc, .limited(4096));
     defer alloc.free(sealed);
@@ -276,17 +281,20 @@ test "encrypted backup stream stages bundled companion only after complete authe
     var replacement_key = try unwrapArchiveKey(rekeyed, &new_ring);
     defer replacement_key.deinit(alloc);
     try std.testing.expect(!std.mem.eql(u8, replacement_key.bytes, original_key.bytes));
-    try std.testing.expectError(error.CorruptInput, files.prepare(alloc, io, rotated_path, key, root, 4096, 4096));
     {
-        const recovered = try files.prepare(alloc, io, rotated_path, new_key, root, 4096, 4096);
-        defer recovered.deinit(alloc, io);
-        const actual = try std.Io.Dir.cwd().readFileAlloc(io, recovered.path, alloc, .limited(4096));
-        defer alloc.free(actual);
-        try std.testing.expectEqualStrings(body, actual);
+        const rotated_file = try tmp.dir.openFile(io, "rotated.afe", .{});
+        defer rotated_file.close(io);
+        try std.testing.expectError(error.CorruptInput, files.openIndexed(alloc, io, rotated_file, key, 4096, 4096, .{ .portable_import = rotated_path }));
+        var recovered = try files.openIndexed(alloc, io, rotated_file, new_key, 4096, 4096, .{ .portable_import = rotated_path });
+        defer recovered.deinit();
+        var actual: [body.len]u8 = undefined;
+        try std.testing.expectEqual(body.len, try recovered.readAt(&actual, 0));
+        try std.testing.expectEqualStrings(body, &actual);
+        try recovered.checkUnchanged();
     }
     sealed[sealed.len - 1] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "test.afe", .data = sealed });
-    try std.testing.expectError(error.InvalidEncryptedBackup, files.prepare(alloc, io, dst, key, root, 4096, 4096));
+    try std.testing.expectError(error.InvalidEncryptedBackup, files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = dst }));
     const unpublished = try std.fs.path.join(alloc, &.{ root, "unpublished.afe" });
     defer alloc.free(unpublished);
     try std.testing.expectError(error.InvalidEncryptedBackup, files.rewrap(alloc, io, dst, unpublished, key, new_key));

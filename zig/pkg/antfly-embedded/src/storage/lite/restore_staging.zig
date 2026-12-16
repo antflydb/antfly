@@ -171,10 +171,9 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     const encryption = @import("../encrypted_backup.zig");
     if (n == magic.len and std.mem.eql(u8, &magic, encryption.magic)) {
         const path = options.archive_keyring orelse return error.BackupKeyRequired;
-        var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = allocator, .io = io, .path = path };
         // Bind every inspected stream to the exact retained ciphertext in
         // the frame scan, including archives without native primary keys.
-        var opened = encryption.IndexedFile.initForKeyInspection(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation) catch |err| {
+        var opened = @import("../../common/backup_files.zig").openIndexed(allocator, io, source, path, options.max_input_bytes, options.max_expanded_bytes, .{ .inspect_locked = .{ .path = input_path, .cancellation = options.cancellation } }) catch |err| {
             report.failure_code = switch (err) {
                 error.Unavailable => "backup_key_unavailable",
                 error.CorruptInput, error.EndOfStream => "encrypted_input_invalid",
@@ -1028,10 +1027,10 @@ fn stageAfbRestoreBackupWithOptions(
     try checkInputLimit(io, source, options.max_input_bytes);
     const source_stat = try source.stat(io);
     const codec = @import("../encrypted_backup.zig");
-    var encrypted: ?codec.IndexedFile = if (options.archive_keyring) |key_path| block: {
-        var ring: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = allocator, .io = io, .path = key_path };
-        break :block try codec.IndexedFile.initUnderSharedLock(allocator, io, source, ring.provider(), options.max_input_bytes, @min(options.max_input_bytes, options.max_prepared_bytes), .none);
-    } else null;
+    var encrypted: ?codec.IndexedFile = if (options.archive_keyring) |key_path|
+        try @import("../../common/backup_files.zig").openIndexed(allocator, io, source, key_path, options.max_input_bytes, @min(options.max_input_bytes, options.max_prepared_bytes), .{ .restore_locked = path })
+    else
+        null;
     defer if (encrypted) |*opened| opened.deinit();
     const archive = if (encrypted) |*opened| backup_codec.FileReader.initEncrypted(opened) else backup_codec.FileReader.init(io, source, source_stat.size);
     var framing = archive;
@@ -1191,6 +1190,7 @@ fn stagePinnedPortable(
     var location = try backups_api.openBackupLocation(allocator, location_uri);
     defer location.deinit(allocator);
     try publishDirectPortableShard(allocator, io, &location, snapshot_path, &archive, archive, initial_stat, &manifest.shards[0]);
+    try checkRestoreArchive(archive, initial_stat);
     try backups_api.writeManifestToLocation(allocator, &location, &manifest);
     return .{
         .backup_id = owned_id,
