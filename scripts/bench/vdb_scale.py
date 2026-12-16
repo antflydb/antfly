@@ -21,6 +21,7 @@ import hashlib
 import json
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -382,6 +383,14 @@ def arm_args(arm):
     return args
 
 
+def available_loopback_port():
+    # Docker in different Colima VMs can independently assign the same
+    # ephemeral port. Select against the client host's active listeners.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def run(a):
     import httpx
 
@@ -433,7 +442,8 @@ def run(a):
     def start():
         nonlocal client
         run_cmd("start", name)
-        port = run_cmd("port", name, "8080/tcp").split(":")[-1]
+        if run_cmd("port", name, "8080/tcp") != f"127.0.0.1:{port}":
+            raise RuntimeError("unexpected benchmark port binding")
         client = httpx.Client(
             base_url=f"http://127.0.0.1:{port}/db/v1/tables/",
             timeout=180,
@@ -682,6 +692,7 @@ def run(a):
                     raise OSError("disk reserve")
         return key, v
 
+    port = available_loopback_port()
     run_cmd(
         "create",
         "--name",
@@ -690,7 +701,7 @@ def run(a):
         "--memory=8g",
         "--memory-swap=8g",
         "--publish",
-        "127.0.0.1::8080",
+        f"127.0.0.1:{port}:8080",
         "-v",
         "/data",
         *args,

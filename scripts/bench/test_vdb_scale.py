@@ -150,6 +150,18 @@ class ScaleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             device_difference(last, first)
 
+    def test_host_port_avoids_existing_listener(self):
+        import socket
+
+        from vdb_scale import available_loopback_port
+
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            port = available_loopback_port()
+            self.assertNotEqual(other.getsockname()[1], port)
+            self.assertGreater(port, 0)
+
     def test_log_scope(self):
         p = self.records()
         p.write_text(
