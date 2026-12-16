@@ -11100,21 +11100,27 @@ pub const DeciderConfig = struct {
     output: ?ConstrainedOutput = null,
     probabilities: ?ConstrainedProbabilities = null,
     batch: ?ConstrainedGenerationBatch = null,
-    /// Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Typed deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash.
+    /// Required for Antfly, OpenAI, Cloudflare, Gemini, and Vertex AI; Jev defaults to jev-latest. Typed deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash. Gemini and Vertex AI use a Gemini Decisions model such as gemini-decision-2.
     model: ?[]const u8 = null,
     /// Workers AI account identifier. Required for a direct Cloudflare model. A connection-qualified model takes it from its connection.
     account_id: ?[]const u8 = null,
     /// Optional Cloudflare AI Gateway identifier.
     gateway_id: ?[]const u8 = null,
+    /// Vertex AI only. Google Cloud project that serves and bills the request. Defaults to the project named by the credentials. A connection-qualified model takes it from its connection.
+    project_id: ?[]const u8 = null,
+    /// Vertex AI only. Gemini Decisions is served from the global and multi-region locations.
+    location: ?[]const u8 = null,
+    /// Vertex AI only. Google credentials file. Defaults to Application Default Credentials.
+    credentials_path: ?[]const u8 = null,
     /// Pin the exact EmbeddingGemma 2 assets and recipe. Requires embedding_similarity.
     model_identity: ?[]const u8 = null,
     /// Named dense embedder for provider-neutral embedding_similarity routing. Specify matching embedding_options.dimensions. Native fitted calibrations require the original Antfly model path; hosted routes use explicit thresholds and estimated token admission.
     embedder: ?[]const u8 = null,
     /// Geometry and acceptance defaults for embedding_similarity decisions. Named embedders require dimensions matching their configured dense output. Direct Antfly model routes support EmbeddingGemma 2 dimensions and fitted calibrations. Acceptance is serialized onto each question and can be overridden per question. Raw cosine similarities never represent probabilities.
     embedding_options: ?std.json.Value = null,
-    /// Provider base URL; endpoint path is selected by provider. OpenAI defaults to https://api.openai.com/v1 and appends /decisions.
+    /// Provider base URL; endpoint path is selected by provider. OpenAI defaults to https://api.openai.com/v1 and appends /decisions. Gemini defaults to https://generativelanguage.googleapis.com/v1beta and appends /decisions; Vertex AI defaults to the v1beta1 endpoint of its location and appends /projects/{project_id}/locations/{location}/decisions.
     url: ?[]const u8 = null,
-    /// API key or secret reference. Defaults to the provider environment variable.
+    /// API key or secret reference. Defaults to the provider environment variable. For Vertex AI, an optional bearer token used instead of Google credentials.
     api_key: ?[]const u8 = null,
     max_rows: ?i64 = null,
     max_input_tokens: ?i64 = null,
@@ -11136,6 +11142,9 @@ pub const DeciderConfig = struct {
         .{ "model", "model", true },
         .{ "account_id", "account_id", true },
         .{ "gateway_id", "gateway_id", true },
+        .{ "project_id", "project_id", true },
+        .{ "location", "location", true },
+        .{ "credentials_path", "credentials_path", true },
         .{ "model_identity", "model_identity", true },
         .{ "embedder", "embedder", true },
         .{ "embedding_options", "embedding_options", true },
@@ -11200,6 +11209,18 @@ pub const DeciderConfig = struct {
         }
         if (self.gateway_id) |value| {
             try jw.objectField("gateway_id");
+            try jw.write(value);
+        }
+        if (self.project_id) |value| {
+            try jw.objectField("project_id");
+            try jw.write(value);
+        }
+        if (self.location) |value| {
+            try jw.objectField("location");
+            try jw.write(value);
+        }
+        if (self.credentials_path) |value| {
+            try jw.objectField("credentials_path");
             try jw.write(value);
         }
         if (self.model_identity) |value| {

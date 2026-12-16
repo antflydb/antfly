@@ -21,6 +21,9 @@ const generated = @import("generated.zig");
 const constrained_runtime = @import("../generating/constrained_runtime.zig");
 const remote_capabilities = @import("antfly_inference_remote_capabilities");
 const openai = @import("openai.zig");
+const gemini = @import("gemini.zig");
+const google_auth = @import("antfly_google");
+const vertex_provider = @import("antfly_inference_vertex");
 const jev = @import("jev.zig");
 const registry_mod = @import("../common/provider_registry.zig");
 const secrets = @import("../common/secrets.zig");
@@ -63,6 +66,7 @@ fn requestPayload(a: std.mem.Allocator, io: std.Io, cfg: decisions.DeciderConfig
     if (cfg.provider == .openai) return .{ .body = try openai.requestBody(a, cfg.modelName(), request.input, request.questions), .image_bytes = request.input.inlineImageBytes() };
     if (cfg.provider == .cloudflare) return @import("cloudflare.zig").request(a, cfg, request.input, request.questions);
     if (cfg.provider == .jev) return jev.request(a, io, cfg, request.input, request.questions);
+    if (cfg.provider == .gemini or cfg.provider == .vertex) return gemini.request(a, cfg, request.input, request.questions);
     return .{ .body = try decisions.wireRequest(a, cfg, try request.input.requireText(), request.questions) };
 }
 
@@ -92,6 +96,15 @@ fn upstreamFailure(status: u16) anyerror {
         429, 529 => error.DecisionRateLimited,
         401, 403 => error.DecisionUnauthorized,
         else => error.DecisionUpstreamFailure,
+    };
+}
+/// Preserve request control outcomes; anything else means the configured
+/// Google credentials could not authorize the call.
+fn googleCredentialError(err: anyerror) anyerror {
+    return switch (err) {
+        error.OutOfMemory, error.Cancelled, error.Canceled, error.Timeout => err,
+        error.MissingVertexCredentials => error.MissingDecisionApiKey,
+        else => error.DecisionUnauthorized,
     };
 }
 fn fatalItemFailure(err: anyerror) bool {
@@ -441,10 +454,15 @@ pub const Runtime = struct {
         cfg.account_id = connection.account_id;
         cfg.gateway_id = connection.gateway_id;
         cfg.api_key = connection.api_key;
+        if (cfg.provider == .vertex) {
+            cfg.project_id = connection.project_id;
+            cfg.location = connection.location;
+            cfg.credentials_path = connection.credentials_path;
+        }
         cfg.url = connection.url orelse switch (cfg.provider) {
             .antfly => return error.ConnectionURLMissing,
             .cloudflare => try @import("antfly_decisions").cloudflare.endpoint(a, cfg.account_id orelse return error.InvalidDeciderConfig, cfg.model),
-            .openai, .jev => cfg.baseUrl(),
+            .openai, .jev, .gemini, .vertex => cfg.baseUrl(),
         };
         try cfg.validate();
         return try connection_runtime.client(a, a, self.io, .{ .reference = reference, .config = connection }, cfg.url, "decide", .{
@@ -500,13 +518,21 @@ pub const Runtime = struct {
             const payload = try requestPayload(a, self.runtime.io, cfg, self.request);
             const body = payload.body;
             const base = if (cfg.provider == .antfly and cfg.url.len == 0) if (self.runtime.antfly_url) |endpoint| try @import("../common/inference_gateway.zig").apiBaseAlloc(a, endpoint) else cfg.baseUrl() else cfg.baseUrl();
-            const url = if (cfg.provider == .cloudflare) (if (cfg.url.len != 0) cfg.url else try @import("antfly_decisions").cloudflare.endpoint(a, cfg.account_id.?, cfg.modelName())) else try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), switch (cfg.provider) {
-                .antfly => "/decisions",
-                .jev => "/v1/systemone",
-                .openai => "/decisions",
-                .cloudflare => unreachable,
-            } });
-            var key_source: ?secrets.SecretValue = if (scoped_http != null)
+            // Vertex AI authenticates with Google credentials unless a bearer
+            // token is configured; the project may come from those credentials.
+            const google_control: google_auth.RequestControl = if (self.runtime.context) |context| .{
+                .deadline_ns = context.deadline_ns,
+                .cancellation = if (context.cancellation) |token| httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null,
+            } else .{};
+            const vertex_project: ?[]const u8 = if (cfg.provider != .vertex) null else cfg.project_id orelse
+                (vertex_provider.vertexProjectIdFromConfigAllocWithControl(a, cfg.credentials_path, google_control) catch |err| return googleCredentialError(err)) orelse return error.InvalidDeciderConfig;
+            const url = switch (cfg.provider) {
+                .cloudflare => if (cfg.url.len != 0) cfg.url else try @import("antfly_decisions").cloudflare.endpoint(a, cfg.account_id.?, cfg.modelName()),
+                .gemini, .vertex => try gemini.endpoint(a, cfg, vertex_project),
+                .antfly, .openai => try std.fmt.allocPrint(a, "{s}/decisions", .{std.mem.trimEnd(u8, base, "/")}),
+                .jev => try std.fmt.allocPrint(a, "{s}/v1/systemone", .{std.mem.trimEnd(u8, base, "/")}),
+            };
+            var key_source: ?secrets.SecretValue = if (scoped_http != null or cfg.provider == .vertex)
                 try secrets.SecretValue.initConfig(a, cfg.api_key)
             else
                 try secrets.SecretValue.initConfigOrEnv(a, cfg.api_key orelse (if (cfg.provider == .antfly and cfg.url.len == 0) self.runtime.antfly_api_key else null), switch (cfg.provider) {
@@ -514,13 +540,20 @@ pub const Runtime = struct {
                     .jev => "TYPESAFE_API_KEY",
                     .openai => "OPENAI_API_KEY",
                     .cloudflare => "CLOUDFLARE_API_TOKEN",
+                    .gemini => "GEMINI_API_KEY",
+                    .vertex => unreachable,
                 });
             defer if (key_source) |*source| source.deinit(a);
             var quota = try self.runtime.limits.acquire(.{ .operation = .decision, .endpoint = .{
                 .provider = std.meta.stringToEnum(quotas.Provider, @tagName(cfg.provider)).?,
                 .endpoint = if (cfg.provider == .cloudflare) url else base,
                 .model = cfg.modelName(),
-                .credentials = @import("../common/credential_source_identity.zig").fromSecretValue(key_source),
+                .credentials = if (cfg.provider == .vertex and key_source == null)
+                    @import("../common/credential_source_identity.zig").CredentialSourceIdentity.googleAdc(cfg.credentials_path)
+                else
+                    @import("../common/credential_source_identity.zig").fromSecretValue(key_source),
+                .project = vertex_project orelse "",
+                .location = if (cfg.provider == .vertex) cfg.location orelse gemini.default_location else "",
                 .gateway_id = cfg.gateway_id orelse "",
             } }, try quotas.Policy.fromConfig(cfg.rate_limit));
             defer quota.release();
@@ -550,11 +583,25 @@ pub const Runtime = struct {
                 return parsed;
             };
             const key = if (key_source) |source| source.resolveOwned(a, self.runtime.secret_store) catch |err| return operationalError(err) else null;
-            if (cfg.provider != .antfly and key == null) return error.MissingDecisionApiKey;
-            const headers = try a.alloc([2][]const u8, payload.headers.len + 4);
+            if (cfg.provider != .antfly and cfg.provider != .vertex and key == null) return error.MissingDecisionApiKey;
+            const headers = try a.alloc([2][]const u8, payload.headers.len + 5);
             var count: usize = 0;
-            if (key) |value| {
+            if (cfg.provider == .gemini) {
+                headers[count] = .{ "x-goog-api-key", key.? };
+                count += 1;
+            } else if (key) |value| {
                 headers[count] = .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{value}) };
+                count += 1;
+            } else if (cfg.provider == .vertex) {
+                headers[count] = .{ "Authorization", (if (self.runtime.provider_runtime) |shared| blk: {
+                    const source = shared.google_credentials.tokenSourceWithControl(cfg.credentials_path, vertex_provider.vertex_auth_scope, google_control) catch |err| return googleCredentialError(err);
+                    break :blk source.authorizationValueAllocWithControl(a, google_control);
+                } else vertex_provider.mintAuthorizationValueAllocWithControl(a, cfg.credentials_path, google_control)) catch |err| return googleCredentialError(err) };
+                count += 1;
+            }
+            if (vertex_project) |project| {
+                // Bills and applies quota to the configured project for user credentials.
+                headers[count] = .{ "X-Goog-User-Project", project };
                 count += 1;
             }
             headers[count] = .{ "Content-Type", payload.content_type };
@@ -588,8 +635,16 @@ pub const Runtime = struct {
             const parsed = parseResponse(a, bytes) catch |err| return if (response.ok()) err else upstreamFailure(response.status.code);
             // Account usage before semantic output validation, including refused
             // or invalid answers for which the provider has already spent tokens.
-            const measured = if (cfg.provider == .cloudflare and parsed == .object) parsed.object.get("result") orelse parsed else parsed;
+            const google = cfg.provider == .gemini or cfg.provider == .vertex;
+            const measured = if (cfg.provider == .cloudflare and parsed == .object)
+                parsed.object.get("result") orelse parsed
+            else if (google) blk: {
+                var usage = decisions.jsonObject();
+                try decisions.put(a, &usage, "usage", (try gemini.usage(a, parsed)) orelse break :blk parsed);
+                break :blk usage;
+            } else parsed;
             self.observeUsage(&reservation, measured);
+            if (google and gemini.blocked(parsed)) return error.DecisionRefused;
             if (!response.ok()) return upstreamFailure(response.status.code);
             if (cfg.provider == .antfly) {
                 const root = try decisions.object(parsed);
@@ -597,6 +652,7 @@ pub const Runtime = struct {
                 if (answers != .array) return error.InvalidDecisionOutput;
             }
             if (cfg.provider == .cloudflare) return @import("antfly_decisions").cloudflare.unwrap(parsed);
+            if (google) return gemini.response(a, cfg.modelName(), self.request.questions, parsed);
             return if (cfg.provider == .openai) openai.response(a, self.request.questions, parsed) else parsed;
         }
     };
@@ -2437,6 +2493,80 @@ test "decision functions late stale responses preserve a renewed execution lease
         try std.testing.expectEqualStrings(replacement_token, retained.?.slice());
         servers.cancel(io);
         if (server_failure) |err| return err;
+    }
+}
+
+test "decision functions Gemini and Vertex transports authenticate per provider and refuse blocked input" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Fixture = struct {
+        fn body(req: httpx.testing_mod.RequestInfo) !void {
+            var parsed = try std.json.parseFromSlice(decisions.Json, std.testing.allocator, req.body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("gemini-decision-2", parsed.value.object.get("model").?.string);
+            try std.testing.expectEqualStrings("refund", parsed.value.object.get("input").?.string);
+            try std.testing.expectEqualStrings("Refund?", parsed.value.object.get("questions").?.object.get("q0").?.object.get("instructions").?.string);
+            try std.testing.expect(req.header(execution.source_table_header) == null);
+        }
+        fn gemini(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("fixture-key", req.header("x-goog-api-key").?);
+            try std.testing.expect(req.header("Authorization") == null);
+            try std.testing.expect(req.header("X-Goog-User-Project") == null);
+            try body(req);
+        }
+        fn vertex(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("Bearer fixture-key", req.header("Authorization").?);
+            try std.testing.expectEqualStrings("proj", req.header("X-Goog-User-Project").?);
+            try std.testing.expect(req.header("x-goog-api-key") == null);
+            try body(req);
+        }
+        fn run(runtime: *Runtime, alloc: std.mem.Allocator, questions: decisions.Json, outcome: *anyerror!f64) void {
+            const values = runtime.provider().withSourceTable("private-source").evaluateBatch(alloc, &.{.{ .input = .{ .text = "refund" }, .decider = "google", .questions = questions }}) catch |err| {
+                outcome.* = err;
+                return;
+            };
+            outcome.* = if (decisions.selectResult(.ai_probability, values[0])) |probability| probability.float else |err| err;
+        }
+    };
+    const answered = "{\"answers\":{\"q0\":{\"type\":\"noul\",\"noul\":0.9,\"confidence\":0.9}},\"usage\":{\"total_input_tokens\":7,\"total_output_tokens\":0,\"total_tokens\":7}}";
+    const Case = struct { provider: decisions.Provider, path: []const u8, status: u16 = 200, body: []const u8 = answered, refused: bool = false };
+    for ([_]Case{
+        .{ .provider = .gemini, .path = "/v1beta/decisions" },
+        .{ .provider = .vertex, .path = "/v1beta1/projects/proj/locations/eu/decisions" },
+        .{ .provider = .gemini, .path = "/v1beta/decisions", .status = 400, .body = "{\"error\":{\"code\":\"safety\",\"message\":\"Request blocked due to safety violations.\"}}", .refused = true },
+        .{ .provider = .vertex, .path = "/v1beta1/projects/proj/locations/eu/decisions", .body = "{\"prompt_feedback\":{\"block_reason\":\"safety\"},\"usage\":{\"total_input_tokens\":7}}", .refused = true },
+    }) |case| {
+        const vertex = case.provider == .vertex;
+        var server = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = case.path, .assert_request = if (vertex) Fixture.vertex else Fixture.gemini, .respond = .{ .status = case.status, .body = case.body } }});
+        defer server.deinit();
+        var client = httpx.Client.initWithConfig(a, io, .{ .keep_alive = false });
+        defer client.deinit();
+        var registry = registry_mod.Registry.init(a);
+        defer registry.deinit();
+        const url = try std.fmt.allocPrint(a, "{s}/{s}", .{ server.baseUrl(), if (vertex) "v1beta1" else "v1beta" });
+        defer a.free(url);
+        try registry.registerDeciderConfig("google", .{ .provider = case.provider, .model = "gemini-decision-2", .url = url, .api_key = "fixture-key", .project_id = if (vertex) "proj" else null, .location = if (vertex) "eu" else null });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var runtime = Runtime{ .registry = &registry, .http = &client, .io = io };
+        defer runtime.deinit();
+        const questions = try decisions.questionsFor(alloc, .ai_probability, &.{ .{ .string = "refund" }, .{ .string = "Refund?" }, .{ .string = "google" } });
+        var outcome: anyerror!f64 = error.Unexpected;
+        var group = std.Io.Group.init;
+        defer group.cancel(io);
+        try group.concurrent(io, Fixture.run, .{ &runtime, alloc, questions, &outcome });
+        try server.handleOne();
+        try group.await(io);
+        if (case.refused) {
+            try std.testing.expectError(error.DecisionRefused, outcome);
+            continue;
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 0.9), try outcome, 1e-9);
+        try std.testing.expectEqual(@as(u64, 7), runtime.input_tokens);
+        try std.testing.expectEqual(@as(u64, 1), runtime.rows);
     }
 }
 
