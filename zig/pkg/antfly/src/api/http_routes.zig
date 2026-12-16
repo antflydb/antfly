@@ -210,6 +210,11 @@ pub fn isRestoreWorkerPath(path: []const u8) bool {
     return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql") or std.mem.eql(u8, path, "/db/v1/sql/operations/status");
 }
 
+pub fn isAgentCatalogPath(path: []const u8) bool {
+    const jobs = "/db/v1/agents/research/jobs";
+    return std.mem.eql(u8, path, jobs) or std.mem.startsWith(u8, path, jobs ++ "/") or std.mem.eql(u8, path, Routes.mcp_v1);
+}
+
 /// Used by the restore worker's route manifest and request gate.
 pub fn isPublicTableSchemaPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/db/v1/") and tablePathWithSuffix(path, "/schema", false);

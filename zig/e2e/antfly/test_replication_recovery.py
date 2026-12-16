@@ -44,6 +44,88 @@ from test_system_catalog import (
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
+@backups._replication_backends(auth_enabled=True)
+def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    jobs = "/db/v1/agents/research/jobs"
+    missing = f"{jobs}/rsj_0123456789abcdef0123456789abcdef"
+
+    def current_owner():
+        if cluster.backend == "quepaxa":
+            return cluster.quepaxa_metadata_work_owner_once()
+        leader = cluster.metadata_leader_id_once(request_timeout_s=2)
+        return None if leader is None else leader - 1
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def ready_owner(path, status):
+            def ready():
+                voter = current_owner()
+                if voter is None:
+                    return None
+                try:
+                    response = session.get(
+                        cluster.metadata_admin_urls[voter] + path, timeout=4
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    return None
+                if response.status_code in (503, 504):
+                    return None
+                assert response.status_code == status, response.text
+                return voter
+
+            voter = wait_until(
+                ready, timeout_s=40, ready_when=lambda owner: owner is not None
+            )
+            assert voter is not None, cluster.debug_logs()
+            return voter
+
+        first = ready_owner(missing, 404)
+        accepted = session.post(
+            cluster.metadata_admin_urls[first] + jobs,
+            json={
+                "request": {
+                    "query": "recover the admitted agent job",
+                    "queries": [{"table": "docs"}],
+                    "generator": {
+                        "provider": "ollama",
+                        "model": "qualification",
+                        "url": "http://127.0.0.1:1",
+                    },
+                },
+                "advance": 0,
+            },
+            timeout=15,
+        )
+        assert accepted.status_code == 202, accepted.text
+        original = accepted.json()
+        location = accepted.headers["Location"]
+        assert location == f"{jobs}/{original['job_id']}"
+
+        survivors = tuple(voter for voter in range(3) if voter != first)
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        second = ready_owner(location, 200)
+        assert second in survivors
+        origin = cluster.metadata_admin_urls[second]
+        recovered = session.get(origin + location, timeout=10)
+        assert recovered.status_code == 200, recovered.text
+        recovered_row = recovered.json()
+        for field in ("job_id", "created_at_ms", "query"):
+            assert recovered_row[field] == original[field]
+
+        cancelled = session.post(origin + location + "/cancel", timeout=15)
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["cancel_requested"] is True
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        third = ready_owner(location, 200)
+        persisted = session.get(
+            cluster.metadata_admin_urls[third] + location, timeout=10
+        )
+        assert persisted.status_code == 200, persisted.text
+        assert persisted.json()["cancel_requested"] is True
+
+
 def _withhold_identified_reply(session, cluster, table, table_id):
     catalog = cluster.metadata_snapshot(0, request_timeout_s=5)
     (group_id,) = (

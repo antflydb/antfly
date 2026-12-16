@@ -27,6 +27,8 @@ pub fn Store(comptime Group: type) type {
     return struct {
         pub fn persistence(group: *Group) jobs.ReplicatedPersistence {
             return jobs.ReplicatedPersistence.fromLocal(group, .{
+                .work_authority = .{ .acquire = acquireJobWork, .publish = publishJobState },
+                .job_state = .{ .get = getJobState, .scan = scanJobState, .cas = compareJobState },
                 .load = load,
                 .get = get,
                 .put = put,
@@ -56,6 +58,69 @@ pub fn Store(comptime Group: type) type {
             return @ptrCast(@alignCast(ptr));
         }
 
+        fn acquireJobWork(ptr: *anyopaque) !metadata_jobs.WorkToken {
+            return groupFrom(ptr).acquireWork();
+        }
+
+        fn getJobState(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
+            const group = groupFrom(ptr);
+            const token = try group.acquireWork();
+            return group.store.getJobState(a, token.group, key);
+        }
+
+        fn scanJobState(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u8) ![]u8 {
+            const group = groupFrom(ptr);
+            const token = try group.acquireWork();
+            return group.store.scanJobState(a, token.group, after);
+        }
+
+        fn compareJobState(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64) !bool {
+            if (metadata_jobs.isAgentStateKey(key)) return error.NotLeader;
+            return publishJobState(ptr, try capture(ptr, generation), key, expected, value);
+        }
+
+        fn publishJobState(ptr: *anyopaque, token: metadata_jobs.WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+            const group = groupFrom(ptr);
+            const a = group.peer.alloc;
+            const deletion = metadata_jobs.isDeletion(key, value);
+            if (deletion and expected == null) return false;
+            const command: storage.TransitionCommand = if (deletion)
+                .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
+            else
+                .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
+            if (deletion or metadata_jobs.isAgentStateKey(key)) {
+                try group.ensureJobStateReady();
+            } else try requireDecoder(group, token, command);
+            const entropy: std.Random.IoSource = .{ .io = group.peer.io };
+            const request_id = entropy.interface().int(u128) | 1;
+            for (0..4) |_| {
+                const cut = try group.readWorkCut(token);
+                const previous = try group.store.getJobState(a, cut.group, key);
+                defer if (previous) |bytes| a.free(bytes);
+                if (previous) |bytes| {
+                    const hash = metadata_jobs.digest(bytes);
+                    if (expected == null or !std.mem.eql(u8, &hash, expected.?)) return false;
+                } else if (expected != null) return false;
+                if (previous == null and std.mem.startsWith(u8, key, "documents/")) {
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    const state = try metadata_jobs.ownerState(scratch.allocator(), value);
+                    if (metadata_jobs.active(state) and try group.store.getJobOwnerCount(a, cut.group, state.owner) >= metadata_jobs.max_active_per_owner)
+                        return error.TooManyActiveJobs;
+                }
+                const receipt = group.publishWorkAfter(token, cut, request_id, command) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+                _ = try group.waitForApplied(receipt);
+                const current = (try group.store.getJobState(a, cut.group, key)) orelse
+                    return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, metadata_jobs.delete_sentinel);
+                defer a.free(current);
+                return !deletion and std.mem.eql(u8, current, value);
+            }
+            return error.MetadataMutationNotApplied;
+        }
+
         fn load(ptr: *anyopaque, a: std.mem.Allocator) ![]jobs.ReplicatedPersistence.OwnedRow {
             const group = groupFrom(ptr);
             const cut = try group.readCut();
@@ -73,8 +138,7 @@ pub fn Store(comptime Group: type) type {
             return group.store.getRestoreJobRecord(a, token.group, key);
         }
 
-        fn commit(group: *Group, generation: u64, command: storage.TransitionCommand) !metadata_jobs.WorkToken {
-            const token = try capture(group, generation);
+        fn requireDecoder(group: *Group, token: metadata_jobs.WorkToken, command: storage.TransitionCommand) !void {
             const a = group.peer.alloc;
             try storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
             const required = try service.transitionRequiredCoordinatedDecoderVersion(a, command);
@@ -86,6 +150,11 @@ pub fn Store(comptime Group: type) type {
                     return error.TableTopologyProtocolUpgradeRequired;
                 }
             }
+        }
+
+        fn commit(group: *Group, generation: u64, command: storage.TransitionCommand) !metadata_jobs.WorkToken {
+            const token = try capture(group, generation);
+            try requireDecoder(group, token, command);
             const entropy: std.Random.IoSource = .{ .io = group.peer.io };
             const request_id = entropy.interface().int(u128) | 1;
             for (0..4) |_| {

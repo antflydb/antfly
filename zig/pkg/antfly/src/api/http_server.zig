@@ -30067,8 +30067,12 @@ pub const ApiHttpServer = struct {
     /// not O(retained history). It retries transient dispatch failures without
     /// requiring another client request.
     pub fn pollRestoreJobsOnce(self: *ApiHttpServer) !void {
-        // The metadata supervisor invokes this only on its current leader.
+        // The metadata supervisor invokes this only on its current worker.
         // Data coordinators have privacy_scan_coordinator disabled.
+        self.scheduleAgentJobsOnce() catch |err| switch (err) {
+            error.NotLeader => {},
+            else => std.log.warn("agent job scheduling failed err={s}", .{@errorName(err)}),
+        };
         try self.schedulePrivacyScans();
         if (self.cfg.restore_owner_progress_generation) |generation| {
             const current = generation.load(.acquire);

@@ -83,11 +83,11 @@ pub const ServiceAuth = struct {
             const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
                 public_routes.isPublicTableSchemaPath(path) and
                 std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
-            if (schema_rewrite or public_routes.isRestoreWorkerPath(path)) {
+            if (schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
                 if (!restore.available(restore.ptr)) {
                     try ctx.setHeader("Retry-After", "1");
                     try ctx.setHeader("X-Antfly-Metadata-Not-Leader", "true");
-                    return ctx.status(503).json(.{ .@"error" = "metadata restore owner unavailable" });
+                    return ctx.status(503).json(.{ .@"error" = "metadata worker unavailable" });
                 }
                 // The mounted generated route enforces normal public API authorization.
                 return next.call(ctx);

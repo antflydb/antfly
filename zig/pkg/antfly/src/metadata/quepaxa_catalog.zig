@@ -106,6 +106,7 @@ const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
 const unpublished_fk_cancel_decoder_key = "quepaxa/catalog-unpublished-fk-cancel-v1";
 const online_merge_work_decoder_key = "quepaxa/catalog-online-merge-work-decoder-v1";
+const job_state_decoder_key = "quepaxa/catalog-job-state-decoder-v1";
 
 const split_five_voter_decoder_key = "quepaxa/catalog-split-cutover-five-voters-v1";
 
@@ -120,7 +121,7 @@ fn reservedJobAuthorityKey(key: []const u8) bool {
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
         std.mem.eql(u8, key, split_five_voter_decoder_key) or
-        std.mem.eql(u8, key, online_merge_work_decoder_key) or
+        std.mem.eql(u8, key, online_merge_work_decoder_key) or std.mem.eql(u8, key, job_state_decoder_key) or
         std.mem.eql(u8, key, unpublished_fk_cancel_decoder_key) or std.mem.eql(u8, key, hidden_fk_placement_key);
 }
 
@@ -788,6 +789,13 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
+            if (command == .remove_job_state_if_matches or
+                (command == .compare_and_set_job_state and jobs.isAgentStateKey(command.compare_and_set_job_state.key)))
+            {
+                if (!owns_work or prefix == null) return error.NotLeader;
+                if (!try self.decoderCapabilityReady(job_state_decoder_key, topology_protocol.job_state_delete_version))
+                    return error.ApplicationDecoderUnavailable;
+            }
             switch (command) {
                 .compare_and_set_job_state => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
                 .remove_job_state_if_matches => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
@@ -796,6 +804,12 @@ pub fn Group(comptime Peer: type) type {
                 else => {},
             }
             return self.proposeAt(prefix, request_id, command);
+        }
+
+        pub fn ensureJobStateReady(self: *Self) !void {
+            const version = topology_protocol.job_state_delete_version;
+            if (try self.decoderCapabilityReady(job_state_decoder_key, version)) return;
+            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), job_state_decoder_key, version);
         }
 
         fn decoderCapability(self: *const Self, version: u16) [74]u8 {
