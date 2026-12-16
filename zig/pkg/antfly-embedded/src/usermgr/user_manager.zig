@@ -1713,6 +1713,24 @@ pub const UserManager = struct {
         return self.credentialSnapshotUnlocked(username, key);
     }
 
+    /// Linearize a completed read against local policy writes. Do not hold
+    /// the mutation mutex across catalog I/O. Time alone may expire a key
+    /// even if there has been no change to the authorization revision.
+    pub fn confirmReadRevision(self: *UserManager, revision: u64, username: []const u8, instance: ?[16]u8, principal: []const u8) !void {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (self.authorization_revision.load(.acquire) != revision) return error.Forbidden;
+        if (instance) |id| {
+            if (!self.sqlCredentialPermitsUnlocked(io, username, id, principal, "", 0)) return error.Forbidden;
+        } else if (std.mem.startsWith(u8, principal, "api-key:")) {
+            const key = self.api_keys.get(principal["api-key:".len..]) orelse return error.Forbidden;
+            if (!std.mem.eql(u8, key.key.username, username)) return error.Forbidden;
+            if (key.key.expires_at_ns) |expires| if (nowNs(io) > expires) return error.Forbidden;
+        }
+    }
+
     fn credentialSnapshotUnlocked(self: *const UserManager, username: []const u8, key_id: ?[]const u8) !ValidatedApiKey {
         const instance = self.user_instances.get(username) orelse return error.UserNotFound;
         var result = ValidatedApiKey{

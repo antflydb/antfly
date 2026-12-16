@@ -1085,18 +1085,22 @@ test "lake SQL object table native API binds storage and fails closed on policy 
     const union_body =
         \\{"source":{"union":[{"table":"docs"},{"table":"archive"}]},"source_ranking":"rrf","count":true,"full_text_search":{"query":"body:composed"}}
     ;
+    // On the sixth lookup the docs check has already completed. Its
+    // revocation still invalidates the common release revision.
+    for ([_]usize{ 5, 6 }) |change| {
+        source.policy_reads = 0;
+        source.change_on_read = change;
+        source.revoke_at_release = &auth.manager;
+        source.revoke_table = "docs";
+        var denied_union = try server.handlePublicGlobalMultiQuery(union_body, reader);
+        defer denied_union.deinit(a);
+        try std.testing.expectEqualStrings("{\"error\":\"forbidden\"}", denied_union.body);
+        try std.testing.expectEqual(6, source.policy_reads);
+        try std.testing.expectEqual(@as(u16, 403), denied_union.status);
+        source.revoke_at_release = null;
+        try auth.manager.removeRowFilter("reader", "docs");
+    }
     source.policy_reads = 0;
-    source.change_on_read = 5;
-    source.revoke_at_release = &auth.manager;
-    source.revoke_table = "docs";
-    var denied_union = try server.handlePublicGlobalMultiQuery(union_body, reader);
-    defer denied_union.deinit(a);
-    try std.testing.expectEqualStrings("{\"error\":\"forbidden\"}", denied_union.body);
-    try std.testing.expectEqual(5, source.policy_reads);
-    try std.testing.expectEqual(@as(u16, 403), denied_union.status);
-    source.revoke_at_release = null;
-    source.policy_reads = 0;
-    try auth.manager.removeRowFilter("reader", "docs");
     var restored_union = try server.handlePublicGlobalMultiQuery(union_body, reader);
     defer restored_union.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), restored_union.status);

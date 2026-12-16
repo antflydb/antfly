@@ -1741,7 +1741,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     row_filter_json: ?[]const u8,
     join: SupportedJoinRequest,
     foreign_sources: foreign_mod.PostgresSourceMap,
-) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled })![]u8 {
+) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled, Forbidden, CatalogGenerationChanged })![]u8 {
     var scope: JoinContext.PlanningScope = .{};
     defer scope.deinit();
     var binding = JoinReadBinding.init(unbound_ctx, alloc, unbound_source) catch |err| return normalizeDistributedJoinBindingError(err);
@@ -1779,6 +1779,8 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         error.InvalidQueryRequest => return error.InvalidQueryRequest,
         error.TableNotFound => return error.NotFound,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+        error.Forbidden => return error.Forbidden,
+        error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
         error.Timeout => return error.Timeout,
         error.Cancelled => return error.Cancelled,
         else => {
@@ -1812,6 +1814,8 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     const plan = planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
         error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+        error.Forbidden => return error.Forbidden,
+        error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
         error.Timeout => return error.Timeout,
         error.Cancelled => return error.Cancelled,
         else => {
@@ -1825,6 +1829,8 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
             error.TableNotFound => return error.NotFound,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+            error.Forbidden => return error.Forbidden,
+            error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
             error.Timeout => return error.Timeout,
             error.Cancelled => return error.Cancelled,
             else => {
@@ -1852,6 +1858,8 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
         error.TableNotFound => return error.NotFound,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+        error.Forbidden => return error.Forbidden,
+        error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
         error.Timeout => return error.Timeout,
         error.Cancelled => return error.Cancelled,
         else => {
@@ -4568,12 +4576,14 @@ fn executeRightJoinQueryParsedAlloc(
     const right_json = if (join.nested_join != null and !nested_foreign_leaf_join)
         ctx.executeQueryDispatch(alloc, source, join.right_table, query_body, null) catch |err| {
             try ctx.ensureExecutionDeadline();
+            if (err == error.Forbidden or err == error.CatalogGenerationChanged) return err;
             std.log.err("right join dispatch query failed table={s} err={}", .{ join.right_table, err });
             return err;
         }
     else blk: {
         const right_result = ctx.executePlainQuery(alloc, source, join.right_table, query_body, null) catch |err| {
             try ctx.ensureExecutionDeadline();
+            if (err == error.Forbidden or err == error.CatalogGenerationChanged) return err;
             std.log.err("right join plain query failed table={s} err={}", .{ join.right_table, err });
             return err;
         };

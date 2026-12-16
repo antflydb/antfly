@@ -20013,12 +20013,19 @@ pub const ApiHttpServer = struct {
         }
 
         pub fn revalidate(self: *const ArtifactRead) !void {
+            var release = try ReadRelease.init(self.caller);
+            defer release.deinit();
+            try self.revalidateAt(&release);
+            try release.confirm(self.request);
+        }
+
+        fn revalidateAt(self: *const ArtifactRead, release: *const ReadRelease) !void {
             try self.request.ensureActive();
             const current = try self.server.logicalTableNamesInArena(self.alloc, self.request, self.physical);
             for (current, self.logical) |name, admitted| {
                 if (!std.mem.eql(u8, name, admitted)) return error.CatalogGenerationChanged;
             }
-            try self.checkGrants();
+            for (self.logical) |name| try release.check(self.alloc, name, self.request, .producer);
         }
     };
 
@@ -20151,6 +20158,51 @@ pub const ApiHttpServer = struct {
         }
     }
 
+    /// One local credential snapshot per owned result. A revision fence
+    /// covers the intervening graph, producer and catalog checks as well.
+    const ReadRelease = struct {
+        identity: ?AuthenticatedIdentity,
+        revision: u64 = 0,
+        snapshot: ?usermgr.ValidatedApiKey = null,
+
+        fn init(identity: ?AuthenticatedIdentity) !ReadRelease {
+            var release = ReadRelease{ .identity = identity };
+            const admitted = identity orelse return release;
+            const manager = admitted.live_user_manager orelse return release;
+            release.revision = manager.authorization_revision.load(.acquire);
+            if (admitted.user_instance_id) |instance| {
+                release.snapshot = manager.delegatedCredentialSnapshot(admitted.username, instance, admitted.credential_principal) catch |err| switch (err) {
+                    error.StoredDestinationAuthorizationRevoked, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return error.Forbidden,
+                    else => return err,
+                };
+            }
+            return release;
+        }
+
+        fn deinit(self: *ReadRelease) void {
+            if (self.snapshot) |*current| current.deinit(self.identity.?.live_user_manager.?.alloc);
+        }
+
+        fn check(self: *const ReadRelease, a: std.mem.Allocator, name: []const u8, request: api_operation.RequestContext, scope: enum { bound, logical, producer }) !void {
+            try request.ensureActive();
+            var caller = self.identity orelse return error.Forbidden;
+            if (scope != .bound) caller.catalog_aliases = &.{};
+            var grant = if (self.snapshot) |*current|
+                try authorizeSnapshotRead(a, caller, name, current)
+            else
+                try authorizeDerivedRead(a, caller, name);
+            defer grant.deinit(a);
+            if (!grant.allowed or (scope == .producer and grant.filter_query_json != null)) return error.Forbidden;
+        }
+
+        fn confirm(self: *const ReadRelease, request: api_operation.RequestContext) !void {
+            try request.ensureActive();
+            const caller = self.identity orelse return;
+            const manager = caller.live_user_manager orelse return;
+            try manager.confirmReadRevision(self.revision, caller.username, caller.user_instance_id, caller.credential_principal);
+        }
+    };
+
     /// The root table can contribute rows, scores and counts even without
     /// a recorded producer or a foreign traversal. Reuse the identity that
     /// supplied the query predicate, including its physical catalog aliases.
@@ -20176,13 +20228,15 @@ pub const ApiHttpServer = struct {
         /// fetch. Recheck the complete bound chain before releasing its JSON.
         fn finishJson(a: std.mem.Allocator, identity: *const ?AuthenticatedIdentity, table: []const u8, request: api_operation.RequestContext, join: ?*const distributed_join.SupportedJoinRequest, json: []u8) ![]u8 {
             errdefer a.free(json);
-            var input = LiveRootRead.init(identity, table, request) orelse return json;
-            try input.revalidate(a);
+            if (LiveRootRead.init(identity, table, request) == null) return json;
+            var release = try ReadRelease.init(identity.*);
+            defer release.deinit();
+            try release.check(a, table, request, .bound);
             var next = join;
             while (next) |right| : (next = right.nested_join) {
-                input.table = right.right_table;
-                try input.revalidate(a);
+                try release.check(a, right.right_table, request, .bound);
             }
+            try release.confirm(request);
             return json;
         }
     };
@@ -20225,6 +20279,14 @@ pub const ApiHttpServer = struct {
         }
 
         fn revalidate(self: *@This(), server: *ApiHttpServer, identity: ?AuthenticatedIdentity, request: api_operation.RequestContext, revision: ?u64) !void {
+            var release = try ReadRelease.init(identity);
+            defer release.deinit();
+            try self.revalidateAt(server, &release, request, revision);
+            try release.confirm(request);
+        }
+
+        fn revalidateAt(self: *@This(), server: *ApiHttpServer, release: *const ReadRelease, request: api_operation.RequestContext, revision: ?u64) !void {
+            const identity = release.identity;
             try request.ensureActive();
             var ids = self.objects.keyIterator();
             while (ids.next()) |id| {
@@ -20243,7 +20305,7 @@ pub const ApiHttpServer = struct {
                     .physical = self.producers.keys(),
                     .logical = self.producers.values(),
                 };
-                try read.revalidate();
+                try read.revalidateAt(release);
             }
             if (!self.foreign.empty()) {
                 if (server.source.vtable.system_catalog != null) {
@@ -20263,8 +20325,7 @@ pub const ApiHttpServer = struct {
             }
             var names = self.logical.keyIterator();
             while (names.next()) |name| {
-                const grant = LiveRootRead.init(&original, name.*, request) orelse return error.Forbidden;
-                try grant.revalidate(server.alloc);
+                try release.check(server.alloc, name.*, request, .logical);
             }
         }
     };
@@ -20277,7 +20338,11 @@ pub const ApiHttpServer = struct {
         catalog: ?*const CatalogGraphReadContext,
 
         pub fn revalidate(self: *const DerivedRead) !void {
-            if (self.root) |root| try root.revalidate(self.alloc);
+            const identity = if (self.root) |root| root.identity.* else if (self.source) |source| source.caller else null;
+            const request = if (self.root) |root| root.request else if (self.source) |source| source.request else api_operation.RequestContext{};
+            var release = try ReadRelease.init(identity);
+            defer release.deinit();
+            if (self.root) |root| try release.check(self.alloc, root.table, request, .bound);
             if (self.source) |source| {
                 // Stream writes may repeat this lookup after backpressure.
                 // Do not retain each reverse catalog lookup in the query arena.
@@ -20285,9 +20350,13 @@ pub const ApiHttpServer = struct {
                 defer scratch.deinit();
                 var fresh_source = source;
                 fresh_source.alloc = scratch.allocator();
-                try fresh_source.revalidate();
+                try fresh_source.revalidateAt(&release);
             }
-            if (self.foreign.empty()) return;
+            if (!self.foreign.empty()) try self.revalidateForeign();
+            try release.confirm(request);
+        }
+
+        fn revalidateForeign(self: *const DerivedRead) !void {
             const admitted = self.catalog orelse return self.foreign.revalidate(self.alloc);
             try admitted.context.ensureActive();
             // The query resolver caches both forward and reverse lookups.
@@ -30362,6 +30431,17 @@ pub const ApiHttpServer = struct {
                     reads: BufferedQueryReads,
                     revision: ?u64 = null,
                 };
+                fn revalidate(coordinator: *Self, saved: ?[]const u8, request: api_operation.RequestContext) !void {
+                    var release = try ReadRelease.init(coordinator.identity);
+                    defer release.deinit();
+                    for (coordinator.lanes[0..coordinator.lane_count]) |lane| {
+                        try lane.reads.revalidateAt(coordinator.server, &release, request, lane.revision);
+                    }
+                    if (coordinator.identity != null) {
+                        if (saved) |name| try release.check(coordinator.server.alloc, name, request, .bound);
+                    }
+                    try release.confirm(request);
+                }
                 fn checkpoint(raw: *anyopaque) !void {
                     const runner: *@This() = @ptrCast(@alignCast(raw));
                     try ensureRequestActive(if (runner.cancellation) |cancel| cancel.token() else null);
@@ -30554,20 +30634,10 @@ pub const ApiHttpServer = struct {
                 .request_id = request_id,
                 .principal = if (authenticated_identity) |caller| .{ .kind = .user, .subject = caller.username } else null,
             };
-            for (runner.lanes[0..runner.lane_count]) |lane| {
-                lane.reads.revalidate(self, authenticated_identity, request, lane.revision) catch |err| {
-                    result.deinit(self.alloc);
-                    return self.publicQueryOperationErrorResponse("", body, err);
-                };
-            }
-            if (saved_source) |name| {
-                if (LiveRootRead.init(&authenticated_identity, name, request)) |grant| {
-                    grant.revalidate(self.alloc) catch |err| {
-                        result.deinit(self.alloc);
-                        return self.publicQueryOperationErrorResponse("", body, err);
-                    };
-                }
-            }
+            runner.revalidate(saved_source, request) catch |err| {
+                result.deinit(self.alloc);
+                return self.publicQueryOperationErrorResponse("", body, err);
+            };
             return result;
         }
 
@@ -39280,6 +39350,23 @@ pub fn hasEffectiveRowFilter(identity: ?AuthenticatedIdentity, table_name: []con
 /// A derived read must be covered by both the admitted and current policy.
 /// Compare resolved predicates so metadata references and API-key restrictions
 /// participate in revocation. Never replace the predicate on a partial result.
+fn authorizeSnapshotRead(alloc: std.mem.Allocator, admitted: AuthenticatedIdentity, name: []const u8, current: *const usermgr.ValidatedApiKey) !db_mod.types.GraphTableReadAuthorization {
+    if (!permissionsAllow(admitted.permissions, .table, name, .read)) return .{ .allowed = false };
+    const logical = admitted.logicalTableName(name);
+    if (!permissionsAllow(current.permissions, .table, logical, .read)) return .{ .allowed = false };
+    const live = try resolveEffectiveRowFilterJson(alloc, .{
+        .username = current.username,
+        .row_filter = current.row_filter,
+        .metadata_json = current.metadata_json,
+        .roles = current.roles,
+    }, logical);
+    defer if (live) |filter| alloc.free(filter);
+    const prior = try resolveEffectiveRowFilterJson(alloc, admitted, name);
+    errdefer if (prior) |filter| alloc.free(filter);
+    if ((prior == null) != (live == null) or (prior != null and !std.mem.eql(u8, prior.?, live.?))) return error.Forbidden;
+    return .{ .allowed = true, .filter_query_json = prior };
+}
+
 fn authorizeDerivedRead(alloc: std.mem.Allocator, identity: ?AuthenticatedIdentity, name: []const u8) !db_mod.types.GraphTableReadAuthorization {
     const admitted = identity orelse return .{ .allowed = true, .requires_document_admission = false };
     if (!permissionsAllow(admitted.permissions, .table, name, .read)) return .{ .allowed = false };
@@ -39290,19 +39377,7 @@ fn authorizeDerivedRead(alloc: std.mem.Allocator, identity: ?AuthenticatedIdenti
                 else => return err,
             };
             defer current.deinit(manager.alloc);
-            const logical = admitted.logicalTableName(name);
-            if (!permissionsAllow(current.permissions, .table, logical, .read)) return .{ .allowed = false };
-            const live = try resolveEffectiveRowFilterJson(alloc, .{
-                .username = current.username,
-                .row_filter = current.row_filter,
-                .metadata_json = current.metadata_json,
-                .roles = current.roles,
-            }, logical);
-            defer if (live) |filter| alloc.free(filter);
-            const prior = try resolveEffectiveRowFilterJson(alloc, admitted, name);
-            errdefer if (prior) |filter| alloc.free(filter);
-            if ((prior == null) != (live == null) or (prior != null and !std.mem.eql(u8, prior.?, live.?))) return error.Forbidden;
-            return .{ .allowed = true, .filter_query_json = prior };
+            return authorizeSnapshotRead(alloc, admitted, name, &current);
         }
         if (!try tablePermissionCurrentlyAllowed(admitted, name, .read)) return .{ .allowed = false };
     }
@@ -65730,6 +65805,40 @@ test "api http server join planner falls back from shuffle to broadcast for righ
     try std.testing.expect(plan.forced_broadcast_fallback);
 }
 
+// Join workers consume an authoritative routing lease. Supply the same
+// immutable generation for the fake group-local reads and coordinator.
+fn TestJoinReadView(comptime Reads: type) type {
+    const View = @import("antfly_local_sources").api_table_read_source.JoinReadView;
+    return struct {
+        view: View,
+        session: table_catalog.RoutingSession,
+        alloc: std.mem.Allocator,
+
+        fn acquire(ptr: *anyopaque, alloc: std.mem.Allocator, budget: table_router.RouteBudget) !*View {
+            try budget.check();
+            const reads: *Reads = @ptrCast(@alignCast(ptr));
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.alloc = alloc;
+            const generation = try table_catalog.RoutingGeneration.createFromFullRecords(alloc, .{
+                .metadata_group_id = reads.routing.status.metadata_group_id,
+                .catalog_revision = 1,
+                .tables = reads.routing.tables,
+                .ranges = reads.routing.ranges,
+            }, budget.clock);
+            self.session = generation.session(alloc, table_catalog.emptyCatalogSource(), true);
+            self.view = .{ .routing_session = @ptrCast(&self.session), .source = reads.source(), .destroy = destroy };
+            return &self.view;
+        }
+
+        fn destroy(view: *View) void {
+            const self: *@This() = @fieldParentPtr("view", view);
+            self.session.deinit();
+            self.alloc.destroy(self);
+        }
+    };
+}
+
 test "api http server distributed index lookup join uses group-local queries" {
     const FakeSource = struct {
         snapshot: metadata_api.AdminSnapshot,
@@ -65748,6 +65857,7 @@ test "api http server distributed index lookup join uses group-local queries" {
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         group_201_queries: usize = 0,
         group_202_queries: usize = 0,
 
@@ -65755,6 +65865,7 @@ test "api http server distributed index lookup join uses group-local queries" {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -65823,7 +65934,9 @@ test "api http server distributed index lookup join uses group-local queries" {
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
 
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
@@ -65880,6 +65993,7 @@ test "api http server distributed shuffle join uses group-local queries" {
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         group_201_queries: usize = 0,
         group_202_queries: usize = 0,
 
@@ -65887,6 +66001,7 @@ test "api http server distributed shuffle join uses group-local queries" {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -65955,7 +66070,9 @@ test "api http server distributed shuffle join uses group-local queries" {
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
 
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
@@ -66150,6 +66267,7 @@ test "api http server distributed shuffle join dispatches worker partitions" {
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         worker_calls: usize = 0,
         group_local_queries: usize = 0,
 
@@ -66157,6 +66275,7 @@ test "api http server distributed shuffle join dispatches worker partitions" {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -66244,7 +66363,9 @@ test "api http server distributed shuffle join dispatches worker partitions" {
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
         .vtable = &.{
@@ -66303,12 +66424,14 @@ test "api http server distributed right shuffle appends unmatched right rows aft
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         worker_calls: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -66392,7 +66515,9 @@ test "api http server distributed right shuffle appends unmatched right rows aft
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
         .vtable = &.{
@@ -66563,6 +66688,7 @@ test "api http server distributed shuffle can use remote finalizer worker" {
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         finalizer_calls: usize = 0,
         partition_calls: usize = 0,
         last_finalizer_group_id: ?u64 = null,
@@ -66571,6 +66697,7 @@ test "api http server distributed shuffle can use remote finalizer worker" {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -66648,7 +66775,9 @@ test "api http server distributed shuffle can use remote finalizer worker" {
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
         .vtable = &.{
@@ -66729,6 +66858,7 @@ test "api http server distributed shuffle prefers shared metadata lease owner" {
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         finalizer_calls: usize = 0,
         last_finalizer_group_id: ?u64 = null,
 
@@ -66736,6 +66866,7 @@ test "api http server distributed shuffle prefers shared metadata lease owner" {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -66800,7 +66931,9 @@ test "api http server distributed shuffle prefers shared metadata lease owner" {
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = try ApiHttpServer.initWithConfig(std.testing.allocator, .{
         .join_job_store_path = join_store_path,
     }, .{
@@ -66889,6 +67022,7 @@ test "api http server distributed shuffle updates shared metadata lease after ow
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         attempts_201: usize = 0,
         attempts_202: usize = 0,
 
@@ -66896,6 +67030,7 @@ test "api http server distributed shuffle updates shared metadata lease after ow
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -66968,7 +67103,9 @@ test "api http server distributed shuffle updates shared metadata lease after ow
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = try ApiHttpServer.initWithConfig(std.testing.allocator, .{
         .join_job_store_path = join_store_path,
     }, .{
@@ -67036,6 +67173,7 @@ test "api http server distributed shuffle retries alternate finalizer worker" {
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         attempts_201: usize = 0,
         attempts_202: usize = 0,
         call_order: [2]u64 = .{ 0, 0 },
@@ -67045,6 +67183,7 @@ test "api http server distributed shuffle retries alternate finalizer worker" {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -67136,7 +67275,9 @@ test "api http server distributed shuffle retries alternate finalizer worker" {
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
         .vtable = &.{
@@ -67198,12 +67339,14 @@ test "api http server distributed shuffle finalizer can resume completed job by 
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         partition_calls: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -67267,7 +67410,9 @@ test "api http server distributed shuffle finalizer can resume completed job by 
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
         .vtable = &.{
@@ -67323,12 +67468,14 @@ test "api http server distributed shuffle finalizer resumes persisted job after 
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         partition_calls: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -67397,7 +67544,9 @@ test "api http server distributed shuffle finalizer resumes persisted job after 
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
 
     var parsed_hits = try parseTestQueryHitsAlloc(std.testing.allocator,
         \\[
@@ -67470,12 +67619,14 @@ test "api http server distributed shuffle expired persisted job is recomputed af
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         partition_calls: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -67544,7 +67695,9 @@ test "api http server distributed shuffle expired persisted job is recomputed af
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
 
     var parsed_hits = try parseTestQueryHitsAlloc(std.testing.allocator,
         \\[
@@ -67622,12 +67775,14 @@ test "api http server distributed shuffle resumes persisted partial job after re
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         partition_calls: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -67704,7 +67859,9 @@ test "api http server distributed shuffle resumes persisted partial job after re
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
 
     const partition_zero_key = if (ApiHttpServer.partitionForJoinValue(.{ .string = "cust:a" }, 2) == 0) "cust:a" else "cust:z";
     const partition_one_key = if (std.mem.eql(u8, partition_zero_key, "cust:a")) "cust:z" else "cust:a";
@@ -67803,6 +67960,7 @@ test "api http server distributed shuffle imports prior owner partial state duri
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         server: *ApiHttpServer,
         snapshot_calls: usize = 0,
         partition_calls: usize = 0,
@@ -67811,6 +67969,7 @@ test "api http server distributed shuffle imports prior owner partial state duri
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -67932,7 +68091,7 @@ test "api http server distributed shuffle imports prior owner partial state duri
         },
     }, null, null);
     defer server.deinit();
-    var fake_reads = FakeReads{ .server = &server };
+    var fake_reads = FakeReads{ .routing = &fake_source.snapshot, .server = &server };
 
     const partition_zero_key = if (ApiHttpServer.partitionForJoinValue(.{ .string = "cust:a" }, 2) == 0) "cust:a" else "cust:z";
     const partition_one_key = if (std.mem.eql(u8, partition_zero_key, "cust:a")) "cust:z" else "cust:a";
@@ -67998,6 +68157,7 @@ test "api http server distributed shuffle reuses completed result from prior own
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         server: *ApiHttpServer,
         job_id: u64,
         snapshot_calls: usize = 0,
@@ -68007,6 +68167,7 @@ test "api http server distributed shuffle reuses completed result from prior own
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -68129,7 +68290,7 @@ test "api http server distributed shuffle reuses completed result from prior own
     };
     const job_id = try server.stableDistributedJoinJobId(std.testing.allocator, join, parsed_hits.values, false, 3);
     fake_status.lease.job_id = job_id;
-    var fake_reads = FakeReads{ .server = &server, .job_id = job_id };
+    var fake_reads = FakeReads{ .routing = &fake_status.snapshot, .server = &server, .job_id = job_id };
 
     var result = (try server.executeSupportedDistributedJoinFinalized(std.testing.allocator, fake_reads.source(), join, parsed_hits.values, &.{}, false, .{
         .strategy = .shuffle,
@@ -68170,10 +68331,12 @@ test "api http server distributed shuffle failure clears shared metadata lease" 
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -68220,7 +68383,9 @@ test "api http server distributed shuffle failure clears shared metadata lease" 
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = try ApiHttpServer.initWithConfig(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
         .vtable = &.{
@@ -68287,12 +68452,14 @@ test "api http server distributed shuffle expired persisted job clears shared me
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         partition_calls: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -68361,7 +68528,9 @@ test "api http server distributed shuffle expired persisted job clears shared me
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
 
     var parsed_hits = try parseTestQueryHitsAlloc(std.testing.allocator,
         \\[
@@ -68445,6 +68614,7 @@ test "api http server distributed shuffle retries alternate worker on failure" {
     };
 
     const FakeReads = struct {
+        routing: *const metadata_api.AdminSnapshot,
         attempts_201: usize = 0,
         attempts_202: usize = 0,
 
@@ -68452,6 +68622,7 @@ test "api http server distributed shuffle retries alternate worker on failure" {
             return .{
                 .ptr = self,
                 .vtable = &.{
+                    .acquire_join_view = TestJoinReadView(@This()).acquire,
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
@@ -68524,7 +68695,9 @@ test "api http server distributed shuffle retries alternate worker on failure" {
             .merged_group_statuses = &.{},
         },
     };
-    var fake_reads = FakeReads{};
+    var fake_reads = FakeReads{
+        .routing = &fake_source.snapshot,
+    };
     var server = ApiHttpServer.init(std.testing.allocator, .{}, .{
         .ptr = &fake_source,
         .vtable = &.{
@@ -69609,6 +69782,8 @@ test "system catalog plain retries and joined graph reads reuse request identity
         queries: usize = 0,
         retry_first: bool = true,
         bindings: usize = 0,
+        replace: bool = false,
+        denied: bool = false,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
@@ -69622,8 +69797,9 @@ test "system catalog plain retries and joined graph reads reuse request identity
                 return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 1, .tables = &.{}, .logical_names = &.{logical} }, .{});
             }
             self.bindings += 1;
-            const tables = [_]?system_catalog.ResolvedTable{.{ .table_id = self.bindings, .name = if (self.bindings == 1) "table:original" else "table:replacement" }};
-            return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = self.bindings, .tables = &tables }, .{});
+            const revision: u64 = if (self.replace and self.bindings > 1) 2 else 1;
+            const tables = [_]?system_catalog.ResolvedTable{.{ .table_id = revision, .name = if (revision == 1) "table:original" else "table:replacement" }};
+            return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = revision, .tables = &tables }, .{});
         }
         fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.LookupOptions, _: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
             return null;
@@ -69637,6 +69813,7 @@ test "system catalog plain retries and joined graph reads reuse request identity
         fn query(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.queries += 1;
+            if (self.denied) return error.Forbidden;
             for ([_][]const u8{ "entities", "table:original" }) |name| {
                 var binding = try req.graph_table_read_authorizer.?.authorize(a, name);
                 defer binding.deinit(a);
@@ -69679,7 +69856,13 @@ test "system catalog plain retries and joined graph reads reuse request identity
         var response = try server.executePublicTableQueryDispatchWithReadinessRetry(alloc, reads, "docs", body, null, null, null, null, null, &resolver);
         defer response.deinit(alloc);
         try std.testing.expectEqual(@as(usize, if (joined) 1 else 2), fake.queries);
-        try std.testing.expectEqual(@as(usize, 1), fake.bindings);
+        // Retries reuse the original binding. Delivery does one fresh
+        // forward lookup, which must reject a replacement generation.
+        try std.testing.expectEqual(@as(usize, 2), fake.bindings);
+        fake.replace = true;
+        try std.testing.expectError(error.CatalogGenerationChanged, server.executePublicTableQueryDispatchWithReadinessRetry(alloc, reads, "docs", body, null, null, null, null, null, &resolver));
+        fake.denied = true;
+        try std.testing.expectError(error.Forbidden, server.executePublicTableQueryDispatchWithReadinessRetry(alloc, reads, "docs", body, null, null, null, null, null, &resolver));
         if (joined) try std.testing.expect(server.join_job_store.ctx.?.query_execution == null);
     }
 }
@@ -75365,6 +75548,23 @@ test "artifact graph expansion rejects changed live row policy for users and res
     var restricted = try authorizeDerivedRead(a, identity, "targets");
     defer restricted.deinit(a);
     try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"a\"}}", restricted.filter_query_json.?);
+    var release = try ApiHttpServer.ReadRelease.init(identity);
+    defer release.deinit();
+    try release.check(a, "targets", .{}, .logical);
+    try release.confirm(.{});
     identity.metadata_json = @constCast("{\"tenant\":\"b\"}");
     try std.testing.expectError(error.Forbidden, authorizeDerivedRead(a, identity, "targets"));
+    try auth.manager.deleteApiKey("reader", key.key.key_id);
+    try std.testing.expectError(error.Forbidden, release.confirm(.{}));
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.ReadRelease.init(identity));
+
+    // Expiry alone does not advance the revision. Even a matching revision
+    // cannot authorize a key whose lifetime has elapsed.
+    var expired = try auth.manager.createApiKey("reader", "expired", &.{permission}, &.{}, 1);
+    defer expired.deinit(a);
+    const expired_principal = try std.fmt.allocPrint(a, "api-key:{s}", .{expired.key.key_id});
+    defer a.free(expired_principal);
+    const revision = auth.manager.authorization_revision.load(.acquire);
+    try std.testing.expectError(error.Forbidden, auth.manager.confirmReadRevision(revision, "reader", user.instance_id, expired_principal));
+    try std.testing.expectError(error.Forbidden, auth.manager.confirmReadRevision(revision, "reader", null, expired_principal));
 }

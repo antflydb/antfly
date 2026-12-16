@@ -88,7 +88,14 @@ inventory.
   source under the shared query memory budget. Refills reuse the source's
   catalog revision. After the workers finish, the coordinator rechecks each
   source and any saved query grant before returning counts, hits or cursors.
-  These checks run sequentially and do not create an atomic policy snapshot.
+  Buffered batches, composed queries and owned join results share one
+  credential snapshot across root, join, producer and saved-source checks
+  for a locally authenticated account instance. Streaming graph and artifact
+  results take a fresh snapshot for each delivery check. The server checks the local
+  authorization revision again under the user manager lock before release
+  and rejects expired API keys. A concurrent policy write on that manager
+  can reject the result even if it concerns another user. Catalog and
+  storage reads remain separate from this local revision check.
   A failed stream cannot resume after a regrant.
   Revocation cannot retract bytes already delivered or interrupt an in-flight
   sink call. Rechecking between writes adds policy lookups and can repeat

@@ -438,17 +438,33 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(".buffered_reads=&lane.reads,", flow[:execute])
         self.assertIn("trylane.reads.record(identity,binding.physical,", flow[:execute])
         self.assertIn("lane.revision=resolver.revision;", flow[:execute])
-        finish = flow.index(
-            "lane.reads.revalidate(self,authenticated_identity,request,lane.revision)"
+        begin = flow.index("tryReadRelease.init(coordinator.identity)")
+        loop = flow.index(
+            "for(coordinator.lanes[0..coordinator.lane_count])|lane|", begin
+        )
+        finish = flow.index("tryrelease.confirm(request);", loop)
+        self.assertIn(
+            "lane.reads.revalidateAt(coordinator.server,&release,request,lane.revision)",
+            flow[loop:finish],
         )
         self.assertIn(
-            "for(runner.lanes[0..runner.lane_count])|lane|", flow[execute:finish]
+            "if(saved)|name|tryrelease.check(coordinator.server.alloc,name,request,.bound);",
+            flow[loop:finish],
         )
-        self.assertIn(
-            "LiveRootRead.init(&authenticated_identity,name,request)", flow[finish:]
-        )
-        self.assertIn("grant.revalidate(self.alloc)", flow[finish:])
-        self.assertEqual(flow[finish:].count("returnresult;"), 1)
+        handoff = flow.index("runner.revalidate(saved_source,request)", execute)
+        self.assertIn("result.deinit(self.alloc);", flow[handoff:])
+        self.assertEqual(flow[handoff:].count("returnresult;"), 1)
+
+    def test_release_snapshot_is_fenced_after_catalog_work(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("const ReadRelease = struct")
+        end = source.index("const LiveRootRead = struct", start)
+        flow = "".join(t.value for t in tokens(source[start:end]))
+        revision = flow.index("manager.authorization_revision.load(.acquire)")
+        snapshot = flow.index("manager.delegatedCredentialSnapshot(")
+        self.assertLess(revision, snapshot)
+        self.assertIn("tryauthorizeSnapshotRead(a,caller,name,current)", flow)
+        self.assertIn("trymanager.confirmReadRevision(self.revision,", flow)
 
     def test_buffered_queries_revalidate_before_batch_delivery(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
@@ -467,12 +483,15 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                 "const DerivedRead = struct"
             )
         ]
-        self.assertIn("try read.revalidate();", checks)
+        self.assertIn("try read.revalidateAt(release);", checks)
         self.assertIn(
             "try self.foreign.revalidateWith(server.alloc, binding.authorizer());",
             checks,
         )
-        self.assertIn("try grant.revalidate(server.alloc);", checks)
+        self.assertIn(
+            "try release.check(server.alloc, name.*, request, .logical);", checks
+        )
+        self.assertIn("try release.confirm(request);", checks)
         self.assertIn("server.objectTablePolicyAllowed(id.*, request)", checks)
         self.assertIn(
             "if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);",
@@ -545,7 +564,11 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         guard = "".join(t.value for t in tokens(source[start:end]))
         self.assertIn("errdefera.free(json);", guard)
         self.assertIn("next=right.nested_join", guard)
-        self.assertIn("input.table=right.right_table;tryinput.revalidate(a);", guard)
+        right = guard.index("tryrelease.check(a,right.right_table,request,.bound);")
+        self.assertIn(
+            "tryrelease.confirm(request);",
+            guard[right : guard.index("returnjson;", right)],
+        )
 
     def test_graph_grants_reach_delivery_with_fresh_catalog_resolution(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
@@ -560,7 +583,10 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("consttracked=foreign.authorizer();", execution)
         self.assertIn("query_req.req.graph_table_read_authorizer=auth;", execution)
         self.assertIn(".foreign=&foreign,", execution)
-        self.assertIn("if(self.root)|root|tryroot.revalidate(self.alloc);", guard)
+        root = guard.index("tryrelease.check(self.alloc,root.table,request,.bound);")
+        producer = guard.index("tryfresh_source.revalidateAt(&release);", root)
+        foreign = guard.index("tryself.revalidateForeign();", producer)
+        self.assertIn("tryrelease.confirm(request);", guard[foreign:])
         self.assertIn("fresh.resolver=&resolver;", guard)
         self.assertIn(".revision=admitted.resolver.revision", guard)
         self.assertIn(
