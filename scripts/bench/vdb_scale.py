@@ -20,14 +20,19 @@ import base64
 import hashlib
 import json
 import re
+import select
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from pathlib import Path
 
+from passage_lifecycle import _wait_until
 from passage_write_stall import summary
 
 N = 5_000_000
@@ -359,6 +364,14 @@ def device_difference(first, last):
     return result
 
 
+def skip_reason(lag_s, pending):
+    if lag_s >= 0.5:
+        return "scheduler_late"
+    if pending >= 8:
+        return "client_limit"
+    return None
+
+
 def serving_phases(samples, ingestion_s):
     # Assign by scheduled dispatch, even when a slow request finishes later.
     phases = {}
@@ -366,6 +379,15 @@ def serving_phases(samples, ingestion_s):
         group = [s for s in samples if (s["i"] * 0.5 < ingestion_s) == during]
         phases[name] = {
             "arrivals": len(group),
+            "skip_reasons": dict(
+                Counter(s.get("reason", "unknown") for s in group if "skip" in s)
+            ),
+            "dispatch_ms": summary(
+                [s["dispatch_ms"] for s in group if "dispatch_ms" in s]
+            ),
+            "request_ms": summary(
+                [s["request_ms"] for s in group if "request_ms" in s]
+            ),
             "skips": sum("skip" in s for s in group),
             "errors": sum("error" in s for s in group),
             "ms": summary([s["ms"] for s in group if "ms" in s]),
@@ -547,13 +569,21 @@ def run(a):
 
     def serve(start_time):
         def probe(i, due):
+            began = clock()
+            dispatch_ms = 1000 * (began - due)
             try:
                 ids = search("serve", q[i % 32][0])
                 if ids != expected[i % 32]:
                     raise ValueError("ranking changed")
                 if i % 8 == 0 and not lexical("serve", witness):
                     raise ValueError("missing term")
-                return {"i": i, "ms": 1000 * (clock() - due)}
+                finished = clock()
+                return {
+                    "i": i,
+                    "ms": 1000 * (finished - due),
+                    "dispatch_ms": dispatch_ms,
+                    "request_ms": 1000 * (finished - began),
+                }
             except (
                 httpx.HTTPError,
                 ValueError,
@@ -562,23 +592,40 @@ def run(a):
                 TypeError,
                 IndexError,
             ) as e:
-                return {"i": i, "error": str(e)[:180]}
+                return {"i": i, "dispatch_ms": dispatch_ms, "error": str(e)[:180]}
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        # Use the same monotonic timer as the frozen OfficeQA schedule.
+        timer = closing(select.kqueue()) if sys.platform == "darwin" else nullcontext()
+        with timer as tick, ThreadPoolExecutor(max_workers=8) as pool:
             pending = []
             due = start_time
             i = 0
-            while not stop_read.wait(max(0, due - clock())):
+            while not _wait_until(stop_read, due, tick):
                 for f in pending.copy():
                     if f.done():
                         samples.append(f.result())
                         pending.remove(f)
-                if len(pending) >= 8 or clock() - due >= 0.5:
-                    samples.append({"i": i, "skip": True})
+                lag = clock() - due
+                reason = skip_reason(lag, len(pending))
+                if reason:
+                    samples.append(
+                        {
+                            "i": i,
+                            "skip": True,
+                            "reason": reason,
+                            "pending": len(pending),
+                            "lag_ms": 1000 * lag,
+                        }
+                    )
                 else:
                     pending.append(pool.submit(probe, i, due))
                 i += 1
                 due += 0.5
+            # A late scheduler can miss the final slots before stop wakes it.
+            while due < ended:
+                samples.append({"i": i, "skip": True, "reason": "scheduler_late"})
+                due += 0.5
+                i += 1
             samples.extend(f.result() for f in pending)
 
     witnesses = {}
