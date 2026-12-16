@@ -490,3 +490,44 @@ test "retained read client search cohort remembers fenced primaries through repl
     rows[0].proof.read_revision -= Frontier.max_lag + 1;
     try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
 }
+
+test "retained read client search cohort never splices lagging owners from two atomic batches" {
+    var frontier = Frontier.init(std.testing.allocator);
+    defer frontier.deinit();
+    const opts = Options{ .table_id = 7, .topology_epoch = 8 };
+    const Entry = struct { proof: Proof };
+    var rows: [4]Entry = undefined;
+    // Unrelated local commits skew the sequence numbers. Each atomic batch
+    // below changes all four owners, so a proper subset is never a cut.
+    for (&rows, 1..) |*row, n| row.* = .{ .proof = .{
+        .table_id = 7,
+        .group_id = n,
+        .topology_epoch = 8,
+        .read_revision = 10 * n,
+        .target_revision = 10 * n,
+        .identity_generation = 4,
+        .publication = @splat(@intCast(n)),
+        .range_digest = @splat(@intCast(n)),
+    } };
+    try frontier.verify(&rows, opts);
+    for (&rows) |*row| row.proof.target_revision += 1;
+    try frontier.verify(&rows, opts);
+    for (&rows) |*row| row.proof.target_revision += 1;
+    for (0..16) |mask| {
+        for (&rows, 0..) |*row, i| {
+            row.proof.read_revision = 10 * (i + 1) + ((mask >> @intCast(i)) & 1);
+        }
+        if (mask == 0 or mask == 15) {
+            try frontier.verify(&rows, opts);
+        } else {
+            try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+        }
+    }
+    // A fresh coordinator knows neither earlier vector. Learning the
+    // current target cannot certify a different set of lagging readers.
+    var cold = Frontier.init(std.testing.allocator);
+    defer cold.deinit();
+    try std.testing.expectError(error.IndexRebuilding, cold.verify(&rows, opts));
+    for (&rows) |*row| row.proof.read_revision = row.proof.target_revision;
+    try cold.verify(&rows, opts);
+}
