@@ -58,6 +58,23 @@ def _metadata_runs(server):
         yield path.read_bytes()
 
 
+def _single_range_enforced(api, table):
+    response = requests.get(
+        f"{api}/tables/{table}/constraints/status",
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=5,
+    )
+    if not response.ok:
+        return False
+    status = response.json()
+    ranges = status.get("ranges", [])
+    return (
+        status.get("state") == "enforced"
+        and len(ranges) == 1
+        and ranges[0]["state"] == "enforced"
+    )
+
+
 def _sql(server, statement, *, api_url=None):
     deadline = time.monotonic() + 30
     while True:
@@ -414,20 +431,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             return None
 
         def fully_enforced():
-            response = requests.get(
-                server.api_url + "/tables/raft_child/constraints/status",
-                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-                timeout=5,
-            )
-            if not response.ok:
-                return False
-            status = response.json()
-            ranges = status.get("ranges", [])
-            return (
-                status.get("state") == "enforced"
-                and len(ranges) == 1
-                and ranges[0]["state"] == "enforced"
-            )
+            return _single_range_enforced(server.api_url, "raft_child")
 
         hidden = creation.startswith("inline_hidden")
         if hidden:
@@ -935,7 +939,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
         ]
 
 
-@pytest.mark.parametrize(
+_encrypted_fk_clusters = pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
         _quepaxa_backend(auth_enabled=True, protect_quepaxa_replica=True),
@@ -951,6 +955,138 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     ],
     indirect=True,
 )
+
+
+@pytest.fixture
+def _preparation_authority(monkeypatch):
+    monkeypatch.setenv("ANTFLY_SQL_PREPARATION_SECRET", os.urandom(32).hex())
+    monkeypatch.setenv("ANTFLY_SQL_PREPARATION_ISSUER", "mixed-owner-test")
+
+
+@_encrypted_fk_clusters
+@pytest.mark.usefixtures("_preparation_authority")
+def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    cluster._enroll_store_roots(prepare_pq=True)
+    voter = (
+        1
+        if cluster.backend == "quepaxa"
+        else cluster.metadata_stable_leader_id(timeout_s=30)
+    )
+    assert voter, cluster.debug_logs()
+    metadata = cluster.metadata_admin_urls[voter - 1]
+
+    def boot(index, phase="ready", after=0):
+        def observe():
+            reply = _boot_observation(metadata, node=cluster.data_node_ids[index])
+            if (
+                reply
+                and reply["registration_current"]
+                and reply.get("sql_binding_pq_key_id")
+            ):
+                record = reply["record"]
+                if record and record["generation"] > after and record["phase"] == phase:
+                    return record
+            return None
+
+        result = wait_until(observe, timeout_s=70, interval_s=0.2)
+        assert result, cluster.debug_logs()
+        return result
+
+    def stop(index, clean):
+        proc = cluster.data_procs[index]
+        proc.send_signal(signal.SIGTERM if clean else signal.SIGKILL)
+        assert proc.wait(timeout=30) == (0 if clean else -signal.SIGKILL), (
+            cluster.debug_logs()
+        )
+
+    # Force the parent onto the second eligible owner, then bring back the
+    # lowest numbered owner for the child. Check the signed placement below.
+    stop(0, True)
+    if cluster.backend == "quepaxa":
+        stop(1, True)
+        cluster.restart_crashed_node(metadata=False, index=1)
+    parent_boot = boot(1)
+    parent_api = cluster.data_api_urls[1]
+    parent = _sql(
+        cluster,
+        "CREATE UNLOGGED TABLE remote_parent (id BIGINT PRIMARY KEY)",
+        api_url=parent_api,
+    )
+    parent_id = int(parent["ddl_receipt"]["table_id"])
+    _sql(cluster, "INSERT INTO remote_parent VALUES (42)", api_url=parent_api)
+    cluster.restart_crashed_node(metadata=False, index=0)
+    child_boot = boot(0)
+    writer = cluster.data_api_urls[0]
+
+    def sql(statement):
+        return _sql(cluster, statement, api_url=writer)
+
+    sql(
+        "CREATE UNLOGGED TABLE remote_child (id BIGINT PRIMARY KEY, parent_id BIGINT, "
+        "CONSTRAINT remote_fk FOREIGN KEY (parent_id) REFERENCES remote_parent(id))"
+    )
+
+    def public_id(name):
+        response = requests.get(
+            writer + "/tables/" + name,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=5,
+        )
+        if response.ok:
+            return int(response.json()["table_id"])
+        return None
+
+    child_id = wait_until(lambda: public_id("remote_child"), timeout_s=45)
+    assert child_id, cluster.debug_logs()
+
+    def image(index, table):
+        node = cluster.data_node_ids[index]
+        receipt = _boot_observation(metadata, table, node=node)["initialized"]
+        assert receipt["version"] == 2 and receipt["identity"]["node_id"] == node
+        return receipt
+
+    assert wait_until(
+        lambda: _single_range_enforced(writer, "remote_child"), timeout_s=30
+    ), cluster.debug_logs()
+    original_parent = image(1, parent_id)
+    original_child = image(0, child_id)
+    assert sql("INSERT INTO remote_child VALUES (1, 42)")["rows_affected"] == 1
+    stop(0, False)
+    cluster.restart_crashed_node(metadata=False, index=0)
+    restarted = boot(0, after=child_boot["generation"])
+    assert restarted["unclean_restart"]
+    assert boot(1) == parent_boot
+    assert image(1, parent_id) == original_parent
+    replacement = public_id("remote_child")
+    assert replacement and replacement != child_id
+    assert wait_until(
+        lambda: _single_range_enforced(writer, "remote_child"), timeout_s=30
+    ), cluster.debug_logs()
+    new_child = image(0, replacement)
+    assert (
+        new_child["binding"]["physical_root_incarnation"]
+        != original_child["binding"]["physical_root_incarnation"]
+    )
+    assert sql("SELECT id FROM remote_child")["rows"] == []
+    assert sql("SELECT id FROM remote_parent")["rows"] == [["42"]]
+    assert sql("INSERT INTO remote_child VALUES (2, 42)")["rows_affected"] == 1
+    rejected = requests.post(
+        writer + "/sql",
+        json={"statement": "INSERT INTO remote_child VALUES (3, 41)"},
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=30,
+    )
+    assert not rejected.ok and rejected.json()["code"] == "23503", (
+        rejected.text,
+        cluster.debug_logs(),
+    )
+    assert sql("SELECT parent_id FROM remote_child")["rows"] == [["42"]]
+
+
+@_encrypted_fk_clusters
 def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
     from test_backup_restore import _table_directory_stores, _verify_directory_key
 

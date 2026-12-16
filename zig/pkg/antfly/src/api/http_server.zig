@@ -26575,7 +26575,14 @@ pub const ApiHttpServer = struct {
                             zig017_return_error = error.UnsupportedOperation;
                             break :zig017_failure error.UnsupportedOperation;
                         };
-                        if (phase == .cutover) {
+                        if (phase != .activating and selected.parent.table.sql_persistence != null) {
+                            _ = try self.executeRestoreParentActivation(self.alloc, selected.parent.table.name, selected.range.group_id, .{
+                                .plan_id = job.value.plan.id,
+                                .fence = selected.fence,
+                                .native_owner = selected.parent.table.sql_persistence,
+                                .preparation = if (phase == .cutover) .stage else .cancel,
+                            }, context);
+                        } else if (phase == .cutover) {
                             (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
                                 break :zig017_failure error.UnsupportedOperation;
@@ -26612,7 +26619,7 @@ pub const ApiHttpServer = struct {
                                 break :zig017_failure error.RestoreValidationPending;
                             };
                         } else {
-                            const activated = (self.executeRestoreParentActivation(self.alloc, selected.parent.table.name, selected.range.group_id, .{ .plan_id = job.value.plan.id, .fence = selected.fence }, context) catch |zig017_err| {
+                            const activated = (self.executeRestoreParentActivation(self.alloc, selected.parent.table.name, selected.range.group_id, .{ .plan_id = job.value.plan.id, .fence = selected.fence, .native_owner = selected.parent.table.sql_persistence }, context) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             });
@@ -27071,7 +27078,7 @@ pub const ApiHttpServer = struct {
                                 zig017_return_error = error.RestoreSourceProofMissing;
                                 break :zig017_failure error.RestoreSourceProofMissing;
                             };
-                            _ = (self.executeRestoreParentActivation(self.alloc, parent.table.name, range.group_id, .{ .plan_id = job.value.plan.id, .fence = fence, .acknowledge = true }, context) catch |zig017_err| {
+                            _ = (self.executeRestoreParentActivation(self.alloc, parent.table.name, range.group_id, .{ .plan_id = job.value.plan.id, .fence = fence, .acknowledge = true, .native_owner = parent.table.sql_persistence }, context) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             });
@@ -27526,10 +27533,14 @@ pub const ApiHttpServer = struct {
         // Native owners validate the exact durable plan, parent fence and
         // native receipt authority in the configured receiver. They have no
         // replicated placement router to resolve before that validation.
+        try request.validate(group_id);
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.restore_parent_activation orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context);
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.RestoreValidationPending;
+        var route = if (request.native_owner) |owner|
+            try self.nativeParentDelivery(alloc, request.fence.namespace.table_id, group_id, owner, self.cfg.restore_parent_activation != null, context)
+        else
+            (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.RestoreValidationPending;
         defer route.deinit(alloc);
         switch (route) {
             .local => return (self.cfg.restore_parent_activation orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context),
@@ -27552,6 +27563,10 @@ pub const ApiHttpServer = struct {
 
     fn capturedNativeFkDelivery(self: *ApiHttpServer, alloc: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: NativeFkOwner, has_local_port: bool, context: api_operation.RequestContext) !table_router.GroupRoute {
         if (!context.setting_admin or !context.fk_generation_publication_authority) return error.Forbidden;
+        return self.nativeParentDelivery(alloc, table_id, group_id, descriptor, has_local_port, context);
+    }
+
+    fn nativeParentDelivery(self: *ApiHttpServer, alloc: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: NativeFkOwner, has_local_port: bool, context: api_operation.RequestContext) !table_router.GroupRoute {
         try descriptor.validate();
         if (has_local_port and try @import("group_work_ownership.zig").mayCoordinate(self.cfg.relational_maintenance_leadership, alloc, table_id, group_id, descriptor, .retirement, context)) return .local;
         // Native groups have no Raft placement. Select the exact data store;

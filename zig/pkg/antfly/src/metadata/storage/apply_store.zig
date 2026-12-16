@@ -49733,6 +49733,32 @@ pub const ApplyStore = struct {
         if (!std.mem.eql(u8, &job.plan.id, &id) or !std.mem.eql(u8, &job.plan_digest, &try job.plan.digest(a))) return error.InvalidRestoreStaging;
         const progress_raw = (try stagingGet(txn, try restore_staging.progressKey(&key, metadata_group_id, id))) orelse return error.InvalidRestoreStaging;
         const progress = try std.json.parseFromSliceLeaky(restore_staging.Progress, a, progress_raw, .{});
+        // An untouched parent is a public lifetime, never a hidden target.
+        // Permit only scoped parent control reads under the
+        // retained parent reservation. No plan-wide witness is issued.
+        if (owner_group) |requested| {
+            if (progress.state == .cutover or progress.state == .canceling or progress.state == .activating or progress.state == .published) {
+                for (job.plan.external_fk_parents) |parent| {
+                    const descriptor = parent.table.sql_persistence orelse continue;
+                    if (descriptor.owner_node_id != node_id or parent.ranges.len != 1 or parent.ranges[0].group_id != requested) continue;
+                    try descriptor.validate();
+                    const reservation = (try stagingGet(txn, try restore_staging.identityKey(&key, metadata_group_id, .parent_group, requested))) orelse return false;
+                    if (!std.mem.eql(u8, reservation, &id)) return false;
+                    const table_reservation = (try stagingGet(txn, try restore_staging.identityKey(&key, metadata_group_id, .parent_table, parent.table.table_id))) orelse return false;
+                    if (!std.mem.eql(u8, table_reservation, &id) or !try self.restoreExternalParentMatchesTxn(txn, metadata_group_id, parent)) return false;
+                    _ = try self.standbyRelationActivationTxn(txn, metadata_group_id, topology_protocol.sql_relation_persistence_version);
+                    const entry = (try sql_relation_lifetimes.read(a, txn, metadata_group_id, parent.table.table_id)) orelse return false;
+                    const image = entry.initialized orelse return false;
+                    const range = parent.ranges[0];
+                    if (!entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor) or
+                        range.table_id != parent.table.table_id or image.binding.table_id != range.table_id or
+                        image.binding.shard_id != metadata_table_manager.rangeDocIdentityShardId(range) or
+                        image.binding.range_id != metadata_table_manager.rangeDocIdentityRangeId(range)) return false;
+                    try image.verifyRetainedPq(txn, metadata_group_id);
+                    return true;
+                }
+            }
+        }
         for (job.plan.targets) |target| {
             const descriptor = target.table.sql_persistence orelse continue;
             if (descriptor.owner_node_id != node_id) continue;

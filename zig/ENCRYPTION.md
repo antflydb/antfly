@@ -10542,6 +10542,26 @@ metadata. An uncertain commit never triggers a second execution.
 The test configures the same SQL preparation issuer and secret across
 the participating processes and both boots.
 
+When only a published unlogged child loses its image, the surviving
+parent can belong to a different data store. The restore worker routes
+parent controls to the store captured in the plan. That store obtains
+the decision from metadata, verifies the parent fence and checks the
+native image under a lease. Metadata checks both parent reservations,
+the public lifetime and the signed initialization record. The owner
+derives retirement entries from the plan and releases its fence only
+after publication and verification of the activation receipt.
+
+A drain can retain a hidden owner while a transaction is outstanding.
+Resolution and acknowledgement can use that handle only when the close
+failed with pending recovery and the admitted descriptor still matches,
+including its restore bootstrap. New work cannot borrow a retired handle.
+
+The [distinct-owner test](e2e/antfly/test_sql_boot_enrollment.py)
+checks the surviving parent image and row, a fresh empty child, and
+foreign-key enforcement on the replacement. Parent-side deletion,
+interrupted validation and rolling upgrades still need qualification.
+Use upgraded data and metadata members for cross-owner recovery.
+
 Decoder 347 adds recovery for an unpublished unlogged child when the
 child and every parent lost their images on the same owner. Upgrade the
 data owner and metadata members before relying on automatic cancellation.

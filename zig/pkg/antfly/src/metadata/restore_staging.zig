@@ -2261,6 +2261,38 @@ pub const AuthorityResponse = struct {
         if (self.job_json) |json| if (json.len == 0 or json.len > max_encoded_bytes) return error.InvalidRestoreStaging;
     }
 
+    /// Keep preparation, cancellation, activation and acknowledgement on
+    /// the same read-index contract. The returned parent borrows the parsed job.
+    pub const ParentControl = struct {
+        job: std.json.Parsed(Job),
+        parent: ExternalFkParent,
+    };
+
+    pub fn parentControl(self: AuthorityResponse, alloc: std.mem.Allocator, request: AuthorityRequest, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence, expected: State) !ParentControl {
+        try self.validate(request);
+        switch (expected) {
+            .cutover, .canceling, .activating => if (request.receipt != null) return error.RestoreActivationDecisionMissing,
+            .published => if (request.receipt == null or request.receipt.?.state != .activating or request.receipt.?.owner_group != fence.owner_group_id) return error.RestoreActivationDecisionMissing,
+            else => return error.RestoreActivationDecisionMissing,
+        }
+        if (!request.include_plan or request.owner_group != fence.owner_group_id or fence.role != .truncate_parent or
+            self.progress == null or self.progress.?.state != expected or self.job_json == null) return error.RestoreActivationDecisionMissing;
+        var job = try std.json.parseFromSlice(Job, alloc, self.job_json.?, .{});
+        errdefer job.deinit();
+        if (job.value.state != expected or job.value.revision != self.progress.?.revision or
+            job.value.completed_owners != self.progress.?.completed_owners or
+            !std.mem.eql(u8, &job.value.plan.id, &self.plan_id) or
+            !std.mem.eql(u8, &job.value.plan_digest, &try job.value.plan.digest(alloc))) return error.RestoreActivationDecisionMissing;
+        try job.value.plan.validate(alloc);
+        for (job.value.plan.external_fk_parents) |parent| {
+            if (parent.table.table_id != fence.namespace.table_id) continue;
+            for (parent.fences) |candidate| {
+                if (candidate.eql(fence)) return .{ .job = job, .parent = parent };
+            }
+        }
+        return error.RestoreActivationDecisionMissing;
+    }
+
     /// Validate a parent activation decision from a *direct*, authenticated
     /// leader read-index response. These fields are not a signed bearer token:
     /// passing a coordinator-provided copy to the storage apply path would be
@@ -2273,31 +2305,12 @@ pub const AuthorityResponse = struct {
         fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence,
         pending: @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.Pending,
     ) !ParentActivationDecision {
-        try self.validate(request);
         const acknowledging = request.receipt != null;
-        const expected_state: State = if (acknowledging) .published else .activating;
-        if (!request.include_plan or request.owner_group != fence.owner_group_id or
-            (request.receipt != null and (request.receipt.?.state != .activating or request.receipt.?.owner_group != fence.owner_group_id)) or
-            self.progress == null or self.progress.?.state != expected_state or
-            self.job_json == null or !pending.fence.eql(fence) or fence.role != .truncate_parent)
-            return error.RestoreActivationDecisionMissing;
-        var job = try std.json.parseFromSlice(Job, alloc, self.job_json.?, .{});
-        defer job.deinit();
-        if (job.value.state != expected_state or job.value.revision != self.progress.?.revision or
-            job.value.completed_owners != self.progress.?.completed_owners or
-            !std.mem.eql(u8, &job.value.plan.id, &self.plan_id) or
-            !std.mem.eql(u8, &job.value.plan_digest, &pending.plan_digest) or
-            !std.mem.eql(u8, &job.value.plan_digest, &try job.value.plan.digest(alloc)))
-            return error.RestoreActivationDecisionMissing;
-        try job.value.plan.validate(alloc);
-        const parent = for (job.value.plan.external_fk_parents) |candidate| {
-            if (candidate.table.table_id == fence.namespace.table_id) break candidate;
-        } else return error.RestoreActivationDecisionMissing;
-        const planned_fence = for (parent.fences) |candidate| {
-            if (candidate.owner_group_id == fence.owner_group_id) break candidate;
-        } else return error.RestoreActivationDecisionMissing;
-        if (!planned_fence.eql(fence) or parent.foreign_keys.len != pending.entryCount())
-            return error.RestoreActivationDecisionMissing;
+        var control = try self.parentControl(alloc, request, fence, if (acknowledging) .published else .activating);
+        defer control.job.deinit();
+        const parent = control.parent;
+        if (!pending.fence.eql(fence) or !std.mem.eql(u8, &control.job.value.plan_digest, &pending.plan_digest) or
+            parent.foreign_keys.len != pending.entryCount()) return error.RestoreActivationDecisionMissing;
         for (parent.foreign_keys) |fk| {
             if (!pending.containsTransition(fk.child_table_id, fk.generation, fk.next_generation)) return error.RestoreActivationDecisionMissing;
             const reference: @import("antfly_local_sources").storage_db_relational_integrity_contract.Reference = .{
@@ -2846,6 +2859,20 @@ test "relational integrity restore staging pins an untouched FK parent and exact
     const job_json = try std.json.Stringify.valueAlloc(alloc, Job{ .plan = plan, .plan_digest = digest, .state = .activating, .revision = 4 }, .{});
     defer alloc.free(job_json);
     var response: AuthorityResponse = .{ .node_id = 7, .plan_id = id, .metadata_group_id = 1, .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .metadata_epoch = 9, .progress = .{ .state = .activating, .revision = 4 }, .job_json = job_json };
+    for ([_]State{ .cutover, .canceling }) |phase| {
+        var preparing = response;
+        preparing.progress.?.state = phase;
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, preparing.parentControl(alloc, request, parent_fence, phase));
+        const encoded = try std.json.Stringify.valueAlloc(alloc, Job{ .plan = plan, .plan_digest = digest, .state = phase, .revision = 4 }, .{});
+        defer alloc.free(encoded);
+        preparing.job_json = encoded;
+        var control = try preparing.parentControl(alloc, request, parent_fence, phase);
+        defer control.job.deinit();
+        try std.testing.expectEqual(parent.table.table_id, control.parent.table.table_id);
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, preparing.parentActivationDecision(alloc, request, parent_fence, pending));
+        preparing.progress.?.revision += 1;
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, preparing.parentControl(alloc, request, parent_fence, phase));
+    }
     const decision = try response.parentActivationDecision(alloc, request, parent_fence, pending);
     try std.testing.expectEqual(@as(u64, 501), decision.owner_group_id);
     var ack_request = request;

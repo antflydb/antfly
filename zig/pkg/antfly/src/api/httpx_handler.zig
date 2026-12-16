@@ -3861,10 +3861,13 @@ pub const AntflyApiHandler = struct {
         defer parsed.deinit();
         parsed.value.validate(params.group_id) catch return textResponse(ctx, 400, "invalid parent activation scope");
         const port = self.api_server.cfg.restore_parent_activation orelse return textResponse(ctx, 503, "parent activation unavailable");
-        const result = port.execute(ctx.allocator, params.table_name, params.group_id, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
-            error.RestoreStagingScopeChanged, error.RestoreActivationDecisionMissing, error.IntegrityTopologyChanged, error.GenerationRetirementChanged => textResponse(ctx, 409, "parent activation proof changed"),
-            error.Canceled, error.Cancelled => textResponse(ctx, 408, "parent activation canceled"),
-            else => textResponse(ctx, 503, "parent activation must be retried"),
+        const result = port.execute(ctx.allocator, params.table_name, params.group_id, parsed.value, operationContext(ctx, null)) catch |err| {
+            std.log.debug("restore parent control deferred group_id={d} err={s}", .{ params.group_id, @errorName(err) });
+            return switch (err) {
+                error.RestoreStagingScopeChanged, error.RestoreActivationDecisionMissing, error.IntegrityTopologyChanged, error.GenerationRetirementChanged => textResponse(ctx, 409, "parent activation proof changed"),
+                error.Canceled, error.Cancelled => textResponse(ctx, 408, "parent activation canceled"),
+                else => textResponse(ctx, 503, "parent activation must be retried"),
+            };
         };
         return ctx.json(result);
     }

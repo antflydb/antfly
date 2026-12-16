@@ -20909,7 +20909,17 @@ pub const DataServer = struct {
         const retirement = @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement;
         try context.ensureActive();
         try input.validate(group_id);
+        const native = if (input.native_owner) |descriptor| blk: {
+            const source = try self.ensureKernelOwnerSource();
+            const proof = (try source.nativeGroupProofAtRoot(alloc, group_id, table_name, context)) orelse return error.SqlRelationOwnerChanged;
+            const image = proof.initialized;
+            if (!image.descriptor.eql(descriptor) or image.table_id != input.fence.namespace.table_id or
+                image.shard_id != input.fence.namespace.shard_id or image.range_id != input.fence.namespace.range_id)
+                return error.SqlRelationOwnerChanged;
+            break :blk source;
+        } else null;
         const raft_leader = blk: {
+            if (native != null) break :blk null;
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse break :blk null;
@@ -20921,13 +20931,13 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const read_source = self.read_source.source();
         const owner_node = if (raft_leader) |leader| leader.node_id else blk: {
             _ = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            var identity_response = (try read_source.lookupGroupLocal(scratch, group_id, table_name, "", .{ .relational_topology_json = "{\"mode\":\"identity\"}" }, .read_index)) orelse return error.GenerationRetirementPending;
+            var identity_response = (try self.fkGenerationLookup(scratch, group_id, table_name, native != null, .identity, context)) orelse return error.GenerationRetirementPending;
             defer identity_response.deinit(scratch);
             const identity = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, scratch, identity_response.json, .{});
             if (!identity.namespace.eql(input.fence.namespace) or identity.generation_handoff_receipt_authority != .native) return error.UnsupportedEmptyGenerationAuthority;
+            if (input.native_owner) |descriptor| break :blk descriptor.owner_node_id;
             var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.RestoreStagingScopeChanged;
             defer self.status_source.freeAdminSnapshot(&snapshot);
             var local_owner: ?u64 = null;
@@ -20938,8 +20948,29 @@ pub const DataServer = struct {
             }
             break :blk local_owner orelse return error.RestoreStagingScopeChanged;
         };
+        if (input.preparation) |action| {
+            // Derive every transition from the metadata decision. The caller
+            // supplies neither a batch nor a list of generations to retire.
+            const request: staging.AuthorityRequest = .{ .node_id = owner_node, .plan_id = input.plan_id, .include_plan = true, .owner_group = group_id };
+            var authority = try self.status_source.getRestoreStagingAuthority(alloc, request, context);
+            defer authority.deinit(alloc);
+            var control = try authority.parentControl(scratch, request, input.fence, if (action == .stage) .cutover else .canceling);
+            defer control.job.deinit();
+            const job = control.job.value;
+            const parent = control.parent;
+            if (!std.mem.eql(u8, parent.table.name, table_name) or parent.fences.len != 1 or
+                !(parent.table.sql_persistence orelse return error.RestoreStagingScopeChanged).eql(input.native_owner.?)) return error.RestoreStagingScopeChanged;
+            try context.ensureActive();
+            try native.?.applyNativeRestoreParent(alloc, group_id, table_name, input.native_owner.?, .{ .fence = input.fence, .action = if (action == .stage) .begin else .cancel }, context);
+            if (action == .stage) {
+                const entries = try scratch.alloc(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.ParentRetirementEntry, parent.foreign_keys.len);
+                for (parent.foreign_keys, entries) |fk, *entry| entry.* = .{ .child_table_id = fk.child_table_id, .child_table_name = fk.child_table_name, .constraint_name = fk.constraint_name, .generation = fk.generation, .next_generation = fk.next_generation };
+                try native.?.applyNativeRestoreParent(alloc, group_id, table_name, input.native_owner.?, .{ .fence = input.fence, .action = .stage_parent_retirement, .parent_retirement = .{ .plan_digest = job.plan_digest, .entries = entries } }, context);
+            }
+            return .{ .receipt = job.plan_digest };
+        }
         const activation = blk: {
-            var response = (try read_source.lookupGroupLocal(scratch, group_id, table_name, "", .{ .relational_topology_json = "{\"mode\":\"parent_activation\"}" }, .read_index)) orelse return error.GenerationRetirementPending;
+            var response = (try self.fkGenerationLookup(scratch, group_id, table_name, native != null, .parent_activation, context)) orelse return error.GenerationRetirementPending;
             defer response.deinit(scratch);
             const status = (try std.json.parseFromSliceLeaky(?retirement.OwnerStatus, scratch, response.json, .{ .allocate = .alloc_always })) orelse return error.GenerationRetirementPending;
             if (!status.fence.eql(input.fence)) return error.IntegrityTopologyChanged;
@@ -20963,13 +20994,15 @@ pub const DataServer = struct {
             const batch: antfly.db.types.BatchRequest = .{ .relational_topology = .{ .action = if (input.acknowledge) .acknowledge_parent_retirement else .activate_parent_retirement, .fence = input.fence, .parent_activation = .{ .plan_id = input.plan_id, .plan_digest = activation.plan_digest, .publication_digest = publication_digest } } };
             if (raft_leader) |leader| {
                 try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, .{ .discovery = .cached, .required_local_term = leader.term });
+            } else if (native) |source| {
+                try source.applyNativeRestoreParent(alloc, group_id, table_name, input.native_owner.?, batch.relational_topology.?, context);
             } else {
                 _ = (try self.kernel_owner_source.?.writeSource().batchGroupLocal(alloc, group_id, table_name, batch)) orelse return error.GenerationRetirementPending;
             }
         }
         // A lost acknowledgement is recovered from the owner-local replicated
         // receipt, not by trusting a repeated coordinator claim.
-        var response = (try read_source.lookupGroupLocal(scratch, group_id, table_name, "", .{ .relational_topology_json = "{\"mode\":\"parent_activation\"}" }, .read_index)) orelse return error.RestoreValidationPending;
+        var response = (try self.fkGenerationLookup(scratch, group_id, table_name, native != null, .parent_activation, context)) orelse return error.RestoreValidationPending;
         defer response.deinit(scratch);
         const status = (try std.json.parseFromSliceLeaky(?retirement.OwnerStatus, scratch, response.json, .{ .allocate = .alloc_always })) orelse return error.RestoreValidationPending;
         const receipt = try retirement.activationReceipt(input.fence, activation.plan_digest, publication_digest);

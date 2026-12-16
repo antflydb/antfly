@@ -9366,6 +9366,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         coverage,
         status,
         retirement_status,
+        parent_activation,
         public_schema,
         initial_child_preflight,
         pub fn options(self: NativeFkRead, context: request_operation.RequestContext) db_types.LookupOptions {
@@ -9393,6 +9394,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     result.relational_topology_json = "{\"mode\":\"public_schema\"}";
                     result.fk_generation_source_control = true;
                 },
+                .parent_activation => result.relational_topology_json = "{\"mode\":\"parent_activation\"}",
                 .initial_child_preflight => result.relational_topology_json = "{\"mode\":\"initial_child_preflight\"}",
             }
             return result;
@@ -9825,6 +9827,31 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         // Drain never opens, recreates, un-retires or marks an image clean.
         return error.SqlRelationOwnerUnavailable;
+    }
+
+    /// Only the restore receiver, after reading the exact parent decision,
+    /// may submit these topology controls. Recheck the image under the lease
+    /// that actually applies the command, including on idempotent retries.
+    pub fn applyNativeRestoreParent(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, command: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Command, context: request_operation.RequestContext) !void {
+        if (command.fence.role != .truncate_parent or command.fence.owner_group_id != group) return error.RestoreStagingScopeChanged;
+        switch (command.action) {
+            .begin, .cancel, .stage_parent_retirement, .activate_parent_retirement, .acknowledge_parent_retirement => {},
+            else => return error.InvalidBatchRequest,
+        }
+        const normalized = try platformDeadlineContext(context);
+        if (self.replication_write_gate) |gate| try gate.check();
+        var lease = try self.acquireControlWithControls(group, table, .{ .allow_deferred_catalog = true, .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
+        defer lease.deinit();
+        const descriptor = lease.entry.sql_persistence orelse return error.SqlRelationOwnerChanged;
+        const identity = lease.entry.identity;
+        if (!descriptor.eql(expected) or identity.table_id != command.fence.namespace.table_id or
+            identity.shard_id != command.fence.namespace.shard_id or identity.range_id != command.fence.namespace.range_id)
+            return error.SqlRelationOwnerChanged;
+        const body = try table_writes.encodeStorageKernelBatchRequest(alloc, .{ .relational_topology = command });
+        defer alloc.free(body);
+        try normalized.ensureActive();
+        var result = try lease.owner().batchJson(table, body);
+        defer result.deinit();
     }
 
     pub fn applyFkGenerationNative(
@@ -13963,6 +13990,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (req.restore_staging_scope) |scope| {
             var descriptor = try self.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, restoreDescriptorUseForBatch(req), context);
             defer descriptor.deinit(alloc);
+            // A concurrent drain can retire the hidden image between
+            // PREPARE and RESOLVE. A failed close retains the transaction
+            // on that exact handle. Let only phase two finish its debt
+            // after rejoining the plan and checking the full bootstrap.
+            if (req.transaction) |txn| switch (txn) {
+                .resolve, .acknowledge, .acknowledge_many => {
+                    if (try self.acquireRetainedNativeDecisionDebt(group_id, table_name, descriptor.view())) |retained| return retained;
+                },
+                else => {},
+            };
             const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
             defer alloc.free(path);
             return self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation, .native_published_restore = try publishedRestoreBatchSelection(alloc, group_id, descriptor.view(), req) });
