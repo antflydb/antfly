@@ -429,6 +429,27 @@ class HybridProofPolicy(unittest.TestCase):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_composed_queries_revalidate_all_workers_and_saved_source(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("fn handleAdmittedPublicGlobalMultiQueryWithCancellation(")
+        end = source.index("fn publicQueryOperationErrorResponseWithRetryHint(", start)
+        flow = "".join(t.value for t in tokens(source[start:end]))
+        execute = flow.index("varresult=composed.execute(")
+        self.assertIn(".buffered_reads=&lane.reads,", flow[:execute])
+        self.assertIn("trylane.reads.record(identity,binding.physical,", flow[:execute])
+        self.assertIn("lane.revision=resolver.revision;", flow[:execute])
+        finish = flow.index(
+            "lane.reads.revalidate(self,authenticated_identity,request,lane.revision)"
+        )
+        self.assertIn(
+            "for(runner.lanes[0..runner.lane_count])|lane|", flow[execute:finish]
+        )
+        self.assertIn(
+            "LiveRootRead.init(&authenticated_identity,name,request)", flow[finish:]
+        )
+        self.assertIn("grant.revalidate(self.alloc)", flow[finish:])
+        self.assertEqual(flow[finish:].count("returnresult;"), 1)
+
     def test_buffered_queries_revalidate_before_batch_delivery(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn handlePublicTableMultiQueryWithCancellation(")

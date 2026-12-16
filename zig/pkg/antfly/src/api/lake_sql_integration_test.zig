@@ -793,7 +793,7 @@ test "lake SQL object table native API binds storage and fails closed on policy 
     const metadata_api = @import("../metadata/api.zig");
     const usermgr = @import("../usermgr/mod.zig");
     const Source = struct {
-        table: [1]metadata.TableRecord = .{.{
+        table: [2]metadata.TableRecord = .{ .{
             .table_id = 7,
             .name = "docs",
             .storage = .{ .engine = .object },
@@ -802,9 +802,19 @@ test "lake SQL object table native API binds storage and fails closed on policy 
             .min_ranges = 0,
             .desired_replica_count = 0,
             .object_storage_generation = 3,
-        }},
+        }, .{
+            .table_id = 9,
+            .name = "archive",
+            .storage = .{ .engine = .object },
+            .schema_json = @import("tables.zig").default_schema_json,
+            .indexes_json = @import("tables.zig").default_indexes_json,
+            .min_ranges = 0,
+            .desired_replica_count = 0,
+            .object_storage_generation = 1,
+        } },
         unavailable: bool = false,
         policy_reads: usize = 0,
+        change_on_read: usize = 2,
         revoke_at_release: ?*usermgr.UserManager = null,
         revoke_table: []const u8 = "docs",
         unavailable_at_release: bool = false,
@@ -832,14 +842,14 @@ test "lake SQL object table native API binds storage and fails closed on policy 
         fn authoritative(raw: *anyopaque, context: operation.RequestContext) !?metadata_api.AdminSnapshot {
             try context.ensureActive();
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.authoritative_reads += 1;
+            _ = @atomicRmw(usize, &self.authoritative_reads, .Add, 1, .monotonic);
             switch (self.recreate_on_snapshot) {
                 .none => {},
                 .table_id => self.table[0].table_id += 1,
                 .generation => self.table[0].object_storage_generation += 1,
                 .engine => self.table[0].storage.engine = .local,
             }
-            self.recreate_on_snapshot = .none;
+            if (self.recreate_on_snapshot != .none) self.recreate_on_snapshot = .none;
             return try snapshot(raw);
         }
         fn forbiddenSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
@@ -848,34 +858,44 @@ test "lake SQL object table native API binds storage and fails closed on policy 
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
         fn replace(raw: *anyopaque, expected: metadata.TableRecord, replacement: metadata.TableRecord) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (!metadata.tableDefinitionsEqual(self.table[0], expected)) return error.TableGenerationChanged;
+            const table = &self.table[if (expected.table_id == 9) @as(usize, 1) else 0];
+            if (!metadata.tableDefinitionsEqual(table.*, expected)) return error.TableGenerationChanged;
             try metadata.validateObjectTableMutation(std.testing.allocator, expected, replacement);
-            self.table[0].object_storage_identity = replacement.object_storage_identity;
+            table.object_storage_identity = replacement.object_storage_identity;
             self.bindings += 1;
         }
         fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, _: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return switch (input) {
+                .read => |request| blk: {
+                    if (request.kind != .query_source or !std.mem.eql(u8, request.name orelse "", "combined")) return error.UnexpectedCatalogCall;
+                    break :blk std.json.Stringify.valueAlloc(alloc, domain.State{ .resources = &.{.{
+                        .kind = .query_source,
+                        .id = 15,
+                        .name = "combined",
+                        .source_json = "{\"union\":[{\"table\":\"docs\"},{\"table\":\"archive\"}]}",
+                    }} }, .{});
+                },
                 .query_definition => |name| blk: {
-                    self.definition_reads += 1;
-                    if (!std.mem.eql(u8, name, "local_docs") and !std.mem.eql(u8, name, "docs")) break :blk alloc.dupe(u8, "null");
-                    break :blk std.json.Stringify.valueAlloc(alloc, domain.QueryDefinition.fromTable(if (std.mem.eql(u8, name, "local_docs")) local_table else self.table[0]), .{});
+                    _ = @atomicRmw(usize, &self.definition_reads, .Add, 1, .monotonic);
+                    if (!std.mem.eql(u8, name, "local_docs") and !std.mem.eql(u8, name, "docs") and !std.mem.eql(u8, name, "archive")) break :blk alloc.dupe(u8, "null");
+                    break :blk std.json.Stringify.valueAlloc(alloc, domain.QueryDefinition.fromTable(if (std.mem.eql(u8, name, "local_docs")) local_table else if (std.mem.eql(u8, name, "archive")) self.table[1] else self.table[0]), .{});
                 },
                 .resolve => std.json.Stringify.valueAlloc(alloc, domain.ResolvedTable.fromTable(self.table[0]), .{}),
                 .resolve_many => |request| blk: {
                     const tables = try alloc.alloc(?domain.ResolvedTable, request.targets.len);
                     defer alloc.free(tables);
                     for (request.targets, tables) |target, *table| {
-                        const resolved = if (std.mem.eql(u8, target.table, "local_docs")) local_table else self.table[0];
+                        const resolved = if (std.mem.eql(u8, target.table, "local_docs")) local_table else if (std.mem.eql(u8, target.table, "archive")) self.table[1] else self.table[0];
                         table.* = domain.ResolvedTable.fromTable(resolved);
                         if (request.include_query_definitions) table.*.?.query_definition = domain.QueryDefinition.fromTable(resolved);
                     }
                     break :blk std.json.Stringify.valueAlloc(alloc, domain.ResolvedMany{ .revision = 1, .tables = tables }, .{});
                 },
                 .policy_publication_status => blk: {
-                    self.policy_reads += 1;
+                    const counter = @atomicRmw(usize, &self.policy_reads, .Add, 1, .monotonic) + 1;
                     if (self.unavailable) return error.RowPolicyCatalogChanged;
-                    if (self.policy_reads == 2) {
+                    if (counter == self.change_on_read) {
                         if (self.unavailable_at_release) return error.RowPolicyCatalogChanged;
                         if (self.revoke_at_release) |manager| try manager.setRowFilter("reader", self.revoke_table, "{\"term\":{\"tenant\":\"a\"}}");
                     }
@@ -1001,6 +1021,8 @@ test "lake SQL object table native API binds storage and fails closed on policy 
     var permissions = [_]usermgr.Permission{
         try usermgr.Permission.initOwned(a, .table, "docs", .read),
         try usermgr.Permission.initOwned(a, .table, "local_docs", .read),
+        try usermgr.Permission.initOwned(a, .table, "archive", .read),
+        try usermgr.Permission.initOwned(a, .table, "combined", .read),
     };
     defer for (&permissions) |*permission| permission.deinit(a);
     var user = try auth.manager.createUserWithMetadata("reader", "password", &permissions, "{}");
@@ -1049,6 +1071,57 @@ test "lake SQL object table native API binds storage and fails closed on policy 
     var restored_batch = try server.handlePublicGlobalMultiQuery(mixed_body, reader);
     defer restored_batch.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), restored_batch.status);
+
+    // Publish one matching document on each source, independent of the
+    // earlier WAL-only write. Let the production scheduler admit workers.
+    for ([_][]const u8{ "docs", "archive" }) |name| {
+        var publish = (try server.tryObjectTableRequest(name, .post, "batch", "{\"inserts\":{\"z\":{\"body\":\"composed\"}},\"sync_level\":\"full_index\"}", null, .{})).?;
+        defer publish.deinit(a);
+        try std.testing.expectEqual(@as(u16, 201), publish.status);
+    }
+    server.source_query_concurrency = true;
+    // Both sources have produced a count when final authorization begins.
+    // A new predicate on the first source invalidates the entire aggregate.
+    const union_body =
+        \\{"source":{"union":[{"table":"docs"},{"table":"archive"}]},"source_ranking":"rrf","count":true,"full_text_search":{"query":"body:composed"}}
+    ;
+    source.policy_reads = 0;
+    source.change_on_read = 5;
+    source.revoke_at_release = &auth.manager;
+    source.revoke_table = "docs";
+    var denied_union = try server.handlePublicGlobalMultiQuery(union_body, reader);
+    defer denied_union.deinit(a);
+    try std.testing.expectEqualStrings("{\"error\":\"forbidden\"}", denied_union.body);
+    try std.testing.expectEqual(5, source.policy_reads);
+    try std.testing.expectEqual(@as(u16, 403), denied_union.status);
+    source.revoke_at_release = null;
+    source.policy_reads = 0;
+    try auth.manager.removeRowFilter("reader", "docs");
+    var restored_union = try server.handlePublicGlobalMultiQuery(union_body, reader);
+    defer restored_union.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), restored_union.status);
+    try std.testing.expectEqual(6, source.policy_reads);
+    var total = try std.json.parseFromSlice(std.json.Value, a, restored_union.body, .{});
+    defer total.deinit();
+    try std.testing.expectEqual(2, total.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("total").?.object.get("value").?.integer);
+
+    const saved_body =
+        \\{"source":{"saved":"combined"},"source_ranking":"rrf","count":true,"full_text_search":{"query":"body:composed"}}
+    ;
+    source.policy_reads = 0;
+    source.change_on_read = 6;
+    source.revoke_at_release = &auth.manager;
+    source.revoke_table = "combined";
+    var denied_saved = try server.handlePublicGlobalMultiQuery(saved_body, reader);
+    defer denied_saved.deinit(a);
+    try std.testing.expectEqual(6, source.policy_reads);
+    try std.testing.expectEqual(@as(u16, 403), denied_saved.status);
+    source.revoke_at_release = null;
+    try auth.manager.removeRowFilter("reader", "combined");
+    var restored_saved = try server.handlePublicGlobalMultiQuery(saved_body, reader);
+    defer restored_saved.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), restored_saved.status);
+    try std.testing.expectEqualStrings(restored_union.body, restored_saved.body);
 
     // Ordinary tables must not need an admin or authoritative snapshot.
     source.table[0].storage.engine = .local;

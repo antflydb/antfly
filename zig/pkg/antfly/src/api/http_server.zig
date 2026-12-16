@@ -30314,12 +30314,14 @@ pub const ApiHttpServer = struct {
             var composed_body = body;
             var expanded_body: ?[]u8 = null;
             defer if (expanded_body) |bytes| self.alloc.free(bytes);
+            var saved_source: ?[]const u8 = null;
             var source_value = source_root.value.object.get("source").?;
             if (source_value == .object) if (source_value.object.get("saved")) |saved| {
                 const definition_started = @import("antfly_platform").time.monotonicNs();
                 defer composed_profile.record(&self.lake_query_metrics, .composed_definition, definition_started);
                 if (source_value.object.count() != 1 or saved != .string) return self.publicQueryOperationErrorResponse("", body, error.InvalidQueryRequest);
-                if (!admittedTablePermissionAllowed(authenticated_identity, saved.string, .read)) return contextual_operations.jsonErrorAlloc(self.alloc, 403, "forbidden");
+                saved_source = saved.string;
+                if (!try tablePermissionCurrentlyAllowed(authenticated_identity, saved.string, .read)) return contextual_operations.jsonErrorAlloc(self.alloc, 403, "forbidden");
                 const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .cancellation = if (cancellation) |cancel| cancel.token() else .none };
                 const bytes = try self.source.systemCatalog(self.alloc, context, .{ .read = .{ .kind = .query_source, .name = saved.string } });
                 defer self.alloc.free(bytes);
@@ -30354,6 +30356,11 @@ pub const ApiHttpServer = struct {
                     scope: @import("lake_index_text_query.zig").Scope,
                     profile: @import("lake_query_metrics.zig").ComposedProfile = .{},
                     cancellation: http_common.RequestCancellation,
+                    // Worker-local across refills. Bind grants to the same
+                    // catalog revision and memory budget as this source.
+                    read_arena: std.heap.ArenaAllocator,
+                    reads: BufferedQueryReads,
+                    revision: ?u64 = null,
                 };
                 fn checkpoint(raw: *anyopaque) !void {
                     const runner: *@This() = @ptrCast(@alignCast(raw));
@@ -30368,8 +30375,9 @@ pub const ApiHttpServer = struct {
                     errdefer a_.destroy(lane);
                     const owned_name = try a_.dupe(u8, name);
                     errdefer a_.free(owned_name);
-                    lane.* = .{ .runner = coordinator, .name = owned_name, .scope = undefined, .cancellation = .fromToken(if (coordinator.cancellation) |cancel| cancel.token() else .none) };
+                    lane.* = .{ .runner = coordinator, .name = owned_name, .scope = undefined, .read_arena = .init(a_), .reads = undefined, .cancellation = .fromToken(if (coordinator.cancellation) |cancel| cancel.token() else .none) };
                     try coordinator.lake_scope.initChild(&lane.scope);
+                    lane.reads = BufferedQueryReads.init(lane.read_arena.allocator());
                     coordinator.lanes[coordinator.lane_count] = lane;
                     coordinator.lane_count += 1;
                     return lane;
@@ -30434,7 +30442,7 @@ pub const ApiHttpServer = struct {
                     } else query;
                     var identity = try cloneCatalogIdentity(a, runner.identity);
                     defer if (identity) |*owned| owned.deinit(a);
-                    var resolver = CatalogQueryResolver{ .arena = scratch, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
+                    var resolver = CatalogQueryResolver{ .arena = scratch, .buffered_reads = &lane.reads, .revision = lane.revision, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
                     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = runner.deadline, .cancellation = lane.cancellation.token() };
                     var binding = binding: {
                         const started = @import("antfly_platform").time.monotonicNs();
@@ -30476,6 +30484,8 @@ pub const ApiHttpServer = struct {
                     };
                     if (response.status != 200) return response;
                     errdefer response.deinit(runner.server.alloc);
+                    try lane.reads.record(identity, binding.physical, if (binding.join) |*value| value else null);
+                    lane.revision = resolver.revision;
                     var after = (try runner.server.source.linearizableSnapshot(context)) orelse return error.UnsupportedQueryRequest;
                     defer runner.server.source.freeAdminSnapshot(&after);
                     const current = tables_api.findTableByName(&after, binding.physical) orelse return error.CatalogGenerationChanged;
@@ -30529,12 +30539,38 @@ pub const ApiHttpServer = struct {
                 composed_profile.io = runner.lake_scope.ioSnapshot();
                 runner.lake_scope.deinit();
                 for (runner.lanes[0..runner.lane_count]) |lane| {
+                    lane.read_arena.deinit();
                     runner.lake_scope.budget.allocator().free(lane.name);
                     runner.lake_scope.budget.allocator().destroy(lane);
                 }
             }
-            return composed.execute(self.alloc, composed_body, .{ .ptr = &runner, .execute = Runner.execute, .execute_many = Runner.executeMany, .checkpoint = Runner.checkpoint, .save_cursor = Runner.saveCursor, .load_cursor = Runner.loadCursor }) catch |err| return self.publicQueryOperationErrorResponse("", body, err);
+            var result = composed.execute(self.alloc, composed_body, .{ .ptr = &runner, .execute = Runner.execute, .execute_many = Runner.executeMany, .checkpoint = Runner.checkpoint, .save_cursor = Runner.saveCursor, .load_cursor = Runner.loadCursor }) catch |err| return self.publicQueryOperationErrorResponse("", body, err);
+            if (result.status != 200) return result;
+            // A leaf may have completed before a slow sibling, refill or
+            // cursor publication. Recheck after all workers have joined.
+            const request = api_operation.RequestContext{
+                .deadline_ns = deadline,
+                .cancellation = if (cancellation) |cancel| cancel.token() else .none,
+                .request_id = request_id,
+                .principal = if (authenticated_identity) |caller| .{ .kind = .user, .subject = caller.username } else null,
+            };
+            for (runner.lanes[0..runner.lane_count]) |lane| {
+                lane.reads.revalidate(self, authenticated_identity, request, lane.revision) catch |err| {
+                    result.deinit(self.alloc);
+                    return self.publicQueryOperationErrorResponse("", body, err);
+                };
+            }
+            if (saved_source) |name| {
+                if (LiveRootRead.init(&authenticated_identity, name, request)) |grant| {
+                    grant.revalidate(self.alloc) catch |err| {
+                        result.deinit(self.alloc);
+                        return self.publicQueryOperationErrorResponse("", body, err);
+                    };
+                }
+            }
+            return result;
         }
+
         return try self.handlePublicTableMultiQueryWithCancellation(null, body, authenticated_identity, cancellation, null, null, request_id);
     }
 

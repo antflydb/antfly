@@ -84,6 +84,11 @@ inventory.
   fresh catalog lookups. A denied input discards the whole response.
   Memory for the grant set grows with distinct scopes and projections.
   Each line still accounts for its graph grants against its own work budget.
+  Composed unions and overlays keep a separate set of grants for each
+  source under the shared query memory budget. Refills reuse the source's
+  catalog revision. After the workers finish, the coordinator rechecks each
+  source and any saved query grant before returning counts, hits or cursors.
+  These checks run sequentially and do not create an atomic policy snapshot.
   A failed stream cannot resume after a regrant.
   Revocation cannot retract bytes already delivered or interrupt an in-flight
   sink call. Rechecking between writes adds policy lookups and can repeat
