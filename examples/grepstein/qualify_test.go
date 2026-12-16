@@ -28,7 +28,7 @@ import (
 )
 
 func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T) {
-	for _, problem := range []string{"", "embedded_only", "ocr_failed", "unknown_ocr", "stale_artifact", "stale_source", "missing_page", "unqualified_source", "failed_reprocess", "in_progress", "last_error", "unknown_raw_ocr", "missing_manifest", "incomplete", "retryable_incomplete", "unknown_completion", "invalid_completion", "units_index_pending"} {
+	for _, problem := range []string{"", "embedded_only", "ocr_failed", "unknown_ocr", "stale_artifact", "stale_source", "missing_page", "unqualified_source", "pending", "unverified", "superseded", "published", "premature", "failed_reprocess", "in_progress", "last_error", "unknown_raw_ocr", "missing_manifest", "incomplete", "retryable_incomplete", "unknown_completion", "invalid_completion", "units_index_pending"} {
 		t.Run(problem, func(t *testing.T) {
 			state := t.TempDir()
 			hash := strings.Repeat("a", 64)
@@ -55,9 +55,14 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 				case strings.Contains(r.URL.Path, "/artifacts/"):
 					artifact := map[string]any{"source_url": source, "generation": 1, "unit_count": 2, "ocr_attempted_count": 2, "ocr_failed_count": 0, "route_type": "pdf", "merge_status": "converged"}
 					switch problem {
+					case "pending", "unverified", "superseded", "published":
+						artifact["reprocess"] = map[string]any{"status": problem, "requested_generation": 1}
+					case "premature":
+						artifact["reprocess"] = map[string]any{"status": "published", "requested_generation": 2}
 					case "embedded_only":
 						artifact["ocr_attempted_count"] = 0
 					case "ocr_failed":
+						artifact["reprocess"] = map[string]any{"status": "published", "requested_generation": 1}
 						artifact["ocr_failed_count"] = 1
 					case "unknown_ocr":
 						delete(artifact, "ocr_failed_count")
@@ -78,6 +83,9 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 					}
 					manifest := map[string]any{"ocr_attempted_count": artifact["ocr_attempted_count"], "ocr_failed_count": artifact["ocr_failed_count"], "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
 					switch problem {
+					case "ocr_failed":
+						manifest["incomplete_unit_count"] = 1
+						manifest["ocr_failure_details"] = []any{map[string]any{"page_number": 2, "error_message": "ocr_text failed: ReadOutputTruncated; private"}}
 					case "incomplete":
 						manifest["incomplete_unit_count"] = 1
 					case "retryable_incomplete":
@@ -112,6 +120,9 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 			}))
 			defer server.Close()
 			q, err := qualifyCorpus(server.Client(), server.URL+"/tables/corpus", state)
+			if problem == "ocr_failed" && (err == nil || !strings.Contains(err.Error(), "ReadOutputTruncated on page 2") || strings.Contains(err.Error(), "private")) {
+				t.Fatalf("missing or unsafe page diagnostic: %v", err)
+			}
 			if problem == "ocr_failed" && (q.OCRFailed != 1 || q.OCRAttempted != 2) {
 				t.Fatalf("failed OCR counts were hidden: %+v", q)
 			}
@@ -119,7 +130,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 			if problem == "embedded_only" {
 				expectedAttempts = 0
 			}
-			if problem != "" && problem != "embedded_only" {
+			if problem != "" && problem != "embedded_only" && problem != "published" {
 				if err == nil || q.Complete {
 					t.Fatalf("incomplete extraction accepted: %+v", q)
 				}
@@ -127,5 +138,19 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 				t.Fatalf("qualification failed: %+v %v", q, err)
 			}
 		})
+	}
+}
+
+func TestOCRFailureGuidance(t *testing.T) {
+	for _, code := range []string{"ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
+		f := ocrFailure{Code: code, Message: "ocr_text failed: Other; private"}
+		if got := f.guidance(); !strings.Contains(got, code) || strings.Contains(got, "private") {
+			t.Fatalf("unexpected guidance %q", got)
+		}
+	}
+	for _, message := range []string{"ocr_text failed: ReadOutputTruncatedExtra", "unexpected: PdfRenderTimeout"} {
+		if got := (ocrFailure{Message: message}).guidance(); got != "" {
+			t.Fatalf("misclassified %q", message)
+		}
 	}
 }
