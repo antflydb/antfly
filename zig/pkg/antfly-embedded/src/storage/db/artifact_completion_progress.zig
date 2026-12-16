@@ -701,8 +701,18 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     var prepared = (try discover(alloc, txn, root, claim.document_key, snapshot, .{ .group_producers = claim.group_producers, .visits = claim.visits, .bytes = claim.bytes, .time_budget_ns = null })) orelse return error.ArtifactPublicationPending;
     errdefer prepared.deinit();
     const actual = (try prepared.command()).completion.?;
-    if (actual.visits != claim.visits or !std.mem.eql(u8, &actual.before, &claim.before) or !std.mem.eql(u8, &actual.after, &claim.after)) return error.EnrichmentSourceChanged;
+    if (!std.mem.eql(u8, &actual.before, &claim.before)) return error.EnrichmentSourceChanged;
+    if (actual.visits < claim.visits) return error.ArtifactPublicationPending;
+    if (actual.visits != claim.visits or !std.mem.eql(u8, &actual.after, &claim.after)) return error.EnrichmentSourceChanged;
     return prepared;
+}
+
+/// An exact ordered retry receipt lets a replica finish its physical
+/// projection after a receipt-matching prior command found it still pending.
+pub fn orderedRetryPending(txn: anytype, command: publication.Command) !bool {
+    if (command.mode != .complete_streams or command.completion.?.group_producers) return false;
+    const rejection = (try publication.rejected(txn, command)) orelse return false;
+    return rejection.reason == .baseline_pending;
 }
 
 /// A point-checkable receiver-local receipt for grouped producer outputs.
@@ -912,6 +922,7 @@ test "ordered artifact inventory completion control verifies independent roots b
         // The sender's proof is not a completion certificate on another root.
         try std.testing.expectError(error.ArtifactPublicationPending, prepareCommand(alloc, &read, target.root_incarnation, command, receiver_plan.plan()));
     }
+    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
     {
         var txn = try source.core.store.beginWriteTxn();
         defer txn.abort();
@@ -957,6 +968,23 @@ test "ordered artifact inventory completion control verifies independent roots b
         forged.completion.?.after[0] ^= 1;
         forged.publication_digest = forged.digest();
         try std.testing.expectError(error.EnrichmentSourceChanged, prepareCommand(alloc, &read, target.root_incarnation, forged, receiver_plan.plan()));
+        try std.testing.expect(try orderedRetryPending(&read, command));
+        try std.testing.expect(!try orderedRetryPending(&read, forged));
+    }
+    {
+        const ReceiverQueue = struct {
+            fn enqueue(_: *anyopaque, _: publication.Namespace, bytes: []const u8) !void {
+                var decoded = try @import("artifact_publication_transport_codec.zig").decodeBorrowed(std.testing.allocator, bytes);
+                defer decoded.deinit();
+                try std.testing.expect(decoded.command.mode != .complete_streams);
+            }
+        };
+        target.local_execution.artifact_publication_dispatcher = .{ .ptr = &target, .enqueue = ReceiverQueue.enqueue };
+        defer target.local_execution.artifact_publication_dispatcher = null;
+        _ = try target.advanceArtifactProducerWorkPage();
+        var read = try target.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
     }
     for ([_]*db_mod.DB{ &source, &target }) |db| {
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });

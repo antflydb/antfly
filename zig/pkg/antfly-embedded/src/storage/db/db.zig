@@ -45261,12 +45261,17 @@ pub const DB = struct {
     }
 
     fn enqueueArtifactCompletion(self: *DB, scratch: Allocator, document: []const u8, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
-        const dispatcher = self.local_execution.artifact_publication_dispatcher orelse return;
+        const local = self.local_execution;
+        const dispatcher = local.artifact_publication_dispatcher orelse return;
         try self.refreshArtifactProjections(scratch, document, plan, .{});
+        const completion = @import("artifact_completion_progress.zig");
+        const can_resume_locally = local.replication_write_gate == null and local.replication_async_batch_mirror == null and
+            local.replication_async_effect_mirror == null and local.replication_async_metadata_mirror == null;
+        var deferred_command: ?@import("artifact_publication.zig").Command = null;
         var encoded: ?[]u8 = null;
         defer if (encoded) |bytes| scratch.free(bytes);
         var namespace: @import("artifact_publication.zig").Namespace = undefined;
-        var action: ?@import("artifact_completion_progress.zig").NextAction = null;
+        var action: ?completion.NextAction = null;
         defer if (action) |*value| value.deinit();
         var jobs: ?@import("artifact_unit_jobs.zig").Admission = null;
         defer if (jobs) |*value| value.deinit();
@@ -45275,12 +45280,16 @@ pub const DB = struct {
             defer read.abort();
             const owner = (try @import("../source_authority.zig").publicationOwner(&read)) orelse return error.ArtifactCatalogDrift;
             if (owner.mode != .ordered) return;
-            action = (try @import("artifact_completion_progress.zig").discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{})) orelse return;
+            action = (try completion.discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{})) orelse return;
             switch (action.?) {
                 .control => |*prepared| {
                     const command = try prepared.command();
-                    namespace = command.namespace;
-                    encoded = try @import("artifact_publication_transport_codec.zig").encodeAlloc(scratch, command);
+                    if (can_resume_locally and prepared.* == .completion and try completion.orderedRetryPending(&read, command)) {
+                        deferred_command = command;
+                    } else {
+                        namespace = command.namespace;
+                        encoded = try @import("artifact_publication_transport_codec.zig").encodeAlloc(scratch, command);
+                    }
                 },
                 .jobs => |*page| jobs = try @import("artifact_unit_jobs.zig").prepare(scratch, &read, self.root_incarnation, page, .{}),
             }
@@ -45293,6 +45302,26 @@ pub const DB = struct {
                 error.ResourceBudgetExceeded => return,
                 else => return err,
             };
+            return;
+        }
+        if (deferred_command) |command| {
+            // An ordered command already bound this exact completion. Only
+            // the receiver's physical witnesses and work revision can now
+            // discharge it, without asking the work owner to propose again.
+            var admission = self.core.snapshot_admission.acquireMutation();
+            defer admission.release();
+            try self.lockApplyForPortableRuntime();
+            defer self.core.unlockApply();
+            var txn = try self.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            if (!try completion.orderedRetryPending(&txn, command)) {
+                txn.abort();
+                return;
+            }
+            _ = try action.?.control.completion.stageCurrent(&txn, self.root_incarnation);
+            try txn.commit();
+            self.artifact_producer_scheduler.wake();
+            self.independent_maintenance.notify();
             return;
         }
         // Queue admission does not discharge work or spin the scheduler.
