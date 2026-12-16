@@ -2488,7 +2488,7 @@ def reconcile(
         }
         if rotation_progress:
             if resume_from is not None:
-                require_continuation(previous, progress)
+                require_continuation(previous, progress, recoveries["voter_recovery"])
             return progress
         # The ordinary verifier already required the entire roster and final
         # reads. Demand the exact completed checkpoint for this approval.

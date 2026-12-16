@@ -5792,6 +5792,45 @@ def test_rotation_progress_withholds_next_check_on_bad_evidence(rolling_plan, fa
     assert result["failures"] and "clusters" not in result
 
 
+@pytest.mark.parametrize(
+    "count,field,value",
+    [
+        (0, "voter", "3"),
+        (1, "scope_id", "other"),
+        (1, "required_keys", ["previous"]),
+        (1, "required_ready", ["1", "2"]),
+        (1, "group_quorums", {"group-1": 1}),
+        (1, "group_quorums", {"group-1": 2.0}),
+        (2, "required_keys", None),
+        (3, "required_ready", ["1", "2"]),
+        (3, "voter", "3"),
+    ],
+)
+def test_rotation_resume_reconstructs_prior_restart_requirements(
+    rolling_plan, tmp_path, count, field, value
+):
+    _, _, document, reconcile = rolling_plan
+    complete = deepcopy(document)
+    document["voters"] = document["voters"][:count]
+    document["final"].clear()
+    previous = reconcile(rotation_progress=True)
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps(previous))
+    document.update(complete)
+    # A later verification may have more than one additional receipt.
+    assert reconcile(rotation_progress=True, resume_from=checkpoint) == reconcile(
+        rotation_progress=True
+    )
+    step = previous["clusters"]["cluster-1"]
+    if value is None:
+        del step[field]
+    else:
+        step[field] = value
+    checkpoint.write_text(json.dumps(previous))
+    with pytest.raises(ValueError, match="history changed"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)
+
+
 @pytest.mark.parametrize("change", ["rollback", "receipt", "plan", "audit"])
 def test_rotation_resume_rejects_rewritten_history(rolling_plan, tmp_path, change):
     plan, reports, document, reconcile = rolling_plan

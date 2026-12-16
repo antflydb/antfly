@@ -43,7 +43,41 @@ def rotation_digest(plan, results):
     )
 
 
-def require_continuation(previous, current):
+def rotation_step(cluster, pin, planned, receipts, final_sha256):
+    """Project one verified receipt prefix onto the pinned restart plan."""
+    order = pin["order"]
+    count = len(receipts)
+    step = {
+        "rollout": planned[cluster, order[0]]["rollout"],
+        "membership_sha256": pin["membership_sha256"],
+        "completed": order[:count],
+        "receipt_sha256": receipts,
+        "final_sha256": final_sha256,
+        "voter_count": len(order),
+    }
+    if count < len(order):
+        if final_sha256 is not None:
+            raise ValueError("premature final verification")
+        voter = order[count]
+        member = planned[cluster, voter]
+        step.update(
+            next_check="before_restart",
+            voter=voter,
+            scope_id=member["scope_id"],
+            required_keys=sorted(set(member["stores"].values())),
+            required_ready=sorted(order),
+            group_quorums={
+                name: group["quorum"] for name, group in pin["groups"].items()
+            },
+        )
+    elif final_sha256 is None:
+        step.update(next_check="final_local_reads", required_ready=sorted(order))
+    else:
+        step["next_check"] = "verify_retirement"
+    return step
+
+
+def require_continuation(previous, current, recovery):
     """The operator supplies its trusted previous output, never a voter claim."""
     if (
         not isinstance(previous, dict)
@@ -62,33 +96,24 @@ def require_continuation(previous, current):
         or previous["clusters"].keys() != current["clusters"].keys()
     ):
         raise ValueError("rotation plan, audit or checkpoint changed")
+    planned = voter_rows(recovery["roster"], observed=False, rolling=True)
     for cluster, row in previous["clusters"].items():
         step = current["clusters"][cluster]
         if not isinstance(row, dict) or not isinstance(row.get("completed"), list):
             raise ValueError("invalid rolling checkpoint")
         count = len(row["completed"])
-        if (
-            "final_sha256" not in row
-            or row.get("membership_sha256") != step["membership_sha256"]
-            or row.get("rollout") != step["rollout"]
-            or row.get("voter_count") != step["voter_count"]
-            or row["completed"] != step["completed"][:count]
-            or row.get("receipt_sha256") != step["receipt_sha256"][:count]
-            or (
-                row.get("final_sha256") is not None
-                and row["final_sha256"] != step["final_sha256"]
-            )
-        ):
-            raise ValueError("rolling checkpoint history changed")
-        expected = (
-            "before_restart"
-            if count < step["voter_count"]
-            else "final_local_reads"
-            if row["final_sha256"] is None
-            else "verify_retirement"
+        # Reconstruct the earlier decision even when multiple restarts have
+        # since completed. Every field, including key requirements, scope and
+        # quorum, must match the verified prefix and the approved roster.
+        expected = rotation_step(
+            cluster,
+            recovery["rolling"][cluster],
+            planned,
+            step["receipt_sha256"][:count],
+            step["final_sha256"] if row.get("final_sha256") is not None else None,
         )
-        if row.get("next_check") != expected:
-            raise ValueError("invalid rolling checkpoint stage")
+        if digest(row) != digest(expected):
+            raise ValueError("rolling checkpoint history changed")
 
 
 def voter_rows(rows, *, observed, rolling=False):
@@ -246,38 +271,15 @@ def check_rolling_recovery(
             order = pin["order"]
             if any((cluster, v) in observed for v in order[completed_count:]):
                 raise ValueError("recovery observations skip a planned voter")
-            step = steps[cluster] = {
-                "rollout": planned[cluster, order[0]]["rollout"],
-                "membership_sha256": pin["membership_sha256"],
-                "completed": order[:completed_count],
-                "receipt_sha256": [
-                    digest(observed[cluster, v]) for v in order[:completed_count]
-                ],
-                "final_sha256": digest(final[cluster]) if cluster in final else None,
-                "voter_count": len(order),
-            }
-            if completed_count < len(order):
-                if cluster in final:
-                    raise ValueError("premature final verification")
-                voter = order[completed_count]
-                member = planned[cluster, voter]
-                step.update(
-                    next_check="before_restart",
-                    voter=voter,
-                    scope_id=member["scope_id"],
-                    required_keys=sorted(set(member["stores"].values())),
-                    required_ready=sorted(voters),
-                    group_quorums={
-                        name: group["quorum"] for name, group in pin["groups"].items()
-                    },
-                )
-                continue
+            steps[cluster] = rotation_step(
+                cluster,
+                pin,
+                planned,
+                [digest(observed[cluster, v]) for v in order[:completed_count]],
+                digest(final[cluster]) if cluster in final else None,
+            )
             if cluster not in final:
-                step.update(
-                    next_check="final_local_reads", required_ready=sorted(voters)
-                )
                 continue
-            step["next_check"] = "verify_retirement"
 
         result = final[cluster]
         if (
