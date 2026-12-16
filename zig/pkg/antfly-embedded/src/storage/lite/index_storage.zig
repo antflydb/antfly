@@ -1448,6 +1448,12 @@ test "lite encrypted index spills patch and verify blocks before publication" {
     defer a.free(plain_path);
     var plain = try docstore.Store.createWithOptions(a, plain_path, .{ .io = io, .reclamation = .{ .enabled = false } });
     defer plain.close();
+    const Catalog = @import("native_catalog_sink.zig").Sink;
+    const Sink = @import("../native_catalog_backend.zig").Sink;
+    var protected_catalog: Catalog = .{ .store = &docs, .allocator = a };
+    var plain_catalog: Catalog = .{ .store = &plain, .allocator = a };
+    try std.testing.expect(Sink.protectScratch(protected_catalog.sink()));
+    try std.testing.expect(!Sink.protectScratch(plain_catalog.sink()));
     {
         var small = try storage.beginAtomicWrite(a, "/small-run");
         defer small.abort();

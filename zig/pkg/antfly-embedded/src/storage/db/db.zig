@@ -106262,9 +106262,19 @@ test "db directory encryption binds index protection to the mounted primary acro
     var dir = try TestDirectory.init("unmanaged-index-protection");
     defer dir.cleanup();
     opts.primary_backend.lsm.directory_key = null;
-    var plain = try DB.open(a, dir.path(), opts);
-    defer plain.close();
-    try std.testing.expect(plain.core.index_manager.protection == .plaintext);
+    // Rebinding an encrypted table's options must not lend its key to the
+    // next mount. An explicit scratch policy must also survive rebinding.
+    for ([_]db_config.IndexProtection{ .{ .directory = &foreign }, .scratch_only, .plaintext }) |policy| {
+        opts.index_backends.protection = policy;
+        var plain = try DB.open(a, dir.path(), opts);
+        defer plain.close();
+        const actual = plain.core.index_manager.protection;
+        try std.testing.expect(actual != .directory);
+        try std.testing.expectEqual(policy.protectScratch(), actual.protectScratch());
+        try std.testing.expectEqual(policy.protectScratch(), plain.index_backends.protection.protectScratch());
+        try std.testing.expectEqual(policy.protectScratch(), actual.openIndex(.full_text, "docs").protected_scratch);
+        try std.testing.expect(actual.vectors() == null);
+    }
 }
 
 test "db directory encryption splits primary data under an independent child key" {

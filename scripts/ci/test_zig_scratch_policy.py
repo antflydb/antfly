@@ -835,6 +835,24 @@ class StorageKeyPolicy(unittest.TestCase):
             [("open", "unbound:directory_index")],
         )
 
+    def test_rebinding_indexes_preserves_scratch_without_borrowing_foreign_keys(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        config = (storage / "db/config.zig").read_text()
+        self.assertIn(
+            "resolved.protection=overrides.protection.scratchRequirement();",
+            "".join(t.value for t in tokens(config)),
+        )
+        mount = (storage / "db/protection.zig").read_text()
+        self.assertIn(
+            "options.protection=input.resolveProtection(self.indexes());",
+            "".join(t.value for t in tokens(mount)),
+        )
+        sink = (storage / "lite/native_catalog_sink.zig").read_text()
+        self.assertEqual(
+            list(operations(sink, {"page_cipher", "requiresArtifactProtection"})),
+            [("sink", "requiresArtifactProtection")],
+        )
+
     def test_mounted_indexes_inherit_child_storage(self):
         db = ROOT / "antfly-embedded/src/storage/db"
         # Only the mounted owner can open production managers. Options

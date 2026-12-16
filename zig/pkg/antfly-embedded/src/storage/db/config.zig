@@ -318,6 +318,7 @@ pub const IndexBackendOptions = struct {
     /// requirement once, even if only one native sink is present.
     pub fn resolveProtection(self: *const IndexBackendOptions, mounted: IndexProtection) IndexProtection {
         if (mounted != .plaintext) return mounted;
+        if (self.protection.protectScratch()) return .scratch_only;
         if (lsm_backend_mod.Options.childrenRequireProtectedScratch(self)) return .scratch_only;
         const Sink = persistent_mod.NativeCatalogSink;
         // New native catalog sinks participate automatically.
@@ -583,7 +584,7 @@ pub fn indexBackendOptionsForPrimary(
     // Preserve every child configuration and native sink. The borrowed
     // directory owner is the exception: only the opened primary may lend it.
     var resolved = overrides;
-    resolved.protection = .plaintext;
+    resolved.protection = overrides.protection.scratchRequirement();
     if (overrides.text_lsm_storage == null) resolved.text_main_backend = textMainBackendForPrimary(kind);
     if (overrides.dense_lsm_storage == null) resolved.dense_storage_backend = denseStorageBackendForPrimary(kind);
     if (overrides.sparse_lsm_storage == null) resolved.sparse_backend = sparseBackendForPrimary(kind);
@@ -828,7 +829,6 @@ test "index backend resolver inherits protected scratch from every child LSM" {
         if (@FieldType(IndexBackendOptions, field) == lsm_backend_mod.Options) {
             var input: IndexBackendOptions = .{};
             try std.testing.expect(input.resolveProtection(.plaintext) == .plaintext);
-            input.protection = .{ .directory = &wal };
             @field(input, field).wal_protection = &wal;
             const with_wal = indexBackendOptionsForPrimary(.lsm, null, null, null, 27, null, true, input);
             try std.testing.expect(with_wal.protection == .plaintext);

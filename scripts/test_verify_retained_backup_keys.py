@@ -145,6 +145,40 @@ def native_audit_args(inventory, retiring):
     return args if retiring is None else [*args, "--retiring-key", retiring]
 
 
+def test_pinned_native_repository_reconciles_independently_verified_streams(
+    native_inventory, capsys
+):
+    inventory, reports, _, _ = native_inventory
+    args = [*native_audit_args(inventory, "other"), "--require-key-descriptors"]
+    for index, report in enumerate(reports.values(), 1):
+        report["stream_id"] = f"{index:032x}"
+        report["key_dependency"] = dict(
+            version=1,
+            role="backup_stream",
+            scope="antfly/backup-stream-key/v1",
+            member=report["stream_id"],
+            revision=1,
+            key_reference=report["wrapping_key_id"],
+            key_version=None,
+            cipher=report["envelope_cipher"],
+            recovery="restore_and_read",
+        )
+    assert retention.main(args) == 0
+    copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert copy["status"] == "verified_other_key"
+    assert {row["key_dependency"]["member"] for row in copy["wrappers"]} == {
+        report["stream_id"] for report in reports.values()
+    }
+
+    # Both envelopes still match their individual verifier reports, but the
+    # signed cut must not account for two different objects as one stream.
+    catalog, shard = reports.values()
+    shard["stream_id"] = shard["key_dependency"]["member"] = catalog["stream_id"]
+    assert retention.main(args) == 2
+    rejected = json.loads(capsys.readouterr().out)["copies"][0]
+    assert rejected["status"] == "unverified"
+
+
 @pytest.mark.parametrize(
     ("retiring", "exit_code"),
     [("catalog-recovery", 1), ("archive-recovery", 1), ("other", 0)],

@@ -249,7 +249,7 @@ pub const Sink = struct {
 
     pub fn sink(self: *Sink) native_catalog_backend.Sink {
         return .{
-            .scratch_policy = if (self.store.file.page_cipher != null) .encrypted else .plaintext,
+            .scratch_policy = if (self.store.file.requiresArtifactProtection()) .encrypted else .plaintext,
             .ptr = self,
             .submit = submit,
             .submitTogether = submitTogether,

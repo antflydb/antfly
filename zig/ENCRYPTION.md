@@ -79,7 +79,10 @@ inventory.
   [Primary resolution](pkg/antfly-embedded/src/storage/db/config.zig)
   preserves child options and native sinks. Each new LSM child must name
   its storage provider in `storage_fields`. Only the opened primary supplies
-  the borrowed directory owner. Test encrypted staging and retained
+  the borrowed directory owner. Rebinding options to a different mount
+  preserves the requirement for encrypted scratch even when the new primary
+  has no directory key. Lite catalog sinks and index staging both derive
+  this requirement from the mounted file. Test encrypted staging and retained
   generations for each new backend.
 - **Dependencies.** Use [KeyDependency](pkg/antfly-embedded/src/common/secret_record.zig)
   for both standalone and nested inspection reports. Register the format
@@ -10925,6 +10928,10 @@ compares byte-identical local archives, native repository blobs, S3 versions
 and recovered GCS generations. Their format, stream ID, outer wrapping key,
 managed table key assignments, reported ciphers, payload type and byte count
 must agree wherever observed. Older reports can omit payload type and size.
+Pinned native repository audits require one catalog and at least one shard,
+with a distinct path, authenticated stream ID and content digest per object.
+The number of descriptors must match the verified object count. An incomplete
+or conflicting set leaves the audit unverified and blocks key retirement.
 Pinned cloud restore receipts always supply both. Repeated Lite restores of
 the same archive must yield the same document count, even when their probe
 documents and temporary destination keys differ. S3 storage encryption is

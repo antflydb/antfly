@@ -744,6 +744,39 @@ def managed_descriptors(tables, *, required=False):
     return result
 
 
+def require_repository_descriptors(copy):
+    """Bind each stream to exactly one member of this signed repository cut."""
+    rows = evidence_rows(copy["wrappers"])
+    count = copy["verified_object_count"]
+    if type(count) is not int or count != len(rows) or count < 2:
+        raise ValueError("incomplete native repository descriptors")
+    paths, streams, digests = set(), set(), set()
+    for row in rows:
+        path = row["path"]
+        if path == "catalog.afe":
+            role = "catalog"
+        else:
+            shard = re.fullmatch(r"shard-([1-9][0-9]{0,19})\.afe", path)
+            if not shard or int(shard[1]) >= 2**64:
+                raise ValueError("invalid native repository shard path")
+            role = "encrypted_shard"
+        descriptor = EnvelopeDependency.read(row, "afe", required=True)
+        digest = row["content_sha256"]
+        if (
+            row["role"] != role
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or path in paths
+            or descriptor.member in streams
+            or digest in digests
+        ):
+            raise ValueError("inconsistent native repository member")
+        paths.add(path)
+        streams.add(descriptor.member)
+        digests.add(digest)
+    if "catalog.afe" not in paths:
+        raise ValueError("missing native repository catalog")
+
+
 def require_descriptors(copy):
     """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
@@ -752,8 +785,7 @@ def require_descriptors(copy):
     elif fmt in RAFT_DIRECTORY_FORMATS or fmt == MANAGED_PRIMARY_FORMAT:
         physical_descriptors(copy, required=True)
     elif fmt == "native_repository":
-        for row in copy["wrappers"]:
-            EnvelopeDependency.read(row, "afe", required=True)
+        require_repository_descriptors(copy)
     elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
         native_archive_descriptors(copy, required=True)
     elif fmt in SINGLE_ENVELOPES:

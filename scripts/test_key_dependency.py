@@ -149,6 +149,68 @@ def test_conflicting_native_archive_claim_blocks_local_cloud_and_restore(change)
         drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
 
 
+def native_repository():
+    catalog = archive()
+    del catalog["format"]
+    catalog.update(
+        path="catalog.afe",
+        role="catalog",
+        archive_cipher=catalog.pop("cipher"),
+        content_sha256=catalog.pop("sha256"),
+    )
+    shard = dict(
+        catalog,
+        path="shard-42.afe",
+        role="encrypted_shard",
+        stream_id="cd" * 16,
+        key_dependency=envelope(member="cd" * 16),
+        content_sha256="ef" * 32,
+    )
+    return dict(
+        format="native_repository",
+        wrappers=[catalog, shard],
+        verified_object_count=2,
+    )
+
+
+@pytest.mark.parametrize(
+    "index,change",
+    [
+        (0, dict(path="shard-42.afe", role="encrypted_shard")),
+        (0, dict(path="shard-43.afe", role="encrypted_shard")),
+        (1, dict(path="catalog.afe", role="catalog")),
+        (1, dict(path="shard-042.afe")),
+        (1, dict(path="shard-18446744073709551616.afe")),
+        (0, dict(role="encrypted_shard")),
+        (0, dict(content_sha256="ef" * 32)),
+        (0, dict(stream_id="cd" * 16, key_dependency=envelope(member="cd" * 16))),
+    ],
+)
+def test_repository_member_reconciliation_blocks_key_retirement(index, change):
+    repository = native_repository()
+    args = SimpleNamespace(require_key_descriptors=True, retiring_keys={"old"})
+    assert (
+        local.retirement_result(args, repository, repository)["status"]
+        == "verified_other_key"
+    )
+    repository["wrappers"][index].update(change)
+    with pytest.raises(ValueError):
+        require_descriptors(repository)
+    assert (
+        local.retirement_result(args, repository, repository)["status"] == "unverified"
+    )
+
+
+@pytest.mark.parametrize("count", [0, 1, 2.0, True, 3])
+def test_repository_descriptors_require_a_complete_cut(count):
+    repository = native_repository()
+    repository["verified_object_count"] = count
+    if count in (0, 1):
+        repository["wrappers"] = repository["wrappers"][: int(count)]
+    with pytest.raises(ValueError):
+        require_descriptors(repository)
+
+
 def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cipher():
     row = archive()
     archive_key, kms = local.s3_dependencies(
@@ -160,15 +222,10 @@ def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cip
     assert kms.member == "99" and kms.envelope is None
     assert archive_key.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
     assert drills.lite_archive_evidence(row)["key_dependency"] == envelope()
-    repository = dict(
-        format="native_repository",
-        wrappers=[
-            dict(row, path="catalog.afe", role="catalog", archive_cipher=row["cipher"])
-        ],
-        verified_object_count=1,
-    )
+    repository = native_repository()
     require_descriptors(repository)
-    (dependency,) = local.retained_dependencies(repository, True).components
+    dependency, shard = local.retained_dependencies(repository, True).components
+    assert shard.envelope.member == "cd" * 16
     assert dependency.envelope == archive_key.envelope
     assert dependency.member == "catalog.afe" and dependency.role == "catalog"
     del repository["wrappers"][0]["key_dependency"]

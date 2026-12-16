@@ -43,6 +43,12 @@ pub const IndexProtection = union(enum) {
         return self != .plaintext;
     }
 
+    /// A policy can cross mounts, a borrowed key cannot. Inspect only the
+    /// tag, since the previous owner may already have closed.
+    pub fn scratchRequirement(self: IndexProtection) IndexProtection {
+        return if (self.protectScratch()) .scratch_only else .plaintext;
+    }
+
     /// Exhaustive even for an index stored entirely in the primary.
     fn Binding(comptime kind: Kind) type {
         return switch (kind) {
@@ -108,7 +114,7 @@ pub const Mount = struct {
     pub fn openIndexes(self: Mount, alloc: std.mem.Allocator, path: []const u8, input: @import("config.zig").IndexBackendOptions) !@import("catalog/index_manager.zig").IndexManager {
         const Manager = @import("catalog/index_manager.zig").IndexManager;
         var options = input;
-        options.protection = self.indexes();
+        options.protection = input.resolveProtection(self.indexes());
         return Manager.initWithOptions(alloc, path, options);
     }
 
