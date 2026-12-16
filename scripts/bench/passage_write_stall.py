@@ -27,6 +27,7 @@ from pathlib import Path
 import random
 import re
 import resource
+import shutil
 import socket
 import sys
 import subprocess
@@ -505,7 +506,13 @@ def check_serving_response(result, body):
 
 
 def serving_query(server, body):
-    check_serving_response(server.request("/serve_vec/query", body), body)
+    result = server.request("/serve_vec/query", body)
+    check_serving_response(result, body)
+    hits = result.get("responses", [result])[0]["hits"]["hits"]
+    ids = [hit["_id"] for hit in hits]
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("duplicate serving hit")
+    return hashlib.sha256(encoded(ids)).hexdigest()
 
 
 def verify_replacement(server, seed, last, baseline, rows, receipt):
@@ -528,7 +535,38 @@ def verify_replacement(server, seed, last, baseline, rows, receipt):
         reply = server.request("/build_vec/query", encoded(body), timeout=remaining())
         hits = reply.get("responses", [reply])[0]["hits"]["hits"]
         if not hits or hits[0]["_id"] != row["label"]:
-            raise RuntimeError("replacement did not return the expected top hit")
+            stage = "continuing_reader" if scoped else "last_ack"
+            receipt[stage + "_failure"] = dict(
+                hits=len(hits), wrong_top=bool(hits), seconds=time.monotonic() - start
+            )
+            if not scoped:
+                # Keep the original failure even if a later diagnostic succeeds.
+                checks = receipt["last_ack_failure"]
+                for label, query_filter in (
+                    ("targeted", {"ids": [row["label"]]}),
+                    ("unfiltered", None),
+                    ("repeat", body.get("filter_query")),
+                ):
+                    probe = dict(body)
+                    if query_filter is None:
+                        probe.pop("filter_query", None)
+                    else:
+                        probe["filter_query"] = query_filter
+                    try:
+                        result = server.request(
+                            "/build_vec/query", encoded(probe), timeout=remaining()
+                        )
+                        found = result.get("responses", [result])[0]["hits"]["hits"]
+                        checks[label] = dict(
+                            hits=len(found),
+                            matched=bool(found) and found[0]["_id"] == row["label"],
+                            seconds=time.monotonic() - start,
+                        )
+                    except Exception as exc:
+                        checks[label] = dict(error=type(exc).__name__)
+            raise RuntimeError(
+                f"replacement {stage} did not return the expected top hit"
+            )
 
     stop = threading.Event()
     first = threading.Event()
@@ -651,11 +689,16 @@ def await_ack(future, outstanding, interval=5):
             outstanding()
 
 
-def schedule_reads(server, queries, start, stop, records, read_start, arrivals=None):
-    def read(due, body):
+def schedule_reads(
+    server, queries, start, stop, records, read_start, arrivals=None, expected=None
+):
+    def read(due, index):
+        digest = None
         sent = time.monotonic()
         try:
-            serving_query(server, body)
+            digest = serving_query(server, queries[index])
+            if expected is not None and digest != expected[index]:
+                raise RuntimeError("serving ranking diverged from preload")
             error = None
         except Exception as exc:
             error = str(exc)
@@ -663,6 +706,8 @@ def schedule_reads(server, queries, start, stop, records, read_start, arrivals=N
             "arrival_s": due - start,
             "latency_ms": (time.monotonic() - due) * 1000,
             "dispatch_delay_ms": (sent - due) * 1000,
+            "query_index": index,
+            "ordered_ids_sha256": digest,
             "error": error,
         }
 
@@ -685,9 +730,51 @@ def schedule_reads(server, queries, start, stop, records, read_start, arrivals=N
                     {"arrival_s": due - start, "error": "eight requests outstanding"}
                 )
             else:
-                pending.append(pool.submit(read, due, queries[i % len(queries)]))
+                pending.append(pool.submit(read, due, i % len(queries)))
             i += 1
         records.extend(f.result() for f in pending)
+
+
+def server_io(server):
+    """Linux task accounting, including children of the server that exited."""
+    if sys.platform != "linux" or not isinstance(server.process, subprocess.Popen):
+        return None
+    try:
+        values = Path(f"/proc/{server.process.pid}/io").read_text()
+    except OSError:
+        return None
+    return {
+        k: int(v)
+        for k, v in (line.split(":") for line in values.splitlines())
+        if k in ("read_bytes", "write_bytes", "cancelled_write_bytes")
+    }
+
+
+def database_digest(db):
+    digest = hashlib.sha256()
+    files = 0
+    for path in sorted(db.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError("unexpected entry in synthetic preload")
+        if path.is_file():
+            files += 1
+            digest.update(path.relative_to(db).as_posix().encode() + b"\0")
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    if not files:
+        raise ValueError("empty synthetic preload")
+    return digest.hexdigest()
+
+
+def copy_preload(source, dest, contract):
+    manifest = json.loads((source / "preload.json").read_text())
+    if manifest["contract"] != contract:
+        raise ValueError("preload binary or input mismatch")
+    shutil.copytree(source / "db", dest, symlinks=True)
+    observed = database_digest(dest)
+    if observed != manifest["sha256"]:
+        raise ValueError("preload database mismatch")
+    return observed
 
 
 def run(args):
@@ -748,10 +835,37 @@ def run(args):
     }
     with args.binary.open("rb") as stream:
         receipt["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    source = getattr(args, "from_preload", None)
+    prepare_only = getattr(args, "prepare_only", False)
+    if source or prepare_only:
+        inputs = hashlib.sha256()
+        for path in serve + build:
+            inputs.update(hashlib.sha256(path.read_bytes()).digest())
+        contract = dict(
+            binary=receipt["binary_sha256"],
+            inputs=inputs.hexdigest(),
+            preload=args.preload,
+            dense_embeddings=args.dense_embeddings,
+        )
+        if source:
+            receipt["preload_sha256"] = copy_preload(source, root / "db", contract)
+    receipt["experiment_settings"] = {
+        k: os.getenv("ANTFLY_EXPERIMENT_" + k)
+        for k in (
+            "HOT_POSTING_MIB",
+            "SMALL_POSTING_WRITEBACK",
+            "PHASE_ADMISSION",
+            "SCAN_ROTATION",
+            "POSTING_ROW_DELTAS",
+        )
+    }
     control_reads, reads, latencies = [], [], []
     try:
         server.start()
         for name, paths in (("serve_vec", serve), ("build_vec", build[: len(serve)])):
+            if source:
+                server.ready(name, args.preload)
+                continue
             table = {"num_shards": 1}
             if args.dense_embeddings:
                 table["storage"] = {"dense_embeddings": args.dense_embeddings}
@@ -789,6 +903,23 @@ def run(args):
             for path in paths:
                 server.request(f"/{name}/batch", path.read_bytes())
             server.ready(name, args.preload)
+        expected = None
+        if prepare_only:
+            expected = [serving_query(server, query) for query in queries]
+            server.stop()
+            manifest = dict(
+                contract=contract,
+                sha256=database_digest(root / "db"),
+                rankings=expected,
+            )
+            (root / "preload.json").write_text(json.dumps(manifest, indent=2))
+            receipt["preparation_only"] = True
+            return
+        if source:
+            expected = json.loads((source / "preload.json").read_text())["rankings"]
+            if not isinstance(expected, list) or len(expected) != len(queries):
+                raise ValueError("missing preload rankings")
+            receipt["rankings_sha256"] = hashlib.sha256(encoded(expected)).hexdigest()
         serving_query(server, queries[0])
         stop = threading.Event()
         control_start = time.monotonic()
@@ -800,6 +931,7 @@ def run(args):
             control_reads,
             control_start,
             len(queries),
+            expected=expected,
         )
         if any(r["error"] for r in control_reads):
             raise RuntimeError(
@@ -808,6 +940,7 @@ def run(args):
         initial = server.request("/build_vec/indexes/build_vec")["status"]
         with server.lock:
             server.sequence_floor = initial["dense_replay_applied_sequence"]
+        before = server_io(server)
         start = time.monotonic()
         with ThreadPoolExecutor(1) as scheduler:
             reader = None
@@ -828,6 +961,7 @@ def run(args):
                                 stop,
                                 reads,
                                 read_start,
+                                expected=expected,
                             )
                         body = path.read_bytes()
                         key = "build_vec-" + path.stem
@@ -915,6 +1049,11 @@ def run(args):
                     )
                 server.ready("build_vec", args.preload + args.rows)
                 ready = time.monotonic()
+                after = server_io(server)
+                if before and after:
+                    receipt["replacement_process_io"] = {
+                        k: after[k] - v for k, v in before.items()
+                    }
             finally:
                 stop.set()
                 if reader is not None:
@@ -1073,6 +1212,13 @@ if __name__ == "__main__":
         "--binary", required=True, type=lambda p: Path(p).resolve(strict=True)
     )
     parser.add_argument("--output", required=True, type=lambda p: Path(p).resolve())
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument(
+        "--prepare-only", action="store_true", help="Stop after building both tables"
+    )
+    origin.add_argument(
+        "--from-preload", type=Path, help="Copy a stopped, verified synthetic preload"
+    )
     parser.add_argument("--port", type=int, default=19836)
     parser.add_argument("--preload", type=int, default=4096)
     parser.add_argument("--rows", type=int, default=16384)
