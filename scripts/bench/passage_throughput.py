@@ -92,7 +92,7 @@ def checked_search(
     return hashlib.sha256(json.dumps(hits, separators=(",", ":")).encode()).hexdigest()
 
 
-def wave(search, count, width, counters):
+def wave(search, count, width, counters, *, samples=None):
     """Run the same ordinal sequence with a bounded number of outstanding calls."""
     if not 1 <= width <= count:
         raise ValueError("invalid concurrency")
@@ -123,6 +123,8 @@ def wave(search, count, width, counters):
     if any(v < 0 for v in io.values()):
         raise ValueError("device counters reset")
     latency, order = zip(*results)
+    if samples is not None:
+        samples.extend(latency)
     return dict(
         width=width,
         count=count,

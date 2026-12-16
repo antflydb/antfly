@@ -40312,6 +40312,18 @@ pub const DB = struct {
         index_manager: *index_manager_mod.IndexManager,
         updates: []const apply_state.AppliedSequenceUpdate,
     ) !void {
+        return saveIndexStatusSnapshotsWithFlushPolicy(alloc, store, index_manager, updates, false);
+    }
+
+    fn saveIndexStatusSnapshotsWithFlushPolicy(
+        alloc: Allocator,
+        store: *docstore_mod.DocStore,
+        index_manager: *index_manager_mod.IndexManager,
+        updates: []const apply_state.AppliedSequenceUpdate,
+        defer_run_flush: bool,
+    ) !void {
+        const trace = types.write_stall_trace.enabled();
+        const started = if (trace) monotonicTimeNs() else 0;
         if (updates.len == 0) return;
 
         const PendingStatusWrite = struct {
@@ -40337,10 +40349,18 @@ pub const DB = struct {
         }
 
         if (pending.items.len == 0) return;
-        var status_batch = try store.beginWriteBatch();
+        const collected = if (trace) monotonicTimeNs() else 0;
+        // Only defer mutable-to-run conversion. WAL append and sync retain
+        // the normal commit contract, including for opportunistic snapshots.
+        var status_batch = try store.beginWriteBatchWithOptions(.{ .defer_commit_flush = defer_run_flush });
         errdefer status_batch.abort();
+        const opened = if (trace) monotonicTimeNs() else 0;
         for (pending.items) |item| try status_batch.put(item.key, &item.value);
+        const prepared = if (trace) monotonicTimeNs() else 0;
         try status_batch.commit();
+        if (trace) std.log.info("antfly_stall_status count={} defer_run_flush={} collect_ns={} open_ns={} put_ns={} commit_ns={} at_ns={}", .{
+            pending.items.len, defer_run_flush, collected -| started, opened -| collected, prepared -| opened, elapsedSince(prepared), started,
+        });
     }
 
     fn saveAllLiveIndexStatusSnapshots(self: *DB, alloc: Allocator) !void {
@@ -68361,6 +68381,9 @@ test "db apply fences wait through their borrowed runtime after pinned text prep
     admitted = ctx.apply_mutex.sharedTraceStart();
     try std.testing.expect(try prepareCheckpointOutsideApply(ctx, &updates, &admitted, &staged, &stage_file_ns, {}));
     try std.testing.expect(try publishPreparedTextCheckpoint(ctx, &staged.?, &admitted, &outside_ns, DuringSync{ .writer = &db }));
+    try DB.saveIndexStatusSnapshotsWithFlushPolicy(alloc, ctx.store, ctx.index_manager, &updates, true);
+    const persisted_status = (try db.loadIndexStatusSnapshot(alloc, "text")).?;
+    try std.testing.expect(persisted_status.kind == .full_text);
     try std.testing.expect(!ctx.index_manager.text_checkpoint_sync_pending.load(.acquire));
     try truncateReplaySequenceAsync(ctx, tail);
     // The successful retry retires only the old prefix. The foreground
@@ -68603,7 +68626,10 @@ fn flushPendingAppliedSequencesLocked(
         }
         if (generic_updates.items.len > 0) {
             const status_started = monotonicTimeNs();
-            try DB.saveIndexStatusSnapshots(ctx.alloc, ctx.store, ctx.index_manager, generic_updates.items);
+            const defer_run_flush = text_prepared and installed and !force and !lifecycle_completed.* and
+                !ctx.background_closing.load(.acquire) and
+                @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_STATUS_RUN_FLUSH");
+            try DB.saveIndexStatusSnapshotsWithFlushPolicy(ctx.alloc, ctx.store, ctx.index_manager, generic_updates.items, defer_run_flush);
             status_snapshot_ns +|= elapsedSince(status_started);
         }
         if (authoritative_lifecycle_completed) {

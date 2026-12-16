@@ -38,6 +38,7 @@ from passage_write_stall import (
     run,
     await_ack,
     check_budgets,
+    measure_warm,
     checkpoint_profile,
     probe_restart,
     prepare,
@@ -171,6 +172,32 @@ class SourceProfileTest(unittest.TestCase):
         self.assertEqual(source["timing_ms"]["through_publish"]["max"], 18)
 
 
+class WarmTest(unittest.TestCase):
+    def test_first_pass_separate_and_all_hits_required(self):
+        queries = [json.dumps({"limit": 1, "id": i}) for i in range(8)]
+        expected = [dict(ordered=str(i), members=[i]) for i in range(8)]
+        receipt = {}
+        with patch(
+            "passage_write_stall.serving_query",
+            side_effect=lambda _, body: expected[json.loads(body)["id"]],
+        ):
+            measure_warm(Mock(), queries, expected, 2, receipt)
+        self.assertEqual([1, 8, 8, 1], [x["width"] for x in receipt["warm"]])
+        for width in ("1", "8"):
+            self.assertEqual(receipt["warm_by_width"][width]["count"], 16)
+            self.assertGreater(receipt["warm_by_width"][width]["qps"], 0)
+        receipt.update(write_ms={}, read_ms={})
+        receipt["warm_by_width"]["1"]["p95_ms"] = 51
+        self.assertIn("warm_p95", check_budgets(receipt, {"warm_p95": 50}))
+        for observed in (
+            dict(ordered="bad", members=[0]),
+            dict(ordered="0", members=[]),
+        ):
+            with patch("passage_write_stall.serving_query", return_value=observed):
+                with self.assertRaisesRegex(ValueError, "divergent"):
+                    measure_warm(Mock(), queries, expected, 1, {})
+
+
 class DistributionTest(unittest.TestCase):
     def test_payload_distribution_only_changes_non_witness_vectors(self):
         def rows(distribution):
@@ -205,6 +232,50 @@ class DistributionTest(unittest.TestCase):
 
 
 class ReplacementTest(unittest.TestCase):
+    def test_filtered_replacement_needs_both_frontiers(self):
+        seed = {"label": "seed", "_embeddings": {"build_vec": [1, 0]}}
+        last = {"label": "last", "_embeddings": {"build_vec": [0, 1]}, "cohort": "odd"}
+        pending = [(8, 8, 2), (8, 9, 2), (9, 9, 1), (9, 9, 2)]
+        broad = []
+
+        def request(path, body=None, *, timeout):
+            if path.endswith("/full_text_index_v0"):
+                applied, target, rows = pending.pop(0)
+                return {
+                    "status": dict(
+                        replay_applied_sequence=applied,
+                        replay_target_sequence=target,
+                        total_indexed=rows,
+                    )
+                }
+            if body is None:
+                return {
+                    "status": dict(
+                        dense_replay_applied_sequence=9,
+                        dense_replay_target_sequence=9,
+                        total_indexed=2,
+                    )
+                }
+            scope = json.loads(body)["filter_query"]
+            if "ids" in scope:
+                key = scope["ids"][0]
+            else:
+                broad.append(scope)
+                key = "wrong" if pending else "last"
+            return {"hits": {"hits": [{"_id": key}]}}
+
+        server = SimpleNamespace(
+            args=SimpleNamespace(timeout=2),
+            process=SimpleNamespace(pid=10, poll=lambda: None),
+            request=request,
+        )
+        receipt = {}
+        verify_replacement(server, seed, last, 8, 2, receipt)
+        self.assertEqual(broad, [{"field": "cohort", "term": "odd"}])
+        self.assertEqual(len(receipt["samples"]), 4)
+        self.assertLess(receipt["dense_caught_up_s"], receipt["filter_ready_s"])
+        self.assertEqual(receipt["last_ack_rank"], 1)
+
     def test_requires_last_vector_and_a_live_replacement_reader(self):
         seed = {"label": "seed", "_embeddings": {"build_vec": [1, 0]}}
         last = {"label": "last", "_embeddings": {"build_vec": [0, 1]}}
@@ -275,6 +346,20 @@ class ReplacementTest(unittest.TestCase):
 
 
 class LatencyBudgetTest(unittest.TestCase):
+    def test_status_commit_modes_and_truncated_events(self):
+        line = "antfly_stall_status count=1 defer_run_flush={} collect_ns=100 open_ns=1000 put_ns=0 commit_ns=533000000"
+        p = checkpoint_profile(
+            [
+                line.format("true"),
+                line.format("false"),
+                line.format("true").split("commit_ns")[0],
+            ]
+        )
+        self.assertEqual(p["incomplete"], 1)
+        self.assertEqual(p["checkpoints"], 0)
+        self.assertEqual(p["checkpoint_ms"]["status_deferred_commit"]["max"], 533)
+        self.assertEqual(p["checkpoint_ms"]["status_regular_open"]["max"], 0.001)
+
     def test_publication_and_last_reader_follow_the_correct_apply_wait(self):
         lines = [
             "antfly_stall_apply event=acquired lock=2 op=70 at_ns=1",
