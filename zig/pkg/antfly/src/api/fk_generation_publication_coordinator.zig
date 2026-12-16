@@ -19,9 +19,11 @@ const std = @import("std");
 const publication = @import("../metadata/fk_generation_publication.zig");
 const owner = @import("relational_fk_generation_publication.zig");
 
+const Selection = @import("table_retirement_preparation.zig").Selection;
+
 pub const Target = union(enum) {
-    child: struct { table_name: []const u8, group_id: u64, action: owner.SourceAction },
-    parent: struct { table_name: []const u8, table_id: u64, group_id: u64, action: owner.Action },
+    child: struct { selection: Selection, action: owner.SourceAction },
+    parent: struct { selection: Selection, action: owner.Action },
     publish_child,
 };
 
@@ -38,8 +40,7 @@ fn contains(receipts: []const publication.Receipt, group_id: u64) bool {
 fn childWithoutReceipt(value: publication.Publication, receipts: []const publication.Receipt, action: owner.SourceAction) ?Target {
     for (value.plan.child_ranges) |range| {
         if (!contains(receipts, range.group_id)) return .{ .child = .{
-            .table_name = value.plan.child_before.name,
-            .group_id = range.group_id,
+            .selection = .{ .table = value.plan.child_before, .range = range },
             .action = action,
         } };
     }
@@ -51,9 +52,7 @@ fn parentWithoutReceipt(value: publication.Publication, receipts: []const public
         if (value.phase == .acknowledging_reference_coverage and !value.plan.needsParentCoverage(parent)) continue;
         for (parent.ranges) |range| {
             if (!contains(receipts, range.group_id)) return .{ .parent = .{
-                .table_name = parent.table.name,
-                .table_id = parent.table.table_id,
-                .group_id = range.group_id,
+                .selection = .{ .table = parent.table, .range = range },
                 .action = action,
             } };
         }
@@ -96,9 +95,15 @@ test "FK generation publication coordinator resumes from durable owner receipts"
         .revision = 1,
         .phase = .fencing_child,
     };
-    try std.testing.expectEqual(owner.SourceAction.fence, (try next(value)).?.child.action);
+    const child = (try next(value)).?.child;
+    try std.testing.expectEqual(owner.SourceAction.fence, child.action);
+    try std.testing.expectEqualDeep(child_range, child.selection.range);
+    try std.testing.expectEqualDeep(value.plan.child_before, child.selection.table);
     value.phase = .staging_parents;
-    try std.testing.expectEqual(owner.Action.stage, (try next(value)).?.parent.action);
+    const parent = (try next(value)).?.parent;
+    try std.testing.expectEqual(owner.Action.stage, parent.action);
+    try std.testing.expectEqualDeep(parent_range, parent.selection.range);
+    try std.testing.expectEqualDeep(value.plan.parents[0].table, parent.selection.table);
     value.phase = .activating_parents;
     try std.testing.expectEqual(owner.Action.activate, (try next(value)).?.parent.action);
     value.phase = .acknowledging_parents;

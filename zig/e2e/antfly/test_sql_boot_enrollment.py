@@ -294,6 +294,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
             if record["phase"] != "ready":
                 return None
             assert bytes(observed["sql_binding_pq_key_id"]).hex() == key_id
+            assert bytes(observed["fk_generation_pq_key_id"]).hex() == key_id
             return record
 
         first = wait_until(ready, timeout_s=30, interval_s=0.2)
@@ -306,6 +307,46 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
         original = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
         assert original["kind"] == "initialized" and original["version"] == 2
         assert original["boot_generation"] == first["generation"]
+
+        # This independent image will exercise source retirement after adoption.
+        _sql(server, "CREATE UNLOGGED TABLE raft_retire (id BIGINT PRIMARY KEY)")
+        assert _sql(server, "INSERT INTO raft_retire VALUES (9)")["rows_affected"] == 1
+
+        # Observe the physical generation separately from the asynchronous
+        # catalog migration. An owner receipt alone cannot certify both.
+        _sql(
+            server,
+            "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, parent_id BIGINT)",
+        )
+        added = _sql(
+            server,
+            "ALTER TABLE raft_child ADD CONSTRAINT fk_raft_parent "
+            "FOREIGN KEY (parent_id) REFERENCES raft_image(id)",
+        )
+
+        def published():
+            response = requests.get(
+                server.api_url + "/tables/raft_child",
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=5,
+            )
+            return response.ok and "fk_raft_parent" in response.text
+
+        assert wait_until(published, timeout_s=30), (added, server.debug_logs())
+
+        def range_enforced():
+            response = requests.get(
+                server.api_url + "/tables/raft_child/constraints/status",
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=5,
+            )
+            if not response.ok:
+                return False
+            ranges = response.json().get("ranges", [])
+            return len(ranges) == 1 and ranges[0]["state"] == "enforced"
+
+        assert wait_until(range_enforced, timeout_s=30), server.debug_logs()
+        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == []
 
         # Observe the signed clean drain on the still-running metadata process.
         server.data_proc.send_signal(signal.SIGTERM)
@@ -328,6 +369,23 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
         adopted = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
         assert adopted["kind"] == "adopted" and adopted["version"] == 2
         assert adopted["boot_generation"] == second["generation"]
+        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == []
+        assert wait_until(range_enforced, timeout_s=30), server.debug_logs()
+        assert _sql(server, "SELECT id FROM raft_retire")["rows"] == [["9"]]
+        dropped = _sql(server, "DROP TABLE raft_retire")
+
+        def retired():
+            response = requests.post(
+                server.api_url + "/sql",
+                json={"statement": "SELECT id FROM raft_retire"},
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=5,
+            )
+            return (
+                response.status_code == 400 and response.json().get("code") == "42P01"
+            )
+
+        assert wait_until(retired, timeout_s=35), (dropped, server.debug_logs())
         assert (
             adopted["binding"]["physical_root_incarnation"]
             == original["binding"]["physical_root_incarnation"]

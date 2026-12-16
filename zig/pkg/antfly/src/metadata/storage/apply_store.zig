@@ -25642,21 +25642,31 @@ pub const ApplyStore = struct {
 
     // Negotiate with the registered reporter, then pin the requirement
     // across later reporter and root changes for the same store.
-    fn sqlBindingVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, claim: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+    const NativeBindingPolicy = struct {
+        public: ?*const StoreRootSigning.PqPublicKey = null,
+        fk_generation: bool = false,
+    };
+
+    fn sqlBindingPolicyTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, claim: store_root_enrollment.Identity) !NativeBindingPolicy {
         var buf: [160]u8 = undefined;
         const marker = try stagingGet(txn, try sql_binding_auth.floorKey(&buf, group, claim.store_id));
         const required = marker != null;
         if (marker) |raw| if (!std.mem.eql(u8, raw, &.{2})) return error.InvalidSqlRelationPersistence;
         const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.sql_relation_persistence_version);
-        const ready = if (ProofPolicy.sql_binding.active(activation.version)) ready: {
+        const capability: u16 = if (ProofPolicy.sql_binding.active(activation.version)) ready: {
             const current = (try self.loadStoreHeaderTxn(txn, group, claim.store_id)) orelse return error.StoreRootEnrollmentChanged;
             defer metadata_table_manager.freeStore(self.alloc, current);
-            break :ready current.native_generation_restore_version >= metadata_table_manager.native_sql_binding_pq_version;
-        } else false;
-        const decision = try ProofPolicy.sql_binding.negotiate(activation.version, ready, if (required) .hybrid else .classical);
-        if (decision == .classical) return null;
+            break :ready current.native_generation_restore_version;
+        } else 0;
+        const decision = try ProofPolicy.sql_binding.negotiate(activation.version, capability >= metadata_table_manager.native_sql_binding_pq_version, if (required) .hybrid else .classical);
+        if (decision == .classical) return .{};
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, claim)) orelse return error.StoreRootEnrollmentChanged;
-        return decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled));
+        // Suppress new JSON fields for old reporters. Metadata independently
+        // enforces the activated minimum on every incoming native receipt.
+        return .{
+            .fk_generation = ProofPolicy.fk_generation.active(activation.version) and capability >= metadata_table_manager.native_fk_generation_pq_version,
+            .public = try decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled)),
+        };
     }
 
     fn stageSqlBindingProofTxn(txn: *docstore.DocStore.Txn, request: *const sql_relation_boot_wire.Request, verifier: ?*const StoreRootSigning.PqPublicKey) !void {
@@ -26001,8 +26011,10 @@ pub const ApplyStore = struct {
         var current = value != null;
         if (value) |record| current = try self.sqlRelationRegistrationCurrentTxn(&txn, group, record);
         if (current and query.binding_table == null and query.report_group == null and query.published_restore == null) {
-            if (try self.sqlBindingVerifierTxn(&txn, group, value.?.identity)) |public| {
-                return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = value, .registration_current = true, .sql_binding_pq_key_id = StoreRootSigning.pqKeyId(public) }, .{});
+            const policy = try self.sqlBindingPolicyTxn(&txn, group, value.?.identity);
+            if (policy.public) |public| {
+                const id = StoreRootSigning.pqKeyId(public);
+                return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = value, .registration_current = true, .sql_binding_pq_key_id = id, .fk_generation_pq_key_id = if (policy.fk_generation) id else null }, .{});
             }
         }
         const initialized = try self.sqlRelationInitializedBindingTxn(alloc, &txn, group, query);
@@ -26555,7 +26567,7 @@ pub const ApplyStore = struct {
         if (request.metadata_group_id != group) return error.SqlRelationOwnerChanged;
         const registration: sql_relation_boots.Registration = .{ .identity = request.identity, .reporter_incarnation = request.reporter_incarnation, .instance = request.native_instance };
         try self.requireSqlRelationRegistrationTxn(txn, group, registration);
-        const verifier = try self.sqlBindingVerifierTxn(txn, group, request.identity);
+        const verifier = (try self.sqlBindingPolicyTxn(txn, group, request.identity)).public;
         // A first claim has no current boot from which to observe enrollment.
         // Challenge before proposal, and reject a raced legacy claim on apply.
         if (request.command == .claim and verifier != null and request.boot_mldsa87 == null) return error.Forbidden;
@@ -34141,8 +34153,8 @@ pub const ApplyStore = struct {
             proof.reporter_incarnation != current.reporter_incarnation or proof.authority != .native or
             !std.mem.eql(u8, &proof.authority.native, &current.binding_digest) or
             !std.mem.eql(u8, &try proof.identity.digest(), &try current.identity.digest())) return error.InvalidGenerationPublication;
-        try self.requireStoreRootEnrollmentTxn(txn, group, proof.identity);
-        try proof.verify(receipt.digest());
+        const verifier = try self.negotiatedRootVerifierTxn(txn, group, proof.identity, contract.NativeProof.hybrid_policy.?);
+        try contract.verifyNativePq(receipt, verifier);
     }
 
     fn requireNativeFkPlanReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, plan: anytype, receipt: anytype) !void {
@@ -95356,6 +95368,19 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     const policy = try store.sqlRelationBootJson(a, group, .{ .node = 1 });
     const observed_policy = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, policy, .{});
     try std.testing.expectEqualDeep(pq.key_id, observed_policy.sql_binding_pq_key_id.?);
+    try std.testing.expect(observed_policy.fk_generation_pq_key_id == null);
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        var reporter = (try store.loadStoreHeaderTxn(&txn, group, 1)).?;
+        defer metadata_table_manager.freeStore(store.alloc, reporter);
+        reporter.native_generation_restore_version = metadata_table_manager.native_fk_generation_pq_version;
+        _ = try store.writeStoreComponentsTxn(&txn, group, reporter.store_id, reporter, false, null, null);
+        try txn.commit();
+    }
+    const upgraded = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = 1 }), .{});
+    try std.testing.expectEqualDeep(pq.key_id, upgraded.fk_generation_pq_key_id.?);
+    try std.testing.expectEqualDeep(pq.key_id, upgraded.sql_binding_pq_key_id.?);
     try Accept.bindingObservation(a, &store, adopted, root, &pq);
     _ = try adopted.signHybrid(root, &pq);
     // Durable binding and distinct routing watermark both survive a real

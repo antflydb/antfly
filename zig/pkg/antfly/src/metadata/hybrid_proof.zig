@@ -30,6 +30,7 @@ pub const Policy = enum {
     initial_fk_retirement,
     sql_binding,
     index_publication,
+    fk_generation,
 
     pub fn version(comptime self: Policy) u16 {
         const protocol = @import("topology_protocol.zig");
@@ -39,6 +40,7 @@ pub const Policy = enum {
             .initial_fk_retirement => protocol.initial_fk_retirement_pq_version,
             .sql_binding => protocol.sql_binding_pq_version,
             .index_publication => protocol.index_ack_pq_version,
+            .fk_generation => protocol.fk_generation_pq_version,
         };
     }
 

@@ -20953,11 +20953,40 @@ pub const DataServer = struct {
         if (native_lane) return (try self.ensureKernelOwnerSource()).lookupNativeFkControl(a, group, table, kind, context);
         return self.read_source.source().lookupGroupLocal(a, group, table, "", kind.options(context), .read_index);
     }
+
+    // Check enrollment after the owner has re-read the durable effect. A
+    // concurrent replacement must not countersign an earlier owner's receipt.
+    fn countersignFkGenerationReceipt(self: *DataServer, a: std.mem.Allocator, io: std.Io, receipt: anytype, context: antfly.public_api.operation.RequestContext) !void {
+        try context.ensureActive();
+        const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
+        const signed_boot = receipt.native_boot orelse return error.InvalidGenerationPublication;
+        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = proof.identity.node_id }, context.deadline_ns);
+        const boot = observed.record orelse return error.SqlRelationOwnerChanged;
+        if (!observed.registration_current or boot.reporter_incarnation != proof.reporter_incarnation or
+            !std.meta.eql(boot.identity, proof.identity)) return error.SqlRelationOwnerChanged;
+        try signed_boot.requireCurrent(boot);
+        try context.ensureActive();
+        if (observed.fk_generation_pq_key_id) |id| {
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, proof.identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            if (!std.mem.eql(u8, &id, &pq.key_id)) return error.StoreRootEnrollmentChanged;
+            try antfly.public_api.relational_fk_generation_publication.countersignNative(receipt, &pq);
+            try context.ensureActive();
+        }
+    }
+
     fn attestFkGenerationReceipt(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, receipt: anytype, applied: @import("antfly_local_sources").storage_db_relational_integrity_generation_admission.AppliedReceipt, context: antfly.public_api.operation.RequestContext) !@TypeOf(receipt) {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        return (try self.ensureKernelOwnerSource()).attestNativeFkReceipt(a, group, table, receipt, applied, root, context);
+        try context.ensureActive();
+        var result = signed: {
+            var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            break :signed try (try self.ensureKernelOwnerSource()).attestNativeFkReceipt(a, group, table, receipt, applied, root, context);
+        };
+        try self.countersignFkGenerationReceipt(a, io, &result, context);
+        return result;
     }
 
     const FkGenerationControlTarget = union(enum) {
@@ -21268,8 +21297,14 @@ pub const DataServer = struct {
         const retirement = scope orelse return self.attestFkGenerationReceipt(a, group, table, receipt, applied, context);
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        return retirement.attest(a, receipt, applied, root, context);
+        try context.ensureActive();
+        var result = signed: {
+            var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            break :signed try retirement.attest(a, receipt, applied, root, context);
+        };
+        try self.countersignFkGenerationReceipt(a, io, &result, context);
+        return result;
     }
 
     fn documentRetirementSourceControl(self: *DataServer, scratch: std.mem.Allocator, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_fk_generation_publication.SourceRequest, decision: @import("../metadata/fk_generation_publication.zig").SourceDecision, target: FkGenerationControlTarget, native_scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_fk_generation_publication.SourceReceipt {
@@ -48874,8 +48909,10 @@ fn storeCapabilitiesForMetadata(topology_version: u16) RegistrationCapabilities 
     const manager = antfly.metadata.table_manager;
     if (topology_version >= topology.privacy_version) return .{
         .relational = manager.relational_topology_protocol_version,
-        .native_restore = if (topology_version >= topology.sql_binding_pq_version)
-            manager.native_generation_restore_protocol_version
+        .native_restore = if (topology_version >= topology.fk_generation_pq_version)
+            manager.native_fk_generation_pq_version
+        else if (topology_version >= topology.sql_binding_pq_version)
+            manager.native_sql_binding_pq_version
         else if (topology_version >= topology.native_restore_mldsa87_version)
             manager.native_generation_restore_mldsa87_version
         else
@@ -58191,7 +58228,19 @@ fn consumerTests() type {
                 .{
                     topology.sql_binding_pq_version,
                     manager.relational_topology_protocol_version,
-                    manager.native_generation_restore_protocol_version,
+                    manager.native_sql_binding_pq_version,
+                    manager.artifact_sources_protocol_version,
+                },
+                .{
+                    topology.fk_generation_pq_version - 1,
+                    manager.relational_topology_protocol_version,
+                    manager.native_sql_binding_pq_version,
+                    manager.artifact_sources_protocol_version,
+                },
+                .{
+                    topology.fk_generation_pq_version,
+                    manager.relational_topology_protocol_version,
+                    manager.native_fk_generation_pq_version,
                     manager.artifact_sources_protocol_version,
                 },
             }) |case| {

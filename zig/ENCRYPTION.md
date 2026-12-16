@@ -136,14 +136,15 @@ inventory.
   sink call. Rechecking between writes adds policy lookups and can repeat
   catalog reads for artifact and graph sources.
 - **Proofs.** The [shared policy](pkg/antfly/src/metadata/hybrid_proof.zig)
-  negotiates managed file, initial foreign key retirement, SQL binding and
-  relational index proof versions. A durable hybrid requirement blocks
+  negotiates managed file, initial foreign key retirement, SQL binding,
+  relational index and native foreign key generation proof versions. A durable hybrid requirement blocks
   rollback to an older reporter or protocol. Historical verification must
   use the accepted record's policy. Test each new family before and after
   activation and after a cold reopen.
   The `GroupFloor` registry binds each group-wide proof requirement to its
-  catalog key, marker bytes and minimum decoder. CDC bootstrap, initial child
-  receipts and signed native restore manifests advance on accepted evidence.
+  catalog key, marker bytes and minimum decoder. CDC bootstrap, source
+  receipts, initial child receipts and signed native restore manifests
+  advance on accepted evidence.
   Root enrollment alone leaves these requirements unchanged. Live admission,
   standby replay and Raft snapshot validation use the same descriptors.
   Register the snapshot projection and every transition that can advance
@@ -2535,7 +2536,7 @@ can migrate with PR #2007.
 | Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs support ML-DSA-87 with metadata decoder 305. Decoder 320 supports hybrid initial foreign-key child-root receipts for hosted provision and release. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
 | SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. Once the metadata protocol gate and root enrollment are active, claims, drains and group reports require an ML-DSA-87 boot countersignature. Focused metadata tests reject stripped and spliced signatures and allow a correctly signed claim after a drain. Stripped Debug CLI `ab30f0c7315a` retained enrollment across clean and forced standalone restarts with both legacy and hybrid relation images. A different physical replica root failed to start under that pin. Stripped Debug CLI `27e2ffdaa758` passed three consecutive Raft clean restart cases with separate data and metadata processes. The data process answered an enrollment challenge before proposal, advanced its boot generation and adopted the signed image without changing its physical root or row. A six-process Raft test also verified the pin and signed image on a new metadata leader while the original leader stayed offline through owner restart. Stripped Debug CLI `324cb04d208f` passed all four [enrollment tests](e2e/antfly/test_sql_boot_enrollment.py), including six-process Raft and QuePaxa clusters. After enrollment, each QuePaxa voter advertised registration decoder 340 while ordinary table admission stayed at its previous version. With one metadata voter offline, another verified the pin and signed UNLOGGED image across a clean owner restart. The row and physical root survived. The [protected cluster drill](#encrypted-unlogged-relations) also exercises owner crash reset. Membership replacement and mixed-version rollout remain separate gates. For an unpublished SQL target, repeat cancellation staging and cold retirement lookup verify the detached ML-DSA-87 signature on hybrid images. Cancellation capture and cold lookup recompute the stored plan digest and check the plan ID. The image must come from the same metadata incarnation and cannot postdate cancellation. For the same boot, the instance must match and capture also checks the registered root and reporter. A later boot can still cancel an earlier image. The cold test rejects missing and damaged signatures and permits historical version 1 images after later enrollment. Before superseding an empty-target restore receipt, reservation and cold verification check its plan, origin, previous image, attempt and original enrollment. The same boot must have the same reporter, instance and initialized image digest. A later adoption cannot reuse the original instance, even after intervening boots. The metadata tests reject both inconsistencies with valid hybrid signatures. Invalid evidence leaves the previous attempt intact. [Target images](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig) [Cancellation proof](pkg/antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig) Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
 | Native empty-target restore acceptance | Metadata decoder 304 and owner capability 4 require a countersignature for a root with an enrolled ML-DSA-87 verifier. The first verified hybrid receipt makes the requirement durable for that store. Any replacement physical root for the same store must enroll its own verifier before it can acknowledge a restore. Previously admitted receipts retain their format, and hybrid receipts can be reverified against the historical root after rotation. [Restore acceptance](pkg/antfly/src/metadata/native_restore_acceptance.zig) |
-| Managed relational index and foreign-key generation | Owners sign index receipts and foreign-key generation publication evidence. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
+| Managed relational index and foreign-key generation | Enrolled owners countersign index receipts at decoder 341 and native foreign-key generation evidence at decoder 343. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
 | Replication source-apply and acknowledgement | Decoder 342 supports ML-DSA-87 countersignatures over the signed stage and physical acknowledgement commitments. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
 | Managed table-file offers, work requests and acknowledgments | At topology protocol 338, an enrolled store root must countersign fresh installation acknowledgments with ML-DSA-87. Metadata permits an exact observation of retained classical evidence, and rejects stale classical proposals racing enrollment. The cold journal test covers activation and reissue. The same protocol checks work-page and ticket signatures, including checkpoint authority. A store retries a refused read once with its staged countersigner and keeps using it after successful negotiation. The coordinator verifies the offer against its assigned verifier. Metadata rechecks enrollment on commit. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
@@ -10457,20 +10458,43 @@ are part of the durable format, including trailing zero bytes where present.
 Compilation rejects duplicate domains and requires a hybrid policy for new
 families. The registry links index ownership, managed-file installation and
 native restore to their respective decoder policies. The two replication
-receipt families share a metadata-group minimum. Thirteen registered
-families remain classical. They cover FK generation, schema validation,
-and logical replication capture and collection. A registry entry alone
+receipt families share a metadata-group minimum. Twelve registered
+families remain classical. They cover schema validation and logical
+replication capture and collection. A registry entry alone
 does not countersign a receipt.
 
 Store-root enrollment and renewal probe the [registered proof
 policies](pkg/antfly/src/metadata/hybrid_proof.zig) in descending decoder
 order. A cluster capped at 338 can activate managed-file countersignatures
-before it supports initial foreign-key retirement (339), SQL bindings (340)
-or index publication (341). Native restore uses 304. Only an explicit
+before it supports initial foreign-key retirement (339), SQL bindings (340),
+index publication (341) or native foreign-key generation (343). Native restore uses 304. Only an explicit
 protocol incompatibility permits the next probe. An unavailable catalog
 stops enrollment. A cluster that supports key enrollment at 300 can stage
 the verifier and renew it after upgrading. QuePaxa still checks its own
 catalog command allowlist.
+
+Upgrade native data owners to restore capability 6 before activating
+decoder 343. When an owner with an enrolled ML-DSA-87 key publishes
+a native foreign-key parent or source receipt, metadata requires a
+countersignature over its signed commitment. This includes initial parent
+publication and table retirement. An older reporter can still read its
+SQL binding policy, but cannot publish a fresh classical receipt for an
+enrolled root after activation. The owner checks the current boot and
+reporter before countersigning. Metadata independently checks the pin,
+owner, boot and enrolled key in the accepting transaction. A retry can
+re-attest the same physical effect without changing the generation digest.
+Raft positions keep their existing representation.
+
+The [local Raft test](e2e/antfly/test_sql_boot_enrollment.py) checked the
+enrolled owner hint before and after restart, added a reference to an
+empty unlogged child with `ALTER TABLE`, observed physical range
+enforcement across adoption, and retired a separate unlogged table.
+Catalog-wide enforcement remains unqualified. In separate runs the
+catalog still reported `validating` when the range reported `enforced`,
+and dropping the referencing child timed out. With an existing row the
+worker waited at child installation. Inline `CREATE UNLOGGED TABLE ...
+REFERENCES` waited for hidden child provisioning before parent signing.
+These operations need independent completion checks before rollout.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

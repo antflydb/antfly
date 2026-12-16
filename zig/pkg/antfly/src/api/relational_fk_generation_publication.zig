@@ -34,9 +34,51 @@ pub const NativeBoot = struct {
 };
 pub const NativeProof = @import("../metadata/store_root_attestation.zig").ProofFor(.fk_generation);
 
+const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+const detached = @import("../metadata/hybrid_proof.zig").detached;
+const generation_family: detached.Family = .fk_generation;
+
+// Parent and source receipts already have distinct logical domains. Sign the
+// accepted commitment so the physical signer is bound without changing the
+// generation digest used to reconcile an earlier publication.
+pub fn countersignNative(receipt: anytype, pq: *const signing.PqIdentity) !void {
+    const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
+    if (proof.identity.root_incarnation != pq.root_incarnation or receipt.fk_generation_mldsa87 != null)
+        return error.InvalidGenerationPublication;
+    _ = try receipt.position();
+    receipt.fk_generation_mldsa87 = try generation_family.sign(pq, &try proof.commitment(receipt.digest()));
+}
+
+pub fn verifyNativePq(receipt: anytype, public: ?*const signing.PqPublicKey) !void {
+    const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
+    const digest = receipt.digest();
+    try proof.verify(digest);
+    const evidence = generation_family.admit(public, &receipt.fk_generation_mldsa87) catch return error.InvalidGenerationPublication;
+    if (evidence) |signature| {
+        signature.verify(&try proof.commitment(digest)) catch return error.InvalidGenerationPublication;
+    }
+}
+
+fn writeReceipt(receipt: anytype, writer: anytype) !void {
+    try writer.beginObject();
+    inline for (@typeInfo(@TypeOf(receipt)).@"struct".field_names) |field| {
+        if (!receipt.nativeJsonSkipField(field)) {
+            try writer.objectField(field);
+            if (comptime std.mem.eql(u8, field, "fk_generation_mldsa87")) {
+                const encoded: []const u8 = &receipt.fk_generation_mldsa87.?;
+                try writer.write(encoded);
+            } else {
+                try writer.write(@field(receipt, field));
+            }
+        }
+    }
+    try writer.endObject();
+}
+
 fn receiptPosition(receipt: anytype) !receipt_position.Position {
     const stamp = try receipt_position.fromFields(receipt.applied_term, receipt.applied_index, receipt.native_position);
     if ((receipt.native_position == null) != (receipt.native_proof == null) or (receipt.native_position == null) != (receipt.native_descriptor_fingerprint == null) or (receipt.native_position == null) != (receipt.native_boot == null)) return error.InvalidGenerationPublication;
+    if (receipt.native_proof == null and receipt.fk_generation_mldsa87 != null) return error.InvalidGenerationPublication;
     if (receipt.native_boot) |boot| if (boot.generation == 0 or std.mem.allEqual(u8, &boot.instance, 0)) return error.InvalidGenerationPublication;
     if (receipt.native_proof) |proof| {
         if (proof.authority != .native or proof.native_pin == null) return error.InvalidGenerationPublication;
@@ -196,12 +238,14 @@ pub const SourceReceipt = struct {
     applied_index: u64,
     native_position: ?receipt_position.Native = null,
     native_proof: ?NativeProof = null,
+    fk_generation_mldsa87: ?detached.EncodedSignature = null,
     native_descriptor_fingerprint: ?[32]u8 = null,
     native_boot: ?NativeBoot = null,
 
     reference_coverage_ready: bool = false,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
         return (std.mem.eql(u8, field, "native_position") and self.native_position == null) or
+            (std.mem.eql(u8, field, "fk_generation_mldsa87") and self.fk_generation_mldsa87 == null) or
             (std.mem.eql(u8, field, "native_proof") and self.native_proof == null) or
             (std.mem.eql(u8, field, "native_descriptor_fingerprint") and self.native_descriptor_fingerprint == null) or
             (std.mem.eql(u8, field, "native_boot") and self.native_boot == null) or
@@ -209,14 +253,7 @@ pub const SourceReceipt = struct {
             (std.mem.eql(u8, field, "document_source") and !self.document_source);
     }
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
-        try writer.beginObject();
-        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            if (!self.nativeJsonSkipField(field)) {
-                try writer.objectField(field);
-                try writer.write(@field(self, field));
-            }
-        }
-        try writer.endObject();
+        try writeReceipt(self, writer);
     }
 
     pub fn validate(self: SourceReceipt, request: SourceRequest) !void {
@@ -309,26 +346,21 @@ pub const Receipt = struct {
     applied_index: u64,
     native_position: ?receipt_position.Native = null,
     native_proof: ?NativeProof = null,
+    fk_generation_mldsa87: ?detached.EncodedSignature = null,
     native_descriptor_fingerprint: ?[32]u8 = null,
     native_boot: ?NativeBoot = null,
 
     reference_coverage_ready: bool = false,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
         return (std.mem.eql(u8, field, "native_position") and self.native_position == null) or
+            (std.mem.eql(u8, field, "fk_generation_mldsa87") and self.fk_generation_mldsa87 == null) or
             (std.mem.eql(u8, field, "native_proof") and self.native_proof == null) or
             (std.mem.eql(u8, field, "native_descriptor_fingerprint") and self.native_descriptor_fingerprint == null) or
             (std.mem.eql(u8, field, "native_boot") and self.native_boot == null) or
             (std.mem.eql(u8, field, "reference_coverage_ready") and !self.reference_coverage_ready);
     }
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
-        try writer.beginObject();
-        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            if (!self.nativeJsonSkipField(field)) {
-                try writer.objectField(field);
-                try writer.write(@field(self, field));
-            }
-        }
-        try writer.endObject();
+        try writeReceipt(self, writer);
     }
 
     pub fn validate(self: Receipt, request: Request) !void {
@@ -575,6 +607,51 @@ test "SQL relation lifetime FK receipts bind actual native position descriptor a
     var parsed = try std.json.parseFromSlice(SourceReceipt, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate(request);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "fk_generation_mldsa87") == null);
+    try verifyNativePq(parsed.value, null);
+
+    const pq_seed: [32]u8 = @splat(11);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    var pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    var hybrid = receipt;
+    try std.testing.expectError(error.InvalidGenerationPublication, verifyNativePq(receipt, &public));
+    pq.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, countersignNative(&hybrid, &pq));
+    pq.root_incarnation -= 1;
+    try countersignNative(&hybrid, &pq);
+    try std.testing.expectEqual(receipt.digest(), hybrid.digest());
+    try std.testing.expectError(error.InvalidGenerationPublication, verifyNativePq(hybrid, null));
+    const wire = try std.json.Stringify.valueAlloc(a, hybrid, .{});
+    defer a.free(wire);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "\"fk_generation_mldsa87\":\"") != null);
+    var decoded = try std.json.parseFromSlice(SourceReceipt, a, wire, .{});
+    defer decoded.deinit();
+    try verifyNativePq(decoded.value, &public);
+
+    var parent: Receipt = .{
+        .plan_id = request.plan_id,
+        .parent_table_id = 7,
+        .parent_group_id = 17,
+        .child_table_id = 7,
+        .action = .stage,
+        .transitions_digest = @splat(3),
+        .decision_digest = @splat(4),
+        .applied_term = 0,
+        .applied_index = 0,
+        .native_position = receipt.native_position,
+        .native_descriptor_fingerprint = receipt.native_descriptor_fingerprint,
+        .native_boot = receipt.native_boot,
+    };
+    parent.native_proof = try template.sign(root, parent.digest());
+    try countersignNative(&parent, &pq);
+    try verifyNativePq(parent, &public);
+    parent.fk_generation_mldsa87 = hybrid.fk_generation_mldsa87;
+    try std.testing.expectError(error.InvalidGenerationPublication, verifyNativePq(parent, &public));
+    hybrid.fk_generation_mldsa87.?[0] = '!';
+    try std.testing.expectError(error.InvalidGenerationPublication, verifyNativePq(hybrid, &public));
+
     var altered = receipt;
     altered.native_position.?.sequence += 1;
     try std.testing.expectError(error.InvalidGenerationPublication, altered.validate(request));
@@ -601,6 +678,8 @@ test "SQL relation lifetime FK receipts bind actual native position descriptor a
     const current = try std.json.Stringify.valueAlloc(a, ordinary, .{});
     defer a.free(current);
     try std.testing.expectEqualStrings(previous, current);
+    ordinary.fk_generation_mldsa87 = decoded.value.fk_generation_mldsa87;
+    try std.testing.expectError(error.InvalidGenerationPublication, ordinary.validate(request));
 }
 
 /// Private source-control result: the actual fence was installed, but its

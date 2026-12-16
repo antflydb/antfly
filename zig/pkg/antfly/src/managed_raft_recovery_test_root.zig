@@ -25,6 +25,7 @@ test {
     _ = @import("metadata/managed_replica_cohort.zig");
     _ = @import("api/sql/catalog/managed_create.zig");
     _ = @import("api/http_server.zig");
+    _ = @import("api/fk_generation_publication_coordinator.zig");
     _ = @import("api/httpx_handler.zig");
     _ = @import("api/sql/triggers/commit.zig");
     _ = @import("api/managed_point_client.zig");

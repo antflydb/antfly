@@ -35,6 +35,7 @@ pub fn decodeSignature(encoded: *const EncodedSignature) !signing.PqSignature {
 }
 
 pub const Family = enum {
+    fk_generation,
     source_apply,
     source_physical_ack,
     activation_request,
@@ -70,6 +71,7 @@ pub const Family = enum {
             .native_restore_completion => "antfly/native-primary-restore/completion/v1",
             .native_canceled_drain => "antfly/native-primary-canceled-restore/drained-v1",
             .native_retirement_drain => "antfly/native-primary-retirement/drain/v1",
+            .fk_generation => "antfly/fk-generation-native-receipt",
             .source_apply => "antfly/source-apply",
             .source_physical_ack => "antfly/source-physical-ack",
             .activation_request => "antfly/managed-raft/activation-request",

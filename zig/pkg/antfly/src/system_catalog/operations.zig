@@ -1010,6 +1010,7 @@ test "store root enrollment activates the newest supported proof policy" {
         }
     };
     const versions = [_]u16{
+        protocol.fk_generation_pq_version,
         protocol.index_ack_pq_version,
         protocol.sql_binding_pq_version,
         protocol.initial_fk_retirement_pq_version,
@@ -1854,7 +1855,9 @@ pub fn submitScopeRetirementEncoded(svc: anytype, alloc: std.mem.Allocator, cont
 pub fn submitTableRetirement(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: []const u8) ![]u8 {
     if (!context.schema_validation_authority or !context.setting_admin) return error.Forbidden;
     try context.ensureActive();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (@import("../metadata/schema_reader_wire.zig").requiresScopeRetirementAuthority(command)) protocol.sql_scope_retirement_version else protocol.table_retirement_public_version);
+    const wire = @import("../metadata/schema_reader_wire.zig");
+    const minimum = if (wire.requiresScopeRetirementAuthority(command)) protocol.sql_scope_retirement_version else protocol.table_retirement_public_version;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (wire.requiresFkGenerationMldsa87(command)) @max(minimum, ProofPolicy.fk_generation.version()) else minimum);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -2688,6 +2691,12 @@ test "system catalog relational index publication read requires authority before
     try std.testing.expectEqual(@as(usize, 1), svc.reads);
 }
 
+fn fkGenerationProofMinimum(source: @FieldType(fk_publication.Command, "source_receipt"), parent: @FieldType(fk_publication.Command, "parent_receipt")) u16 {
+    if (source != null and source.?.fk_generation_mldsa87 != null) return ProofPolicy.fk_generation.version();
+    if (parent != null and parent.?.fk_generation_mldsa87 != null) return ProofPolicy.fk_generation.version();
+    return 0;
+}
+
 pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.Command) ![]u8 {
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try command.validateShape();
@@ -2695,7 +2704,8 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
     if (command.plan) |plan| try plan.requireAdmissionCoverage();
     // The full generation lifecycle shares one decoder floor, including
     // recovery commands which do not repeat the immutable plan.
-    const required = if (command.plan != null and command.plan.?.sql_drop != null) protocol.sql_drop_generation_version else protocol.fk_generation_column_addition_version;
+    const ordinary = if (command.plan != null and command.plan.?.sql_drop != null) protocol.sql_drop_generation_version else protocol.fk_generation_column_addition_version;
+    const required = @max(ordinary, fkGenerationProofMinimum(command.source_receipt, command.parent_receipt));
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
@@ -2755,7 +2765,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     const owner_minimum: u16 = if (command.plan) |plan| (if (plan.sql_owner != null) protocol.sql_authorization_version else 0) else 0;
     const guarded_minimum: u16 = if (command.plan) |plan| (if (plan.expected_incarnation != null) protocol.guarded_generation_admission_version else if (plan.support_schema_format != .legacy or fk_publication.hasStampedSupport(plan.parents)) protocol.guarded_publication_version else 0) else 0;
     const fence_minimum: u16 = if (command.plan != null and command.plan.?.command_fence != null) protocol.fenced_initial_create_version else 0;
-    const proof_minimum: u16 = if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else 0;
+    const proof_minimum = @max(if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else @as(u16, 0), fkGenerationProofMinimum(null, command.parent_receipt));
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, proof_minimum);
     if (proof_minimum != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, proof_minimum);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);

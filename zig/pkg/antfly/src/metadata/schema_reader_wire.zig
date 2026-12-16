@@ -176,6 +176,10 @@ pub fn requiresSqlSubscriptionDdl(bytes: []const u8) bool {
     return requiresMarker(bytes, "sql_subscription_ddl");
 }
 
+pub fn requiresFkGenerationMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "fk_generation_mldsa87");
+}
+
 pub fn requiresReplicationReceiptsMldsa87(bytes: []const u8) bool {
     return requiresMarker(bytes, "source_receipt_mldsa87");
 }

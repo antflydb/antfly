@@ -545,7 +545,9 @@ pub const index_ack_pq_version: u16 = 341;
 /// Source stage and physical acknowledgment countersignatures. Older bootstrap
 /// enrollments alone do not require upgraded participant receipts.
 pub const replication_receipts_mldsa87_version: u16 = 342;
-pub const current_version: u16 = replication_receipts_mldsa87_version;
+/// Native parent and source receipts for FK generation and retirement.
+pub const fk_generation_pq_version: u16 = 343;
+pub const current_version: u16 = fk_generation_pq_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

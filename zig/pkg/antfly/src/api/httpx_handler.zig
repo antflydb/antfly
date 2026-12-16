@@ -3882,7 +3882,10 @@ pub const AntflyApiHandler = struct {
         const receipt = port.execute(ctx.allocator, params.table_name, params.group_id, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.GenerationAdmissionChanged, error.IntegrityTopologyChanged, error.IdentityNamespaceMismatch, error.InvalidGenerationPublication => textResponse(ctx, 409, "FK generation parent plan or owner changed"),
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "FK generation parent canceled"),
-            else => textResponse(ctx, 503, "FK generation parent must be retried"),
+            else => retry: {
+                if (@import("builtin").mode == .debug) std.log.debug("FK generation parent deferred group={} action={s} err={s}", .{ params.group_id, @tagName(parsed.value.action), @errorName(err) });
+                break :retry textResponse(ctx, 503, "FK generation parent must be retried");
+            },
         };
         return ctx.json(receipt);
     }
@@ -3907,7 +3910,10 @@ pub const AntflyApiHandler = struct {
             error.GenerationAdmissionChanged, error.IntegrityTopologyChanged, error.IdentityNamespaceMismatch, error.InvalidGenerationPublication => textResponse(ctx, 409, "FK generation source plan or owner changed"),
             error.TransactionTopologyBusy => jsonResponse(ctx, 503, publication.source_draining_error_json),
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "FK generation source canceled"),
-            else => textResponse(ctx, 503, "FK generation source must be retried"),
+            else => retry: {
+                if (@import("builtin").mode == .debug) std.log.debug("FK generation source deferred group={} action={s} err={s}", .{ params.group_id, @tagName(parsed.value.action), @errorName(err) });
+                break :retry textResponse(ctx, 503, "FK generation source must be retried");
+            },
         };
         return ctx.json(receipt);
     }

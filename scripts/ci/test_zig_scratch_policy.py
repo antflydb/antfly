@@ -270,9 +270,12 @@ def dependency_report_operations(source):
             fields.append(set())
         elif token.value == "}":
             names = fields.pop()
-            if "wrapping_key_id" in names and names & {"cipher", "envelope_cipher"}:
-                if "key_dependency" not in names:
-                    yield "unpaired cipher and key ID"
+            if (
+                "wrapping_key_id" in names
+                and names & {"cipher", "envelope_cipher"}
+                and "key_dependency" not in names
+            ):
+                yield "unpaired cipher and key ID"
         elif token.value in {'"key_dependency"', '"wrapping_key_id"'}:
             if i >= 2 and ts[i - 2].value == "objectField" and ts[i - 1].value == "(":
                 yield "manual JSON field"
@@ -427,6 +430,7 @@ class HybridProofPolicy(unittest.TestCase):
                 "initial_fk_retirement_pq_version",
                 "sql_binding_pq_version",
                 "index_ack_pq_version",
+                "fk_generation_pq_version",
             }
             <= versions
         )

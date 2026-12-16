@@ -179,6 +179,7 @@ pub const Observation = struct {
     attempt: ?@import("empty_target.zig").Attempt = null,
     empty_target: ?@import("empty_target.zig").Admission = null,
     sql_binding_pq_key_id: ?[32]u8 = null,
+    fk_generation_pq_key_id: ?[32]u8 = null,
     native_restore_pq_key_id: ?[32]u8 = null,
     image_attempt: ?@import("target_images.zig").Attempt = null,
     unpublished_retirement: ?@import("unpublished_retirement.zig").Proof = null,
@@ -195,6 +196,7 @@ pub const Observation = struct {
         if (self.data_version_ready) |ready| return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .data_version_ready = ready });
         if (self.retired_group != null or self.native_retired_image != null or self.native_group_active) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .retired_group = self.retired_group, .native_group_active = self.native_group_active, .native_retired_image = self.native_retired_image });
         if (self.unpublished_retirement != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .unpublished_retirement = self.unpublished_retirement, .unpublished_retirement_committed = self.unpublished_retirement_committed });
+        if (self.fk_generation_pq_key_id) |id| return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .sql_binding_pq_key_id = self.sql_binding_pq_key_id, .fk_generation_pq_key_id = id });
         if (self.sql_binding_pq_key_id) |id| return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .sql_binding_pq_key_id = id });
         if (self.native_restore_pq_key_id) |key_id| return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .initialized = self.initialized, .attempt = self.attempt, .empty_target = self.empty_target, .image_attempt = self.image_attempt, .native_restore_pq_key_id = key_id });
         if (self.attempt != null or self.empty_target != null or self.image_attempt != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .initialized = self.initialized, .attempt = self.attempt, .empty_target = self.empty_target, .image_attempt = self.image_attempt });

@@ -562,7 +562,9 @@ pub const native_generation_restore_finalization_version: u16 = 3;
 pub const native_generation_restore_mldsa87_version: u16 = 4;
 /// Owners can countersign SQL image initialization and adoption.
 pub const native_sql_binding_pq_version: u16 = 5;
-pub const native_generation_restore_protocol_version = native_sql_binding_pq_version;
+/// Native owners countersign FK generation and source retirement receipts.
+pub const native_fk_generation_pq_version: u16 = 6;
+pub const native_generation_restore_protocol_version = native_fk_generation_pq_version;
 /// Published HBC image restoration still requires only its original decoder.
 pub const native_generation_restore_base_protocol_version: u16 = 1;
 

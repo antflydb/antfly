@@ -92,7 +92,7 @@ pub const Family = enum {
 
     fn domains(comptime self: Family) Domains {
         return switch (self) {
-            .fk_generation => .{ .signature = "antfly/fk-generation-native-receipt/signature/v1", .accepted = "antfly/fk-generation-native-receipt/accepted/v1", .policy = null },
+            .fk_generation => .{ .signature = "antfly/fk-generation-native-receipt/signature/v1", .accepted = "antfly/fk-generation-native-receipt/accepted/v1", .policy = .fk_generation },
             .index_owner => .{ .signature = "antfly/index-build-owner-receipt/v2", .accepted = "antfly/index-owner-accepted-root/v1", .policy = .index_publication },
             .logical_capture_abort_fence => .{ .signature = "antfly/logical-capture-abort-fence/signature/v1\x00", .accepted = "antfly/logical-capture-abort-fence/accepted/v1\x00", .policy = null },
             .logical_capture_capacity => .{ .signature = "antfly/logical-capture-capacity/signature/v1\x00", .accepted = "antfly/logical-capture-capacity/accepted/v1\x00", .policy = null },
@@ -125,7 +125,6 @@ comptime {
         // policy. Adding a family must select a coordinated decoder floor.
         if (pair.policy != null and pair.group_floor != null) @compileError("ambiguous proof policy");
         if (pair.policy == null and pair.group_floor == null) switch (family) {
-            .fk_generation,
             .logical_capture_abort_fence,
             .logical_capture_capacity,
             .logical_capture_observation,

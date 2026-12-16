@@ -7735,6 +7735,9 @@ pub const ApiHttpServer = struct {
         self.fk_generation_publication_cursor.store(value.plan.child_before.table_id, .monotonic);
         try value.validateState(alloc);
         const target = (try coordinator.next(value)) orelse return;
+        errdefer if (builtin.mode == .debug) {
+            std.log.debug("FK generation deferred table={} revision={} phase={s}", .{ value.plan.child_before.table_id, value.revision, @tagName(value.phase) });
+        };
         var command: publication.Command = .{
             .plan_id = value.plan.id,
             .child_table_id = value.plan.child_before.table_id,
@@ -7748,10 +7751,13 @@ pub const ApiHttpServer = struct {
                     .plan_id = value.plan.id,
                     .child_table_id = value.plan.child_before.table_id,
                     .child_table_name = value.plan.child_before.name,
-                    .child_group_id = child.group_id,
+                    .child_group_id = child.selection.range.group_id,
                     .action = child.action,
                 };
-                const receipt = try self.executeFkGenerationSource(alloc, child.table_name, child.group_id, request, context);
+                const receipt = if (self.cfg.deployment_mode == .standalone)
+                    try self.executeFkGenerationSource(alloc, child.selection.table.name, child.selection.range.group_id, request, context)
+                else
+                    try self.deliverFkGenerationSource(alloc, child.selection, request, context);
                 try receipt.validate(request);
                 command.action = switch (child.action) {
                     .fence => .child_fenced,
@@ -7763,13 +7769,16 @@ pub const ApiHttpServer = struct {
             .parent => |parent| {
                 const request: control.Request = .{
                     .plan_id = value.plan.id,
-                    .parent_table_id = parent.table_id,
-                    .parent_group_id = parent.group_id,
+                    .parent_table_id = parent.selection.table.table_id,
+                    .parent_group_id = parent.selection.range.group_id,
                     .child_table_id = value.plan.child_before.table_id,
                     .child_table_name = value.plan.child_before.name,
                     .action = parent.action,
                 };
-                const receipt = try self.executeFkGenerationParent(alloc, parent.table_name, parent.group_id, request, context);
+                const receipt = if (self.cfg.deployment_mode == .standalone)
+                    try self.executeFkGenerationParent(alloc, parent.selection.table.name, parent.selection.range.group_id, request, context)
+                else
+                    try self.deliverFkGenerationParent(alloc, parent.selection, request, context);
                 try receipt.validate(request);
                 command.action = switch (parent.action) {
                     .stage => .parent_staged,
@@ -7800,7 +7809,10 @@ pub const ApiHttpServer = struct {
             if (self.fk_initial_test_control.paused.load(.acquire)) return;
             return self.advanceFkInitialCreateOnce(.none);
         }
-        try self.advanceFkInitialCreateOnce(.none);
+        self.advanceFkInitialCreateOnce(.none) catch |err| {
+            if (builtin.mode == .debug) std.log.debug("initial FK worker retry err={s}", .{@errorName(err)});
+            return err;
+        };
     }
 
     pub const FkInitialCreateTestDriver = if (builtin.is_test) struct {
@@ -7838,6 +7850,10 @@ pub const ApiHttpServer = struct {
         const work = try std.json.parseFromSliceLeaky(?publication.InitialWork, alloc, bytes, .{ .allocate = .alloc_always });
         const value = work orelse return;
         self.fk_initial_create_cursor.store(value.child_table_id, .monotonic);
+        var submitting = false;
+        errdefer if (builtin.mode == .debug) {
+            std.log.debug("initial FK publication deferred table={} revision={} step={s} submitting={}", .{ value.child_table_id, value.revision, @tagName(value.target), submitting });
+        };
         var command: publication.InitialCommand = .{
             .catalog_coverage = value.catalog_coverage,
             .plan_id = value.plan_id,
@@ -7894,6 +7910,7 @@ pub const ApiHttpServer = struct {
             .publish_child => command.action = .publish_child,
         }
         if (builtin.is_test and fault == .before_metadata_mutate) return error.InjectedPublicationReplyLoss;
+        submitting = true;
         _ = try self.source.systemCatalog(alloc, context, .{ .fk_initial_create_mutate = command });
         if (builtin.is_test and fault == .after_metadata_mutate) return error.InjectedPublicationReplyLoss;
     }
@@ -27538,6 +27555,13 @@ pub const ApiHttpServer = struct {
 
     pub fn executeCapturedFkGenerationParent(self: *ApiHttpServer, alloc: std.mem.Allocator, captured: @import("table_retirement_preparation.zig").Selection, request: @import("relational_fk_generation_publication.zig").Request, input: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").Receipt {
         if (!input.setting_admin or !input.schema_validation_authority or !input.fk_generation_publication_authority) return error.Forbidden;
+        return self.deliverFkGenerationParent(alloc, captured, request, input);
+    }
+
+    // A native owner may no longer have a public route during a schema
+    // transition. Use the durable plan and recheck at the receiving store.
+    fn deliverFkGenerationParent(self: *ApiHttpServer, alloc: std.mem.Allocator, captured: @import("table_retirement_preparation.zig").Selection, request: @import("relational_fk_generation_publication.zig").Request, input: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").Receipt {
+        if (!input.setting_admin or !input.fk_generation_publication_authority) return error.Forbidden;
         const context = try input.platformDeadline();
         try context.ensureActive();
         try request.validate(captured.range.group_id);
@@ -27563,6 +27587,13 @@ pub const ApiHttpServer = struct {
 
     pub fn executeCapturedFkGenerationSource(self: *ApiHttpServer, alloc: std.mem.Allocator, captured: @import("table_retirement_preparation.zig").Selection, request: @import("relational_fk_generation_publication.zig").SourceRequest, input: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").SourceReceipt {
         if (!input.setting_admin or !input.schema_validation_authority or !input.fk_generation_publication_authority) return error.Forbidden;
+        return self.deliverFkGenerationSource(alloc, captured, request, input);
+    }
+
+    // A native owner may no longer have a public route during a schema
+    // transition. Use the durable plan and recheck at the receiving store.
+    fn deliverFkGenerationSource(self: *ApiHttpServer, alloc: std.mem.Allocator, captured: @import("table_retirement_preparation.zig").Selection, request: @import("relational_fk_generation_publication.zig").SourceRequest, input: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").SourceReceipt {
+        if (!input.setting_admin or !input.fk_generation_publication_authority) return error.Forbidden;
         const context = try input.platformDeadline();
         try context.ensureActive();
         try request.validate(captured.range.group_id);

@@ -3849,7 +3849,16 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         GroupFloor.replication_receipts.version()
     else
         0;
-    const envelope_version = @max(index_proof_version, audience_version, receipt_version);
+    // Initial create and retirement reuse the generation owner's receipts
+    // even when the transition does not repeat the FK publication plan.
+    const fk_proof_version: u16 = switch (command) {
+        .apply_fk_initial_create, .apply_fk_generation_publication, .apply_table_retirement, .apply_system_catalog => |bytes| if (wire.requiresFkGenerationMldsa87(bytes))
+            @import("hybrid_proof.zig").Policy.fk_generation.version()
+        else
+            0,
+        else => 0,
+    };
+    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version);
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -4849,6 +4858,34 @@ test "catalog projection schema reader facts require their decoder profile at fi
     // requirement rather than ordering it against a later index protocol.
     try std.testing.expect(protocol.clock_defaults_reader_version >= protocol.schema_reader_capability_version);
     try std.testing.expect(protocol.current_version >= protocol.clock_defaults_reader_version);
+}
+
+test "FK generation proof decoder gates parent and source evidence across catalog transitions" {
+    const a = std.testing.allocator;
+    const required = @import("hybrid_proof.zig").Policy.fk_generation.version();
+    const legacy =
+        \\{"parent_receipt":{"note":"fk_generation_mldsa87"}}
+    ;
+    try std.testing.expectEqual(metadata_topology_protocol.fk_initial_create_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = legacy }));
+    try std.testing.expectEqual(metadata_topology_protocol.fk_generation_column_addition_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = legacy }));
+    const parent =
+        \\{"parent_receipt":{"fk_generation_mldsa87":"signature"}}
+    ;
+    const source =
+        \\{"source_receipt":{"fk_generation_mlds\u006187":"signature"}}
+    ;
+    const retirement =
+        \\{"ack":{"evidence":{"source":{"fk_generation_mldsa87":"signature"}}}}
+    ;
+    for ([_]metadata_storage.TransitionCommand{
+        .{ .apply_fk_initial_create = parent },
+        .{ .apply_fk_generation_publication = parent },
+        .{ .apply_fk_generation_publication = source },
+        .{ .apply_table_retirement = retirement },
+        .{ .apply_system_catalog = source },
+    }) |command| {
+        try std.testing.expectEqual(required, try transitionRequiredCoordinatedDecoderVersion(a, command));
+    }
 }
 
 test "source receipt admission preserves the historical prepared decoder and gates escaped evidence" {
