@@ -35,6 +35,7 @@ from verify_aws_storage_encryption import (
     verify_recovery_archive,
     verify_restored_volume,
     verify_s3_recovery,
+    verify_s3_restore,
     verify_s3_tls,
 )
 
@@ -116,6 +117,73 @@ class AwsEncryptionTest(unittest.TestCase):
         output.assert_called_once()
         self.assertIn("recovery deadline exceeded", output.call_args.args[0])
         self.assertNotIn("fixture", output.call_args.args[0])
+
+    def test_s3_restore_withholds_evidence_on_key_change_during_final_identity_check(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "archive"
+            archive.touch()
+            destination = root / "destination"
+            destination.touch()
+            args = SimpleNamespace(
+                version_id="v2",
+                object_key="retained.afe",
+                archive_size=1,
+                archive_sha256="a" * 64,
+                document_sha256="b" * 64,
+                timeout_seconds=10,
+                deadline=float("inf"),
+                archive_keyring=archive,
+                file_keyring=destination,
+                directory_keyring=destination,
+                checks=root / "checks",
+                recovery_role_id="role",
+                scratch_dir=root,
+                bucket="backups",
+                bucket_owner="owner",
+                bucket_key_arn="current",
+                object_key_arn="historical",
+                region="us-west-2",
+            )
+
+            def replace_keyring(*_):
+                replacement = root / "replacement"
+                replacement.touch()
+                replacement.replace(destination)
+
+            for managed in (False, True):
+                mode = "managed" if managed else "lite"
+                with (
+                    self.subTest(mode=mode),
+                    patch(
+                        "verify_aws_storage_encryption.recovery_identity",
+                        return_value={"Arn": "reader"},
+                    ),
+                    patch(
+                        "verify_aws_storage_encryption.verify_object", return_value={}
+                    ),
+                    patch(
+                        "verify_aws_storage_encryption.confirm_s3_restore"
+                    ) as confirm,
+                    patch(
+                        "verify_aws_storage_encryption.confirm_recovery_identity",
+                        side_effect=replace_keyring,
+                    ),
+                    patch(
+                        "recovery.drills.load_managed_recovery_checks",
+                        return_value=({}, "c" * 64),
+                    ),
+                    patch(
+                        f"recovery.drills.restore_{mode}_archive", return_value={}
+                    ) as restore,
+                ):
+                    with self.assertRaisesRegex(VerificationError, "keyrings changed"):
+                        verify_s3_restore(None, None, args, managed=managed)
+                    restore.assert_called_once()
+                    confirm.assert_called_once()
+                    self.assertFalse(list(root.glob("antfly-s3-*")))
 
     def test_s3_archive_cipher_evidence(self):
         legacy = {"cipher": "aes256-gcm"}

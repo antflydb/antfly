@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Recover pinned local archives into disposable storage and emit fleet receipts."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from recovery.archives import managed_table_inventory
+from recovery.drills import (
+    ArchiveRecovery,
+    VerificationError,
+    check_lite_document,
+    inspect_destination,
+    recovery_cli,
+    remaining_seconds,
+)
+from recovery.key_dependency import BACKUP_FORMATS
+from verify_retained_backup_keys import (
+    audit_timestamp,
+    current_generations,
+    inventory,
+    recovery_generation,
+    unique_fields,
+)
+
+
+def require_fields(value, names):
+    if not isinstance(value, dict) or value.keys() != set(names):
+        raise ValueError("invalid recovery fields")
+
+
+def read_pinned(path, observed):
+    observed.append(recovery_generation(path))
+    return path.read_bytes()
+
+
+def restore_snapshot(args, source, work, observed):
+    # Inspect a private copy. A lookup alone need not read all encrypted pages.
+    observed.append(recovery_generation(args.file_keyring))
+    target = work / "recovered.aflite"
+    digest = hashlib.sha256()
+    with source.open("rb") as retained, target.open("xb") as restored:
+        while chunk := retained.read(1024 * 1024):
+            remaining_seconds(args.deadline)
+            digest.update(chunk)
+            restored.write(chunk)
+    if digest.hexdigest() != args.archive_sha256:
+        raise VerificationError("snapshot differs from inventory")
+    generation = recovery_generation(target)
+    cli = recovery_cli(args, work)
+    check_lite_document(
+        cli, target, args.file_keyring, args.document_key, args.document_sha256
+    )
+    proof = inspect_destination(cli, target, args.file_keyring)
+    if proof["sha256"] != args.archive_sha256 or not current_generations([generation]):
+        raise VerificationError("snapshot changed during recovery")
+
+
+def recover_copy(options, copy, source, probe, observed):
+    fmt = copy["format"]
+    if fmt not in {"afe", "aflite", "managed_afe"}:
+        raise VerificationError("a native backup requires a separate recovery drill")
+    fields = (
+        {
+            "directory_keyring",
+            "directory_owner",
+            "managed_options",
+            "managed_operator_secret",
+            "checks",
+        }
+        if fmt == "managed_afe"
+        else {"file_keyring", "document_key", "document_sha256"}
+    )
+    if fmt != "aflite":
+        fields.add("archive_keyring")
+    require_fields(probe, fields)
+    if not all(isinstance(v, str) and v.strip() for v in probe.values()):
+        raise ValueError("invalid probe")
+    if fmt != "managed_afe" and not re.fullmatch(
+        "[0-9a-f]{64}", probe["document_sha256"]
+    ):
+        raise ValueError("invalid document digest")
+    base = options.plan.absolute().parent
+    args = SimpleNamespace(
+        antfly=options.antfly,
+        timeout_seconds=options.timeout_seconds,
+        deadline=time.monotonic() + options.timeout_seconds,
+        archive_sha256=copy["sha256"],
+        **{
+            k: v
+            if k in {"document_key", "document_sha256", "directory_owner"}
+            else base / v
+            for k, v in probe.items()
+        },
+    )
+    source_generation = recovery_generation(source)
+    observed.append(source_generation)
+    args.archive_size = source.stat().st_size
+    with tempfile.TemporaryDirectory(
+        dir=options.scratch_dir, prefix="antfly-local-"
+    ) as tmp:
+        work = Path(tmp).absolute()
+        if fmt == "aflite":
+            restore_snapshot(args, source, work, observed)
+        else:
+            recovery = ArchiveRecovery(args, managed=fmt == "managed_afe")
+            if recovery.checks is not None and managed_table_inventory(
+                recovery.checks[0]
+            ) != managed_table_inventory(copy):
+                raise VerificationError("managed tables differ from inventory")
+
+            def confirm_source():
+                if not current_generations([source_generation]):
+                    raise VerificationError("local archive changed during recovery")
+
+            recovery.restore(source, confirm_source, work=work)
+            # The disposable destination was checked before cleanup. Preserve
+            # the external input generations until the last copy completes.
+            observed.extend(
+                item
+                for item in recovery.observed
+                if item[0] != work / "recovered.aflite"
+            )
+    remaining_seconds(args.deadline)
+
+
+def verify(options):
+    observed = []
+    plan = json.loads(
+        read_pinned(options.plan.absolute(), observed), object_pairs_hook=unique_fields
+    )
+    require_fields(plan, {"version", "recovery_identity", "scopes"})
+    if type(plan["version"]) is not int or plan["version"] != 1:
+        raise ValueError("unsupported plan")
+    identity = plan["recovery_identity"]
+    if (
+        not isinstance(identity, str)
+        or not identity.strip()
+        or not isinstance(plan["scopes"], dict)
+    ):
+        raise ValueError("invalid recovery plan")
+    rows = []
+    for scope_id, scope in plan["scopes"].items():
+        require_fields(scope, {"inventory", "inventory_sha256", "probes"})
+        path = options.plan.absolute().parent / scope["inventory"]
+        raw = read_pinned(path, observed)
+        digest = hashlib.sha256(raw).hexdigest()
+        if not scope_id.strip() or digest != scope["inventory_sha256"]:
+            raise VerificationError("scope or inventory digest differs from plan")
+        copies = {
+            c["ref"]: c
+            for c in inventory(raw)
+            if c["format"] in BACKUP_FORMATS and c.get("disposition") != "destroyed"
+        }
+        require_fields(scope["probes"], copies)
+        for ref, copy in copies.items():
+            recover_copy(
+                options,
+                copy,
+                path.parent / copy["path"],
+                scope["probes"][ref],
+                observed,
+            )
+            rows.append(
+                {
+                    "scope_id": scope_id,
+                    "inventory_sha256": digest,
+                    "source": {"ref": ref},
+                    "sha256": copy["sha256"],
+                    "recovered_at": audit_timestamp(),
+                    "restored": True,
+                    "cold_reopen": True,
+                    "data_verified": True,
+                }
+            )
+    if not rows or not current_generations(observed):
+        raise VerificationError("empty recovery or inputs changed during verification")
+    return {"version": 1, "recovery_identity": identity, "copies": rows}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan", type=Path)
+    parser.add_argument("--antfly", required=True, type=Path)
+    parser.add_argument("--scratch-dir", required=True, type=Path)
+    parser.add_argument("--timeout-seconds", type=int, default=900)
+    options = parser.parse_args(argv)
+    if options.timeout_seconds <= 0:
+        parser.error("expected a positive per-copy timeout")
+    try:
+        report = verify(options)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+        VerificationError,
+    ):
+        # No partial receipts or private configuration paths on failure.
+        print("Local backup recovery unverified", file=sys.stderr)
+        return 2
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

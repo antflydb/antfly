@@ -866,6 +866,70 @@ A successful restore that used an old key still leaves the dependency
 in force. Keep the key until every dependent copy has been replaced or
 retired and the inventories and recovery evidence have been refreshed.
 
+**Generating local recovery receipts**
+
+Run [the local recovery drill](../../scripts/verify_local_backup_recovery.py)
+under the designated recovery account after the inventory audit. Use an
+isolated encrypted scratch volume. The operator verifies the account and
+protects the plan, probes and report. The `recovery_identity` value records
+the operator's label. The script cannot attest the host identity.
+
+The plan below covers two retained backups. Use a probe for each live
+backup reference in every listed inventory. Supply the digest of the
+original inventory file from the audit. Resolve inventory and credential
+paths relative to this plan, and retained paths relative to each inventory.
+
+```json
+{
+  "version": 1,
+  "recovery_identity": "tenant-a-recovery",
+  "scopes": {
+    "data-local": {
+      "inventory": "inventory.json",
+      "inventory_sha256": "<approved inventory SHA-256>",
+      "probes": {
+        "nightly": {
+          "archive_keyring": "keys/archive.json",
+          "file_keyring": "keys/fresh-destination.json",
+          "document_key": "record",
+          "document_sha256": "<expected source SHA-256>"
+        },
+        "snapshot": {
+          "file_keyring": "keys/snapshot.json",
+          "document_key": "record",
+          "document_sha256": "<expected source SHA-256>"
+        }
+      }
+    }
+  }
+}
+```
+
+```sh
+python3 scripts/verify_local_backup_recovery.py local-drill.json \
+  --antfly "$ANTFLY_BIN" --scratch-dir "$RECOVERY_SCRATCH" \
+  --timeout-seconds 900 >local-recovery.json
+```
+
+The `afe` probe restores to a new encrypted Lite database. The `aflite`
+probe reads an isolated copy using the snapshot's file key. Both require
+a cold document read and a complete inspection. Compute the document
+digest with `recovery.drills.document_digest` on the independently known
+source object. For `managed_afe`, use `archive_keyring`, `directory_keyring`,
+`directory_owner`, `managed_options`, `managed_operator_secret` and `checks`
+instead of the Lite probe. Use the same checks file as for
+[managed S3 recovery](#recovering-managed-rows-from-a-retained-s3-archive).
+The drill checks the table inventory and a protected read per managed
+table after reopening.
+
+Only exit 0 produces a complete local report. Exit 2 withholds all
+receipts, including earlier successes. The timeout applies per copy.
+Native repositories and native primary archives require their own restore
+drills and cause this command to reject the inventory. Where additional
+scopes require receipts, combine the verified observations under the same
+recovery identity and pin the digest of the complete report before fleet
+verification.
+
 The verifier reads operator evidence offline. For a rolling rotation
 with backup recovery (versions 5–7), pin a successful restore report for
 every audited S3 version and GCS generation. Version 3 and later plans

@@ -25,6 +25,7 @@ from pathlib import Path
 
 from verify_retained_backup_keys import (
     archive_ciphers,
+    current_generations,
     managed_dependencies,
     recovery_generation,
     unique_fields,
@@ -133,11 +134,28 @@ def restore_lite_document(
     )
     if restored.returncode:
         raise VerificationError("Antfly could not restore the retained archive to Lite")
+    check_lite_document(
+        antfly, destination, file_keyring, document_key, document_sha256
+    )
+
+
+def check_lite_document(
+    antfly, destination, file_keyring, document_key, document_sha256
+):
     if not antfly("lite", "status", destination).returncode:
         raise VerificationError(
             "restored Lite database opened without its file keyring"
         )
-    found = antfly(*lite, "lookup", destination, "--key", document_key, "--readonly")
+    found = antfly(
+        "lite",
+        "--file-keyring",
+        file_keyring,
+        "lookup",
+        destination,
+        "--key",
+        document_key,
+        "--readonly",
+    )
     if found.returncode:
         raise VerificationError("Antfly could not read the recovery document")
     verify_lite_document(found.stdout, document_key, document_sha256)
@@ -404,3 +422,53 @@ def restore_managed_archive(
             "ordinary_tables": config.get("ordinary_tables", []),
         },
     }
+
+
+class ArchiveRecovery:
+    """Pin local recovery inputs before provider I/O and release evidence only
+    after both the provider and the local files have been rechecked.
+    """
+
+    def __init__(self, args, *, managed):
+        self.args = args
+        if args.archive_size <= 0 or args.timeout_seconds <= 0:
+            raise VerificationError("archive size and timeout must be positive")
+        digests = [args.archive_sha256]
+        if not managed:
+            digests.append(args.document_sha256)
+        if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests):
+            raise VerificationError("expected lowercase SHA-256 digests")
+        self.archive_keyring, self.destination_keyring, self.observed = (
+            recovery_keyrings(
+                args.archive_keyring,
+                args.directory_keyring if managed else args.file_keyring,
+            )
+        )
+        self.checks = (
+            load_managed_recovery_checks(Path(args.checks).absolute(), self.observed)
+            if managed
+            else None
+        )
+
+    def restore(self, archive, confirm_provider, *, work=None):
+        inputs = (
+            self.args,
+            work if work is not None else archive.parent,
+            archive,
+            self.archive_keyring,
+            self.destination_keyring,
+        )
+        if self.checks is None:
+            evidence = restore_lite_archive(*inputs, self.observed)
+        else:
+            evidence = restore_managed_archive(*inputs, *self.checks, self.observed)
+        # Local recovery can outlive a provider retention window. Conversely
+        # the final provider round trip can span a local keyring rotation.
+        remaining_seconds(self.args.deadline)
+        confirm_provider()
+        if not current_generations(self.observed):
+            raise VerificationError(
+                "archive or keyrings changed, recovery checks changed, or destination replaced during verification"
+            )
+        remaining_seconds(self.args.deadline)
+        return evidence

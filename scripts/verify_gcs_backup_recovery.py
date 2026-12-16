@@ -27,12 +27,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from recovery.drills import (
+    ArchiveRecovery,
     VerificationError,
-    load_managed_recovery_checks,
-    recovery_keyrings,
     remaining_seconds,
-    restore_lite_archive,
-    restore_managed_archive,
 )
 from verify_gcs_retirement import (
     KMS_KEY,
@@ -41,10 +38,7 @@ from verify_gcs_retirement import (
     gcs_client,
     gcs_response,
 )
-from verify_retained_backup_keys import (
-    audit_timestamp,
-    current_generations,
-)
+from verify_retained_backup_keys import audit_timestamp
 
 
 def download(token, path, selector, archive, size, deadline):
@@ -76,23 +70,7 @@ def verify(args):
         raise VerificationError("invalid GCS bucket name")
     if not KMS_KEY.fullmatch(args.kms_key):
         raise VerificationError("expected a Cloud KMS key or key version resource name")
-    managed = args.checks is not None
-    digests = [args.archive_sha256]
-    if not managed:
-        digests.append(args.document_sha256)
-    for digest in digests:
-        if not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise VerificationError("expected lowercase SHA-256 digests")
-    if args.archive_size <= 0 or args.timeout_seconds <= 0:
-        raise VerificationError("archive size and timeout must be positive")
-
-    archive_keyring, destination_keyring, observed = recovery_keyrings(
-        args.archive_keyring, args.directory_keyring if managed else args.file_keyring
-    )
-    if managed:
-        config, checks_sha256 = load_managed_recovery_checks(
-            args.checks.absolute(), observed
-        )
+    recovery = ArchiveRecovery(args, managed=args.checks is not None)
 
     token = gcs_access_token(timeout=min(60, remaining_seconds(args.deadline)))
     get = gcs_client(token)
@@ -163,28 +141,7 @@ def verify(args):
             args.deadline,
         )
         check_provider()
-        if managed:
-            evidence = restore_managed_archive(
-                args,
-                work,
-                archive,
-                archive_keyring,
-                destination_keyring,
-                config,
-                checks_sha256,
-                observed,
-            )
-        else:
-            evidence = restore_lite_archive(
-                args, work, archive, archive_keyring, destination_keyring, observed
-            )
-        # A long local restore can outlive the generation's retention
-        # window. Confirm provider state again before issuing evidence.
-        check_provider()
-        if not current_generations(observed):
-            raise VerificationError(
-                "recovery inputs or destination changed during verification"
-            )
+        evidence = recovery.restore(archive, check_provider)
     remaining_seconds(args.deadline)
     return {
         "project_number": args.project_number,

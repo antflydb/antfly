@@ -30,13 +30,10 @@ from pathlib import Path
 
 from recovery.archives import PLAIN_AFE_PAYLOADS, managed_table_inventory
 from recovery.drills import (
+    ArchiveRecovery,
     VerificationError,
-    load_managed_recovery_checks,
     recovery_cli,
-    recovery_keyrings,
     remaining_seconds,
-    restore_lite_archive,
-    restore_managed_archive,
     verify_recovery_archive,
 )
 from recovery.key_dependency import descriptor_fields
@@ -947,70 +944,20 @@ def confirm_s3_restore(audit, recover, args, report):
 
 
 def verify_s3_lite_restore(audit, recover, args):
-    if args.version_id in ("", "null"):
-        raise VerificationError("expected a non-null S3 recovery version ID")
-    if args.archive_size <= 0 or args.timeout_seconds <= 0:
-        raise VerificationError("archive size and timeout must be positive")
-    for digest in (args.archive_sha256, args.document_sha256):
-        if not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise VerificationError("expected lowercase SHA-256 digests")
-
-    archive_keyring, file_keyring, observed = recovery_keyrings(
-        args.archive_keyring, args.file_keyring
-    )
-    identity = recovery_identity(recover, args.recovery_role_id)
-    with tempfile.TemporaryDirectory(
-        prefix="antfly-s3-restore-", dir=Path(args.scratch_dir).resolve()
-    ) as directory:
-        work = Path(directory)
-        archive = work / "retained.afe"
-        report = verify_object(
-            audit,
-            recover,
-            args.bucket,
-            args.bucket_owner,
-            args.object_key,
-            args.version_id,
-            args.bucket_key_arn,
-            args.object_key_arn,
-            download=(archive, args.archive_size),
-        )
-
-        evidence = restore_lite_archive(
-            args, work, archive, archive_keyring, file_keyring, observed
-        )
-        confirm_s3_restore(audit, recover, args, report)
-        confirm_recovery_identity(recover, identity)
-        if not current_generations(observed):
-            raise VerificationError(
-                "archive or keyrings changed, or recovery destination replaced during verification"
-            )
-        report["region"] = args.region
-        report["recovery_principal"] = identity["Arn"]
-        report["recovery_role_id"] = args.recovery_role_id
-        report.update(evidence)
-        return report
+    return verify_s3_restore(audit, recover, args, managed=False)
 
 
 def verify_s3_managed_restore(audit, recover, args):
+    return verify_s3_restore(audit, recover, args, managed=True)
+
+
+def verify_s3_restore(audit, recover, args, *, managed):
     s3_version_ref("", args.object_key, args.version_id)
-    if (
-        args.archive_size <= 0
-        or args.timeout_seconds <= 0
-        or not re.fullmatch(r"[0-9a-f]{64}", args.archive_sha256)
-    ):
-        raise VerificationError(
-            "expected positive recovery limits and a lowercase archive digest"
-        )
-    archive_keyring, directory_keyring, observed = recovery_keyrings(
-        args.archive_keyring, args.directory_keyring
-    )
-    config, checks_sha256 = load_managed_recovery_checks(
-        Path(args.checks).absolute(), observed
-    )
+    recovery = ArchiveRecovery(args, managed=managed)
     identity = recovery_identity(recover, args.recovery_role_id)
     with tempfile.TemporaryDirectory(
-        prefix="antfly-s3-managed-restore-", dir=Path(args.scratch_dir).resolve()
+        prefix="antfly-s3-managed-restore-" if managed else "antfly-s3-restore-",
+        dir=Path(args.scratch_dir).resolve(),
     ) as directory:
         work = Path(directory)
         archive = work / "retained.afe"
@@ -1025,26 +972,14 @@ def verify_s3_managed_restore(audit, recover, args):
             args.object_key_arn,
             download=(archive, args.archive_size),
         )
-        evidence = restore_managed_archive(
-            args,
-            work,
-            archive,
-            archive_keyring,
-            directory_keyring,
-            config,
-            checks_sha256,
-            observed,
-        )
-        confirm_s3_restore(audit, recover, args, report)
-        confirm_recovery_identity(recover, identity)
-        if not current_generations(observed):
-            raise VerificationError(
-                "archive, recovery checks or credentials changed during verification"
-            )
+
+        def confirm_provider():
+            confirm_s3_restore(audit, recover, args, report)
+            confirm_recovery_identity(recover, identity)
+
+        evidence = recovery.restore(archive, confirm_provider)
         return {
             **report,
-            "bucket": args.bucket,
-            "bucket_owner": args.bucket_owner,
             "region": args.region,
             "recovery_principal": identity["Arn"],
             "recovery_role_id": args.recovery_role_id,

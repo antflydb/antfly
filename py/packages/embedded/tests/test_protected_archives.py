@@ -420,20 +420,36 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     monkeypatch.setattr(storage_audit, "confirm_recovery_identity", lambda *_: None)
     downloads = []
 
-    def download(recover, scope, object_key, version_id, kms_key_arn, *, download, listing_etag):
-        assert (object_key, version_id, kms_key_arn, listing_etag) == (key, version, kms_key, etag)
-        path, size = download
-        assert size == len(ciphertext)
-        path.write_bytes(ciphertext)
-        downloads.append(version_id)
-
-    monkeypatch.setattr(storage_audit, "read_s3_version", download)
+    def recover(*operation):
+        selection = (
+            "--bucket",
+            args.bucket,
+            "--expected-bucket-owner",
+            args.bucket_owner,
+            "--key",
+            key,
+            "--version-id",
+            version,
+        )
+        if operation[:2] == ("s3api", "get-object"):
+            assert operation[2:-1] == (*selection, "--if-match", etag)
+            Path(operation[-1]).write_bytes(ciphertext)
+            downloads.append(version)
+        else:
+            assert operation == ("s3api", "head-object", *selection)
+        return {
+            "VersionId": version,
+            "ContentLength": len(ciphertext),
+            "ETag": etag,
+            "ServerSideEncryption": "aws:kms",
+            "SSEKMSKeyId": kms_key,
+        }
 
     def audit(*operation):
         assert operation[:2] == ("s3api", "get-bucket-versioning")
         return {"Status": "Enabled"}
 
-    report = storage_audit.verify_s3_retirement(audit, None, args)
+    report = storage_audit.verify_s3_retirement(audit, recover, args)
     assert report["status"] == "retirement_dependency"
     assert downloads == [version]
     report["completed_at"] = storage_audit.audit_timestamp()
@@ -469,7 +485,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
         )
     )
     with pytest.raises(storage_audit.VerificationError, match="could not recover managed S3 archive"):
-        storage_audit.verify_s3_retirement(audit, None, args)
+        storage_audit.verify_s3_retirement(audit, recover, args)
     assert not list(scratch.iterdir())
 
     inventory_path.write_text(json.dumps(inventory))
@@ -480,7 +496,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
 
     monkeypatch.setattr(storage_audit, "confirm_recovery_identity", change_recovery_options)
     with pytest.raises(storage_audit.VerificationError, match="recovery credentials changed"):
-        storage_audit.verify_s3_retirement(audit, None, args)
+        storage_audit.verify_s3_retirement(audit, recover, args)
     assert not list(scratch.iterdir())
     options.write_bytes(recovery_options)
     return report
@@ -542,6 +558,44 @@ def _drill_pinned_managed_rows(
         bucket_key_arn=kms_key,
         object_key_arn=kms_key,
     )
+    # Replay the same protected row probes using only the retained local
+    # archive and the independently audited local inventory.
+    import verify_local_backup_recovery as local
+
+    inventory = archive.parent / "retention.json"
+    local_plan = archive.parent / "local-drill.json"
+    local_plan.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "recovery_identity": "local-drill",
+                "scopes": {
+                    "retained-mixed": {
+                        "inventory": inventory.name,
+                        "inventory_sha256": hashlib.sha256(inventory.read_bytes()).hexdigest(),
+                        "probes": {
+                            "mixed": {
+                                "archive_keyring": archive_key.name,
+                                "directory_keyring": directory_key.name,
+                                "directory_owner": "local-drill",
+                                "checks": checks_path.name,
+                                "managed_options": config.name,
+                                "managed_operator_secret": operator.name,
+                            }
+                        },
+                    }
+                },
+            }
+        )
+    )
+    with redirect_stdout(io.StringIO()) as local_output:
+        assert local.main([str(local_plan), "--antfly", str(binary), "--scratch-dir", str(scratch)]) == 0
+    (observation,) = json.loads(local_output.getvalue())["copies"]
+    assert observation["source"] == {"ref": "mixed"}
+    assert observation["sha256"] == args.archive_sha256
+    assert observation["cold_reopen"] and observation["data_verified"]
+    assert not list(scratch.iterdir())
+
     identity = dict(
         Account=args.bucket_owner,
         Arn=f"arn:aws:sts::{args.bucket_owner}:assumed-role/recovery/drill",
@@ -657,7 +711,8 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
     bucket_path = "/storage/v1/b/backups"
     object_path = bucket_path + "/o/vault%2Fmixed.afe"
 
-    def metadata(path, params):
+    def metadata(path, params, *, timeout):
+        assert 0 < timeout <= 30
         if path == bucket_path:
             return dict(name="backups", projectNumber="123", timeCreated="2026-01-01T00:00:00Z", metageneration="2")
         assert path == object_path
@@ -671,14 +726,14 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
             kmsKeyName=cloud_key,
         )
 
-    def gcs_download(token, path, selector, target, size, timeout):
-        assert path == object_path and size == len(ciphertext)
+    def media_response(token, path, selector, *, media, timeout):
+        assert token == "test" and media and timeout > 0 and path == object_path
         assert selector == dict(generation="42", ifGenerationMatch="42", ifMetagenerationMatch="3", alt="media")
-        target.write_bytes(ciphertext)
+        return io.BytesIO(ciphertext)
 
-    monkeypatch.setattr(gcs, "gcs_access_token", lambda: "test")
+    monkeypatch.setattr(gcs, "gcs_access_token", lambda *, timeout: "test")
     monkeypatch.setattr(gcs, "gcs_client", lambda token: metadata)
-    monkeypatch.setattr(gcs, "download", gcs_download)
+    monkeypatch.setattr(gcs, "gcs_response", media_response)
     gcs_args = {
         name: getattr(args, name)
         for name in (
