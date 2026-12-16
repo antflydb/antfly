@@ -12634,7 +12634,15 @@ pub const IndexManager = struct {
         // backup -> apply ordering and skip busy owners without setting
         // payload-repair debt or lengthening the retry cadence.
         if (!allow_mutation) if (self.resource_manager) |manager| {
-            if (manager.dense_idle_row_gc and manager.dense_checkpoint_builders.load(.acquire) == 0) {
+            // Completion notifications are hints. A resident owner may be
+            // skipped by the notification sweep (for example during exclusive
+            // admission). Reconcile outstanding builders here even after all
+            // replay has stopped. The count includes completed, unpublished
+            // work until handoff or cancellation. Never wait for a builder or
+            // start new consolidation in the same turn.
+            if (manager.dense_checkpoint_builders.load(.acquire) != 0) {
+                _ = try self.publishCompletedDensePostingCheckpoints();
+            } else if (manager.dense_idle_row_gc) {
                 for (self.dense_indexes.items) |*entry| {
                     if (!entry.native_physical_v2 or self.repairUnavailable(entry.config.name)) continue;
                     if (!self.native_backup_pin_mu.tryLock()) break;
@@ -55661,7 +55669,7 @@ test "completed native publication defers to capture ownership without starting 
     defer alloc.free(path_z);
     var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
     defer store.close();
-    var manager = try IndexManager.init(alloc, path);
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .resource_manager = &resources });
     defer manager.deinit();
     manager.setIo(runtime.io());
     manager.updateRange(.{ .start = "", .end = "" });
@@ -55671,7 +55679,7 @@ test "completed native publication defers to capture ownership without starting 
         .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
     }});
     const entry = manager.denseIndex("completion").?;
-    entry.index.attachResourceManager(&resources);
+    try std.testing.expect(entry.index.resource_manager == &resources);
     const Loader = struct {
         fn load(_: *anyopaque, a: Allocator, _: u64, _: []const u8) ![]f32 {
             return a.dupe(f32, &.{ 1, 0 });
@@ -55734,9 +55742,17 @@ test "completed native publication defers to capture ownership without starting 
     var pinned = try manager.pinNativeBackupCheckpoints(runtime.io(), pin_root, 1, .none);
     defer pinned.deinit();
     try std.testing.expect(probe.called);
-    const published = try manager.publishCompletedDensePostingCheckpoints();
-    try std.testing.expectEqual(@as(usize, 1), published.published);
-    try std.testing.expect(!published.deferred);
+    // Drop the completion wakeup. Only the ordinary periodic sweep can
+    // publish now, with no new WAL traffic or foreground request.
+    try std.testing.expectEqual(1, resources.dense_checkpoint_builders.load(.acquire));
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        _ = try manager.refreshDensePostingPayloadPage(false);
+        try std.testing.expectEqual(build, entry.index.experimental_posting_checkpoint_build.?);
+    }
+    _ = try manager.refreshDensePostingPayloadPage(false);
+    try std.testing.expectEqual(0, resources.dense_checkpoint_builders.load(.acquire));
     try std.testing.expectEqual(@as(?u64, 1), entry.index.experimentalPostingDurableAppliedSequence());
     const idle = try manager.publishCompletedDensePostingCheckpoints();
     try std.testing.expectEqual(@as(usize, 0), idle.published);
