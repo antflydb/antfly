@@ -17,9 +17,12 @@
 """Compare native and locked reads from repeated embedded statement tests."""
 
 import argparse
+import ctypes
+import errno
 import os
 from pathlib import Path
 import re
+import stat
 from statistics import median
 import subprocess
 import sys
@@ -130,10 +133,99 @@ def disk_usage(root):
     return total
 
 
+# Darwin sys/proc_info.h, PROC_PIDLISTFDS and PROC_PIDFDVNODEINFO.
+# Use the fixed-width vnode_fdinfo ABI. No paths or file contents.
+class DarwinDescriptor(ctypes.Structure):
+    _fields_ = [("fd", ctypes.c_int32), ("kind", ctypes.c_uint32)]
+
+
+class DarwinVnode(ctypes.Structure):
+    _fields_ = [
+        ("file_info", ctypes.c_byte * 24),
+        ("device", ctypes.c_uint32),
+        ("mode", ctypes.c_uint16),
+        ("links", ctypes.c_uint16),
+        ("inode", ctypes.c_uint64),
+        ("uid_gid", ctypes.c_uint32 * 2),
+        ("timestamps", ctypes.c_int64 * 8),
+        ("size", ctypes.c_int64),
+        ("blocks", ctypes.c_int64),
+        ("stat_tail", ctypes.c_byte * 32),
+        ("vnode_tail", ctypes.c_byte * 16),
+    ]
+
+
+LIBPROC = (
+    ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    if sys.platform == "darwin"
+    else None
+)
+
+
+def darwin_open_files(pid):
+    """Yield device, inode, mode, link count and blocks for child vnodes."""
+    lib = LIBPROC
+    size = 128
+    while True:
+        entries = (DarwinDescriptor * size)()
+        count = lib.proc_pidinfo(
+            pid, 1, ctypes.c_uint64(0), entries, ctypes.sizeof(entries)
+        )
+        if count <= 0:
+            code = ctypes.get_errno()
+            if code == errno.ESRCH:
+                return
+            raise OSError(code, "cannot sample benchmark descriptors")
+        if count < ctypes.sizeof(entries):
+            break
+        size *= 2
+    node = DarwinVnode()
+    for entry in entries[: count // ctypes.sizeof(DarwinDescriptor)]:
+        if entry.kind != 1:  # PROX_FDTYPE_VNODE
+            continue
+        n = lib.proc_pidfdinfo(
+            pid, entry.fd, 1, ctypes.byref(node), ctypes.sizeof(node)
+        )
+        if n <= 0 and ctypes.get_errno() in (
+            errno.EBADF,
+            errno.ENOENT,
+            errno.ESRCH,
+            errno.EINVAL,
+        ):
+            continue  # descriptor closed or reused between calls
+        if n != ctypes.sizeof(node):
+            raise OSError(ctypes.get_errno(), "cannot sample benchmark vnode")
+        yield node.device, node.inode, node.mode, node.links, node.blocks
+
+
+def linux_open_files(pid):
+    root = Path("/proc") / str(pid) / "fd"
+    try:
+        for entry in root.iterdir():
+            try:
+                info = entry.stat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            yield info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_blocks
+    except (FileNotFoundError, ProcessLookupError):
+        return
+
+
+def unlinked_usage(pid):
+    """Sample regular files still held by an open descriptor after unlink."""
+    inventory = darwin_open_files if sys.platform == "darwin" else linux_open_files
+    files = {
+        (device, inode): blocks * 512
+        for device, inode, mode, links, blocks in inventory(pid)
+        if links == 0 and stat.S_ISREG(mode)
+    }
+    return len(files), sum(files.values())
+
+
 def measure(command, env, log, path):
     """Run one test process. Neither RSS nor disk peaks are per-case figures."""
     with tempfile.TemporaryDirectory(dir=path.parent) as root:
-        peak = samples = 0
+        peak = samples = unlinked_files = unlinked_bytes = 0
         with subprocess.Popen(
             command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT
         ) as child:
@@ -143,6 +235,9 @@ def measure(command, env, log, path):
                     child.returncode = os.waitstatus_to_exitcode(status)
                     break
                 peak = max(peak, disk_usage(root))
+                files, size = unlinked_usage(child.pid)
+                unlinked_files = max(unlinked_files, files)
+                unlinked_bytes = max(unlinked_bytes, size)
                 samples += 1
                 time.sleep(0.05)
             if child.returncode:
@@ -151,7 +246,9 @@ def measure(command, env, log, path):
         remaining = disk_usage(root)
         summary = (
             f"rss_peak_bytes={rss} disk_sample_peak_bytes={peak} "
-            f"disk_final_bytes={remaining} samples={samples}"
+            f"disk_final_bytes={remaining} samples={samples} "
+            f"unlinked_sample_peak_files={unlinked_files} "
+            f"unlinked_sample_peak_bytes={unlinked_bytes}"
         )
         path.with_suffix(".resources").write_text(summary + "\n")
         print(summary, file=sys.stderr)
@@ -180,7 +277,7 @@ def main():
     parser.add_argument(
         "--resources",
         action="store_true",
-        help="isolate fixtures and sample allocated disk and process peak RSS",
+        help="sample fixture blocks, open unlinked files and process peak RSS",
     )
     parser.add_argument(
         "--allocator",

@@ -1904,3 +1904,19 @@ Locked results had 3,715 mismatches with the runtime allocator and
 under the testing allocator and 1 µs under the runtime allocator.
 The release path alone does not explain the mixed throughput deficit.
 The short runs and concurrent machine load make tail comparisons noisy.
+
+#### Open files after unlink
+
+- [x] Add independent samples of unlinked regular files held by the
+  benchmark child. Exercise retirement, duplicate descriptors and final
+  close with `python3 -B scripts/bench/test_statement_reads.py` on macOS.
+- [ ] Repeat that regression on Linux and qualify extended compaction
+  with slowly retiring readers. Mappings that outlive all file
+  descriptors need separate engine or mapping accounting.
+
+With `--resources`, the runner samples file descriptors through Linux
+procfs or macOS libproc. The two `unlinked_sample_peak_*` values report
+distinct inodes and allocated bytes at their respective high water
+marks across the process. The directory traversal reports linked files.
+Samples are sequential and can race with unlink, so do not add the
+peaks. A zero sample cannot rule out retention between samples.
