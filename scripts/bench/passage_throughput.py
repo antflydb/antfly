@@ -269,6 +269,84 @@ def contrast(control, candidate, groups):
     return out
 
 
+def diagnostic_prefix(root, rows):
+    """Compare equal replacement row counts, including failed or unfinished arms.
+
+    The loaded reader starts alongside replacement at two arrivals per second.
+    Include requests by scheduled ordinal, even if they finish after the mark.
+    The client and writer start on separate threads so this is an approximate
+    alignment. Never use this view to declare a trial qualified.
+    """
+    if not 0 < rows <= 1095680 or rows % 16384:
+        raise ValueError("expected a recorded replacement checkpoint")
+
+    def records(name):
+        with (Path(root) / (name + ".jsonl")).open() as source:
+            for line in source:
+                if line.endswith("\n"):
+                    yield json.loads(line)
+
+    writes = []
+    elapsed = 0
+    for item in records("b-acks"):
+        offset = 128 * len(writes)
+        if (item["offset"], item["count"]) != (offset, offset + 128):
+            raise ValueError("incomplete write sequence")
+        if not math.isfinite(item["elapsed"]) or item["elapsed"] <= elapsed:
+            raise ValueError("invalid acknowledgement time")
+        elapsed = item["elapsed"]
+        writes.append(item["latency"])
+        if item["count"] == rows:
+            break
+    if len(writes) * 128 != rows:
+        raise ValueError("write prefix incomplete")
+
+    marks = ["b-begin", f"b-{rows}"]
+    start, end = [r for r in records("account") if r["stage"] in marks]
+    if [start["stage"], end["stage"]] != marks or end["at"] <= start["at"]:
+        raise ValueError("invalid accounting interval")
+    io = {
+        k: end["io"][k] - start["io"][k] for k in ("rios", "wios", "rbytes", "wbytes")
+    }
+    if min(io.values()) < 0:
+        raise ValueError("device counters reset")
+
+    count = math.ceil(2 * elapsed)
+    seen = set()
+    good = []
+    skipped = 0
+    for result in records("loaded"):
+        ordinal = result["ordinal"]
+        if ordinal >= count:
+            continue
+        if ordinal < 0 or ordinal in seen:
+            raise ValueError("invalid arrival ordinal")
+        seen.add(ordinal)
+        if result["status"] == "skipped":
+            skipped += 1
+        elif (
+            result["status"] == 200
+            and result.get("count") == 100
+            and result.get("scope_errors") == 0
+        ):
+            good.append(result["seconds"])
+    if len(seen) != count:
+        raise ValueError("outstanding scheduled requests")
+    return dict(
+        diagnostic_only=True,
+        rows=rows,
+        seconds=elapsed,
+        ack_rows_s=rows / elapsed,
+        write_s=distribution(writes),
+        scheduled=count,
+        skipped=skipped,
+        valid=len(good),
+        errors=count - skipped - len(good),
+        valid_search_s=distribution(good) if good else None,
+        io=io,
+    )
+
+
 def main():
     import argparse
 
@@ -277,7 +355,27 @@ def main():
     )
     args.add_argument("control", type=Path)
     args.add_argument("incremental", type=Path)
+    args.add_argument(
+        "--diagnostic-prefix",
+        type=int,
+        metavar="ROWS",
+        help="compare an equal row prefix without qualifying either run",
+    )
     paths = args.parse_args()
+    if paths.diagnostic_prefix is not None:
+        print(
+            json.dumps(
+                {
+                    name: diagnostic_prefix(
+                        getattr(paths, name), paths.diagnostic_prefix
+                    )
+                    for name in ("control", "incremental")
+                },
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        return
     groups = {"a": 290936, "b": 1095680}
     control = summarize_arm(paths.control, groups, False)
     candidate = summarize_arm(paths.incremental, groups, True)
