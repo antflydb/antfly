@@ -1830,8 +1830,10 @@ two signed generations across a catalog and shard wrapping key rotation
 and an archive cipher cutover. The original generation still required
 the retiring shard key. The AES-256-GCM generation used the new keys.
 Each generation recovered on a fresh cluster with only its audited
-wrapping keys. The fleet verifier accepted both cold reads together
-without clearing the original key dependency.
+wrapping keys. The version 3 archive-only retirement CLI reconciled
+both cold reads and emitted a dependency manifest linking each restore
+to its controller report. It returned exit 1 and identified only the
+original generation as a dependency of the old shard key.
 This establishes coverage of the retained copy only. The writer's
 repository needs its own inventory, audit and recovery evidence. Fleet
 plans must pin every native root and reconcile every manifest and blob.

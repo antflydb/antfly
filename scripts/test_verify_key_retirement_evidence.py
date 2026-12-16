@@ -7115,3 +7115,89 @@ def test_native_retirement_requires_replayable_inventory(retirement, version):
     assert result["status"] == evidence.UNVERIFIED
     local = next(row for row in result["scopes"] if row["id"] == "local")
     assert local["reason"] == "native retirement requires a pinned inventory"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "live",
+        "missing_pin",
+        "changed_audit",
+        "missing_copy",
+        "wrong_identity",
+        "wrong_digest",
+        "uncovered_gcs",
+        "volume",
+        "no_recovery",
+        "missing_report",
+    ],
+)
+def test_standalone_retained_archives_replay_pinned_audits(
+    backup_plan, tmp_path, fault
+):
+    plan, reports, _, receipts, _, publish, now = backup_plan
+    plan["version"] = 3
+    selected = {"local", "s3"}
+    if fault == "uncovered_gcs":
+        selected.add("gcs")
+    if fault == "volume":
+        selected.add("ebs")
+    plan["scopes"] = [row for row in plan["scopes"] if row["id"] in selected]
+    plan["fleet_retiring_keys"] = sorted(
+        {key for row in plan["scopes"] for key in row["retiring_keys"]}
+    )
+    local = next(row for row in plan["scopes"] if row["id"] == "local")
+    if fault != "live":
+        local["scope"]["directory_envelope_roots"] = []
+        audit = reports["local"]
+        del audit["directory_envelope_coverage"]
+        inventory = tmp_path / local["inventory"]
+        contents = json.loads(inventory.read_bytes())
+        for source in (audit, contents):
+            source["copies"] = [
+                copy for copy in source["copies"] if copy["format"] == "afe"
+            ]
+        inventory.write_text(json.dumps(contents))
+        digest = local["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+            inventory.read_bytes()
+        ).hexdigest()
+        for row in receipts["copies"]:
+            if row["scope_id"] == "local":
+                row["inventory_sha256"] = digest
+    publish()
+    for row in plan["scopes"]:
+        row["report_sha256"] = hashlib.sha256(
+            (tmp_path / row["report"]).read_bytes()
+        ).hexdigest()
+    if fault == "missing_pin":
+        del local["report_sha256"]
+    elif fault == "changed_audit":
+        local["report_sha256"] = "01" * 32
+    elif fault == "missing_copy":
+        receipts["copies"].pop(0)
+    elif fault == "wrong_identity":
+        receipts["recovery_identity"] = "writer"
+    elif fault == "wrong_digest":
+        receipts["copies"][0]["sha256"] = "aa" * 32
+    path = publish()
+    raw = json.loads(path.read_bytes())
+    del raw["voter_recovery"]
+    if fault == "no_recovery":
+        del raw["backup_recovery"]
+    path.write_text(json.dumps(raw))
+    if fault == "missing_report":
+        (tmp_path / plan["backup_recovery"]["path"]).unlink()
+    if fault in {"missing_pin", "uncovered_gcs", "volume", "no_recovery"}:
+        with pytest.raises(ValueError):
+            evidence.reconcile(path, lambda: now)
+        return
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, json.dumps(result)
+        assert result["fleet"]["backup_recovery"]["copy_count"] == 3
+        assert "voter_recovery" not in result["fleet"]
+        assert manifest_scopes(result).keys() == selected

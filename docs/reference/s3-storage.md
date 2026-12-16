@@ -809,7 +809,18 @@ dependency returns exit 1, and unverified evidence returns exit 2.
 
 Use **version 5** when retiring keys for a fleet with live directory
 stores and retained local, S3 or GCS archives. Keep all version 4
-fields and add this top-level field to the trusted plan.
+fields, including the voter recovery report.
+
+For a separate decision about retained archives alone, use **version 3**
+with `backup_recovery`. Pin the exact audit file digest as `report_sha256`
+on each scope alongside its inventory digest. Include only local backup
+formats, S3 versions or GCS generations. GCS requires per-generation
+`archive_recoveries`. Use an empty `directory_envelope_roots` list on
+local scopes. This plan checks the listed archives only. If a key also
+protects live voters or snapshots, include those scopes and their recovery
+reports in a version 5 or later plan before retiring the key.
+
+For either choice, add this top-level field to the trusted plan.
 
 ```json
 {
@@ -860,7 +871,7 @@ set from the audited inventories and rejects an empty set, duplicates,
 omissions, extra receipts and times outside the interval from audit
 completion through verification within the plan window.
 
-For every live signed `native_repository` in a version 5–7 plan, add
+For every live signed `native_repository` in a plan with backup recovery, add
 `backup_recovery.native_probes` keyed by scope ID and then inventory
 reference. Use the same independently approved [native probe](backup-preflight.md#record-native-recovery-evidence)
 as the local controller. Resolve its report path relative to the fleet
@@ -1336,8 +1347,8 @@ check only each scope’s own targets and remain available for cipher-only
 reviews. Neither version can clear a `native_repository` entry. Use
 version 3 or later with a pinned inventory and [complete repository
 coverage](backup-preflight.md#check-full-repository-coverage) for those
-entries, including a root whose last manifest was destroyed. Version 5
-or later adds the signed restore check. Cipher targets remain specific
+entries, including a root whose last manifest was destroyed. Plans with
+`backup_recovery` also check signed restore observations. Cipher targets remain specific
 to each scope in all versions.
 
 Inspect `fleet.keys` for dependencies and unresolved references by key

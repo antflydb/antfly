@@ -30,7 +30,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1126,6 +1126,8 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 timeout=45,
             )
             assert audit.returncode == 1, (audit.stdout, audit.stderr)
+            audit_file = tmp_path / "retention-audit.json"
+            audit_file.write_bytes(audit.stdout)
             audited = json.loads(audit.stdout)
             assert audited["status"] == "retirement_dependency"
             audited_copies = {row["ref"]: row for row in audited["copies"]}
@@ -1218,7 +1220,6 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 monkeypatch.syspath_prepend(str(script.parent))
                 from recovery.drills import document_digest
                 from recovery.native import drill
-                from verify_key_retirement_evidence import LOCAL, match_backup_recovery
 
                 target = cluster.data_api_urls[0] + destination_name
 
@@ -1324,18 +1325,71 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             capture_output=True,
         )
         assert receipt.returncode == 0, (receipt.stderr, probes)
-        assert match_backup_recovery(
-            {
-                "recovery_identity": "disposable",
-                "sha256": hashlib.sha256(receipt.stdout).hexdigest(),
-                "native_probes": {
-                    "local": {
-                        name: {**probe, "report": str(tmp_path / probe["report"])}
-                        for name, probe in probes.items()
-                    }
-                },
-            },
-            receipt.stdout,
-            {"local": ({"audit": LOCAL, "inventory_sha256": pin}, audited, None)},
-            datetime.now(UTC),
-        ) == {"status": "verified", "copy_count": len(generations)}
+        receipt_file = tmp_path / "backup-receipt.json"
+        receipt_file.write_bytes(receipt.stdout)
+        fleet_plan = tmp_path / "retirement-plan.json"
+        fleet_plan.write_text(
+            json.dumps(
+                {
+                    "version": 3,
+                    "not_before": audited["started_at"],
+                    "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "fleet_retiring_keys": ["shards"],
+                    "scopes": [
+                        {
+                            "id": "local",
+                            "audit": "retained-backup-keys",
+                            "scope": {
+                                "repository_roots": [str(retained)],
+                                "directory_envelope_roots": [],
+                            },
+                            "inventory": inventory.name,
+                            "inventory_sha256": pin,
+                            "report": audit_file.name,
+                            "report_sha256": hashlib.sha256(audit.stdout).hexdigest(),
+                            "key_dependency_version": 1,
+                            "retiring_keys": ["shards"],
+                            "retiring_archive_ciphers": [],
+                        }
+                    ],
+                    "backup_recovery": {
+                        "path": receipt_file.name,
+                        "recovery_identity": "disposable",
+                        "sha256": hashlib.sha256(receipt.stdout).hexdigest(),
+                        "native_probes": {"local": probes},
+                    },
+                }
+            )
+        )
+        decision = subprocess.run(
+            [
+                sys.executable,
+                script.with_name("verify_key_retirement_evidence.py"),
+                fleet_plan,
+                "--dependency-manifest",
+            ],
+            capture_output=True,
+            timeout=15,
+        )
+        assert decision.returncode == 1, (decision.stdout, decision.stderr)
+        verdict = json.loads(decision.stdout)
+        assert verdict["status"] == "retirement_dependency"
+        assert verdict["fleet"]["backup_recovery"]["copy_count"] == len(generations)
+        (key,) = verdict["fleet"]["keys"]
+        assert key["dependencies"] == [
+            {"scope_id": "local", "ref": "signed", "format": "native_repository"}
+        ]
+        (scope,) = verdict["dependency_manifest"]["scopes"]
+        links = {
+            row["resource"]["ref"]: row["backup_recovery"]["native_restore"]
+            for row in scope["resources"]
+        }
+        assert links.keys() == probes.keys()
+        for name, link in links.items():
+            assert link["report_sha256"] == probes[name]["report_sha256"]
+            assert (
+                link["destination_primary_key_policy_id"]
+                == probes[name]["destination_primary_key_policy_id"]
+            )

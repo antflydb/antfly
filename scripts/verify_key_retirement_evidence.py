@@ -20,6 +20,9 @@ Version 1 checks each scope's selected keys. Version 2 adds fleet_retiring_keys,
 the exact union of those selections, and checks every listed key against every
 scope. Version 3 additionally requires an inventory path on each scope and
 replays coverage from those independent files before accepting a report.
+For archive-only recovery, add backup_recovery and pin report_sha256 on
+each version 3 archive scope. Live voters require a version 5 or later
+plan to combine their recovery with backup drills.
 For local inventories with destroyed copies, include destruction_records and
 destruction_records_sha256 on the version 3 scope. Preserve each receipt at
 the location specified in the independently pinned destruction registry.
@@ -241,7 +244,7 @@ def read_plan(raw, base):
             fields.add("voter_recovery")
         if plan["version"] >= 6:
             fields.add("snapshot_recovery")
-        if plan["version"] >= 5:
+        if plan["version"] >= 5 or (plan["version"] == 3 and "backup_recovery" in plan):
             fields.add("backup_recovery")
     if (
         not isinstance(plan, dict)
@@ -317,6 +320,16 @@ def read_plan(raw, base):
             pins = string_set(entry["raft_snapshot_transfer_scopes"])
             if not pins or not all(valid_transfer_scope(pin) for pin in pins):
                 raise ValueError("invalid Raft snapshot transfer scope pins")
+        if plan["version"] == 3 and "backup_recovery" in plan:
+            if entry.get("audit") not in (LOCAL, S3, GCS) or (
+                entry.get("audit") == GCS and "archive_recoveries" not in entry
+            ):
+                raise ValueError("standalone backup recovery requires archive scopes")
+            if not isinstance(entry.get("report_sha256"), str) or not re.fullmatch(
+                "[0-9a-f]{64}", entry["report_sha256"]
+            ):
+                raise ValueError("standalone backup recovery requires pinned audits")
+            expected = expected | {"report_sha256"}
         if "key_dependency_version" in entry:
             if (
                 plan["version"] < 3
@@ -2311,6 +2324,21 @@ def reconcile(
                 else None
             )
             status = match_report(entry, report, start, end, clock(), fleet)
+            if (
+                "backup_recovery" in recoveries
+                and "voter_recovery" not in recoveries
+                and entry["audit"] == LOCAL
+                and (
+                    entry["scope"]["directory_envelope_roots"]
+                    or any(
+                        copy["format"] not in BACKUP_FORMATS
+                        for copy in report["copies"]
+                    )
+                )
+            ):
+                raise ValueError(
+                    "standalone backup recovery cannot qualify live stores"
+                )
             sources = [source]
             if (
                 entry["audit"] == LOCAL
@@ -2457,7 +2485,7 @@ def reconcile(
                     entries,
                     reports,
                     results,
-                    rolling="rolling" in recoveries["voter_recovery"],
+                    rolling="rolling" in recoveries.get("voter_recovery", {}),
                 )
                 outcome = match_backup_recovery(
                     recovery,
