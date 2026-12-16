@@ -10886,18 +10886,7 @@ pub fn publishedRankedFrontier(session: *const table_catalog.RoutingSession, tab
     return session.rankedFrontier(table_id);
 }
 
-// A complete primary reduction has no relevance lists. The same cohort
-// owns its rows and the ordinary global reducer consumes the pinned bodies.
-fn primaryReduction(req: db_mod.types.SearchRequest) bool {
-    return req.aggregations_json.len != 0 and (req.count_only or req.limit == 0) and
-        req.index_name == null and req.primary_text_index_name == null and
-        (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
-        req.highlight == null and local_query_contract.supportsPrimaryRowFilters(req) and
-        (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
-        db_query_search.isDefaultMatchAll(req.query) and req.dense == null and req.dense_queries.len == 0 and
-        req.sparse == null and req.sparse_queries.len == 0 and req.graph_queries.len == 0 and
-        req.distributed_text_stats.len == 0 and req.offset == 0;
-}
+const primaryReduction = local_query_contract.primaryReduction;
 
 fn temporalReduction(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !bool {
     if (req.aggregations_json.len == 0 or req.limit != 0 or req.highlight != null or req.fields.len != 0 or

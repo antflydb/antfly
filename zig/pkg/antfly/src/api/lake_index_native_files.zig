@@ -1191,6 +1191,13 @@ pub const Overlay = struct {
     }
     fn syncParent(raw: *anyopaque, path: []const u8) !void {
         const self = from(raw);
+        // LSM syncs every ancestor of a writable root. The overlay is
+        // disposable scratch. Its durable boundary is the published
+        // checkpoint, so the root entry and its ancestors need no host
+        // sync. Only acknowledge exact ancestors, never sibling paths.
+        const root = self.base.prefix;
+        if (path.len != 0 and path.len <= root.len and std.mem.startsWith(u8, root, path) and
+            (path.len == root.len or root[path.len] == '/')) return self.base.check();
         try self.check(path);
         try self.native.storage().syncParentAbsolute(path);
     }
@@ -1619,4 +1626,42 @@ test "external lake execution missing native chunks remain artifact failures" {
         reader = .{ .root = root, .prefix = "/missing", .store = store, .context = .{}, .scratch = a };
         try std.testing.expectError(error.LakeIndexArtifactUnavailable, reader.storage().readFileRangeAlloc(a, "/missing/manifest.bin", 0, 8));
     }
+}
+
+test "external lake execution opens a new writable generation over a retained sparse checkpoint" {
+    const a = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const ca = scratch.allocator();
+    var directory = try local.common_test_directory.TestDirectory.init("lake-overlay-reopen");
+    defer directory.cleanup();
+    var fs = try @import("../serverless/artifacts/fs_store.zig").FsStore.init(a, directory.path());
+    defer fs.deinit();
+    var store = fs.artifactStore();
+    store.upload_scope = .{ .domain = @splat(7), .attempt = @splat(3) };
+    const first = try std.fmt.allocPrintSentinel(ca, "{s}/old", .{directory.path()}, 0);
+    const next = try std.fmt.allocPrintSentinel(ca, "{s}/new", .{directory.path()}, 0);
+    const Sparse = local.sparse_sparse.SparseIndex;
+    var index = try Sparse.open(a, first, .{ .backend = .lsm });
+    defer index.close();
+    try index.batchWithOptions(&.{.{ .doc_id = "a", .vec = .{ .indices = &.{1}, .values = &.{@as(f32, 1)} } }}, &.{}, .{});
+    var checkpoint = try index.pinNativeCheckpoint();
+    defer checkpoint.deinit();
+    var budget: u64 = 64 * 1024 * 1024;
+    const root = try publishCheckpoint(a, ca, &checkpoint, &store, .none, &budget, null);
+    const overlay = try Overlay.create(a, root, store, next, .{ .io = std.testing.io }, .none);
+    defer overlay.release();
+    const storage = overlay.storage();
+    try storage.syncParentAbsolute(directory.path());
+    try std.testing.expectError(error.InvalidNativeLakeFileRoot, storage.syncParentAbsolute(first));
+    try std.testing.expectError(error.InvalidNativeLakeFileRoot, storage.fileSize(directory.path()));
+    try std.testing.expectError(error.InvalidNativeLakeFileRoot, storage.syncParentAbsolute(next[0 .. next.len - 1]));
+    var reopened = try Sparse.open(a, next, .{ .backend = .lsm, .lsm_storage = overlay.storage() });
+    defer reopened.close();
+    var baseline = try reopened.pinNativeCheckpoint();
+    defer baseline.deinit();
+    try reopened.batchWithOptions(&.{.{ .doc_id = "b", .vec = .{ .indices = &.{2}, .values = &.{@as(f32, 2)} } }}, &.{}, .{});
+    var updated = try reopened.pinNativeCheckpoint();
+    defer updated.deinit();
+    _ = try publishCheckpoint(a, ca, &updated, &store, .none, &budget, null);
 }

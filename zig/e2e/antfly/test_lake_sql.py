@@ -2212,7 +2212,28 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             "limit": 20,
         }
 
+        def hybrid(expected):
+            # Score native text and vector lists against one publication.
+            # A one-row page still needs both rows in the reduction.
+            request = dict(
+                dense_request,
+                full_text_search=text_request["full_text_search"],
+                full_text_index="body_text",
+                fields=["body", "amount"],
+                limit=1,
+                aggregations={"total": {"type": "sum", "field": "amount"}},
+            )
+            result = call("POST", "/tables/incremental/query", request)
+            assert result["status"] == 200, result
+            hits = result["hits"]["hits"]
+            assert len(hits) == 1, result
+            row = hits[0]["_source"]
+            assert row["amount"] in expected, result
+            assert row["body"] == f"needle marker{row['amount']}", result
+            assert result["aggregations"]["total"]["value"] == sum(expected), result
+
         def verify(expected):
+            hybrid(expected)
             results = [
                 call("POST", "/tables/incremental/query", request)
                 for request in (text_request, dense_request, sparse_request)
@@ -2452,6 +2473,16 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         assert len(retained & reused) >= 2, (
             "Unchanged text and dense/sparse document-list artifacts were rebuilt"
         )
+        # Replace the immutable index generation while queries are active.
+        # Keep input files available here so a stale external object cannot
+        # be mistaken for a serving failure. Change the corpus separately.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            replacement = executor.submit(rebuild, 20)
+            for _ in range(4):
+                hybrid([1, 2])
+            replacement.result(timeout=100)
         put_file("part2.parquet", 3)
         rebuild(2)
         verify([1, 3])

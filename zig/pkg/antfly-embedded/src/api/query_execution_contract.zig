@@ -7862,6 +7862,19 @@ test "api query contract worker computed spans preserve numbers and reject malfo
     try std.testing.expectError(error.InvalidRemoteResponse, parseRemoteSearchResult(a, prefix ++ "{\"x\":NaN}" ++ suffix));
 }
 
+// A complete primary reduction has no relevance lists. The same cohort
+// owns its rows and the ordinary global reducer consumes the pinned bodies.
+pub fn primaryReduction(req: db_mod.types.SearchRequest) bool {
+    return req.aggregations_json.len != 0 and (req.count_only or req.limit == 0) and
+        req.index_name == null and req.primary_text_index_name == null and
+        (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
+        req.highlight == null and supportsPrimaryRowFilters(req) and
+        (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
+        req.query == .match_all and req.dense == null and req.dense_queries.len == 0 and
+        req.sparse == null and req.sparse_queries.len == 0 and req.graph_queries.len == 0 and
+        req.distributed_text_stats.len == 0 and req.offset == 0;
+}
+
 pub fn supportsPrimaryRowFilters(req: db_mod.types.SearchRequest) bool {
     if (req.filter_text) |text| if (!query_contract.statementRowPredicate(text)) return false;
     if (req.exclusion_text) |text| if (!query_contract.statementRowPredicate(text)) return false;

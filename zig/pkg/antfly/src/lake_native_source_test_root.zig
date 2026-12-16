@@ -20,4 +20,5 @@ pub const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 
 test "external lake execution native source discovery" {
     _ = @import("api/lake_index_native_dense.zig");
+    _ = @import("api/lake_index_native_files.zig");
 }
