@@ -1290,6 +1290,18 @@ On host backends the gain is memory:
   5.9–7.8 eager. Eager BERT runs preplanned fused kernels (Q/K/V,
   linear with layer norm, the FFN pair), and the plan runs 66 generic
   nodes, so the remaining gap is those fusions as rewrite rules.
+  The fused attention-output and FFN rewrites (`linear-add-layer-norm`,
+  `ffn-layer-norm-*`) now apply (48 nodes rewritten, within 4e-5 of
+  eager), and the latency did not move (15.8 against 7.3 ms). A frame
+  trace shows why: a planned request's single frame encodes for about 13 ms
+  on the host against about 1 ms on the GPU. `ANTFLY_METAL_TRACE_SLOT_CACHE=1`
+  shows the attention-output and FFN slots (mirrored) hit the provider
+  cache from the second request on, but the 18 Q/K/V slots a request asks
+  for through `linearTriple` are unmirrored, so they are prepared again
+  every request. Admitting unmirrored model weights to the provider cache
+  broke slot reuse across weight handles in a unit test, and mirroring
+  `linearTriple`'s slots would change CLIP, DeBERTa, CLAP and Florence's
+  numerics, so neither is done yet.
 - **Regions.** Entries inside `VTable.regions` are not deferred. A forward
   that calls one under a plan reruns eagerly (`fallback`), or does not see
   it (`hidden`). The entries that only attribute work or pick a reduction

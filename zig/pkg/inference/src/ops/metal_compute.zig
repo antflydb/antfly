@@ -7853,6 +7853,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
         else
             null;
+        if (getenvBool("ANTFLY_METAL_TRACE_SLOT_CACHE")) std.log.info("metal_slot_cache: provider_key={} hit={} prior={} owned={} lazy={} mapped={} mirror={} in={d} out={d}", .{
+            projector_key != null,
+            if (projector_key) |projector| provider.projector_linear_slots.contains(projector) else false,
+            prior != null,
+            weight_buf.owned,
+            weight_buf.lazy_entry != null,
+            weight_buf.native_dense_bytes != null,
+            dense_mirror,
+            in_dim,
+            out_dim,
+        });
         if (projector_key) |projector| {
             if (provider.projector_linear_slots.get(projector)) |entry| {
                 if (entry.declaration == provider.privateSlotDeclaration(.linear, entry.slot) and
