@@ -83,6 +83,25 @@ def evidence_rows(rows):
     return rows
 
 
+def validate_wal_owner(owner, *, group=None):
+    """Data WAL owners encode the local replica, independent of snapshot donor."""
+    if not valid_name(owner):
+        raise ValueError("invalid WAL owner")
+    # Legacy cohorts can have opaque owner labels. A structured data owner
+    # must agree with the group even when every envelope is self-consistent.
+    if not owner.startswith("antfly/data-raft/wal/v1/"):
+        return
+    match = RAFT_SNAPSHOT_OWNER.fullmatch(owner)
+    if (
+        not match
+        or not int(match[1], 16)
+        or max(int(match[2]), int(match[3])) >= 2**64
+        or (group is not None and int(match[2]) != group)
+    ):
+        raise ValueError("invalid Raft WAL owner or group")
+    return match
+
+
 def physical_wrapper_locations(descriptor, *, ordinary=False):
     if not isinstance(descriptor, dict):
         raise ValueError("expected physical generation descriptor")
@@ -90,7 +109,7 @@ def physical_wrapper_locations(descriptor, *, ordinary=False):
     snapshots = descriptor.get("snapshots")
     if (
         type(group) is not int
-        or group <= 0
+        or not 0 < group < 2**64
         or not isinstance(snapshots, list)
         or (not ordinary and not snapshots)
     ):
@@ -103,6 +122,8 @@ def physical_wrapper_locations(descriptor, *, ordinary=False):
         )
     ):
         raise ValueError("snapshot identity requires an ordinary snapshot")
+    if "wal_owner" in descriptor:
+        validate_wal_owner(descriptor["wal_owner"], group=group)
     paths = set()
     for snapshot in snapshots:
         path = snapshot.get("path") if isinstance(snapshot, dict) else None
@@ -146,8 +167,9 @@ def cut_number(copy, name):
 
 
 def snapshot_identity(copy):
-    if not valid_name(copy["owner"]):
-        raise ValueError("invalid snapshot owner")
+    validate_wal_owner(
+        copy["owner"], group=cut_number(copy, "group") if "group" in copy else None
+    )
     digest = hashlib.sha256(
         b"antfly/raft/snapshot/replica-cut/v1\x00"
         + cut_number(copy, "index").to_bytes(8, "little")
@@ -406,6 +428,8 @@ def cohort_descriptors(copy, *, required=False):
     """Legacy reports may omit the entire set. Never accept a partial set."""
     roles = RAFT_COHORT_COMPONENTS[copy["format"]]
     rows = copy["wrappers"]
+    if "snapshot" in roles and "owner" in copy:
+        validate_wal_owner(copy["owner"], group=cut_number(copy, "group"))
     if (
         not isinstance(rows, list)
         or len(rows) != len(roles)
@@ -628,7 +652,9 @@ def transfer_descriptors(copy, *, required=False):
         return {}
     raw = copy.get("transfer_dependencies")
     materialization = copy.get("transfer_materialization")
-    owner = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])
+    owner = validate_wal_owner(
+        copy["owner"], group=cut_number(copy, "group") if "group" in copy else None
+    )
     if (
         not roles
         or not isinstance(raw, dict)
@@ -638,8 +664,6 @@ def transfer_descriptors(copy, *, required=False):
         or not isinstance(materialization, str)
         or not re.fullmatch("[0-9a-f]{32}", materialization)
         or not owner
-        or not int(owner[1], 16)
-        or max(int(owner[2]), int(owner[3])) >= 2**64
     ):
         raise ValueError("inconsistent Raft transfer descriptors")
     EnvelopeDependency.read(copy, "raft_snapshot", required=True)

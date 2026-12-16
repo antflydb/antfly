@@ -998,3 +998,54 @@ def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, sc
 def test_strict_descriptor_policy_rejects_unregistered_formats():
     with pytest.raises(ValueError, match="unregistered"):
         require_descriptors({"format": "future_index"})
+
+
+@pytest.mark.parametrize("layout", ["cohort", "ordinary", "physical"])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "ab" * 16 + "/12346/3",
+        "ab" * 16 + "/012345/3",
+        "ab" * 16 + "/12345/0",
+        "ab" * 16 + "/12345/18446744073709551616",
+        "00" * 16 + "/12345/3",
+    ],
+)
+def test_raft_dependencies_bind_the_wal_replica_to_the_retained_group(layout, suffix):
+    row = (
+        cohort_snapshot()
+        if layout == "cohort"
+        else physical_fixture(ordinary=layout == "ordinary")
+    )
+
+    def bind_owner(tail):
+        owner = "antfly/data-raft/wal/v1/" + tail
+        if layout == "cohort":
+            row["owner"] = owner
+        else:
+            row["descriptor"]["wal_owner"] = owner
+        # Recompute both members so only the independently recorded group
+        # and the production WAL owner grammar can reject a mismatched cut.
+        for wrapper in row["wrappers"]:
+            if wrapper["role"] == "consensus_wal":
+                wrapper["key_dependency"]["member"] = owner
+            if wrapper["role"] == "snapshot":
+                wrapper["key_dependency"]["member"] = hashlib.sha256(
+                    b"antfly/raft/snapshot/replica-cut/v1\0"
+                    + bytes.fromhex("1b000000000000000800000000000000")
+                    + owner.encode()
+                ).hexdigest()
+
+    # The local replica need not be the donor.
+    bind_owner("ab" * 16 + "/12345/3")
+    require_descriptors(row)
+    local.retained_dependencies(row, False)
+    bind_owner(suffix)
+    with pytest.raises(ValueError, match="WAL owner"):
+        require_descriptors(row)
+    with pytest.raises(ValueError, match="WAL owner"):
+        local.retained_dependencies(row, False)
+    for wrapper in row["wrappers"]:
+        del wrapper["key_dependency"]
+    with pytest.raises(ValueError, match="WAL owner"):
+        local.retained_dependencies(row, False)

@@ -8229,6 +8229,13 @@ index and term. The WAL owner is
 the 16 little-endian incarnation bytes encoded in lowercase hex. The
 snapshot and its WAL use that same owner.
 
+The retained-key verifier checks a structured data WAL owner against
+the group in the physical generation or snapshot cohort, including in
+reports without envelope descriptors. A snapshot donor can differ from
+the local replica. The verifier checks the node number without requiring
+it to equal the donor. Legacy opaque owner labels cannot prove group
+membership. Transfer descriptors require the structured identity.
+
 For each `snapshots/state-<index>-<term>.snap` and each
 `snapshots/retained/<reference>.snap`, pass the original Raft index
 before the term. A retained reference can refer to an older cut.
