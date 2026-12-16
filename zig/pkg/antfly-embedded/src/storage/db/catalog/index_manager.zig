@@ -6495,20 +6495,19 @@ pub const IndexManager = struct {
 
     pub fn textCutPressure(self: *IndexManager) bool {
         const rm = self.resource_manager orelse return false;
-        inline for (.{ .full_text_segment_residency, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
-            if (rm.pressureDecision(slice).pressure == .hard) return true;
-        }
-        return false;
+        return rm.statementRetentionPressureIsHard();
     }
 
     pub fn expireTextCuts(self: *IndexManager, sequence: u64) void {
-        // Grouped commits can jump across an arbitrary number of boundaries.
+        // Age sweeps can be batched. Hard pressure needs immediate relief
+        // even on a quiet vector-only database. Retire owner references
+        // only, so in-flight statements can finish on their pinned cuts.
+        const pressured = self.textCutPressure();
         const swept = self.text_cut_sweep.load(.acquire);
-        if (sequence -| swept < 64 or !self.catalog_mutex.tryLockShared()) return;
+        if ((!pressured and sequence -| swept < 64) or !self.catalog_mutex.tryLockShared()) return;
         defer self.catalog_mutex.unlockShared();
         self.text_cut_sweep.store(sequence, .release);
-        if (self.text_indexes.items.len == 0) return;
-        const threshold: ?u64 = if (self.textCutPressure()) null else sequence -| max_text_cut_lag;
+        const threshold: ?u64 = if (pressured) null else sequence -| max_text_cut_lag;
         for (self.dense_indexes.items) |*entry| entry.retireHybrid(threshold, null);
         for (self.text_indexes.items) |*entry| entry.retireCutBefore(threshold);
     }

@@ -51032,7 +51032,10 @@ pub const DB = struct {
             analysis.field_analyzers = copies;
             if (entry.runtime_schema) |runtime| if (schema == null or runtime.version != schema.?.version()) return error.UnsupportedQueryRequest;
             const field = if (entry.selected_field) |field| try arena.allocator().dupe(u8, field) else null;
-            var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = if (previous) |cut| cut.snapshot.?.retain() else try entry.persistent.writer.acquireStatementSnapshotControlled(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }), .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
+            var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = if (previous) |cut| cut.snapshot.?.retain() else entry.persistent.writer.acquireStatementSnapshotControlled(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }) catch |err| switch (err) {
+                error.Canceled => return error.Cancelled,
+                else => return err,
+            }, .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
             errdefer pin.deinit();
             break :blk try pin.share(a);
         };
@@ -124702,7 +124705,10 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init(if (lite) "dense-statement.aflite" else "dense-statement");
     defer tmp.cleanup();
-    var resources = resource_manager_mod.ResourceManager.init(.{});
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    const bound = 64 * 1024 * 1024;
+    budgets[@backingInt(resource_manager_mod.Slice.lsm_compaction_work)] = .{ .soft_limit_bytes = bound / 2, .hard_limit_bytes = bound };
+    var resources = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
     defer resources.deinit(a);
     const path = tmp.path();
     var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
@@ -124815,6 +124821,34 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     try std.testing.expectEqualStrings("old", second.hits[0].id);
     try std.testing.expectEqual(@as(usize, 1), second.statement_aggregations.len);
     try std.testing.expectEqual(@as(f64, 84), try std.fmt.parseFloat(f64, second.statement_aggregations[0].value_json.?));
+
+    // This catalog has no text index. Pressure must drop the owner's
+    // vector pin before the periodic age sweep, without revoking readers.
+    const manager = db.core.index_manager;
+    const entry = manager.denseIndex("vec").?;
+    var retained = entry.acquireStatement(null) orelse return error.NoPublishedVectorGeneration;
+    defer retained.release(entry);
+    {
+        var tracked: u64 = 0;
+        resources.observeUsage(.lsm_compaction_work, &tracked, bound + 1);
+        defer resources.observeUsage(.lsm_compaction_work, &tracked, 0);
+        manager.expireTextCuts(2);
+        if (entry.acquireStatement(null)) |unexpected| {
+            var pin = unexpected;
+            pin.release(entry);
+            return error.OwnerHeldUnderPressure;
+        }
+        var reader_pin = try retained.forkDense(entry);
+        defer reader_pin.deinit();
+        try std.testing.expectEqual(@as(u64, 2), reader_pin.ann.sourceSequence());
+    }
+    try scoped.check(&db, scoped.aggregateRequest(false), "new", 2, 2);
+    manager.expireTextCuts(index_manager_mod.IndexManager.max_text_cut_lag + 70);
+    if (entry.acquireStatement(null)) |unexpected| {
+        var pin = unexpected;
+        pin.release(entry);
+        return error.StaleVectorOwner;
+    }
 }
 
 test "published text query pins Lite hybrid ranking and hydration during replacement" {

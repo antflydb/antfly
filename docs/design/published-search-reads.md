@@ -22,7 +22,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify primary highlights, omitted source fields and cancellation on both engines.
 - [ ] Finish consistent defaults across all ranked shapes, including derived highlights, deferred projection and scoped predicates. Bind schema, identity, primary and all index readers once. Release apply before execution.
 - [x] Share deletion masks by immutable revision. Preserve mapping lifetime across composed reader retirement and cancelled capture.
-- [ ] Verify sustained compaction, replacement, deletion and resource accounting under pressure.
+- [x] Account for statement arrays and shared deletion masks. Exercise hard-pressure and age-based retirement in a vector-only catalog while a reader retains its own pin.
+- [ ] Measure page and obsolete file retention, allocator overhead and sustained compaction under pressure.
 - [ ] Close missed publication windows during ingestion and index replacement. Coalesce replay work, preserve the last compatible view and account for retained pages, segments and obsolete files without per-commit pins or database copies.
 - [ ] Verify bounded minimum waits, optional retained snapshots, and separate consistency and freshness diagnostics across supported routes.
 - [ ] Coordinate distributed shard frontiers and Lake manifest, segment and WAL boundaries. Test incompatible frontiers and partial acquisition cleanup.
@@ -139,6 +140,12 @@ Primary text count-only requests collect one bounded full result, verify complet
 ### Segment visibility and ownership
 
 The focused index tests at `3d947f0fb6` and `5fd66579db` cover deletion revision retention, interrupted capture and a composed reader surviving physical segment retirement. Both tests passed 100 repetitions on each branch. The mask is shared after the first capture for a revision. The first capture still copies it. Physical residency and heap storage are distinct resource costs.
+
+The resource manager charges the statement inventory per reader and the exact compressed bitmap buffers and visibility object once per pinned mask. The default heap budget is 48 MiB soft and 64 MiB hard. Admission under a deletion lock cannot run reclaimers. The newest mask remains cached until invalidation or retirement. These figures exclude allocator overhead, other storage layers and disk space.
+
+One resource ledger observation checks aggregate memory, segment and statement storage, Lite pages, WAL retention and compaction pressure. Hard pressure at a commit bypasses the periodic 64-sequence sweep. The catalog drops owner references even when it contains only vector indexes. Active readers keep their independent references. The sweep uses nonblocking catalog admission and retries on the next commit after contention.
+
+Both branches passed 33 embedded cases. The focused index runs passed 40 tests on main and 30 on v0.3.x, including 100 further iterations per branch of each of four visibility cases with zero leaks. Run the compiled index test executable with `--suite-filter "index.test.published text query pins"`.
 
 ## Source-scoped scalar assets
 

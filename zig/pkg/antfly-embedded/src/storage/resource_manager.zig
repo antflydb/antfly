@@ -202,6 +202,9 @@ pub const Slice = enum(u8) {
     sql_execution_working_set,
     /// Shared scalar graph predicate membership across indexes and snapshots.
     graph_predicate_cache,
+    /// Private inventory arrays and immutable deletion cells, charged
+    /// independently from file-backed segment residency.
+    full_text_statement_visibility,
 
     pub fn name(self: Slice) []const u8 {
         return switch (self) {
@@ -242,6 +245,7 @@ pub const Slice = enum(u8) {
             .lsm_read_working_set => "lsm.read_working_set",
             .sql_execution_working_set => "sql.execution_working_set",
             .graph_predicate_cache => "graph.predicate_cache",
+            .full_text_statement_visibility => "full_text.statement_visibility",
         };
     }
 };
@@ -482,6 +486,7 @@ pub const Options = struct {
             .lsm_read_working_set = .{ .soft_limit_bytes = 64 * 1024 * 1024, .hard_limit_bytes = 128 * 1024 * 1024 },
             .sql_execution_working_set = .{ .soft_limit_bytes = 256 * 1024 * 1024, .hard_limit_bytes = 512 * 1024 * 1024 },
             .graph_predicate_cache = .{ .soft_limit_bytes = 48 * 1024 * 1024, .hard_limit_bytes = 64 * 1024 * 1024 },
+            .full_text_statement_visibility = .{ .soft_limit_bytes = 48 * 1024 * 1024, .hard_limit_bytes = 64 * 1024 * 1024 },
         }).values;
     }
 
@@ -525,6 +530,7 @@ pub const Options = struct {
             .lsm_read_working_set = .{ .soft_action = .report, .hard_action = .reject_work },
             .sql_execution_working_set = .{ .soft_action = .report, .hard_action = .reject_work },
             .graph_predicate_cache = .{ .soft_action = .shrink_cache, .hard_action = .shrink_cache },
+            .full_text_statement_visibility = .{ .soft_action = .defer_background_work, .hard_action = .reject_work },
         }).values;
     }
 };
@@ -3577,6 +3583,18 @@ pub const ResourceManager = struct {
             }
             self.waitForPressureChange(decision.change_epoch);
         }
+    }
+
+    /// Check the aggregate and the resources pinned by a single published
+    /// search statement under one observation of the resource ledger.
+    pub fn statementRetentionPressureIsHard(self: *ResourceManager) bool {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (pressureFor(self.memory.budget, self.memory.used_bytes) == .hard) return true;
+        inline for (.{ .full_text_segment_residency, .full_text_statement_visibility, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
+            if (self.slicePressureLocked(slice) == .hard) return true;
+        }
+        return false;
     }
 
     /// Returns whether replay retention has reached a hard limit while a
