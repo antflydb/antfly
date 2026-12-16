@@ -6430,6 +6430,8 @@ fn fileExistsFromBackupRoot(
     return true;
 }
 
+const Publication = @import("antfly_local_sources").api_local_backups.Publication;
+
 fn openOrCreateBackupLockFile(
     io: std.Io,
     backup_root: std.Io.Dir,
@@ -6445,7 +6447,7 @@ fn openOrCreateBackupLockFile(
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
-            error.FileNotFound => parent.dir.createFile(io, parent.basename, .{
+            error.FileNotFound => Publication.createPrivate(io, parent.dir, parent.basename, .{
                 .read = true,
                 .truncate = false,
                 .exclusive = true,
@@ -6536,34 +6538,7 @@ fn writeFileToBackupRootIfAbsentWithCancellation(
     try cancellation.check();
     var parent = try openBackupRelativeParentNoFollow(io, backup_root, relative_path);
     defer parent.deinit(io);
-    // Stage the complete bytes on the same filesystem and materialize them
-    // with a no-replace link. A crash can leave at most an unnamed/private
-    // staging inode, never a truncated visible lease or quarantine record.
-    var atomic_file = try parent.dir.createFileAtomic(io, parent.basename, .{
-        .make_path = false,
-        .replace = false,
-    });
-    defer atomic_file.deinit(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = atomic_file.file.writer(io, &buffer);
-    const cancellation_chunk_bytes = 1024 * 1024;
-    var offset: usize = 0;
-    while (offset < data.len) {
-        try cancellation.check();
-        const chunk_len = @min(cancellation_chunk_bytes, data.len - offset);
-        try writer.interface.writeAll(data[offset..][0..chunk_len]);
-        offset += chunk_len;
-    }
-    try writer.end();
-    try cancellation.check();
-    try atomic_file.file.sync(io);
-    try cancellation.check();
-    atomic_file.link(io) catch |err| switch (err) {
-        error.PathAlreadyExists => return false,
-        else => return err,
-    };
-    try fs_paths.syncDirectoryHandlePortable(io, parent.dir);
-    return true;
+    return Publication.writeIfAbsent(io, parent.dir, parent.basename, data, cancellation);
 }
 
 fn writeFileToBackupRootIfAbsentLocked(
@@ -6632,10 +6607,7 @@ fn copyFileToBackupRootIfAbsentLocked(
         try std.Io.Dir.cwd().openFile(io, source_path, .{});
     defer source.close(io);
     const source_stat = try source.stat(io);
-    var atomic_file = try parent.dir.createFileAtomic(io, parent.basename, .{
-        .make_path = false,
-        .replace = false,
-    });
+    var atomic_file = try Publication.stage(io, parent.dir, parent.basename);
     defer atomic_file.deinit(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
     var writer = atomic_file.file.writer(io, &writer_buffer);
@@ -6650,12 +6622,7 @@ fn copyFileToBackupRootIfAbsentLocked(
         !std.meta.eql(final_source_stat.mtime, source_stat.mtime))
         return error.SourceFileChanged;
     try atomic_file.file.sync(io);
-    atomic_file.link(io) catch |err| switch (err) {
-        error.PathAlreadyExists => return false,
-        else => return err,
-    };
-    try fs_paths.syncDirectoryHandlePortable(io, parent.dir);
-    return true;
+    return Publication.commit(io, &atomic_file);
 }
 
 fn validateFileIntegrity(
@@ -6811,30 +6778,15 @@ fn replaceFileInBackupRootUnderHeldLockWithHookAndCancellation(
     const nonce = std.fmt.bytesToHex(entropy, .lower);
     const tmp_name = try std.fmt.allocPrint(alloc, "{s}.tmp-{s}", .{ parent.basename, &nonce });
     defer alloc.free(tmp_name);
-    var file = try parent.dir.createFile(io, tmp_name, .{
+    var file = try Publication.createPrivate(io, parent.dir, tmp_name, .{
         .truncate = true,
         .exclusive = true,
         .resolve_beneath = true,
     });
     var file_open = true;
-    errdefer {
-        if (file_open) file.close(io);
-        parent.dir.deleteFile(io, tmp_name) catch {};
-    }
+    errdefer parent.dir.deleteFile(io, tmp_name) catch {};
     defer if (file_open) file.close(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &buffer);
-    const cancellation_chunk_bytes = 1024 * 1024;
-    var offset: usize = 0;
-    while (offset < data.len) {
-        try cancellation.check();
-        const chunk_len = @min(cancellation_chunk_bytes, data.len - offset);
-        try writer.interface.writeAll(data[offset..][0..chunk_len]);
-        offset += chunk_len;
-    }
-    try writer.end();
-    try cancellation.check();
-    try file.sync(io);
+    try Publication.writeAndSync(io, file, data, cancellation);
     if (test_hook) |hook| hook.pauseAfterSyncInDir(parent.dir, tmp_name);
     try cancellation.check();
     file.close(io);
@@ -6867,22 +6819,15 @@ fn replaceFileFromBackupStagingDirUnderHeldLockWithHook(
         error.FileNotFound => {},
         else => return err,
     };
-    var file = try staging.dir.createFile(io, staging.basename, .{
+    var file = try Publication.createPrivate(io, staging.dir, staging.basename, .{
         .truncate = false,
         .exclusive = true,
         .resolve_beneath = true,
     });
     var file_open = true;
-    errdefer {
-        if (file_open) file.close(io);
-        staging.dir.deleteFile(io, staging.basename) catch {};
-    }
+    errdefer staging.dir.deleteFile(io, staging.basename) catch {};
     defer if (file_open) file.close(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &buffer);
-    try writer.interface.writeAll(data);
-    try writer.end();
-    try file.sync(io);
+    try Publication.writeAndSync(io, file, data, .none);
     file.close(io);
     file_open = false;
     if (test_hook) |hook| hook.pauseAfterSyncInDir(staging.dir, staging.basename);
@@ -12016,64 +11961,6 @@ const writeFileAbsoluteIfAbsent = @import("antfly_local_sources").api_local_back
 const writeFileAbsoluteIfAbsentWithIo = @import("antfly_local_sources").api_local_backups.writeFileAbsoluteIfAbsentWithIo;
 
 const writeFileAbsoluteIfAbsentWithIoAndCancellation = @import("antfly_local_sources").api_local_backups.writeFileAbsoluteIfAbsentWithIoAndCancellation;
-
-fn replaceFileAbsoluteUnderHeldLock(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    data: []const u8,
-) !void {
-    if (std.fs.path.dirname(path)) |dir_name| try ensureDirPathWithIo(io, dir_name);
-    var entropy: [8]u8 = undefined;
-    try io.randomSecure(&entropy);
-    const nonce = std.fmt.bytesToHex(entropy, .lower);
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{s}", .{ path, &nonce });
-    defer alloc.free(tmp_path);
-    errdefer if (std.fs.path.isAbsolute(tmp_path))
-        std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-
-    var file = if (std.fs.path.isAbsolute(tmp_path))
-        try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true })
-    else
-        try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
-    var file_open = true;
-    defer if (file_open) file.close(io);
-    var buf: [4096]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    try writer.interface.writeAll(data);
-    try writer.end();
-    try file.sync(io);
-    file.close(io);
-    file_open = false;
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.renameAbsolute(tmp_path, path, io)
-    else
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io);
-    try syncPathAncestorsWithIo(io, std.fs.path.dirname(path) orelse ".");
-}
-
-/// Replace a small mutable control record with an fsync + atomic rename. The
-/// sibling lock serializes writers that share a filesystem.
-fn writeFileAbsoluteAtomicallyWithIo(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    data: []const u8,
-) !void {
-    if (std.fs.path.dirname(path)) |dir_name| try ensureDirPathWithIo(io, dir_name);
-    const lock_path = try std.fmt.allocPrint(alloc, "{s}.publish.lock", .{path});
-    defer alloc.free(lock_path);
-    var lock_file = if (std.fs.path.isAbsolute(lock_path))
-        try std.Io.Dir.createFileAbsolute(io, lock_path, .{ .truncate = false })
-    else
-        try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false });
-    defer lock_file.close(io);
-    try lock_file.lock(io, .exclusive);
-    defer lock_file.unlock(io);
-    try replaceFileAbsoluteUnderHeldLock(alloc, io, path, data);
-}
 
 const readFileAbsoluteAlloc = @import("antfly_local_sources").api_local_backups.readFileAbsoluteAlloc;
 

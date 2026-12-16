@@ -809,12 +809,6 @@ class ScratchPolicy(unittest.TestCase):
                 )
         common = "antfly-embedded/src/common/backup_files.zig"
         self.assertCountEqual(observed, [(common, "openIndexed", m) for m in methods])
-        # Only the final destination gets a file. There is no host staging
-        # directory for decoding an encrypted archive or its companion.
-        self.assertEqual(
-            list(operations((ROOT / common).read_text(), WRITERS)),
-            [("create", "createFile")],
-        )
         staging = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"
         self.assertCountEqual(
             operations(staging.read_text(), {"openIndexed"}),
@@ -823,6 +817,62 @@ class ScratchPolicy(unittest.TestCase):
                 ("stageAfbRestoreBackupWithOptions", "openIndexed"),
             ],
         )
+
+    def test_filesystem_backup_publication_uses_private_staging(self):
+        common = ROOT / "antfly-embedded/src/common/backup_files.zig"
+        creation = {
+            "createFile",
+            "createFileAbsolute",
+            "createFileAtomic",
+            "createFilePortable",
+            "atomicFile",
+            "writeFile",
+        }
+        self.assertCountEqual(
+            operations(common.read_text(), WRITERS | creation),
+            [("createPrivate", "createFile"), ("stage", "createFileAtomic")],
+        )
+        # Mutable control records use a locked rename. Immutable publications
+        # must use the same no-replace commit even for streamed payloads.
+        for package, expected in (
+            (
+                "antfly-embedded",
+                [
+                    ("writeFileAbsoluteIfAbsentWithIoAndCancellation", "writeIfAbsent"),
+                ],
+            ),
+            (
+                "antfly",
+                [
+                    ("writeFileToBackupRootIfAbsentWithCancellation", "writeIfAbsent"),
+                    ("copyFileToBackupRootIfAbsentLocked", "stage"),
+                    ("copyFileToBackupRootIfAbsentLocked", "commit"),
+                    # Object-store transport, outside filesystem publication.
+                    ("copyFileToLocationUsingIoWithCancellation", "writeFile"),
+                    ("renameLocalBackupAttemptReclaimTicket", "rename"),
+                    (
+                        "replaceFileInBackupRootUnderHeldLockWithHookAndCancellation",
+                        "rename",
+                    ),
+                    ("replaceFileFromBackupStagingDirUnderHeldLockWithHook", "rename"),
+                ],
+            ),
+        ):
+            source = (ROOT / package / "src/api/backups.zig").read_text()
+            methods = creation | {
+                "writeIfAbsent",
+                "stage",
+                "commit",
+                "rename",
+                "renameAbsolute",
+            }
+            self.assertCountEqual(operations(source, methods), expected, package)
+            shared = {"stage", "commit", "writeIfAbsent"}
+            self.assertCountEqual(
+                operations(source, shared, receiver="Publication"),
+                [(owner, method) for owner, method in expected if method in shared],
+                package,
+            )
 
     def test_native_bundle_inspection_and_restore_share_indexed_reads(self):
         storage = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"

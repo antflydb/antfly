@@ -21,6 +21,59 @@ const Keyring = @import("secret_keyring.zig").Keyring;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 
+/// Filesystem publication within the caller's already resolved directory.
+/// The caller owns any repository lock and the directory lifetime.
+pub const Publication = struct {
+    const CancellationToken = @import("antfly_cancellation").CancellationToken;
+    const private_permissions: std.Io.File.Permissions = .fromMode(0o600);
+
+    pub fn createPrivate(io: std.Io, parent: Dir, path: []const u8, options: Dir.CreateFileOptions) !std.Io.File {
+        var flags = options;
+        flags.permissions = private_permissions;
+        return parent.createFile(io, path, flags);
+    }
+
+    pub fn stage(io: std.Io, parent: Dir, basename: []const u8) !std.Io.File.Atomic {
+        return parent.createFileAtomic(io, basename, .{
+            .permissions = private_permissions,
+            .make_path = false,
+            .replace = false,
+        });
+    }
+
+    pub fn writeAndSync(io: std.Io, file: std.Io.File, data: []const u8, cancellation: CancellationToken) !void {
+        var buffer: [4096]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        var remaining = data;
+        while (remaining.len != 0) {
+            try cancellation.check();
+            const n = @min(1024 * 1024, remaining.len);
+            try writer.interface.writeAll(remaining[0..n]);
+            remaining = remaining[n..];
+        }
+        try writer.end();
+        try cancellation.check();
+        try file.sync(io);
+    }
+
+    pub fn commit(io: std.Io, staged: *std.Io.File.Atomic) !bool {
+        staged.link(io) catch |err| switch (err) {
+            error.PathAlreadyExists => return false,
+            else => return err,
+        };
+        try fs_paths.syncDirectoryHandlePortable(io, staged.dir);
+        return true;
+    }
+
+    pub fn writeIfAbsent(io: std.Io, parent: Dir, basename: []const u8, data: []const u8, cancellation: CancellationToken) !bool {
+        var staged = try stage(io, parent, basename);
+        defer staged.deinit(io);
+        try writeAndSync(io, staged.file, data, cancellation);
+        try cancellation.check();
+        return commit(io, &staged);
+    }
+};
+
 pub const Cipher = codec.Cipher;
 
 pub const default_input_limit = 64 * 1024 * 1024 * 1024;
@@ -683,7 +736,7 @@ pub const StagedOutput = struct {
         if (std.fs.path.dirname(destination)) |parent| try fs_paths.createDirPathPortable(io, parent);
         const path = try randomName(alloc, io, destination, ".partial-");
         errdefer alloc.free(path);
-        const file = try Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        const file = try Publication.createPrivate(io, Dir.cwd(), path, .{ .exclusive = true });
         return .{ .path = path, .destination = destination, .file = file };
     }
 
@@ -855,4 +908,74 @@ test "backup preflight retained archive verification rejects replacement during 
     const current = try verify(alloc, io, path, keyring, 4096, 4096);
     defer current.archive.deinit(alloc);
     try std.testing.expectEqualSlices(u8, &expected.sha256, &current.sha256);
+}
+
+test "backup preflight publication cancels after sync and preserves a competing manifest" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const State = struct {
+        dir: Dir,
+        checks: usize = 0,
+        compete: bool = false,
+
+        fn checkpoint(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            // One chunk, before sync, then the final pre-commit check.
+            if (self.checks != 3) return;
+            if (!self.compete) return error.Canceled;
+            try self.dir.writeFile(std.testing.io, .{ .sub_path = "manifest", .data = "first" });
+        }
+    };
+    var state = State{ .dir = tmp.dir };
+    const token = Publication.CancellationToken{ .ptr = &state, .check_fn = State.checkpoint };
+    try std.testing.expectError(error.Canceled, Publication.writeIfAbsent(io, tmp.dir, "manifest", "second", token));
+    var entries = tmp.dir.iterate();
+    try std.testing.expect(try entries.next(io) == null);
+    state = .{ .dir = tmp.dir, .compete = true };
+    try std.testing.expect(!try Publication.writeIfAbsent(io, tmp.dir, "manifest", "second", token));
+    try std.testing.expect(!try Publication.writeIfAbsent(io, tmp.dir, "manifest", "retry", .none));
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("first", try tmp.dir.readFile(io, "manifest", &buf));
+    try tmp.dir.deleteFile(io, "manifest");
+    try std.testing.expect(try Publication.writeIfAbsent(io, tmp.dir, "manifest", "retry", .none));
+    if (@import("builtin").os.tag != .windows) {
+        const stat = try tmp.dir.statFile(io, "manifest", .{});
+        try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+    }
+    try tmp.dir.deleteFile(io, "manifest");
+    entries = tmp.dir.iterate();
+    try std.testing.expect(try entries.next(io) == null);
+}
+
+test "backup preflight embedded manifest and copies honor fallible checkpoints" {
+    const backups = @import("../api/backups.zig");
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/manifest", .{tmp.sub_path});
+    defer alloc.free(path);
+    const dest = try std.fmt.allocPrint(alloc, "{s}.copy", .{path});
+    defer alloc.free(dest);
+    const State = struct {
+        checks: usize = 0,
+
+        fn checkpoint(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.checks == 2) return error.LeaseExpired;
+        }
+    };
+    var state = State{};
+    const token = backups.CancellationToken{ .ptr = &state, .check_fn = State.checkpoint };
+    try std.testing.expectError(error.LeaseExpired, backups.writeFileAbsoluteIfAbsentWithIoAndCancellation(alloc, io, path, "expired", token));
+    try backups.writeFileAbsoluteIfAbsentWithIo(alloc, io, path, "original");
+    try std.testing.expectError(error.BackupAlreadyExists, backups.writeFileAbsoluteIfAbsentWithIo(alloc, io, path, "duplicate"));
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("original", try tmp.dir.readFile(io, "manifest", &buf));
+    state = .{};
+    try std.testing.expectError(error.LeaseExpired, backups.copyFileAbsoluteWithIoOptionsCancellable(io, path, dest, .durable, token));
+    try std.testing.expectEqual(0, (try tmp.dir.statFile(io, "manifest.copy", .{})).size);
 }

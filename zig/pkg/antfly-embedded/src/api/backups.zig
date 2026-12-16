@@ -27,6 +27,7 @@ pub const aws = @import("antfly_credentials").aws;
 pub const httpx = @import("httpx");
 pub const google_auth = @import("antfly_google").auth;
 pub const backup_contract = @import("backup_contract.zig");
+pub const Publication = @import("../common/backup_files.zig").Publication;
 pub const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const native_backup = @import("../storage/db/native_backup.zig");
 
@@ -1410,7 +1411,7 @@ pub const RemoteBackupStore = struct {
         if (std.fs.path.dirname(destination_path)) |parent|
             try ensureDirPathWithIo(destination_io, parent);
         errdefer std.Io.Dir.cwd().deleteFile(destination_io, destination_path) catch {};
-        var destination = try fs_paths.createFilePortable(destination_io, destination_path, .{ .truncate = true });
+        var destination = try Publication.createPrivate(destination_io, std.Io.Dir.cwd(), destination_path, .{ .truncate = true });
         defer destination.close(destination_io);
 
         const object_cancellation = object_storage.CancellationToken.fromCallback(
@@ -2677,7 +2678,7 @@ pub fn lockFileExclusiveWithCancellation(
     file: std.Io.File,
     cancellation: CancellationToken,
 ) !void {
-    if (cancellation.ptr == null or cancellation.is_cancelled_fn == null)
+    if (cancellation.ptr == null)
         return file.lock(io, .exclusive);
     var backoff_ms: i64 = 1;
     while (true) {
@@ -3782,7 +3783,7 @@ pub fn copyFileAndHashCancellable(
         try std.Io.Dir.cwd().openFile(io, source_path, .{});
     defer source.close(io);
     if (!localArtifactStatsEqual(try source.stat(io), initial_stat)) return error.SourceFileChanged;
-    var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    var destination = try Publication.createPrivate(io, std.Io.Dir.cwd(), destination_path, .{ .truncate = true });
     defer destination.close(io);
     var buffer: [256 * 1024]u8 = undefined;
     var offset: u64 = 0;
@@ -3877,14 +3878,10 @@ pub fn writeFileAbsolute(path: []const u8, data: []const u8) !void {
     defer io_impl.deinit();
     const io = io_impl.io();
 
-    var file = try fs_paths.createFilePortable(io, path, .{ .truncate = true });
+    var file = try Publication.createPrivate(io, std.Io.Dir.cwd(), path, .{ .truncate = true });
     defer file.close(io);
 
-    var buf: [1024]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    try writer.interface.writeAll(data);
-    try writer.end();
-    try file.sync(io);
+    try Publication.writeAndSync(io, file, data, .none);
     try syncPathAncestorsWithIo(io, std.fs.path.dirname(path) orelse ".");
 }
 
@@ -3915,62 +3912,27 @@ pub fn writeFileAbsoluteIfAbsentWithIoAndCancellation(
 
     const lock_path = try std.fmt.allocPrint(alloc, "{s}.publish.lock", .{path});
     defer alloc.free(lock_path);
-    var lock_file = if (std.fs.path.isAbsolute(lock_path))
-        try std.Io.Dir.createFileAbsolute(io, lock_path, .{ .truncate = false })
-    else
-        try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false });
+    const directory = std.fs.path.dirname(path) orelse ".";
+    const parent = try std.Io.Dir.cwd().openDir(io, directory, .{});
+    defer parent.close(io);
+    // Keep coordinating with older writers. The commit itself also refuses
+    // to overwrite a destination created by a writer outside this lock.
+    var lock_file = try Publication.createPrivate(io, parent, std.fs.path.basename(lock_path), .{
+        .truncate = false,
+    });
     defer lock_file.close(io);
-    // Manifest publication is the backup commit point. Locking support is
-    // required so two Antfly processes sharing a filesystem cannot both pass
-    // the existence check and overwrite one another.
     try lockFileExclusiveWithCancellation(io, lock_file, cancellation);
     defer lock_file.unlock(io);
-    const exists = blk: {
-        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :blk false,
-            else => return err,
-        };
-        break :blk true;
-    };
-    if (exists) return error.BackupAlreadyExists;
-
-    var entropy: [8]u8 = undefined;
-    try io.randomSecure(&entropy);
-    const nonce = std.fmt.bytesToHex(entropy, .lower);
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{s}", .{ path, &nonce });
-    defer alloc.free(tmp_path);
-    errdefer if (std.fs.path.isAbsolute(tmp_path))
-        std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-
-    var file = if (std.fs.path.isAbsolute(tmp_path))
-        try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true })
-    else
-        try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
-    var file_open = true;
-    defer if (file_open) file.close(io);
-    var buf: [4096]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    const cancellation_chunk_bytes = 1024 * 1024;
-    var offset: usize = 0;
-    while (offset < data.len) {
-        try cancellation.check();
-        const chunk_len = @min(cancellation_chunk_bytes, data.len - offset);
-        try writer.interface.writeAll(data[offset..][0..chunk_len]);
-        offset += chunk_len;
+    const basename = std.fs.path.basename(path);
+    if (parent.statFile(io, basename, .{})) |_| return error.BackupAlreadyExists else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     }
-    try writer.end();
-    try cancellation.check();
-    try file.sync(io);
-    file.close(io);
-    file_open = false;
-    try cancellation.check();
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.renameAbsolute(tmp_path, path, io)
-    else
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io);
-    try syncPathAncestorsWithIo(io, std.fs.path.dirname(path) orelse ".");
+    if (!try Publication.writeIfAbsent(io, parent, basename, data, cancellation))
+        return error.BackupAlreadyExists;
+    // The commit synced the open directory itself.
+    if (std.fs.path.dirname(directory)) |ancestor|
+        try syncPathAncestorsWithIo(io, ancestor);
 }
 
 pub fn readFileAbsoluteAlloc(alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
@@ -4010,7 +3972,7 @@ pub fn copyFileAbsoluteWithIoOptions(
     defer src.close(io);
     const src_stat = try src.stat(io);
 
-    var dest = try fs_paths.createFilePortable(io, dest_path, .{ .truncate = true });
+    var dest = try Publication.createPrivate(io, std.Io.Dir.cwd(), dest_path, .{ .truncate = true });
     defer dest.close(io);
     var writer_buf: [1024]u8 = undefined;
     var writer = dest.writer(io, &writer_buf);
@@ -4034,7 +3996,7 @@ pub fn copyFileAbsoluteWithIoOptionsCancellable(
     cancellation: CancellationToken,
 ) !void {
     try cancellation.check();
-    if (cancellation.ptr == null or cancellation.is_cancelled_fn == null)
+    if (cancellation.ptr == null)
         return copyFileAbsoluteWithIoOptions(io, src_path, dest_path, durability);
     if (std.fs.path.dirname(dest_path)) |dir_name| try ensureDirPathWithIo(io, dir_name);
 
@@ -4045,7 +4007,7 @@ pub fn copyFileAbsoluteWithIoOptionsCancellable(
     defer src.close(io);
     const src_stat = try src.stat(io);
 
-    var dest = try fs_paths.createFilePortable(io, dest_path, .{ .truncate = true });
+    var dest = try Publication.createPrivate(io, std.Io.Dir.cwd(), dest_path, .{ .truncate = true });
     defer dest.close(io);
 
     var buffer: [256 * 1024]u8 = undefined;

@@ -3103,6 +3103,15 @@ Both commands publish a new file containing a consistent snapshot. Rewrap keeps 
 
 A portable `.afb` export contains plaintext. For encrypted portable archives, server input restore and offline inspection read the AFB and its table manifest from authenticated frames. Plaintext multi-shard bundles also use direct reads from the open archive. Multi-shard restore validates all logical shards before copying them into the backup repository, which needs its own at-rest encryption. Server input restore of a full native bundle verifies shard trees before writing files to the destination repository. Offline inspection reads ordinary and managed checkpoints through the same [bundle index](pkg/antfly-embedded/src/storage/backup_bundle_io.zig). AFE authenticates frames. For plaintext AFB2, the reader pins page digests during validation and rechecks each page on reload. Neither path extracts a plaintext scratch tree. Legacy logical shard inspection still uses a private database with a task-local data key. The single-table Lite CLI authenticates the source once and reopens bounded groups of encrypted frames as the AFB reader seeks. Native tests recovered a Go-produced AFB1 fixture and a released server AFB2 fixture through this path.
 
+The embedded and server filesystem backup APIs use a shared
+[publication helper](pkg/antfly-embedded/src/common/backup_files.zig).
+New files request POSIX mode `0600`. Immutable manifests and repository
+records are synced before a no-replace commit in the open destination
+directory. A competing publication wins if it creates the destination
+first. Mutable control records still use replacement under a lock.
+These permissions do not change existing files or encrypt repository
+contents. Use encrypted storage for the repository.
+
 Encrypted inspection, server preparation and Lite import share
 [openIndexed](pkg/antfly-embedded/src/common/backup_files.zig). The
 authenticated reader exposes the companion in memory and serves positional
