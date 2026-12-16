@@ -1471,6 +1471,9 @@ runs the same compactions and confirms that both cold voters return the
 original windowed result, reject a changed command, and preserve a later
 increment. The selected archive must use QRA4 and occupy fewer bytes
 than the equivalent QRA3 archive for this workload.
+As a control, both cold voters built at `739c32ab75` returned the original
+outcome and passed the archive-cut check. The gate rejected their QRA3
+archive as expected. The servers used stripped ReleaseFast binaries.
 
 The packed identified-record build published fingerprint-bearing records
 in the automatically compacted WAL and preserved exact outcomes through two

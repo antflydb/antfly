@@ -6232,6 +6232,14 @@ def assert_initial_placement(
                 body,
             )
             windowed_receipt = json.loads(body)
+            home = cluster.root / f"data-{local}"
+            (windowed_cursor,) = (
+                path
+                for path in home.rglob("quepaxa-applied.v1")
+                if f"group-{group}" in path.parts
+            )
+            windowed_applied = quepaxa_applied_index(windowed_cursor)
+            assert windowed_applied > 0, windowed_cursor
             # Leave a later durable effect so replay can detect a second apply.
             status, body = json_request(writer, "POST", windowed_command)
             assert status == 201 and json.loads(body)["transformed"] == 1, (
@@ -6381,6 +6389,8 @@ def assert_initial_placement(
             cursor_path = journal_dir / "quepaxa-applied.v1"
             assert cursor_path.read_bytes()[:4] in (b"QPC6", b"QPC7"), cursor_path
             archive_cut = int.from_bytes(generation[60:68], "little")
+            if windowed:
+                assert archive_cut >= windowed_applied, (archive_cut, windowed_applied)
             journal_bytes = (journal_dir / "quepaxa-results.v2").stat().st_size
             assert (
                 journal_bytes
