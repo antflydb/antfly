@@ -20002,14 +20002,18 @@ pub const ApiHttpServer = struct {
         physical: []const []const u8,
         logical: []const []const u8,
 
-        fn checkGrants(self: *const ArtifactRead) !void {
-            for (self.logical) |source_table| {
-                try self.request.ensureActive();
-                // Corpus scores and counts require unrestricted row admission.
-                var grant = try authorizeDerivedRead(self.alloc, self.caller, source_table);
-                defer grant.deinit(self.alloc);
-                if (!grant.allowed or grant.filter_query_json != null) return error.Forbidden;
-            }
+        fn checkGrants(self: *const ArtifactRead, shared: ?*const ReadRelease) !void {
+            if (self.logical.len == 0) return;
+            if (shared) |release| return self.checkProducers(release);
+            var release = try ReadRelease.init(self.caller);
+            defer release.deinit();
+            try self.checkProducers(&release);
+            try release.confirm(self.request);
+        }
+
+        fn checkProducers(self: *const ArtifactRead, release: *const ReadRelease) !void {
+            // Corpus scores and counts require unrestricted row admission.
+            for (self.logical) |name| try release.check(self.alloc, name, self.request, .producer);
         }
 
         pub fn revalidate(self: *const ArtifactRead) !void {
@@ -20025,7 +20029,7 @@ pub const ApiHttpServer = struct {
             for (current, self.logical) |name, admitted| {
                 if (!std.mem.eql(u8, name, admitted)) return error.CatalogGenerationChanged;
             }
-            for (self.logical) |name| try release.check(self.alloc, name, self.request, .producer);
+            try self.checkProducers(release);
         }
     };
 
@@ -20080,7 +20084,7 @@ pub const ApiHttpServer = struct {
             .physical = lineage.sources.keys(),
             .logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys()),
         };
-        try read.checkGrants();
+        try read.checkGrants(resolver.read_release);
         if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);
         // Current declarations already have admission, even if a shard has
         // yet to publish their first historical membership.
@@ -20183,16 +20187,25 @@ pub const ApiHttpServer = struct {
             if (self.snapshot) |*current| current.deinit(self.identity.?.live_user_manager.?.alloc);
         }
 
-        fn check(self: *const ReadRelease, a: std.mem.Allocator, name: []const u8, request: api_operation.RequestContext, scope: enum { bound, logical, producer }) !void {
+        const Scope = enum { bound, logical, producer };
+
+        fn check(self: *const ReadRelease, a: std.mem.Allocator, name: []const u8, request: api_operation.RequestContext, scope: Scope) !void {
             try request.ensureActive();
-            var caller = self.identity orelse return error.Forbidden;
-            if (scope != .bound) caller.catalog_aliases = &.{};
-            var grant = if (self.snapshot) |*current|
-                try authorizeSnapshotRead(a, caller, name, current)
-            else
-                try authorizeDerivedRead(a, caller, name);
+            var grant = try self.authorize(a, name, scope);
             defer grant.deinit(a);
             if (!grant.allowed or (scope == .producer and grant.filter_query_json != null)) return error.Forbidden;
+        }
+
+        fn authorize(self: *const ReadRelease, a: std.mem.Allocator, name: []const u8, scope: Scope) !db_mod.types.GraphTableReadAuthorization {
+            var caller = self.identity orelse return error.Forbidden;
+            if (scope != .bound) caller.catalog_aliases = &.{};
+            if (self.snapshot) |*current| return try authorizeSnapshotRead(a, caller, name, current);
+            return authorizeDerivedRead(a, caller, name);
+        }
+
+        fn authorizeGraph(ctx: ?*const anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!db_mod.types.GraphTableReadAuthorization {
+            const release: *const ReadRelease = @ptrCast(@alignCast(ctx orelse return error.Forbidden));
+            return release.authorize(a, name, .bound);
         }
 
         fn confirm(self: *const ReadRelease, request: api_operation.RequestContext) !void {
@@ -20219,9 +20232,10 @@ pub const ApiHttpServer = struct {
 
         fn revalidate(self: LiveRootRead, a: std.mem.Allocator) !void {
             try self.request.ensureActive();
-            var current = try authorizeDerivedRead(a, self.identity.*, self.table);
-            defer current.deinit(a);
-            if (!current.allowed) return error.Forbidden;
+            var release = try ReadRelease.init(self.identity.*);
+            defer release.deinit();
+            try release.check(a, self.table, self.request, .bound);
+            try release.confirm(self.request);
         }
 
         /// An earlier input may have been read before a long join or foreign
@@ -20309,7 +20323,7 @@ pub const ApiHttpServer = struct {
             }
             if (!self.foreign.empty()) {
                 if (server.source.vtable.system_catalog != null) {
-                    var fresh = CatalogQueryResolver{ .arena = self.arena, .revision = revision };
+                    var fresh = CatalogQueryResolver{ .arena = self.arena, .revision = revision, .read_release = release };
                     var binding = CatalogGraphReadContext{
                         .server = server,
                         .identity = original,
@@ -20319,8 +20333,7 @@ pub const ApiHttpServer = struct {
                     };
                     try self.foreign.revalidateWith(server.alloc, binding.authorizer());
                 } else {
-                    const caller = if (identity) |*value| value else return error.Forbidden;
-                    try self.foreign.revalidateWith(server.alloc, .{ .ctx = caller, .authorize_table = authorizeGraphTargetTableRead });
+                    try self.foreign.revalidateWith(server.alloc, .{ .ctx = release, .authorize_table = ReadRelease.authorizeGraph });
                 }
             }
             var names = self.logical.keyIterator();
@@ -20615,7 +20628,10 @@ pub const ApiHttpServer = struct {
             const logical = self.resolver.logical_names.get(name).?;
             const target = try system_catalog.Target.parse(logical orelse name);
             const key = try target.resourceNameAlloc(a);
-            var grant = try authorizeDerivedRead(alloc, self.identity, key);
+            var grant = if (self.identity != null and self.resolver.read_release != null)
+                try self.resolver.read_release.?.authorize(alloc, key, .logical)
+            else
+                try authorizeDerivedRead(alloc, self.identity, key);
             defer grant.deinit(alloc);
             if (!grant.allowed) return .{ .allowed = false };
             const resolved = try self.server.resolveQueryCatalog(self.resolver, self.context, &.{target}, false);
@@ -28863,6 +28879,9 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        // Borrowed only by the synchronous delivery resolver. Foreign graph
+        // targets and their projected artifact producers use one snapshot.
+        read_release: ?*const ReadRelease = null,
         buffered_reads: ?*BufferedQueryReads = null,
         prefer_retained_snapshot: bool = false,
         scope_tables: ?[]const []const u8 = null,
@@ -73961,6 +73980,7 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     var identity = (try cloneCatalogIdentity(a, .{
         .username = @constCast("graph-reader"),
         .credential_principal = @constCast("basic:graph-reader"),
+        .user_instance_id = user.instance_id,
         .live_user_manager = &auth.manager,
         .permissions = &permissions,
     })).?;
@@ -74002,6 +74022,8 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     try std.testing.expectEqual(@as(usize, 3), fake.reverse_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.forward_reads);
 
+    var before = try ApiHttpServer.ReadRelease.init(identity);
+    defer before.deinit();
     try auth.manager.removePermissionFromUser("graph-reader", key, .table);
     var revoked = try ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "table:entities");
     defer revoked.deinit(a);
@@ -74010,6 +74032,20 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     try std.testing.expectEqual(@as(usize, 4), fake.reverse_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.forward_reads);
     buffered.foreign.original = null;
+    // All table checks see one snapshot, including the physical endpoint.
+    // The final revision fence still rejects this now-revoked result.
+    try buffered.revalidateAt(&server, &before, .{}, resolver.revision);
+    const producer = ApiHttpServer.ArtifactRead{
+        .server = &server,
+        .alloc = a,
+        .request = .{},
+        .caller = identity,
+        .logical = &.{key},
+        .physical = &.{"table:entities"},
+    };
+    try producer.checkGrants(&before);
+    try std.testing.expectError(error.Forbidden, before.confirm(.{}));
+    try std.testing.expectError(error.Forbidden, producer.checkGrants(null));
     try std.testing.expectError(error.Forbidden, buffered.revalidate(&server, identity, .{}, resolver.revision));
     fake.revision += 1;
     try std.testing.expectError(error.CatalogGenerationChanged, buffered.revalidate(&server, identity, .{}, resolver.revision));
@@ -75554,7 +75590,13 @@ test "artifact graph expansion rejects changed live row policy for users and res
     try release.confirm(.{});
     identity.metadata_json = @constCast("{\"tenant\":\"b\"}");
     try std.testing.expectError(error.Forbidden, authorizeDerivedRead(a, identity, "targets"));
+    var direct = qa.ForeignReads.init(a, .{ .ctx = &restricted_identity.?, .authorize_table = ApiHttpServer.authorizeGraphTargetTableRead });
+    defer direct.deinit();
+    var direct_grant = try direct.authorizer().?.authorize(a, "targets");
+    defer direct_grant.deinit(a);
+    try std.testing.expect(direct_grant.allowed);
     try auth.manager.deleteApiKey("reader", key.key.key_id);
+    try direct.revalidateWith(a, .{ .ctx = &release, .authorize_table = ApiHttpServer.ReadRelease.authorizeGraph });
     try std.testing.expectError(error.Forbidden, release.confirm(.{}));
     try std.testing.expectError(error.Forbidden, ApiHttpServer.ReadRelease.init(identity));
 
