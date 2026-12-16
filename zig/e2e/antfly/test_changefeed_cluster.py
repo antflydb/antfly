@@ -23,6 +23,7 @@ from urllib.parse import quote
 import pytest
 import requests
 import test_backup_restore as backups
+import test_context_sources as enrichment_fixture
 import test_online_merge_recovery as faults
 from conftest import internal_service_headers
 from helpers import wait_until
@@ -37,6 +38,7 @@ from test_standalone_trusted_principal import _token
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = faults.owner_link_fault
+echo_generator = enrichment_fixture.echo_generator
 
 
 @pytest.fixture
@@ -83,7 +85,7 @@ def test_distributed_changefeed_replays_snapshot_after_cold_voters(
 
 @backups.both_replication_backends
 def test_artifact_changefeed_keeps_its_start_after_cold_data_restart(
-    distributed_feed_principal, three_by_three_backup_cluster
+    distributed_feed_principal, three_by_three_backup_cluster, echo_generator
 ):
     cluster = three_by_three_backup_cluster
     table = f"artifact_feed_{time.time_ns()}"
@@ -121,6 +123,30 @@ def test_artifact_changefeed_keeps_its_start_after_cold_data_restart(
             client, "GET", f"{feed}/events", params={"after": admitted["cursor"]}
         )
         assert page.json()["events"] == []
+
+        enrichment = enrichment_fixture._enrichment(echo_generator, {})
+        del enrichment["context_sources"]
+        registered = client.put(
+            f"{recovered_base}/tables/{table}/artifacts/brief/enrichment",
+            json=enrichment,
+            timeout=30,
+        )
+        assert registered.ok, registered.text
+        backups._batch_cluster_docs_when_writable(
+            cluster, client, table, inserts={"generated": {"body": "after restart"}}
+        )
+        initial_cursor = page.headers["Antfly-Changefeed-Cursor"]
+        published = _next_feed_page(cluster, client, feed, initial_cursor)
+        (event,) = published.json()["events"]
+        assert event["kind"] == "artifact_published"
+        assert int(event["table_id"]) == cluster.table_ids[table]
+        assert echo_generator.calls_for("after restart")
+        replay = _feed_page(client, feed, initial_cursor)
+        assert replay.content == published.content
+        assert (
+            replay.headers["Antfly-Changefeed-Cursor"]
+            == published.headers["Antfly-Changefeed-Cursor"]
+        )
         _changefeed_call(client, "DELETE", feed)
 
 
