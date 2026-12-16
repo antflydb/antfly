@@ -912,6 +912,7 @@ def run(args):
             "DENSE_CHECKPOINT_YIELD",
             "CHECKPOINT_DURING_CAPTURE",
             "STORAGE_IO",
+            "DEFER_AGE_REPACK",
             "DENSE_APPLY_BUDGET",
             "DEFER_SOURCE_CAPTURE",
         )

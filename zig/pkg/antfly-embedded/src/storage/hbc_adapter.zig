@@ -2705,7 +2705,7 @@ const ExperimentalPostingReadState = struct {
     /// Exact physical scan cost for postings shadowed above the immutable
     /// quantized directory. This is rebuilt from bounded segment/WAL deltas on
     /// restart, so dirty leaves never inherit the largest leaf in the index.
-    leaf_scan_bytes: std.AutoHashMapUnmanaged(u64, vectorindex_quantized_directory.ScanBytes) = .empty,
+    leaf_scan_bytes: std.AutoHashMapUnmanaged(u64, ExperimentalPostingLeafScan) = .empty,
     // Full WAL records borrow directly from this one retained buffer. Only
     // decoded replacement patches allocate individual owned values, avoiding
     // a second full copy of the bounded WAL tail after restart.
@@ -3004,8 +3004,8 @@ const ExperimentalPostingReadState = struct {
         filtered: bool,
     ) !?u64 {
         if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return directory.scanBytes(posting_id, filtered);
-        if (self.leaf_scan_bytes.get(posting_id)) |bytes| {
-            return if (filtered) bytes.filtered else bytes.unfiltered;
+        if (self.leaf_scan_bytes.get(posting_id)) |cost| {
+            return if (filtered) cost.bytes.filtered else cost.bytes.unfiltered;
         }
         if (!try self.leafScanEntryUnmodified(posting_id)) return null;
         const directory = if (self.quantized_directory) |*stored_directory| stored_directory else return null;
@@ -3230,13 +3230,16 @@ const ExperimentalPostingReadState = struct {
     // A writer may have built the new delta over an arbitrarily long WAL
     // suffix. Reuse derived summaries only for the same retained physical
     // prefix, never for a similar descriptor or a root with a replay overlay.
-    fn canReuseRowDebt(self: *@This(), previous: *@This()) !bool {
+    fn retainedPrefix(self: *@This()) ?*ExperimentalPostingReadState {
+        const build = self.staging_build orelse return null;
+        if (build.kind != .delta or self.materialized.count() != 0) return null;
+        const previous = experimentalPostingRootState(build.source_generation) orelse return null;
         if (previous.materialized.count() != 0 or previous.segments.len >= self.segments.len or
-            previous.segments.len == 0 or !try previous.hasValue(0, .row_chunk)) return false;
+            previous.segments.len == 0 or !previous.leaf_scan_shadows_ready) return null;
         for (previous.segments, self.segments[0..previous.segments.len]) |old, current| {
-            if (old.reader.data.ptr != current.reader.data.ptr or old.reader.data.len != current.reader.data.len) return false;
+            if (old.reader.data.ptr != current.reader.data.ptr or old.reader.data.len != current.reader.data.len) return null;
         }
-        return true;
+        return previous;
     }
 
     fn checkStage(self: *@This()) !void {
@@ -3250,15 +3253,12 @@ const ExperimentalPostingReadState = struct {
         var ids = std.AutoHashMapUnmanaged(u64, void).empty;
         defer ids.deinit(self.alloc);
         var skip: usize = 0;
-        if (self.staging_build) |build| {
-            if (build.kind == .delta) {
-                const previous = experimentalPostingRootState(build.source_generation) orelse return error.Corrupted;
-                if (try self.canReuseRowDebt(previous)) {
-                    skip = previous.segments.len;
-                    self.row_layouts = try previous.row_layouts.clone(self.alloc);
-                    self.row_debts = try previous.row_debts.clone(self.alloc);
-                    self.row_manifests = try previous.row_manifests.clone(self.alloc);
-                }
+        if (self.retainedPrefix()) |previous| {
+            if (try previous.hasValue(0, .row_chunk)) {
+                skip = previous.segments.len;
+                self.row_layouts = try previous.row_layouts.clone(self.alloc);
+                self.row_debts = try previous.row_debts.clone(self.alloc);
+                self.row_manifests = try previous.row_manifests.clone(self.alloc);
             }
         }
         for (self.segments[skip..]) |*segment| {
@@ -3324,14 +3324,25 @@ const ExperimentalPostingReadState = struct {
         defer changed.deinit(self.alloc);
         // Row-native leaves are deliberately absent from the aggregate AFQD.
         // Discover their compact keys without touching unrelated payloads.
-        var base_keys = self.segments[0].keys();
-        while (try base_keys.next()) |key| {
-            try self.checkStage();
-            if (key.kind == .quantized_checkpoint) try changed.put(self.alloc, key.id, {});
-        }
-        if (self.quantized_directory) |*directory| {
-            for (0..directory.reader.posting_count) |index| {
-                if (directory.missingProjectionLeafAt(index)) |id| try changed.put(self.alloc, id, {});
+        const prefix = self.retainedPrefix();
+        if (prefix) |previous| {
+            // Every native row and missing projection was keyed at base open.
+            // Retain just their IDs. New immutable shadows take precedence.
+            var old_ids = previous.leaf_scan_bytes.keyIterator();
+            while (old_ids.next()) |id| {
+                try self.checkStage();
+                try changed.put(self.alloc, id.*, {});
+            }
+        } else {
+            var base_keys = self.segments[0].keys();
+            while (try base_keys.next()) |key| {
+                try self.checkStage();
+                if (key.kind == .quantized_checkpoint) try changed.put(self.alloc, key.id, {});
+            }
+            if (self.quantized_directory) |*directory| {
+                for (0..directory.reader.posting_count) |index| {
+                    if (directory.missingProjectionLeafAt(index)) |id| try changed.put(self.alloc, id, {});
+                }
             }
         }
         // loadDeltaScanBlocks already authenticated and indexed these exact
@@ -3354,7 +3365,7 @@ const ExperimentalPostingReadState = struct {
                     .unfiltered = directory.scanBytes(posting_id.*, false).?,
                     .filtered = directory.scanBytes(posting_id.*, true).?,
                 };
-                try self.leaf_scan_bytes.put(self.alloc, posting_id.*, bytes);
+                try self.leaf_scan_bytes.put(self.alloc, posting_id.*, .{ .vector_count = @intCast(directory.admissionStats().max_leaf_vectors), .bytes = bytes });
                 admission.observeLeaf(directory.admissionStats().max_leaf_vectors, bytes);
                 continue;
             }
@@ -3365,16 +3376,27 @@ const ExperimentalPostingReadState = struct {
             if (try self.leafScanEntryUnmodified(posting_id.*)) {
                 const directory = &self.quantized_directory.?;
                 if (directory.scanBytes(posting_id.*, false)) |unfiltered| {
-                    try self.leaf_scan_bytes.put(self.alloc, posting_id.*, .{
+                    try self.leaf_scan_bytes.put(self.alloc, posting_id.*, .{ .bytes = .{
                         .unfiltered = unfiltered,
                         .filtered = directory.scanBytes(posting_id.*, true).?,
-                    });
+                    } });
                     // The authenticated base header already includes this row.
                     continue;
                 }
             }
-            const cost = try resolvedExperimentalPostingLeafScan(self, posting_id.*, dims, bits);
-            try self.leaf_scan_bytes.put(self.alloc, posting_id.*, cost.bytes);
+            // Preserve exact maxima, even when the previous largest leaf
+            // shrank. Never reuse a cost through an update or tombstone.
+            const cost = cost: {
+                if (prefix) |previous| {
+                    if (self.latest_leaf_delta.get(posting_id.*) == previous.latest_leaf_delta.get(posting_id.*) and
+                        !previous.delta_scan_blocks.contains(posting_id.*))
+                    {
+                        if (previous.leaf_scan_bytes.get(posting_id.*)) |cached| break :cost cached;
+                    }
+                }
+                break :cost try resolvedExperimentalPostingLeafScan(self, posting_id.*, dims, bits);
+            };
+            try self.leaf_scan_bytes.put(self.alloc, posting_id.*, cost);
             admission.observeLeaf(cost.vector_count, cost.bytes);
         }
         self.scan_admission = admission;
@@ -3913,6 +3935,15 @@ const RowCheckpointSchedule = struct {
     const Phase = enum { ingest, idle };
     last_commit: AtomicU64 = .init(0),
     last_checkpoint_activity: AtomicU64 = .init(0),
+
+    // Under sustained replay, age-only work can consume every delta
+    // slot just before the next WAL checkpoint. Let that checkpoint pay
+    // for it. Never defer structural or tombstone pressure here.
+    fn deferAge(self: *const @This(), phase: Phase, at: u64, ingest: u64, replaying: bool) bool {
+        if (ingest == 0) return false;
+        const last = self.last_commit.load(.acquire);
+        return phase == .ingest or replaying or (last != 0 and at -| last < quiet_ns);
+    }
 
     fn due(self: *const @This(), phase: Phase, at: u64, ingest: u64, idle: u64, delta_count: usize) bool {
         // Existing structural and deletion pressure always bypasses pacing.
@@ -5322,7 +5353,10 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.build_error = err;
             return;
         };
-        var builder_slot = resource_manager_mod.StorageIo.acquireFor(self.resource_manager, .checkpoint);
+        var builder_slot = resource_manager_mod.StorageIo.acquireFor(self.resource_manager, .checkpoint, self.io) catch |err| {
+            self.build_error = err;
+            return;
+        };
         defer builder_slot.release();
         if (self.resource_manager) |manager| if (manager.physical_maintenance_stopping.load(.acquire)) {
             self.build_error = error.Canceled;
@@ -12877,7 +12911,7 @@ pub const HBCIndex = struct {
             var pending = root.leaf_scan_bytes.iterator();
             while (pending.next()) |leaf| {
                 try scan.visit();
-                if (leaf.value_ptr.unfiltered == 0) continue;
+                if (leaf.value_ptr.bytes.unfiltered == 0) continue;
                 pending_checked += 1;
                 const id = leaf.key_ptr.*;
                 if (changed.contains(id)) continue;
@@ -14226,7 +14260,7 @@ pub const HBCIndex = struct {
                 }
                 var pending = root.leaf_scan_bytes.iterator();
                 while (pending.next()) |leaf| {
-                    if (leaf.value_ptr.unfiltered == 0) continue;
+                    if (leaf.value_ptr.bytes.unfiltered == 0) continue;
                     if ((generation.leafScanEntryUnmodified(leaf.key_ptr.*) catch return true) and
                         (root.hasCurrentScan(leaf.key_ptr.*, self.external_vector_projection_build_required) catch return true)) continue;
                     if ((generation.rowView(leaf.key_ptr.*) catch return true) != null) continue;
@@ -19316,7 +19350,16 @@ pub const HBCIndex = struct {
         const generation = @constCast(self).retainCurrentExperimentalPostingReadGeneration() orelse return false;
         defer generation.release();
         if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return false;
-        return self.row_checkpoint_schedule.due(phase, nowNs(), generation.row_ingest_deadline_ns, generation.row_debt_deadline_ns, delta_count);
+        const at = nowNs();
+        if (self.resource_manager) |manager| {
+            if (manager.dense_defer_age_repack and self.row_checkpoint_schedule.deferAge(
+                phase,
+                at,
+                generation.row_ingest_deadline_ns,
+                manager.shouldDeferSoftCompactionForDerivedReplay(),
+            )) return false;
+        }
+        return self.row_checkpoint_schedule.due(phase, at, generation.row_ingest_deadline_ns, generation.row_debt_deadline_ns, delta_count);
     }
 
     fn storeNativePostingRows(self: *HBCIndex, txn: anytype, node_id: u64, qs: *const QuantizedSet) !bool {
@@ -19658,7 +19701,10 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
-        var permit = resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current);
+        var permit = if (self.resource_manager != null and self.resource_manager.?.storage_io.enabled and !directory.hotSearchReady(handle.entry_index))
+            try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo())
+        else
+            resource_manager_mod.StorageIo.Lease{};
         defer permit.release();
         const view = try self.nativeLeafScanView(try directory.getSearchAt(handle.entry_index, node_id));
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
@@ -21093,7 +21139,7 @@ pub const HBCIndex = struct {
         defer if (selected) |*bits| bits.deinit(self.alloc);
         for (probes) |probe| {
             const handle = probe.native_scan_handle orelse continue;
-            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or !dir.canGroupColdEntry(handle.entry_index)) continue;
+            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or dir.hotSearchReady(handle.entry_index) or !dir.canGroupColdEntry(handle.entry_index)) continue;
             if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
             selected.?.set(handle.entry_index);
         }
@@ -21107,15 +21153,22 @@ pub const HBCIndex = struct {
             artifact: @import("../segment_source.zig").MappedArtifact,
             start: usize,
             request: *const SearchRequest,
+            manager: ?*resource_manager_mod.ResourceManager,
+            io: std.Io,
             pub fn check(s: @This()) !void {
                 try vectorindex_search_types.checkCancelled(s.request.*);
             }
             pub fn read(s: @This(), offset: usize, out: []u8) !void {
+                // One permit per contiguous extent. A reader waiting for
+                // another query's directory claims owns no device credit.
+                var slot = try resource_manager_mod.StorageIo.acquireFor(s.manager, resource_manager_mod.StorageIo.current, s.io);
+                defer slot.release();
+                try s.check();
                 try s.artifact.readAllAt(out, s.start + offset);
             }
         };
         const span = @import("dense_perf_experiments.zig").orderedPostingSpan();
-        const ordered = try dir.readOrderedBounded(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req }, span);
+        const ordered = try dir.readOrderedBounded(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req, .manager = self.resource_manager, .io = self.runtimeIo() }, span);
         if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });
     }
 
@@ -34239,6 +34292,13 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     // Simulate ten source commits/s with an idle worker scheduled in each
     // gap. The legacy idle rule would request 900 small checkpoints. An
     // overdue stream should still get an opportunity every 30 seconds.
+    const busy = RowCheckpointSchedule{ .last_commit = .init(100) };
+    const quiet = 100 + RowCheckpointSchedule.quiet_ns;
+    try std.testing.expect(busy.deferAge(.ingest, quiet, 1, false));
+    try std.testing.expect(busy.deferAge(.idle, quiet - 1, 1, false));
+    try std.testing.expect(busy.deferAge(.idle, quiet, 1, true));
+    try std.testing.expect(!busy.deferAge(.idle, quiet, 1, false));
+    try std.testing.expect(!busy.deferAge(.ingest, quiet, 0, true));
     var schedule = RowCheckpointSchedule{};
     var starts: usize = 0;
     var last: u64 = 0;
@@ -34332,6 +34392,42 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind));
             idx.experimental_posting_checkpoint_build.?.awaitCompletion();
             try idx.experimental_posting_checkpoint_build.?.stageReaders(idx.alloc);
+            // Compare the incremental plan against a clean rebuild of the
+            // very same sealed image before ownership passes to readers.
+            if (kind == .delta) {
+                const build = idx.experimental_posting_checkpoint_build.?;
+                const staged = build.staged_readers.?.root.?;
+                const incremental = staged.scan_admission;
+                var costs = staged.leaf_scan_bytes;
+                defer costs.deinit(staged.alloc);
+                staged.leaf_scan_bytes = .empty;
+                try staged.rebuildScanAdmission(idx.metadata.dims, scanQuantizationBits(idx.metadata));
+                try std.testing.expectEqualDeep(incremental, staged.scan_admission);
+                try std.testing.expectEqual(costs.count(), staged.leaf_scan_bytes.count());
+                var leaves = costs.iterator();
+                while (leaves.next()) |leaf| {
+                    try std.testing.expectEqualDeep(leaf.value_ptr.*, staged.leaf_scan_bytes.get(leaf.key_ptr.*).?);
+                }
+                var debts = staged.row_debts;
+                defer debts.deinit(staged.alloc);
+                var manifests = staged.row_manifests;
+                defer manifests.deinit(staged.alloc);
+                var layouts = staged.row_layouts;
+                defer layouts.deinit(staged.alloc);
+                staged.row_debts = .empty;
+                staged.row_manifests = .empty;
+                staged.row_layouts = .empty;
+                try staged.rebuildRowDebt();
+                try std.testing.expectEqual(manifests.count(), staged.row_manifests.count());
+                var keys = manifests.keyIterator();
+                while (keys.next()) |key| try std.testing.expect(staged.row_manifests.contains(key.*));
+                try std.testing.expectEqual(debts.count(), staged.row_debts.count());
+                var iter = debts.iterator();
+                while (iter.next()) |debt| {
+                    try std.testing.expectEqualDeep(debt.value_ptr.stats, staged.row_debts.get(debt.key_ptr.*).?.stats);
+                }
+                staged.inheritRowDebt(build.source_generation);
+            }
             try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
         }
         fn check(idx: *HBCIndex, deleted: []const u64) !void {

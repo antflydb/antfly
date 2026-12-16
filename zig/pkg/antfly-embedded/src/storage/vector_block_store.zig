@@ -5097,7 +5097,7 @@ fn runPositionalReadBatchProfiled(
             p.caller_ns += time.monotonicNs() - start;
         };
         for (requests) |*request| {
-            var permit = IoBudget.acquireFor(resource_manager, io_class);
+            var permit = try IoBudget.acquireFor(resource_manager, io_class, maybe_io);
             defer permit.release();
             try run(context, request);
         }
@@ -5109,7 +5109,7 @@ fn runPositionalReadBatchProfiled(
             p.caller_ns += time.monotonicNs() - start;
         };
         for (requests) |*request| {
-            var permit = IoBudget.acquireFor(resource_manager, io_class);
+            var permit = try IoBudget.acquireFor(resource_manager, io_class, maybe_io);
             defer permit.release();
             try run(context, request);
         }
@@ -5121,7 +5121,7 @@ fn runPositionalReadBatchProfiled(
     else
         false;
     const completed = if (adaptive) prefix: {
-        var permit = IoBudget.acquireFor(resource_manager, io_class);
+        var permit = try IoBudget.acquireFor(resource_manager, io_class, maybe_io);
         defer permit.release();
         break :prefix try adaptiveReadPrefix(context, requests, run, readWindowClock, stats);
     } else 0;
@@ -5142,6 +5142,7 @@ fn runPositionalReadBatchProfiled(
         next: std.atomic.Value(usize) = .init(0),
         manager: ?*resource_manager_mod.ResourceManager,
         class: IoBudget.Class,
+        wait_io: std.Io,
         profiled: bool,
         cold_mapped: bool,
         worker_wall_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -5161,7 +5162,7 @@ fn runPositionalReadBatchProfiled(
             while (true) {
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
-                var permit = IoBudget.acquireFor(work.manager, work.class);
+                var permit = try IoBudget.acquireFor(work.manager, work.class, work.wait_io);
                 defer permit.release();
                 if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
                     // Only hint after real reads crossed the adaptive latency
@@ -5173,7 +5174,7 @@ fn runPositionalReadBatchProfiled(
             }
         }
     };
-    var work: Work = .{ .class = io_class, .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
+    var work: Work = .{ .class = io_class, .wait_io = io, .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
     var group = std.Io.Group.init;
     // Drain all tasks even if the caller is cancelled while doing its share:
     // request buffers and the stack-owned queue must never escape this call.
