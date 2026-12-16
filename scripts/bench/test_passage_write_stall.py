@@ -28,6 +28,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from passage_write_stall import (
+    exhaustive_recall,
     LATENCY_METRICS,
     copy_preload,
     database_digest,
@@ -43,6 +44,49 @@ from passage_write_stall import (
     verify_replacement,
     write_trace,
 )
+
+
+class ExhaustiveRecallTest(unittest.TestCase):
+    def test_filtered_ties_do_not_replace_better_hits(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "batch"
+            rows = {
+                str(i): {
+                    "cohort": "odd" if i == 0 else "even",
+                    "_embeddings": {"serve_vec": [min(i, 2)]},
+                }
+                for i in range(12)
+            }
+            path.write_text(json.dumps({"inserts": rows}))
+            q = json.dumps(
+                {
+                    "embeddings": {"serve_vec": [0]},
+                    "filter_query": {"term": "even"},
+                    "limit": 10,
+                }
+            )
+
+            def observation(first):
+                return dict(
+                    query_index=0,
+                    error="changed",
+                    _members=[
+                        hashlib.sha256(json.dumps(str(i)).encode()).hexdigest()
+                        for i in range(first, first + 10)
+                    ],
+                )
+
+            r = observation(2)
+            out = exhaustive_recall(
+                [path],
+                [q],
+                {"control": [observation(1)], "during": [r, {"error": "skip"}]},
+            )
+            self.assertEqual(out["control"]["unknown"]["hits"], 10)
+            self.assertEqual(out["during"]["unknown"]["hits"], 9)
+            self.assertNotIn("_members", r)
+            with self.assertRaises(ValueError):
+                exhaustive_recall([path], [q], {"bad": [observation(0)]})
 
 
 class CheckpointProfileTest(unittest.TestCase):

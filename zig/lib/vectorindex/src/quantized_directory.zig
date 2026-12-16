@@ -1679,7 +1679,7 @@ pub const VerifiedReader = struct {
 
     /// Set before publication. All directories, including those pinned by
     /// old queries, contend for one process budget. No lock or allocation on
-    /// the normal path. A slot can publish once and dies with its reader.
+    /// the normal path. Idle copies can be reclaimed across pinned generations.
     pub fn enableHotLeaves(self: *VerifiedReader, limit: usize) void {
         if (limit == 0 or !self.mapped_checksum_reads or self.hot.limit != 0) return;
         self.hot.limit = limit;
@@ -1700,7 +1700,16 @@ pub const VerifiedReader = struct {
 
     /// Only search handles count toward promotion. Maintenance and mutation
     /// reads must neither populate the cache nor copy from it during rebuild.
-    pub fn getSearchAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
+    pub fn borrowResident(self: *VerifiedReader, index: usize, posting_id: u64, lease: *hbc_runtime.NativeLeafLease) !?View {
+        if (!self.hotSearchReady(index)) return null;
+        if (self.reader.indexId(index) != posting_id) return error.InvalidQuantizedDirectory;
+        if (self.verification[index].load(.acquire) == corrupt) return error.QuantizedDirectoryChecksumMismatch;
+        const slots = self.hot.slots.load(.acquire) orelse return null;
+        return slots[index].borrow(lease);
+    }
+
+    pub fn getSearchAt(self: *VerifiedReader, index: usize, posting_id: u64, lease: *hbc_runtime.NativeLeafLease) !View {
+        std.debug.assert(lease.ctx == null);
         if (self.hot.limit == 0) return self.getAt(index, posting_id);
         if (index >= self.verification.len or self.reader.indexId(index) != posting_id)
             return error.InvalidQuantizedDirectory;
@@ -1709,9 +1718,9 @@ pub const VerifiedReader = struct {
         // Projection rows are independently authenticated. Never pull the
         // entire plane into memory for a quantized search.
         if (self.reader.projectionRange(index).len != 0) return self.getAt(index, posting_id);
-        const slot = self.hot.slot(self.verification.len, index) orelse return self.getAt(index, posting_id);
+        const slot = self.hot.ensureSlot(self.verification.len, index) orelse return self.getAt(index, posting_id);
         switch (slot.phase.load(.acquire)) {
-            .ready => return slot.value.view,
+            .ready => if (slot.borrow(lease)) |view| return view,
             .seen => if (state == valid and slot.phase.cmpxchgStrong(.seen, .copying, .acq_rel, .acquire) == null) {
                 var published = false;
                 defer if (!published) {
@@ -1719,13 +1728,15 @@ pub const VerifiedReader = struct {
                 };
                 const entry = try self.reader.entryBytes(index);
                 const charge = HotLeaves.entryCharge(entry.len) orelse return self.getAt(index, posting_id);
-                if (!self.hot.reserve(charge)) return self.getAt(index, posting_id);
+                if (!self.hot.reserve(charge, true)) return self.getAt(index, posting_id);
                 defer if (!published) self.hot.release(charge);
                 slot.value = self.decodeOwnedEntry(std.heap.page_allocator, posting_id, entry) catch |err| switch (err) {
                     error.OutOfMemory => return self.getAt(index, posting_id),
                     else => return err,
                 };
                 published = true;
+                slot.borrowers = 1;
+                lease.* = slot.makeLease();
                 slot.phase.store(.ready, .release);
                 return slot.value.view;
             },
@@ -1774,17 +1785,84 @@ pub const VerifiedReader = struct {
 // table as well as complete page-rounded allocations before allocating.
 // No pointer returned to a scoring thread is evicted while it is borrowed.
 const HotLeaves = struct {
-    const Counter = std.atomic.Value(usize);
-    var used: Counter = .init(0);
+    const Counter = struct {
+        bytes: std.atomic.Value(usize) = .init(0),
+        mutex: std.atomic.Mutex = .unlocked,
+        first: ?*Slot = null,
+        last: ?*Slot = null,
+
+        fn lock(self: *@This()) void {
+            while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn unlink(self: *@This(), slot: *Slot) void {
+            if (slot.prev) |prev| prev.next = slot.next else self.first = slot.next;
+            if (slot.next) |next| next.prev = slot.prev else self.last = slot.prev;
+            slot.next = null;
+            slot.prev = null;
+        }
+
+        // Only unborrowed copies are linked. Detach under the list lock,
+        // then release pages outside it. Never touch the slot after unlock.
+        fn evict(self: *@This()) bool {
+            self.lock();
+            const slot = self.first orelse {
+                self.mutex.unlock();
+                return false;
+            };
+            self.unlink(slot);
+            var owned = slot.value;
+            slot.phase.store(.seen, .release);
+            self.mutex.unlock();
+            const charge = rounded(owned.encoded.len);
+            owned.deinit();
+            _ = self.bytes.fetchSub(charge, .monotonic);
+            return true;
+        }
+    };
+    var used: Counter = .{};
     const Slot = struct {
         const Phase = enum(u8) { cold, seen, copying, ready };
         owners: std.atomic.Value(usize) = .init(1), // only slot zero owns the array
         phase: std.atomic.Value(Phase) = .init(.cold),
         value: VerifiedReader.OwnedView = undefined,
+        counter: *Counter,
+        borrowers: usize = 0,
+        next: ?*Slot = null,
+        prev: ?*Slot = null,
+
+        fn makeLease(self: *Slot) hbc_runtime.NativeLeafLease {
+            return .{ .ctx = self, .release_fn = drop };
+        }
+
+        fn borrow(self: *Slot, lease: *hbc_runtime.NativeLeafLease) ?View {
+            const budget = self.counter;
+            budget.lock();
+            defer budget.mutex.unlock();
+            if (self.phase.load(.acquire) != .ready) return null;
+            if (self.borrowers == 0) budget.unlink(self);
+            self.borrowers += 1;
+            lease.* = self.makeLease();
+            return self.value.view;
+        }
+
+        fn drop(raw: *anyopaque) void {
+            const self: *Slot = @ptrCast(@alignCast(raw));
+            const budget = self.counter;
+            budget.lock();
+            defer budget.mutex.unlock();
+            std.debug.assert(self.borrowers > 0);
+            self.borrowers -= 1;
+            if (self.borrowers != 0) return;
+            self.prev = budget.last;
+            if (budget.last) |tail| tail.next = self else budget.first = self;
+            budget.last = self;
+        }
     };
 
     limit: usize = 0,
     counter: *Counter = &used,
+    denied_index: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     slots: std.atomic.Value(?[*]Slot) = .init(null),
 
     fn entryCharge(len: usize) ?usize {
@@ -1796,28 +1874,45 @@ const HotLeaves = struct {
         return std.mem.alignForward(usize, n, std.heap.pageSize());
     }
 
-    fn reserve(self: *HotLeaves, charge: usize) bool {
-        var n = self.counter.load(.monotonic);
-        while (charge <= self.limit -| n) {
-            n = self.counter.cmpxchgWeak(n, n + charge, .monotonic, .monotonic) orelse return true;
+    fn reserve(self: *HotLeaves, charge: usize, allow_eviction: bool) bool {
+        if (charge > self.limit) return false;
+        // Bound time spent evicting small entries for a large request.
+        // First touches never displace another generation's serving leaf.
+        var victims: usize = 0;
+        var n = self.counter.bytes.load(.monotonic);
+        while (true) {
+            if (charge <= self.limit -| n) {
+                n = self.counter.bytes.cmpxchgWeak(n, n + charge, .monotonic, .monotonic) orelse return true;
+            } else {
+                if (!allow_eviction or victims >= 8 or !self.counter.evict()) return false;
+                victims += 1;
+                n = self.counter.bytes.load(.monotonic);
+            }
         }
-        return false;
     }
 
     fn release(self: *HotLeaves, charge: usize) void {
-        _ = self.counter.fetchSub(charge, .monotonic);
+        _ = self.counter.bytes.fetchSub(charge, .monotonic);
     }
 
-    fn slot(self: *HotLeaves, count: usize, index: usize) ?*Slot {
+    fn ensureSlot(self: *HotLeaves, count: usize, index: usize) ?*Slot {
         if (self.slots.load(.acquire)) |ptr| return &ptr[index];
         if (count > self.limit / @sizeOf(Slot)) return null;
         const charge = rounded(count * @sizeOf(Slot));
-        if (!self.reserve(charge)) return null;
+        // Remember the first denied leaf without allocating a slot table.
+        // A second request for it may reclaim idle entries from older
+        // directories even when the aggregate budget is completely full.
+        const unseen = std.math.maxInt(usize);
+        const repeated = self.denied_index.cmpxchgStrong(index, unseen, .monotonic, .monotonic) == null;
+        if (!self.reserve(charge, repeated)) {
+            _ = self.denied_index.cmpxchgStrong(unseen, index, .monotonic, .monotonic);
+            return null;
+        }
         const slots = std.heap.page_allocator.alloc(Slot, count) catch {
             self.release(charge);
             return null;
         };
-        for (slots) |*item| item.* = .{};
+        for (slots) |*item| item.* = .{ .counter = self.counter };
         if (self.slots.cmpxchgStrong(null, slots.ptr, .acq_rel, .acquire)) |existing| {
             std.heap.page_allocator.free(slots);
             self.release(charge);
@@ -1832,6 +1927,14 @@ const HotLeaves = struct {
         const slots = ptr[0..count];
         var charge = rounded(slots.len * @sizeOf(Slot));
         for (slots) |*item| if (item.phase.load(.acquire) == .ready) {
+            self.counter.lock();
+            if (item.phase.load(.acquire) != .ready) {
+                self.counter.mutex.unlock();
+                continue;
+            }
+            std.debug.assert(item.borrowers == 0);
+            self.counter.unlink(item);
+            self.counter.mutex.unlock();
             charge += rounded(item.value.encoded.len);
             item.value.deinit();
         };
@@ -2872,7 +2975,7 @@ test "hot posting copies share a hard budget across generations and refuse corru
     try next_writer.appendWithMemberBytes(7, &set, std.mem.sliceAsBytes(&ids));
     const next = try next_writer.build();
     defer alloc.free(next);
-    var used: HotLeaves.Counter = .init(0);
+    var used: HotLeaves.Counter = .{};
     const limit = 3 * std.heap.pageSize();
     {
         var successor = try VerifiedReader.init(alloc, next);
@@ -2888,8 +2991,10 @@ test "hot posting copies share a hard budget across generations and refuse corru
             old.enableHotLeaves(limit);
             // Maintenance verification must not count as an access.
             _ = try old.getAt(0, 7);
-            try std.testing.expectEqual(0, used.load(.acquire));
-            const mapped = try old.getSearchAt(0, 7);
+            try std.testing.expectEqual(0, used.bytes.load(.acquire));
+            var mapped_lease: hbc_runtime.NativeLeafLease = .{};
+            const mapped = try old.getSearchAt(0, 7, &mapped_lease);
+            defer mapped_lease.release();
             const Race = struct {
                 start: std.Io.Event = .unset,
                 failed: std.atomic.Value(bool) = .init(false),
@@ -2897,7 +3002,9 @@ test "hot posting copies share a hard budget across generations and refuse corru
                 fn run(self: *@This(), reader: *VerifiedReader, expected: View) void {
                     self.start.waitUncancelable(std.testing.io);
                     for (0..8) |_| {
-                        const actual = reader.getSearchAt(0, 7) catch {
+                        var lease: hbc_runtime.NativeLeafLease = .{};
+                        defer lease.release();
+                        const actual = reader.getSearchAt(0, 7, &lease) catch {
                             self.failed.store(true, .release);
                             return;
                         };
@@ -2921,12 +3028,14 @@ test "hot posting copies share a hard budget across generations and refuse corru
                 }
             }
             try std.testing.expect(!race.failed.load(.acquire));
-            const copied = try old.getSearchAt(0, 7);
+            var copied_lease: hbc_runtime.NativeLeafLease = .{};
+            const copied = try old.getSearchAt(0, 7, &copied_lease);
+            defer copied_lease.release();
             try std.testing.expect(mapped.codes.ptr != copied.codes.ptr);
             try std.testing.expectEqualSlices(u64, mapped.ex_codes, copied.ex_codes);
             try std.testing.expectEqualSlices(f32, mapped.ex_factors, copied.ex_factors);
             try std.testing.expectEqualSlices(u64, mapped.member_ids, copied.member_ids);
-            try std.testing.expectError(error.InvalidQuantizedDirectory, old.getSearchAt(0, 9));
+            try std.testing.expectError(error.InvalidQuantizedDirectory, old.getSearchAt(0, 9, &mapped_lease));
             try std.testing.expect(!successor.inheritHotLeaves(&old));
             {
                 var same = try VerifiedReader.init(alloc, data);
@@ -2937,21 +3046,55 @@ test "hot posting copies share a hard budget across generations and refuse corru
                 try std.testing.expect(!same.hotSearchReady(0));
                 try std.testing.expect(same.inheritHotLeaves(&old));
                 try std.testing.expect(same.hotSearchReady(0));
-                try std.testing.expectEqual(copied.codes.ptr, (try same.getSearchAt(0, 7)).codes.ptr);
+                var shared: hbc_runtime.NativeLeafLease = .{};
+                defer shared.release();
+                try std.testing.expectEqual(copied.codes.ptr, (try same.getSearchAt(0, 7, &shared)).codes.ptr);
                 try std.testing.expect(!same.inheritHotLeaves(&old));
             }
-            const fresh = try successor.getSearchAt(0, 7);
+            var fresh_lease: hbc_runtime.NativeLeafLease = .{};
+            const fresh = try successor.getSearchAt(0, 7, &fresh_lease);
+            defer fresh_lease.release();
             try std.testing.expectEqual(100, fresh.member_ids[0]);
-            try std.testing.expectEqual(fresh.codes.ptr, (try successor.getSearchAt(0, 7)).codes.ptr);
-            try std.testing.expectEqual(limit, used.load(.acquire));
-            const retained = try old.getSearchAt(0, 7);
+            try std.testing.expectEqual(fresh.codes.ptr, (try successor.getSearchAt(0, 7, &mapped_lease)).codes.ptr);
+            try std.testing.expectEqual(limit, used.bytes.load(.acquire));
+            var retained_lease: hbc_runtime.NativeLeafLease = .{};
+            const retained = try old.getSearchAt(0, 7, &retained_lease);
+            defer retained_lease.release();
             try std.testing.expectEqual(copied.codes.ptr, retained.codes.ptr);
             try std.testing.expectEqual(1, retained.member_ids[0]);
+            // Both readers remain alive. Only releasing both borrowers
+            // makes this copy reclaimable by the competing generation.
+            copied_lease.release();
+            copied_lease = .{};
+            try std.testing.expect(!used.evict());
+            retained_lease.release();
+            retained_lease = .{};
+            var other: hbc_runtime.NativeLeafLease = .{};
+            defer other.release();
+            const promoted = try successor.getSearchAt(0, 7, &other);
+            try std.testing.expect(promoted.codes.ptr != fresh.codes.ptr);
+            try std.testing.expect(!old.hotSearchReady(0));
+            try std.testing.expectEqual(100, promoted.member_ids[0]);
+            try std.testing.expectEqual(limit, used.bytes.load(.acquire));
         }
-        try std.testing.expectEqual(std.heap.pageSize(), used.load(.acquire));
+        // The successor has one table and one idle payload. A new
+        // generation with a two-page limit cannot allocate even a table
+        // until it has demonstrated reuse. The first touch must leave
+        // the serving generation intact.
+        {
+            var newer: HotLeaves = .{ .counter = &used, .limit = 2 * std.heap.pageSize() };
+            defer newer.deinit(1);
+            try std.testing.expect(newer.ensureSlot(1, 0) == null);
+            try std.testing.expect(successor.hotSearchReady(0));
+            try std.testing.expect(newer.ensureSlot(1, 0) != null);
+            try std.testing.expect(!successor.hotSearchReady(0));
+            try std.testing.expectEqual(newer.limit, used.bytes.load(.acquire));
+        }
+        try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
+        var corrupt_lease: hbc_runtime.NativeLeafLease = .{};
         next[entry_alignment + entry_header_size] ^= 1;
-        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getSearchAt(0, 7));
-        try std.testing.expectEqual(std.heap.pageSize(), used.load(.acquire));
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getSearchAt(0, 7, &corrupt_lease));
+        try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
     }
-    try std.testing.expectEqual(0, used.load(.acquire));
+    try std.testing.expectEqual(0, used.bytes.load(.acquire));
 }

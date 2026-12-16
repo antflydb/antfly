@@ -3039,6 +3039,7 @@ fn searchProfiledRequestAttempt(
             const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe, &profile);
             profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start);
             if (native_leaf) |native_scan| {
+                defer native_scan.lease.release();
                 profile.native_leaf_scan_hits += 1;
                 try coverage_tracker.observe(self, &txn, scratch, probe.posting_id, native_scan.member_ids);
                 try @This().scoreNativeLeafScan(
@@ -3163,6 +3164,7 @@ fn searchProfiledRequestAttempt(
         const root = root_handle.ptr();
         if (root.is_leaf) {
             if (try admitAndLoadTreeLeafScan(self, &txn, &search_admission, root.id, req, &profile, now_fn_u64, elapsed_fn_u64)) |native_scan| {
+                defer native_scan.lease.release();
                 profile.native_leaf_scan_hits += 1;
                 try coverage_tracker.observe(self, &txn, scratch, root.id, native_scan.member_ids);
                 const leaf_id = root.id;
@@ -3361,6 +3363,7 @@ fn searchProfiledRequestAttempt(
                 continue;
             }
             if (try admitAndLoadTreeLeafScan(self, &txn, &search_admission, node.id, req, &profile, now_fn_u64, elapsed_fn_u64)) |native_scan| {
+                defer native_scan.lease.release();
                 profile.native_leaf_scan_hits += 1;
                 const leaf_id = node.id;
                 node_handle.deinit(self.alloc);

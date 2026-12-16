@@ -57281,12 +57281,19 @@ pub const DB = struct {
             HybridComponents.ownerAllocatorCanOverlap(self.alloc) and
             (HybridComponents.Budget.reusableHeadroom(alloc) orelse 0) >= HybridComponents.workspace_bytes;
         const io = if (can_overlap and reusable) exec_ctx.io orelse self.backend_runtime.io() else null;
-        const revisions = if (io != null) HybridComponents.quietRevisions(self, null) else null;
+        const detach = if (self.async_context.resource_manager) |manager|
+            manager.hybrid_query_snapshot and has_text and has_dense and dense_profile_sink == null and
+                req.graph_queries.len == 0 and req.aggregations_json.len == 0 and !req.count_only and
+                !requestHasLogicalValues(req) and !openModeRequiresReadOnlyBackends(self.open_mode)
+        else
+            false;
+        const revisions = if (io != null or detach) HybridComponents.quietRevisions(self, null) else null;
         const probe = if (builtin.is_test) test_hybrid_probe else null;
         const sources = if (revisions != null) HybridComponents.resolveSources(self, alloc, req, probe) else null;
         const profile_hybrid = has_text and has_dense and benchQueryProfileEnabled();
         var hybrid: HybridComponents = .{
             .db = self,
+            .detach = detach,
             .io = if (sources != null) io else null,
             .sources = sources orelse .{},
             .probe = probe,
@@ -57420,6 +57427,7 @@ pub const DB = struct {
         profile: bool,
         probe: ?*HybridTestProbe,
         component_alloc: scheduler.LockedAllocator,
+        detach: bool = false,
         launched: bool = false,
         accepted_batch: bool = false,
         retry_reason: ?anyerror = null,
@@ -57557,14 +57565,79 @@ pub const DB = struct {
             }
         };
 
+        /// Materialize the lexical arm before releasing apply. No lexical
+        /// worker or cursor may still be borrowing the mutable catalog.
+        /// The dense arm then owns the same immutable bundle used by a
+        /// standalone query. On a changed cut, restart the entire statement
+        /// once, including its filters, rather than reusing stale operands.
+        fn runPinned(self: *@This(), a: Allocator, components: []const db_query_search.ComposedComponent) !?db_query_search.ComposedComponentBatch {
+            const work = active_dense_external_work orelse return null;
+            if (work.db != self.db or work.access != .apply_shared or work.catalog or work.accounting.retries != 0 or
+                self.sources.text == null or self.sources.dense == null or components[0].query != .text) return null;
+            const dense = components[1];
+            var request = dense.request;
+            if (request.document_authority_mode != .none or request.include_stored or request.dense_queries.len > 1 or
+                request.full_text_queries.len > 1 or request.resolved_doc_filter != null or request.resolved_text_doc_filter != null) return null;
+            // These fields belong to the caller's fusion step. Do not relax
+            // the dense snapshot allow-list for any component-local option.
+            // The lexical coordinator installs a callback-local value
+            // budget even for requests without logical value predicates.
+            // Nothing from that mutable scope belongs to the ANN reader.
+            request.value_search_work = null;
+            request.merge_config = null;
+            request.dense_queries = &.{};
+            request.full_text_queries = &.{};
+            request.dense = dense.query.dense;
+            if (snapshotDenseRequestBlocker(request) != null) return null;
+            const text_start = platform_time.monotonicNs();
+            var read: SearchReadTransaction = .{ .pinned = (try self.db.beginSearchRead(a, request, false, true)) orelse return null };
+            var active = false;
+            defer if (active) read.deinit() else read.pinned.deinit();
+            const pin = &read.pinned;
+            if (pin.snapshot.entry != self.sources.dense.?) return null;
+            var lexical = try self.db.searchTextQuery(a, components[0].request, components[0].query.text);
+            var transferred = false;
+            defer if (!transferred) lexical.deinit();
+            if (!self.cutMatches("lexical")) return error.HybridReadCutChanged;
+            const start = platform_time.monotonicNs();
+            const version = self.db.core.index_manager.write_plan_generation.load(.acquire);
+            var executor: DenseSnapshotExecutor = .{ .db = self.db, .snapshot = &pin.snapshot, .schema_view = pin.schema_view, .identity_generation = pin.request.identity_read_generation.? };
+            read.activate();
+            active = true;
+            self.db.core.unlockApplyShared();
+            const outcome = detached: {
+                defer self.db.core.lockApplyShared();
+                if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
+                break :detached db_query_search.searchDense(a, pin.scope.req, dense.query.dense, executor.executor());
+            };
+            if (version != self.db.core.index_manager.write_plan_generation.load(.acquire) or !self.cutMatches("dense")) {
+                if (outcome) |value| {
+                    var abandoned = value;
+                    abandoned.deinit();
+                } else |_| {}
+                return error.QueryReadRetry;
+            }
+            const result = outcome catch |err| switch (err) {
+                error.DenseSnapshotNeedsPrimary, error.IncompletePublishedSnapshot => return error.HybridSerialRetry,
+                else => return err,
+            };
+            transferred = true;
+            self.accepted_batch = true;
+            return .{ .alloc = a, .pair = .{
+                .results = .{ lexical, result },
+                .execution_ns = .{ start -| text_start, platform_time.monotonicNs() -| start },
+            } };
+        }
+
         fn run(raw: ?*anyopaque, a: Allocator, components: []const db_query_search.ComposedComponent) !?db_query_search.ComposedComponentBatch {
             const self: *HybridComponents = @ptrCast(@alignCast(raw.?));
-            const io = self.io orelse return null;
             if (components.len != 2 or components[1].query != .dense) return null;
             if (components[0].query != .text and components[0].query != .default_text) return null;
             const dense = components[1];
             try db_query_search.checkSearchRequestDeadline(dense.request);
 
+            if (self.detach) if (try self.runPinned(a, components)) |combined| return combined;
+            const io = self.io orelse return null;
             var lexical: Lexical = .{ .owner = self, .component = components[0] };
             const admission = if (self.probe) |probe| &probe.scheduler else scheduler.global();
             var task = admission.submit(io, workspace_bytes, Lexical.run, .{&lexical}) orelse return null;
@@ -58279,6 +58352,8 @@ pub const DB = struct {
         const start_ns = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .search, platform_time.monotonicNs() -| start_ns);
         const result = try db_query_search.searchTextQuery(alloc, execution_req, text_query, .{
+            .storage_manager = self.async_context.resource_manager,
+            .storage_io = self.backend_runtime.io(),
             .worker_stop = worker_stop,
             // Native artifact IDs are binary storage keys. Public sort/cursor
             // identity must be projected before comparing and selecting a page.
@@ -60727,7 +60802,7 @@ pub const DB = struct {
         }
     };
 
-    fn beginSearchRead(self: *DB, alloc: Allocator, req: types.SearchRequest, include_profile: bool) !?DetachedSearchRead {
+    fn beginSearchRead(self: *DB, alloc: Allocator, req: types.SearchRequest, include_profile: bool, already_guarded: bool) !?DetachedSearchRead {
         // Only the frozen filter experiment requires the owner-bound
         // selection in searchRequestWithAlgebraicDocFilterAlloc. Snapshot
         // lowering consumes the predicate before that binding can run.
@@ -60735,15 +60810,15 @@ pub const DB = struct {
         const manager = self.async_context.resource_manager orelse return null;
         const structured_scope = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.doc_filter_bindings.len != 0;
         const document_scope = req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0;
-        if (!manager.dense_query_snapshot and !(manager.dense_scoped_query_snapshot and (structured_scope or document_scope))) return null;
+        if (!already_guarded and !manager.dense_query_snapshot and !(manager.dense_scoped_query_snapshot and (structured_scope or document_scope))) return null;
         if (snapshotDenseRequestBlocker(req)) |field| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot blocking_field={s}", .{field});
             return DetachedSearchRead.decline("request");
         }
         const admission_started = if (include_profile) platform_time.monotonicNs() else 0;
-        lockApplyShared(self);
+        if (!already_guarded) lockApplyShared(self);
         var transferred = false;
-        defer self.core.unlockApplyShared();
+        defer if (!already_guarded) self.core.unlockApplyShared();
         if (!self.beginPublishedDenseSearch()) return DetachedSearchRead.decline("catalog");
         defer if (!transferred) self.endPublishedDenseSearch();
         // Bind the actual policy under the same catalog lease as the index.
@@ -60804,7 +60879,7 @@ pub const DB = struct {
 
     pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
-        var txn: SearchReadTransaction = .{ .pinned = (try self.beginSearchRead(alloc, req, include_profile)) orelse return null };
+        var txn: SearchReadTransaction = .{ .pinned = (try self.beginSearchRead(alloc, req, include_profile, false)) orelse return null };
         const read = &txn.pinned;
         const captured = &read.snapshot;
         const snapshot_req = read.request;
@@ -64570,6 +64645,10 @@ fn loadStoredSearchDocumentsManyAt(
         defer if (ranges.supported) grouping.end();
         const previous = trace.begin(read_keys.len);
         defer trace.end(previous);
+        // Bound only the primary batch. Projection and user-visible
+        // materialization cannot hold a device permit.
+        var permit = try resource_manager_mod.StorageIo.acquireFor(self.async_context.resource_manager, resource_manager_mod.StorageIo.current, self.backend_runtime.io());
+        defer permit.release();
         try txn.getManySorted(read_keys, read_values);
     }
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);

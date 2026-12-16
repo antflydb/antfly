@@ -6310,6 +6310,7 @@ pub const HBCIndex = struct {
         exact_cache_observations: u64 = 0,
         rerank_cache_hit_permille: u64 = 0,
         rerank_cache_observations: u64 = 0,
+        last_exact_candidates: u64 = 0,
         exact_observations: u64 = 0,
         hbc_observations: u64 = 0,
         /// Adaptive layout feedback for node-wide search admission.
@@ -19702,12 +19703,15 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
-        var permit = if (self.resource_manager != null and self.resource_manager.?.storage_io.enabled and !directory.hotSearchReady(handle.entry_index))
-            try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo())
-        else
-            resource_manager_mod.StorageIo.Lease{};
-        defer permit.release();
-        const view = try self.nativeLeafScanView(try directory.getSearchAt(handle.entry_index, node_id));
+        var lease: vectorindex_hbc_runtime.NativeLeafLease = .{};
+        errdefer lease.release();
+        const raw = try directory.borrowResident(handle.entry_index, node_id, &lease) orelse cold: {
+            var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
+            defer permit.release();
+            break :cold try directory.getSearchAt(handle.entry_index, node_id, &lease);
+        };
+        var view = try self.nativeLeafScanView(raw);
+        view.lease = lease;
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
                 const set = &view.quantized.rabit;
@@ -21367,6 +21371,7 @@ pub const HBCIndex = struct {
             );
             state.exact_cache_observations +|= 1;
         }
+        state.last_exact_candidates = observation.candidates;
         state.exact_observations +|= 1;
         state.last_route = .exact;
     }
@@ -26560,8 +26565,10 @@ test "native flat admission sums authenticated selected leaf costs" {
         try std.testing.expect(probes[0].native_scan_resolved);
         const handle = probes[0].native_scan_handle.?;
         const scan = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
+        defer scan.lease.release();
         try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, scan.member_ids);
         const promoted = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
+        defer promoted.lease.release();
         try std.testing.expect(scan.member_ids.ptr != promoted.member_ids.ptr);
         try std.testing.expectEqualSlices(u64, scan.member_ids, promoted.member_ids);
         try std.testing.expectError(error.InvalidQuantizedDirectory, idx.loadNativeLeafScanViewFromHandle(&txn, 22, handle));
@@ -26647,6 +26654,7 @@ test "native flat admission sums authenticated selected leaf costs" {
     idx.installExperimentalPostingReadGeneration(overlay);
     // A newer publication must not invalidate a handle under the old lease.
     const old_scan = (try idx.loadNativeLeafScanViewFromHandle(&old_txn, 11, old_handle)).?;
+    defer old_scan.lease.release();
     try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, old_scan.member_ids);
     var dirty_admission = try idx.acquireSearchAdmission(9, 3, .{
         .query = &.{ 0, 0 },

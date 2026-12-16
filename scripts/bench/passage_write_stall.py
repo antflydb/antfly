@@ -18,6 +18,7 @@
 
 import argparse
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -531,7 +532,9 @@ def serving_query(server, body):
             for k, v in dense.items()
             if (
                 type(v) is int
-                and k.startswith(("hbc_", "resolved_", "native_filter_", "exact_"))
+                and k.startswith(
+                    ("hbc_", "resolved_", "native_filter_", "exact_", "route_")
+                )
             )
             or k in ("search_route", "route_reason")
         },
@@ -714,6 +717,72 @@ def await_ack(future, outstanding, interval=5):
             outstanding()
 
 
+def exhaustive_recall(paths, queries, phases):
+    """Score synthetic L2 hits after timing, including changed rankings."""
+    truth = {}
+    for samples in phases.values():
+        for sample in samples:
+            if "_members" in sample:
+                i = sample["query_index"]
+                if i not in truth:
+                    body = json.loads(queries[i])
+                    vector = body["embeddings"]["serve_vec"]
+                    truth[i] = (
+                        vector,
+                        sum(x * x for x in vector),
+                        body.get("filter_query", {}).get("term"),
+                        body["limit"],
+                        [],
+                        {},
+                    )
+                truth[i][-1].update(dict.fromkeys(sample["_members"]))
+    if truth:
+        for path in paths:
+            for key, doc in json.loads(path.read_bytes())["inserts"].items():
+                v = doc["_embeddings"]["serve_vec"]
+                norm = sum(x * x for x in v)
+                digest = hashlib.sha256(encoded(key)).hexdigest()
+                for q, qnorm, cohort, k, heap, found in truth.values():
+                    if cohort is not None and doc["cohort"] != cohort:
+                        continue
+                    # Inputs are integers. Compare squared distances without
+                    # rounding and count only enough ties to fill the cutoff.
+                    dot = (
+                        math.sumprod(q, v)
+                        if hasattr(math, "sumprod")
+                        else sum(a * b for a, b in zip(q, v, strict=True))
+                    )
+                    score = 2 * dot - norm - qnorm
+                    if digest in found:
+                        found[digest] = score
+                    if len(heap) < k:
+                        heapq.heappush(heap, score)
+                    else:
+                        heapq.heappushpop(heap, score)
+    result = {}
+    for phase, samples in phases.items():
+        stats = {}
+        for sample in samples:
+            hits = sample.pop("_members", None)
+            if hits is None:
+                continue
+            *_, heap, found = truth[sample["query_index"]]
+            if not heap or any(found[key] is None for key in hits):
+                raise ValueError("hit outside exhaustive cohort")
+            cutoff = heap[0]
+            strict = sum(found[key] > cutoff for key in hits)
+            tied = min(heap.count(cutoff), sum(found[key] == cutoff for key in hits))
+            route = sample.get("counters", {}).get("search_route", "unknown")
+            row = stats.setdefault(route, dict(responses=0, hits=0, possible=0))
+            row["responses"] += 1
+            row["hits"] += strict + tied
+            row["possible"] += len(heap)
+        for row in stats.values():
+            row["recall_at_10"] = row["hits"] / row["possible"]
+        result[phase] = stats
+    return result
+
+
 def schedule_reads(
     server,
     queries,
@@ -724,6 +793,7 @@ def schedule_reads(
     arrivals=None,
     expected=None,
     burst=1,
+    recall=False,
 ):
     def read(due, index):
         digest = None
@@ -732,6 +802,8 @@ def schedule_reads(
         try:
             observed = serving_query(server, queries[index])
             digest = observed["ordered"]
+            if recall:
+                details["_members"] = observed["members"]
             if observed.get("counters"):
                 details["counters"] = observed["counters"]
             if expected is not None:
@@ -912,11 +984,14 @@ def run(args):
             "DENSE_CHECKPOINT_YIELD",
             "CHECKPOINT_DURING_CAPTURE",
             "STORAGE_IO",
+            "HYBRID_SNAPSHOT",
+            "CONSERVATIVE_EXACT",
             "DEFER_AGE_REPACK",
             "DENSE_APPLY_BUDGET",
             "DEFER_SOURCE_CAPTURE",
         )
     }
+    recall = getattr(args, "recall_oracle", False)
     control_reads, reads, latencies = [], [], []
     try:
         server.start()
@@ -993,6 +1068,7 @@ def run(args):
             len(queries),
             expected=expected,
             burst=receipt["read_burst"],
+            recall=recall,
         )
         if any(r["error"] for r in control_reads):
             raise RuntimeError(
@@ -1024,6 +1100,7 @@ def run(args):
                                 read_start,
                                 expected=expected,
                                 burst=receipt["read_burst"],
+                                recall=recall,
                             )
                         body = path.read_bytes()
                         key = "build_vec-" + path.stem
@@ -1215,6 +1292,20 @@ def run(args):
             )
             receipt["acknowledged_batches"] = len(latencies)
             receipt["write_ms"] = summary(latencies)
+            oracle_failure = None
+            if recall:
+                try:
+                    receipt["exhaustive_l2"] = exhaustive_recall(
+                        serve,
+                        queries,
+                        {"serving_only": control_reads, "during_build": reads},
+                    )
+                except Exception as exc:
+                    oracle_failure = exc
+                    receipt["oracle_error"] = str(exc)
+                    receipt.setdefault("error", "exhaustive recall verification failed")
+                    for sample in (*control_reads, *reads):
+                        sample.pop("_members", None)
             (root / "reads.jsonl").write_text(
                 "".join(
                     json.dumps(r) + "\n"
@@ -1276,12 +1367,16 @@ def run(args):
             failures = check_budgets(receipt, budgets)
             receipt["latency_budget_failures"] = failures
             otherwise_complete = receipt["complete"]
+            if oracle_failure is not None:
+                receipt["complete"] = False
             if failures:
                 receipt["complete"] = False
                 receipt.setdefault(
                     "error", "latency budget exceeded or measurement missing"
                 )
             (root / "summary.json").write_text(json.dumps(receipt, indent=2) + "\n")
+            if oracle_failure is not None and sys.exc_info()[0] is None:
+                raise oracle_failure
             if otherwise_complete and failures:
                 raise RuntimeError(f"latency budget failure: {failures}")
 
@@ -1319,6 +1414,11 @@ if __name__ == "__main__":
         "--payload-distribution",
         choices=("unique", "mixed", "duplicate"),
         default="unique",
+    )
+    parser.add_argument(
+        "--recall-oracle",
+        action="store_true",
+        help="Compute exhaustive synthetic L2 recall after timing",
     )
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)
