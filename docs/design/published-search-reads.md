@@ -195,7 +195,9 @@ Cross-process acquisition and Lake background readers remain open.
 - [x] Exercise catalog revocation during a valid two-shard result through the shared grepaf client. Main `94599f91f2` suppressed hits and shard diagnostics in both output modes. Three runs also passed the inference tests for revocation before and during generation.
 - [x] Recheck distributed ranked leases at handoff after spill preparation, before typed consumption and before returning buffered JSON. Revalidate the physical policy on remote stats and search replies.
 - [x] Keep a live policy lease for single-owner delivery, including a separate current authority for retained data. Reject changes during spill before sending headers. Drop aggregation and database references before transport backpressure.
-- [ ] Verify Lake, public user and provider revocation during slow reads.
+- [x] Recheck prepared Lake cut validity and per-request cancellation at delivery. Test current grants through physical aliases, API key and owner filters, and denial during spill on hosted and provisioned coordinator paths.
+- [x] Verify provider decisions at delivery using shared Sources main `300bd9652a` and grepaf `07321254d1`. Both Drive fixtures previously returned success after simulated provider revocation with a stable catalog. They now reject delivery. See the viewer authorization contract in main's collaboration sources design.
+- [ ] Combine these checks under sustained concurrent user changes, routed replacement and actual provider revocation. Verify joined and composed response boundaries independently.
 
 ### Qualification and consumers
 
@@ -1632,7 +1634,8 @@ read revision and publication identifiers with BLAKE3. Only the latest
 digest is held per table in the routing generation. No transaction,
 payload, reader or token is retained by the coordinator. Sessions borrow
 the digest from the generation and retirement frees it with the route.
-The physical storage descriptor is now 91 on main and 49 on v0.3.x.
+The physical storage descriptor is 91 on main and 50 on v0.3.x after
+the single-owner policy lease backport.
 
 A stale route or an explicit published read may use the digest. Public
 ReadIndex admission still applies before selecting a published cut.
@@ -1715,3 +1718,68 @@ with `-Dstrip=true -j1` on `antfly-api-ranked-cohort-test` and
 also passed ten additional serial executions per branch, each with the
 same allocation peaks and sums of 246 before and 245 after advancement.
 These repeat counts cover the two-owner workload only.
+
+### Current authority and Lake response delivery
+
+The synchronous encoder checks the storage owner first. Remote validation
+can block, so the last check before a sink starts is the caller's authority.
+For buffered data the caller owns that check and frees a rejected reply.
+A cached Lake reader holds neither the requesting principal nor its
+delivery callback. Each leaf checks its own deadline, the prepared
+context and the expiry of its native or retained cut at handoff.
+
+For a locally authenticated principal the live manager checks the user
+instance, API key ownership and expiry, logical table grant and applicable
+user, role and key filters under one mutation lock. Filtering also binds
+the roles and metadata used to expand the predicate. An unrelated table
+restriction leaves the result usable. A new applicable restriction
+invalidates the old response even if the table grant survives. A change
+after the final check cannot retract bytes already sent.
+
+Run `zig build lake-text-frontier-test -Dstrip=true -j1` and
+`zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` serially.
+The first exercises the prepared reader and live user manager independently.
+The second changes authority during spill before delivery on both routes.
+Both branches passed all 177 Lake and six ranked cases with zero skips or leaks.
+
+### Process-level retention check
+
+- [x] Run each storage executable in an isolated directory. Record the
+  child's own peak resident set with wait4 and sample allocated file
+  blocks every 50 ms, counting hard links once. Require zero remaining
+  allocated file bytes after the fixture exits. Verify the measurement
+  rejects a nonzero exit and intentionally retained files.
+- [ ] Measure sustained compaction and open unlinked files separately.
+  Sampling misses short-lived peaks and unlinked files. These figures
+  cover all eight cases in a process, including test runtime overhead.
+
+Use the stripped executable from the storage text suite on each branch.
+
+```sh
+cd zig
+zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all
+python3 ../scripts/bench/statement_reads.py "$binary" resources --resources --rate 100 --rounds 3 --buckets
+```
+
+December 16, three rounds of the earlier storage binaries 6ab398501f98
+(main) and b82876ffabe0 (v0.3.x), before the delivery checks. Peak RSS
+was 81,969,152 and 81,772,544 bytes respectively. Maximum sampled disk
+usage was 999,424 and 2,646,016 bytes. All six processes cleaned up.
+Each pair below gives native and locked medians. Mismatches are totals.
+
+| Branch | Engine | Load | QPS | p99 ms | Mismatches |
+| --- | --- | --- | --- | --- | --- |
+| main | LSM | read | 6290 / 7799 | 0.487 / 0.329 | 0 / 0 |
+| main | LSM | mixed | 3718 / 3542 | 1.114 / 1.819 | 0 / 3848 |
+| main | Lite | read | 5135 / 5338 | 0.572 / 0.758 | 0 / 0 |
+| main | Lite | mixed | 1771 / 1548 | 2.199 / 2.959 | 0 / 4357 |
+| v0.3.x | LSM | read | 5894 / 6774 | 0.455 / 0.393 | 0 / 0 |
+| v0.3.x | LSM | mixed | 3382 / 2263 | 1.253 / 2.079 | 0 / 5811 |
+| v0.3.x | Lite | read | 5279 / 6204 | 0.502 / 0.402 | 0 / 0 |
+| v0.3.x | Lite | mixed | 2820 / 1576 | 2.181 / 3.921 | 0 / 5639 |
+
+Native replay converged within 7,348 µs after writes stopped. Other
+compilers were active. The main Lite mixed workload achieved 64 writes
+per second on both paths. Read-only throughput fell by up to 19%,
+despite lower native ranking p99. Recheck admission and capture costs
+under quiet, matched load before drawing performance conclusions.

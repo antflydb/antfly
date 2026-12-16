@@ -232,9 +232,7 @@ pub const Scope = struct {
             if (entry.table.table_id != table.table_id or entry.table.object_storage_generation != table.object_storage_generation or entry.table.storage.engine != table.storage.engine or
                 !std.mem.eql(u8, &(try local.metadata_lake_index_catalog.desiredFingerprint(self.budget.allocator(), entry.table)), &(try local.metadata_lake_index_catalog.desiredFingerprint(self.budget.allocator(), table)))) return error.CatalogGenerationChanged;
             if (entry.published_only != (if (req.lake_read) |read| read.visibility == .published else false)) return error.CatalogGenerationChanged;
-            const expiry = if (entry.native_cut != null) entry.native_expires_ms else if (entry.retained) |cut| cut.expires_ms else entry.cut_expires_ms;
-            if (expiry <= @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) return error.CatalogGenerationChanged;
-            try entry.context.ensureActive();
+            try entry.checkServingCut();
             if (req.lake_read) |read| {
                 if (entry.schema.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
                 if (read.through) |receipt| {
@@ -290,6 +288,12 @@ const Prepared = struct {
         try io.randomSecure(&nonce);
         return std.fmt.allocPrint(self.arena.allocator(), "request-lake:{s}:{d:0>18}", .{ std.fmt.bytesToHex(nonce, .lower), self.local_id });
     }
+    fn checkServingCut(self: *Prepared) !void {
+        const expiry = if (self.native_cut != null) self.native_expires_ms else if (self.retained) |cut| cut.expires_ms else self.cut_expires_ms;
+        if (expiry <= @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) return error.CatalogGenerationChanged;
+        try self.context.ensureActive();
+    }
+
     fn publish(self: *Prepared, server: *server_api.ApiHttpServer) ![]const u8 {
         try self.context.ensureActive();
         const retained_api = @import("lake_retained_cut.zig");
@@ -738,6 +742,19 @@ fn refreshOwnedCutExclusive(backing: A, server: *server_api.ApiHttpServer, table
     const warm = (try prepare(a, server, table, .{}, request, &profile, &is_lake, true, null)) orelse return;
     warm.deinit();
 }
+// A prepared reader can outlive an individual leaf. The caller deadline
+// and cancellation remain specific to this execution even on a cache hit.
+const LakeHandoff = struct {
+    request: local.api_operation.RequestContext,
+    prepared: *Prepared,
+
+    fn check(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try self.request.ensureActive();
+        try self.prepared.checkServingCut();
+    }
+};
+
 fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.common_topology_records.TableRecord, req: types.SearchRequest, request: local.api_operation.RequestContext, delivery: ?local.api_query_response.Delivery, build_recent: bool, scope: ?*Scope) !?local.api_query.QueryResponse {
     try request.ensureActive();
     const total_started = @import("antfly_platform").time.monotonicNs();
@@ -995,7 +1012,8 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     const response = delivery_result: {
         const delivery_started = @import("antfly_platform").time.monotonicNs();
         defer request_profile.record(&server.lake_query_metrics, .result_delivery, delivery_started);
-        break :delivery_result try local.api_query.encodeQueryResponsesWithDelivery(a, table.name, effective, meta, result, prepared_delivery);
+        var handoff = LakeHandoff{ .request = request, .prepared = prepared };
+        break :delivery_result try local.api_query.encodeValidatedQueryResponses(a, table.name, effective, meta, result, prepared_delivery, .{ .ptr = &handoff, .check = LakeHandoff.check });
     };
     const finished = @import("antfly_platform").time.monotonicNs();
     server.lake_read_cache.recordQuery(.{
@@ -6887,7 +6905,13 @@ test "external lake composed prepared readers fence identity expiry visibility a
     prepared.context.deadline_ns = 0;
     try std.testing.expectError(error.DeadlineExceeded, scope.find(table, req));
     prepared.context.deadline_ns = null;
+    var handoff = LakeHandoff{ .request = .{}, .prepared = &prepared };
+    try LakeHandoff.check(&handoff);
+    handoff.request.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, LakeHandoff.check(&handoff));
+    handoff.request.deadline_ns = null;
     prepared.cut_expires_ms = 0;
+    try std.testing.expectError(error.CatalogGenerationChanged, LakeHandoff.check(&handoff));
     try std.testing.expectError(error.CatalogGenerationChanged, scope.find(table, req));
     var other = req;
     other.remote_snapshot = "request-lake:2";

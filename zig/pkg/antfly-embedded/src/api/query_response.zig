@@ -42,11 +42,25 @@ pub const ResultView = struct {
     encoded_sources: []const ?@import("antfly-json").RawObject = &.{},
 };
 
+/// Run exactly once at the handoff to the consumer, after potentially
+/// slow hydration, serialization or spill preparation. The producer owns
+/// this callback and keeps the read leases alive through the handoff.
+pub const DeliveryValidation = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque) anyerror!void,
+
+    pub fn validate(self: @This()) !void {
+        try self.check(self.ptr);
+    }
+};
+
 /// Synchronous delivery: the producer retains query state until the final write
 /// returns. start runs only after validation and exact byte counting, allowing
 /// transports to reject a response before committing headers. Backpressure and
 /// disconnects propagate through write; no background producer outlives a query.
 pub const Delivery = struct {
+    /// Borrowed from the current request. Never retain on a shared reader.
+    authorization: ?DeliveryValidation = null,
     prefer_retained_snapshot: bool = false,
     ptr: *anyopaque,
     /// Optional in-process consumer of the same admitted public result. The

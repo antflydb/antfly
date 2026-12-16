@@ -4567,7 +4567,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     text_frontier_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const text_frontier_tests = b.addTest(.{
         .root_module = text_frontier_mod,
-        .filters = selectTestFilters(b, &.{ "external lake global frontier", "external lake metadata navigation", "external lake bounded window profiles", "external lake exact segment admission", "external lake bounded transforms", "external lake bounded window lookahead", "external lake bounded WAL", "constant score" }),
+        .filters = selectTestFilters(b, &.{ "external lake composed prepared readers", "system catalog physical aliases retain live permission", "external lake global frontier", "external lake metadata navigation", "external lake bounded window profiles", "external lake exact segment admission", "external lake bounded transforms", "external lake bounded window lookahead", "external lake bounded WAL", "constant score" }),
         // The full external-lake Debug selection measured 12.92 GB on macOS;
         // optimized codegen peaks near 10 GB. Reserve compiler headroom so a
         // broader test filter can run without a failed RSS admission/recompile.
