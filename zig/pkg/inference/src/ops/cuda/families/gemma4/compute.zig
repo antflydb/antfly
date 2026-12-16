@@ -707,14 +707,11 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     });
 }
 
+/// Any request the bounded replay capacity covers (up to 512 output tokens
+/// and 4096 in all): a served request's prompt and output length are the
+/// caller's, not a qualification lane's.
 fn a4bRequestReplayShape(prompt: usize, output: usize) bool {
-    const capacity: usize = switch (output) {
-        16 => 48,
-        128 => 160,
-        512 => 544,
-        else => return false,
-    };
-    return prompt == 870 or gemma4RequestReplayCapacity(prompt, output) == capacity;
+    return gemma4RequestReplayCapacity(prompt, output) != null;
 }
 
 fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usize) bool {
@@ -727,18 +724,15 @@ fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usi
         self.kernels.value_contiguous_f16_cols4_prefetch32_warp_prefix != null;
 }
 
-test "A4B request replay admits only qualified output caps and prompt pages" {
-    for ([_]usize{ 16, 128, 512 }) |output| {
-        try std.testing.expect(!a4bRequestReplayShape(16, output));
-        try std.testing.expect(a4bRequestReplayShape(17, output));
-        try std.testing.expect(a4bRequestReplayShape(29, output));
-        try std.testing.expect(a4bRequestReplayShape(32, output));
-        try std.testing.expect(!a4bRequestReplayShape(33, output));
-        try std.testing.expect(a4bRequestReplayShape(870, output));
-        try std.testing.expect(!a4bRequestReplayShape(871, output));
+test "A4B request replay admits every request the replay capacity bounds" {
+    for ([_]usize{ 1, 16, 127, 128, 129, 512 }) |output| {
+        try std.testing.expect(a4bRequestReplayShape(16, output));
+        try std.testing.expect(a4bRequestReplayShape(33, output));
+        try std.testing.expect(a4bRequestReplayShape(871, output));
     }
-    try std.testing.expect(!a4bRequestReplayShape(29, 127));
+    try std.testing.expect(!a4bRequestReplayShape(29, 513));
     try std.testing.expect(!a4bRequestReplayShape(3750, 512));
+    try std.testing.expect(!a4bRequestReplayShape(0, 64));
 }
 
 /// Only the serialized, request-owned generation path calls this after

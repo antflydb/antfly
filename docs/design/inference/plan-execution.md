@@ -789,7 +789,13 @@ attention 4.2 ms and FFN 5.4 ms a token against weight floors near 1.5 and
 2.8 ms) and the routed-expert kernels (~265 GB/s).
 
 On CUDA (GB10) A4B decodes at 80.5 tok/s from the CLI against llama.cpp's
-81.2, on its q8_1 kernels.
+81.2, on its q8_1 kernels. Served requests decoded slower, at 64–70: the
+decode graph replay admitted only output lengths of 16, 128 and 512 with
+17–32-token prompts, which the CLI's defaults meet and chat requests rarely
+do. Replay now admits every request its bounded capacity covers (up to 512
+output tokens and 4096 in all). Served decode then runs 73–80 tok/s across
+29- and 58-token prompts and 64–512 output tokens, with the same tokens
+as without replay (llama.cpp: 81.0 at 128 tokens, 80.1 at 512).
 
 **A4B on the planned step.** Routing stays on the device: `moeSelectRoutesTensor`
 writes route ids and weights as tensors and `moeRoutedExperts` consumes
