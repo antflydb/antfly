@@ -3574,7 +3574,10 @@ pub const NativeGenerationPipeline = struct {
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
-        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled()) self.cb.traits().planned_step_reserve_tokens else 0;
+        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled())
+            platform.env.getenvUsize("ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS") orelse self.cb.traits().planned_step_reserve_tokens
+        else
+            0;
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
         var token_ids = try allocator.alloc(i64, max_seq);
         defer allocator.free(token_ids);

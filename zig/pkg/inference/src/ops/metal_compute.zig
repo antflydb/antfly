@@ -1495,6 +1495,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         return result;
     }
+    /// A value identity for slots kept on the shared provider across
+    /// requests: a session projector's source, or an immutable model
+    /// weight's published value (one monotonic namespace). A model weight
+    /// qualifies only for a mirrored slot: the slot then holds its own F16
+    /// copy, where an unmirrored slot's binding ends with the request's
+    /// weight handle.
+    fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool) ?u64 {
+        if (buf.mutable_state) return null;
+        if (buf.session_projector_source) return buf.cache_identity;
+        if (dense_mirror and !buf.owned and buf.lazy_entry != null) return immutableModelValueIdentity(buf.lazy_entry.?);
+        return null;
+    }
     pub fn parameterCacheReusable(identity: ?ParameterIdentity) bool {
         const value = identity orelse return false;
         return value.version != null and value.secondary_version != null;
@@ -7825,11 +7837,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             !getenvBool("ANTFLY_METAL_DISABLE_DYNAMIC_SLOT_MIRRORS");
         const immutable_f32 = self.preferImmutableGlinerF32Mps(weight, bias, in_dim, out_dim);
         const provider = self.provider_impl;
+        // Slots for values that outlive the request stay on the shared
+        // provider, so the next request reuses the prepared (and mirrored)
+        // weight instead of rebuilding it.
+        const weight_identity = providerSlotIdentity(weight_buf, dense_mirror);
+        const bias_identity: ?u64 = if (bias_buf.canonical_zero_bias) 0 else providerSlotIdentity(bias_buf, dense_mirror);
         const projector_key: ?MetalNativeProvider.ProjectorSlotKey = if (preparation_scope == 0 and self.shared_provider_lease_io != null and
-            weight_buf.session_projector_source and (bias_buf.session_projector_source or bias_buf.canonical_zero_bias))
+            weight_identity != null and bias_identity != null)
             .{
-                .weight = weight_buf.cache_identity,
-                .bias = if (bias_buf.canonical_zero_bias) 0 else bias_buf.cache_identity,
+                .weight = weight_identity.?,
+                .bias = bias_identity.?,
                 .in_dim = in_dim,
                 .out_dim = out_dim,
                 .dense_mirror = dense_mirror,
@@ -27497,6 +27514,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             blocks
         else if (attention.kv_storage) |storage| blk: {
             const table = storage.blockTable(kv.sequence_id) orelse return error.InvalidSequenceId;
+            // A run-ahead planned step's row sits in a reserved, uncommitted page.
+            if (table.blocks.items.len < needed_blocks) break :blk try storage.logicalBlocksWithReservations(kv.sequence_id);
             break :blk table.blocks.items;
         } else if (attention.kv_manager) |manager| blk: {
             const table = manager.blockTable(kv.sequence_id) orelse return error.InvalidSequenceId;
@@ -62501,6 +62520,50 @@ test "Qwen3-VL Metal projector linear slots survive request teardown" {
         } else {
             first_slot = saved;
         }
+    }
+}
+
+test "Metal model weight linear slots survive request teardown on the shared provider" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    store.f32_weight_borrow = .immutable_model_values;
+    initPrefetchQueue(&store, a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        deinitPrefetchQueue(&store);
+        store.lazy_weights.deinit(a);
+    }
+    const width = 16;
+    var matrix: [width * width]f32 = @splat(0.125);
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.query.weight", &matrix, &.{ width, width });
+    var first: ?MetalCompute.MetalNativeProvider.ProjectorSlot = null;
+    for (0..2) |_| {
+        // Each request gets its own backend over the model's shared provider.
+        var owned = try MetalCompute.init(a, &store, null);
+        defer owned.deinit();
+        const compute = &owned;
+        var cb = compute.computeBackend();
+        const weight = try cb.getWeight("encoder.layer.0.attention.self.query.weight");
+        defer cb.free(weight);
+        const zero = try compute.cachedZeroBiasBuf(width);
+        defer cb.free(zero);
+        const slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, width, width, 0, true)) orelse return error.ExpectedPreparedLinear;
+        try std.testing.expectEqual(@as(usize, 0), compute.dynamic_linear_slots.count());
+        var it = compute.provider_impl.projector_linear_slots.iterator();
+        const saved = (it.next() orelse return error.ExpectedProviderSlot).value_ptr.*;
+        try std.testing.expectEqual(@as(usize, 1), compute.provider_impl.projector_linear_slots.count());
+        try std.testing.expectEqual(slot, saved.slot);
+        const input_data: [width]f32 = @splat(0.25);
+        const input = try auditDeviceTensor(compute, &cb, &input_data, &.{ 1, width });
+        defer cb.free(input);
+        const projected = (try cb.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = input, .in_dim = width, .out_dim = width })) orelse return error.ExpectedActualProjection;
+        defer cb.free(projected);
+        const values = try cb.toFloat32(projected, a);
+        defer a.free(values);
+        for (values) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.5), value, 0.001);
+        if (first) |previous| try std.testing.expectEqualDeep(previous, saved) else first = saved;
     }
 }
 

@@ -9215,12 +9215,20 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 /// fast paths through backend rewrites (`plan/rewrites.zig`), not regions or
 /// `kind()` branches. Every other architecture runs eagerly.
 /// `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` (comma separated) adds architectures
-/// for trials; `ANTFLY_INFERENCE_PLAN=0` turns plans off.
+/// for trials with their regions visible, `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES`
+/// as plan-safe (regions hidden); `ANTFLY_INFERENCE_PLAN=0` turns plans off.
 const plan_safe_architectures = [_][]const u8{};
 
 fn planSafe(self: *const ArchSession) bool {
     const name = @tagName(self.arch_config);
     for (plan_safe_architectures) |safe| if (std.mem.eql(u8, safe, name)) return true;
+    return architectureListed("ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES", name);
+}
+
+fn architectureListed(variable: [:0]const u8, name: []const u8) bool {
+    const listed = platform.env.getenv(variable) orelse return false;
+    var it = std.mem.tokenizeScalar(u8, listed, ',');
+    while (it.next()) |entry| if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), name)) return true;
     return false;
 }
 
@@ -9234,11 +9242,7 @@ fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
 fn planEnabled(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
     if (planSafe(self)) return true;
-    const name = @tagName(self.arch_config);
-    const trial = platform.env.getenv("ANTFLY_INFERENCE_PLAN_ARCHITECTURES") orelse return false;
-    var it = std.mem.tokenizeScalar(u8, trial, ',');
-    while (it.next()) |entry| if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), name)) return true;
-    return false;
+    return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
 }
 
 /// This model's recorded plans, shared by its planned requests.

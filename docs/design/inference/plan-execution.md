@@ -801,6 +801,39 @@ tok/s) and E4B (62 against 55) gain the same way. Their replay was already
 a route of its own below 512, with tokens that differ from unreplayed
 decode.
 
+**E2B and E4B on CUDA.** Two kernel changes close most of the gap to
+llama.cpp. Both are tile descriptions, and both match the kernels they
+replace bit for bit.
+
+- Single-row Q4_0 x q8_1 projections take one output per workgroup and
+  prefetch the next stride's weight blocks into L2, as llama.cpp's mmvq
+  does (`q4_q8_projection.zig`, `row_entries`). The lanes, block dot, warp
+  sums and fold order are the column entries', so the same warp count
+  gives the same bits. That includes E4B's fixed-shape w5 FFN entry,
+  whose 80-block rows leave the extra warps empty.
+- The Q6_K vocabulary head copies each eight-column tile into shared
+  memory with 16-byte loads before it computes (`q6_q8_head.zig`). A tile
+  is one contiguous, 16-byte-aligned span, but the blocks inside it are
+  only 2-byte aligned, which held the direct kernel to about 185 GB/s.
+
+Standalone on GB10: E2B's FFN pair runs 90.5 against 96.6 us, its 12288-wide
+down 45.9 against 52-54 us, E4B's FFN pair 127 against 141 us, and the
+vocabulary head 1377 against 1794 us (E2B) and 2343 against 3029 (E4B).
+Decode, chat prompt, same tokens with and without
+(`ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_ROW=0`,
+`ANTFLY_INFERENCE_CUDA_Q6_K_LM_HEAD_STAGED=0`):
+
+| Model | Before | After | llama.cpp |
+|---|---|---|---|
+| Gemma 4 E2B | 106.6–107.4 tok/s | 116.7–117.5 | 125.3–126.0 |
+| Gemma 4 E4B | 61.7–62.0 | 69.7–70.2 | 69.8–70.1 |
+
+A4B is unchanged (79–80 tok/s at 128 tokens): its projections and head
+have their own kernels. E2B is still about 7% behind. Its per-layer
+embedding projection reads a 55 MB F32 copy of a weight the GGUF stores
+in F16, and its small projections no longer gain from the row form (the
+QKV entry ties it).
+
 **A4B on the planned step.** Routing stays on the device: `moeSelectRoutesTensor`
 writes route ids and weights as tensors and `moeRoutedExperts` consumes
 them, so a plain-KV step records the whole MoE block. Four things kept the
@@ -832,12 +865,18 @@ prompts each):
 
 The default path now includes Gemma 4's declared parallel row norms
 (`MetalPolicy.parallel_row_norms`: the SIMD4 reduce for few-row RMS norms,
-qualified per model), which the planned step does not take yet. E2B's
-remaining gap is a one-frame stall every sixteen tokens. At a KV page
-boundary the pipelined step cannot run ahead until the next page is
-reserved. Reserving that page earlier makes every later step slower on
-Metal (E2B 129, A4B 74 tok/s), because the slot attention path does not yet
-accept reserved-but-uncommitted pages.
+qualified per model), which the planned step does not take yet. At a KV
+page boundary the pipelined step cannot run ahead until the next page is
+reserved. Reserving earlier used to make every later step slower on Metal
+(E2B 129, A4B 74 tok/s): the run-ahead step wrote its row into the reserved
+page, but the attention's page lookup read only committed pages, came up a
+page short and left the slot attention path. The lookup now reads the
+reserved pages the writer used. On a later run, E2B's planned step decodes
+at 140.8–142.6 tok/s with 0, 16 or 256 reserved tokens, level with the
+default path (141.2–142.7), and A4B's at 93.3–95.2 against 94.7–94.8. Text
+is identical across all three over 300 tokens. Reserving ahead gains nothing
+measurable on Metal, so its default stays 0
+(`ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS` overrides it).
 
 These numbers come from a session where the machine ran a background
 indexer. The same build of e14a8caeb3 that measured 96.4–96.9 tok/s on A4B
@@ -1082,7 +1121,14 @@ On host backends the gain is memory:
   backend's resident slots. BERT is correct under it (native bit-identical,
   Metal within 4e-5 of eager) but slower: each request's Metal backend
   rebuilds its slots' F16 mirrors, where eager BERT keeps them in the
-  provider. It waits on a provider-level mirror cache keyed by weight.
+  provider. Mirrored slots of immutable model weights now stay on the
+  shared provider, keyed by the weight's model-value identity, as session
+  projector slots already did. BERT is still slower planned. On a warm
+  Metal server, all-MiniLM-L6-v2 takes 14.9–15.1 ms a request of 32 texts
+  planned (`ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert`) against
+  5.9–7.8 eager. Eager BERT runs preplanned fused kernels (Q/K/V,
+  linear with layer norm, the FFN pair), and the plan runs 66 generic
+  nodes, so the remaining gap is those fusions as rewrite rules.
 - **Regions.** Entries inside `VTable.regions` are not deferred. A forward
   that calls one under a plan reruns eagerly (`fallback`), or does not see
   it (`hidden`). The entries that only attribute work or pick a reduction

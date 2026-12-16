@@ -469,8 +469,11 @@ pub const MetalKvStorage = struct {
         if (layer.runtime != @as(*anyopaque, @ptrCast(self.runtime)) or layer.page_size_tokens != self.page_size_tokens or
             layer.page_size_tokens == 0 or layer.token_count != attention.kv_sequence_len) return null;
         const kv = attention.kv_cache orelse return null;
-        const ids = kv.logical_blocks orelse (storage.blockTable(kv.sequence_id) orelse return null).blocks.items;
         const blocks = std.math.divCeil(usize, layer.token_count, layer.page_size_tokens) catch return null;
+        const committed = (storage.blockTable(kv.sequence_id) orelse return null).blocks.items;
+        // A planned step that runs ahead writes its row into a reserved page
+        // the table has not committed yet; read the pages the writer used.
+        const ids = kv.logical_blocks orelse if (committed.len >= blocks) committed else storage.logicalBlocksWithReservations(kv.sequence_id) catch return null;
         return matchingPageOffsets(self.cyclic_page_table_cache.offsets.items, ids, blocks, self.page_size_tokens);
     }
 
