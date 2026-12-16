@@ -1270,6 +1270,31 @@ and a longer run. All 16 clusters recovered all 153 rows on all three voters.
 The columns use the same per-cluster medians as the earlier comparison.
 [Per-trial results with the native WAL change](results/durable-synced-wal-macos-arm64.jsonl).
 
+### Windowed proposal and follower append costs
+
+On macOS arm64, five interleaved stripped ReleaseFast trials per revision
+used a preferred voter with a memory WAL. Each trial proposed and learned
+1,200 windowed commands with distinct keys and 64 KiB payloads, and checked
+each proposed value and the final committed prefix. The control at
+`6f6bacb78f` also recomputed the requested digest as the hosted peer did.
+The median elapsed time fell from 214.0 ms to 52.9 ms at `2ee2deab74`
+(4.05× local throughput). The workload measures local proposal and learn
+work without peer transport or disk latency.
+
+The same five-pair workload used slot-bound identities for ordinary
+writes and compared `2ee2deab74` with `dfa8e313c3`. The control computed
+the digest and submitted through the generic payload path, as the hosted
+peer did. The median elapsed time fell from 136.3 ms to 54.1 ms
+(2.52× local throughput).
+
+The stripped ReleaseFast `quepaxa-wal-test` suite passed all 13 tests.
+On Antfly's LSM WAL over the modeled device, persisting a predecessor
+decision and the next vote used one physical commit versus two when
+issued separately. The test exercises both opaque and windowed requests
+with synchronous and asynchronous WAL handles. The same suite injects
+full-device and torn-write faults and verifies the acknowledged prefix
+after reopening.
+
 ### Paired payload-size trials
 
 These trials used the same ReleaseSafe replica binaries at both payload sizes on
