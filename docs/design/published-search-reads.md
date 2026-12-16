@@ -63,7 +63,8 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [x] Verify routed row-only reduction on both hosted and provisioned paths. A sum of 5 covers both scoped documents at offset 1 with a one-hit page. Single-field and IDs-only projections, late revocation and read-only reopening pass on both branches. Joins and background statistics require additional pinned readers and remain outside this path.
 - [x] Recompile distributed, API kernel, storage adapter and storage engine at `96bf09d415` and `42878d0e05`. All eight production units passed.
 - [x] Run `zig build opaque-read-session-abi-integration-test -Dstrip=true -j1 --summary all`. All seven cases passed on each branch. The separately compiled client captured revision 1, released its fence, replaced the matching row with full-index synchronization and scored the old term with the retained document. The client saw cancellation across the boundary. After release, a fresh search found the replacement. The Darwin linker warned about duplicate sanitizer symbols. Both executables completed without reported leaks.
-- [ ] Measure retained bytes for hydrated candidate rows under sustained ingestion.
+- [x] Measure peak temporary allocations and the surviving page after reduction across 130 rows and eight concurrent full-index replacements. Check both budgets return to zero.
+- [ ] Measure process and storage retention over sustained ingestion beyond this bounded allocator test.
 - [x] Route full-text ranking through local and remote pins. Check projection, per-shard identity, candidate counts and duplicate returned keys. Bound reduction allocations and release remote statistics before advancing to the next owner.
 - [x] Certify catalog coverage across the full domain before ranked fanout. Both branches passed six focused cases. The routing regression checks adjacency, gaps, overlaps, empty intervals, missing owners, changed shard identity and deadline expiry.
 - [x] Exclude moved rows before ranking and aggregation. Exercise a transfer with both physical copies still present and hybrid readers retained across a range change on Lite and LSM.
@@ -192,7 +193,8 @@ Cross-process acquisition and Lake background readers remain open.
 - [x] Validate retained range partitions before fanout. Bind the Lake WAL overlay to the selected immutable publication and exercise pinned text reductions.
 - [ ] Coordinate ordinary distributed reads across shards. Prove rank, reduction and hydration share a compatible frontier, including partial acquisition cleanup and replacement.
 - [x] Exercise catalog revocation during a valid two-shard result through the shared grepaf client. Main `94599f91f2` suppressed hits and shard diagnostics in both output modes. Three runs also passed the inference tests for revocation before and during generation.
-- [ ] Recheck current authorization before delivery, including revocations during a slow read.
+- [x] Recheck distributed ranked leases at handoff after spill preparation, before typed consumption and before returning buffered JSON. Revalidate the physical policy on remote stats and search replies.
+- [ ] Cover single-owner, Lake and provider revocation during slow reads, including authorization of historical data by the current policy owner.
 
 ### Qualification and consumers
 
@@ -1654,3 +1656,45 @@ still pinned. The retained suite passed 12 cases on main and 15 on
 v0.3.x, including rejection of a changed publication at the same
 revision, altered bounds, changed identity, missing proof and a failed
 second fence. The coordinator retained no leases on these paths.
+
+### Authorization at ranked response delivery
+
+Post-processing, hydration and serialization can take substantial time.
+The coordinator validates its readers at the handoff to the consumer.
+For a prepared byte stream this is after exact byte counting and spill
+preparation, before starting the transport. For a typed result the check
+runs immediately before consumption. A rejected buffered response frees
+its JSON. Failure propagates the original policy or lease error. There
+is one validation round for the coordinator at handoff. This provides
+no recall of bytes already handed to a transport. Remote owners check
+local row policy and RPC lease validity before returning their statistics
+and search replies.
+
+An in-process peer test changes the authorization revision during
+hydration. Both hosted and provisioned adapters reject the entire page
+before starting the sink. It also covers a typed consumer and buffered
+JSON, with and without projection and reduction. The physical-owner
+fixture supplies valid data and a valid RPC lease while changing row
+policy. Both remote operations must discard the encoded payload.
+
+### Ranked reduction allocation sample
+
+Run `ANTFLY_RUN_PROFILE_BENCH_TESTS=1 zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`.
+Two physical owners contribute 130 matching documents, including 128
+with 2048 bytes of padding. A separate writer replaces one remote row
+eight times with full-index synchronization after local scoring. The
+pinned sum is 246 and a new read returns 245. Both pages contain five
+hits. The request workspace has a 64 MiB ceiling. The test gives the
+separate response allocator a 1 MiB ceiling.
+
+| Line | Sum | Workspace peak bytes | Live after reduction | Response peak bytes | JSON bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| main | 246 | 3251691 | 9577 | 104224 | 7157 |
+| main | 245 | 3253748 | 11634 | 98453 | 9214 |
+| v0.3.x | 246 | 3286392 | 9577 | 104344 | 7157 |
+| v0.3.x | 245 | 3288449 | 11634 | 102737 | 9214 |
+
+Both budgets returned to zero after each page. The counters measure
+allocations through the supplied budgets. Storage snapshots, pinned
+segments, registry slots, process RSS and compaction require independent
+measurement. These are local debug runs with stripping enabled.

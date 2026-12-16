@@ -591,6 +591,52 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
         try std.testing.expectEqual(2, fresh.hits.len);
         try std.testing.expectEqual(@as(f64, 118), try std.fmt.parseFloat(f64, current.aggregation_results[0].value_json.?));
         for (current.shard_reads) |observation| try std.testing.expectEqual(observation.read_revision, observation.target_revision);
+
+        // Measure the full reduction domain and returned window separately.
+        // The remote writer publishes eight replacements during scoring.
+        var batch_arena = std.heap.ArenaAllocator.init(alloc);
+        defer batch_arena.deinit();
+        const batch_alloc = batch_arena.allocator();
+        var writes: [128]db_mod.types.BatchWrite = undefined;
+        var padding: [2048]u8 = undefined;
+        @memset(&padding, 'p');
+        const value = try std.fmt.allocPrint(batch_alloc, "{{\"body\":\"archive\",\"n\":1,\"pad\":\"{s}\"}}", .{&padding});
+        for (&writes, 0..) |*write, i| write.* = .{ .key = try std.fmt.allocPrint(batch_alloc, "z-{d}", .{i}), .value = value };
+        try right.batch(.{ .writes = &writes, .sync_level = .full_index });
+        var collection = shard;
+        collection.filter_doc_ids_positive = false;
+        collection.filter_doc_ids = &.{};
+        collection.limit = 256;
+        var window = collection;
+        window.limit = 5;
+        window.aggregations_json = reduce.aggregations_json;
+        const Budget = @import("antfly_local_sources").sql_memory_budget;
+        peer.publish_before_score = true;
+        for ([_]f64{ 246, 245 }) |sum| {
+            var cut = try Owner.acquire(&coordinator, alloc, collection, false);
+            defer cut.deinit();
+            var workspace = Budget{ .backing = alloc, .limit = 64 << 20 };
+            var response = Budget{ .backing = alloc, .limit = 1 << 20 };
+            const scratch = workspace.allocator();
+            {
+                var info = query_api.QueryResponseMeta{};
+                defer info.deinit(scratch);
+                var rows = try routes.executeRankedCohort(scratch, &ids, window, &cut, &info);
+                defer rows.deinit();
+                try std.testing.expect(!peer.publish_before_score);
+                try std.testing.expectEqual(130, rows.total_hits);
+                try std.testing.expectEqual(5, rows.hits.len);
+                try std.testing.expectEqual(sum, try std.fmt.parseFloat(f64, info.aggregation_results[0].value_json.?));
+                var reply = try query_api.encodeQueryResponses(response.allocator(), "docs", window, info, rows);
+                defer reply.deinit(response.allocator());
+                try std.testing.expect(reply.json.len > 0);
+                try std.testing.expect(workspace.peak >= 128 * 2048);
+                if (@import("antfly_platform").env.getenv("ANTFLY_RUN_PROFILE_BENCH_TESTS") != null)
+                    std.debug.print("ranked rows=130 page=5 sum={d} workspace_peak={d} workspace_live={d} response_peak={d} response_bytes={d}\n", .{ sum, workspace.peak, workspace.live, response.peak, reply.json.len });
+            }
+            try std.testing.expectEqual(0, response.live);
+            try std.testing.expectEqual(0, workspace.live);
+        }
     }
     {
         var lease = try left.beginQueryReadLease();
