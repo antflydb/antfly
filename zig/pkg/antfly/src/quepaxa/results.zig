@@ -441,6 +441,10 @@ pub const Results = struct {
         buffered_frames: usize = 0,
         next_frame: usize = 0,
         sparse_block: [Archive.Block.max_bytes]u8 = undefined,
+        sparse_codes: [blocks_per_read * Archive.Block.capacity * 4]u8 = undefined,
+        sparse_base: u64 = 0,
+        sparse_next: usize = 0,
+        sparse_len: usize = 0,
 
         fn take(self: *JournalReader) !Frame {
             if (self.archive) |archive| if (self.archived_frames_read < archive.index - self.base) {
@@ -456,6 +460,17 @@ pub const Results = struct {
                     const buffer = self.archive_buffer[0..@intCast(end - position)];
                     if (try archive.file.readPositionalAll(self.io, buffer, position) != buffer.len)
                         return error.InvalidApplicationResultsLength;
+                    if (archive.layout == .sparse_prefix) {
+                        const last_start = ((self.buffered_frames - 1) / Archive.Block.capacity) * archive.layout.blockLength(Archive.Block.capacity);
+                        const last = Archive.SparseCodes.fromBlock(buffer[last_start..]);
+                        const code_end = try std.math.add(u64, last.offset, last.len);
+                        self.sparse_base = try std.math.add(u64, self.sparse_base, self.sparse_next);
+                        if (code_end < self.sparse_base or code_end - self.sparse_base > self.sparse_codes.len)
+                            return error.InvalidApplicationResultsLength;
+                        self.sparse_len = @intCast(code_end - self.sparse_base);
+                        self.sparse_next = 0;
+                        try archive.readSparseCodes(self.io, self.base, self.sparse_base, self.sparse_codes[0..self.sparse_len]);
+                    }
                 }
                 const record = if (archive.layout.isBlocked()) blk: {
                     const block = self.next_frame / Archive.Block.capacity;
@@ -466,7 +481,12 @@ pub const Results = struct {
                     if (within == 0) {
                         const first = self.base + self.archived_frames_read;
                         if (archive.layout == .sparse_prefix) {
-                            try archive.expandSparseBlock(self.io, self.base, first, count, encoded, &self.sparse_block);
+                            const range = Archive.SparseCodes.fromBlock(encoded);
+                            if (range.offset != self.sparse_base + self.sparse_next) return error.InvalidApplicationResult;
+                            if (range.len > self.sparse_len - self.sparse_next) return error.InvalidApplicationResultsLength;
+                            const codes = self.sparse_codes[self.sparse_next..][0..range.len];
+                            try archive.expandSparseBlock(self.base, first, count, encoded, codes, &self.sparse_block);
+                            self.sparse_next += range.len;
                         } else {
                             try Archive.Block.verify(archive.scope, first, encoded);
                         }
@@ -823,23 +843,38 @@ pub const Results = struct {
             };
         }
 
-        fn expandSparseBlock(self: Archive, io: std.Io, base: u64, first: u64, count: usize, packed_bytes: []const u8, expanded: []u8) !void {
+        const SparseCodes = struct {
+            offset: u64,
+            len: usize,
+
+            fn fromBlock(block: []const u8) SparseCodes {
+                const rejected = std.mem.readInt(u16, block[42..44], .little);
+                return .{
+                    .offset = std.mem.readInt(u64, block[46..54], .little),
+                    .len = @as(usize, @popCount(rejected)) * 4,
+                };
+            }
+        };
+
+        fn readSparseCodes(self: Archive, io: std.Io, base: u64, offset_bytes: u64, codes: []u8) !void {
+            if (offset_bytes % 4 != 0 or offset_bytes > self.sparse_tail_bytes or codes.len > self.sparse_tail_bytes - offset_bytes)
+                return error.InvalidApplicationResultsLength;
+            if (codes.len == 0) return;
+            const start = try std.math.add(u64, try self.layout.length(base, self.index), offset_bytes);
+            if (try self.file.readPositionalAll(io, codes, start) != codes.len) return error.InvalidApplicationResultsLength;
+        }
+
+        fn expandSparseBlock(self: Archive, base: u64, first: u64, count: usize, packed_bytes: []const u8, codes: []const u8, expanded: []u8) !void {
             const rejected = std.mem.readInt(u16, packed_bytes[42..44], .little);
             const expired = std.mem.readInt(u16, packed_bytes[44..46], .little);
             const active = @as(u16, std.math.maxInt(u16)) >> @as(u4, @intCast(Block.capacity - count));
             if ((rejected & expired) != 0 or ((rejected | expired) & ~active) != 0) return error.InvalidApplicationResult;
-            const code_offset = std.mem.readInt(u64, packed_bytes[46..54], .little);
-            const len: usize = @as(usize, @popCount(rejected)) * 4;
-            if ((first == base and code_offset != 0) or code_offset % 4 != 0 or
-                code_offset > self.sparse_tail_bytes or len > self.sparse_tail_bytes - code_offset or
-                (first + count == self.index and code_offset + len != self.sparse_tail_bytes)) return error.InvalidApplicationResultsLength;
-            var codes: [Block.capacity * 4]u8 = undefined;
-            if (len != 0) {
-                const start = try std.math.add(u64, try self.layout.length(base, self.index), code_offset);
-                if (try self.file.readPositionalAll(io, codes[0..len], start) != len) return error.InvalidApplicationResultsLength;
-            }
+            const range = SparseCodes.fromBlock(packed_bytes);
+            if ((first == base and range.offset != 0) or range.len != codes.len or
+                (first + count == self.index and range.offset + range.len != self.sparse_tail_bytes))
+                return error.InvalidApplicationResultsLength;
             const end = packed_bytes.len - Block.tag_size;
-            if (!std.mem.eql(u8, packed_bytes[end..], &Block.tag(self.scope, first, packed_bytes[0..end], codes[0..len])))
+            if (!std.mem.eql(u8, packed_bytes[end..], &Block.tag(self.scope, first, packed_bytes[0..end], codes)))
                 return error.InvalidApplicationResult;
             expanded[0..Block.header_size].* = packed_bytes[0..Block.header_size].*;
             var cursor: usize = 0;
@@ -865,7 +900,10 @@ pub const Results = struct {
                 return error.InvalidApplicationResultsLength;
             const expanded = buffer[0 .. Block.encodedLen(count) - Block.tag_size];
             if (self.layout == .sparse_prefix) {
-                try self.expandSparseBlock(io, base, first, count, bytes, expanded);
+                const range = SparseCodes.fromBlock(bytes);
+                var codes: [Block.capacity * 4]u8 = undefined;
+                try self.readSparseCodes(io, base, range.offset, codes[0..range.len]);
+                try self.expandSparseBlock(base, first, count, bytes, codes[0..range.len], expanded);
             } else {
                 try Block.verify(self.scope, first, bytes);
                 @memcpy(expanded, bytes[0..expanded.len]);
@@ -1496,11 +1534,11 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     defer multi_dir.close(io);
     const multi_file = try multi_dir.createFile(io, Results.Archive.filename, .{ .read = true });
     defer multi_file.close(io);
-    const success: [16]u8 = @splat(0);
+    const success: [15]u8 = @splat(0);
     const buffered_slots = Results.JournalReader.blocks_per_read * Results.Archive.Block.capacity;
     const trailing_success: [buffered_slots]u8 = @splat(0);
-    const multi_results = success ++ [_]u8{ 2, 8 } ++ "Conflict".* ++ trailing_success ++ [_]u8{ 1, 8 } ++ "Conflict".* ++ [_]u8{0};
-    const archived_slots = success.len + 1 + trailing_success.len + 2;
+    const multi_results = [_]u8{ 1, 8 } ++ "Conflict".* ++ success ++ [_]u8{ 2, 8 } ++ "Conflict".* ++ trailing_success ++ [_]u8{ 1, 8 } ++ "Conflict".* ++ [_]u8{0};
+    const archived_slots = 1 + success.len + 1 + trailing_success.len + 2;
     const end = 4 + archived_slots;
     var multi_input = std.Io.Reader.fixed(&multi_results);
     try Results.writeArchive(log, end, io, multi_file, &multi_input, multi_results.len, .outcomes, compact_results.observer, .sparse_prefix);
@@ -1508,15 +1546,15 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     defer blocks.file.close(io);
     const block_count = archived_slots / 16 + 1;
     const code_start = 100 + archived_slots * 32 + block_count * (54 + 32);
-    try std.testing.expectEqual(code_start + 8, try blocks.file.length(io));
+    try std.testing.expectEqual(code_start + 12, try blocks.file.length(io));
     var last_code: [4]u8 = undefined;
-    try std.testing.expectEqual(4, try multi_file.readPositionalAll(io, &last_code, code_start + 4));
-    try multi_file.setLength(io, code_start + 4);
-    try std.testing.expectError(error.InvalidApplicationResultsLength, Results.Archive.open(io, multi_dir, log));
-    try multi_file.writePositionalAll(io, &last_code, code_start + 4);
-    try multi_file.writePositionalAll(io, &last_code, code_start + 8);
-    try std.testing.expectError(error.InvalidApplicationResultsLength, Results.Archive.open(io, multi_dir, log));
+    try std.testing.expectEqual(4, try multi_file.readPositionalAll(io, &last_code, code_start + 8));
     try multi_file.setLength(io, code_start + 8);
+    try std.testing.expectError(error.InvalidApplicationResultsLength, Results.Archive.open(io, multi_dir, log));
+    try multi_file.writePositionalAll(io, &last_code, code_start + 8);
+    try multi_file.writePositionalAll(io, &last_code, code_start + 12);
+    try std.testing.expectError(error.InvalidApplicationResultsLength, Results.Archive.open(io, multi_dir, log));
+    try multi_file.setLength(io, code_start + 12);
     var scanned = rotated;
     scanned.archive = blocks;
     const exact_success = try scanned.outcome(20, 40, try log.prefixHash(20));
@@ -1529,19 +1567,31 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     var multi_pin = archive_pin;
     multi_pin.archive = blocks;
     multi_pin.proof.end = .{ .index = end, .hash = try log.prefixHash(end) };
+    const Reads = struct {
+        var calls: usize = 0;
+
+        fn read(raw: ?*anyopaque, handle: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+            calls += 1;
+            return std.testing.io.vtable.fileReadPositional(raw, handle, data, offset);
+        }
+    };
+    var metered = io.vtable.*;
+    metered.fileReadPositional = Reads.read;
+    multi_pin.io = .{ .userdata = io.userdata, .vtable = &metered };
+    Reads.calls = 0;
     const pinned_blocks = try multi_pin.validate();
+    // Two proof windows and one contiguous code read per window.
+    try std.testing.expectEqual(4, Reads.calls);
     var reencoded: [multi_results.len]u8 = undefined;
     var multi_writer = std.Io.Writer.fixed(&reencoded);
     try pinned_blocks.writePackedTo(&multi_writer);
     try std.testing.expectEqualSlices(u8, &multi_results, multi_writer.buffered());
 
     // Rejection codes are authenticated together with their fixed block.
-    var second_code: [4]u8 = undefined;
-    try std.testing.expectEqual(4, try multi_file.readPositionalAll(io, &second_code, code_start + 4));
-    try multi_file.writePositionalAll(io, &.{second_code[0] ^ 1}, code_start + 4);
+    try multi_file.writePositionalAll(io, &.{last_code[0] ^ 1}, code_start + 8);
     try std.testing.expectError(error.InvalidApplicationResult, scanned.outcome(end - 1, (end - 1) * 2, try log.prefixHash(end - 1)));
     try std.testing.expectError(error.InvalidApplicationResult, multi_pin.validate());
-    try multi_file.writePositionalAll(io, &second_code, code_start + 4);
+    try multi_file.writePositionalAll(io, &last_code, code_start + 8);
 
     // The checksum also binds blocks read after the streaming buffer refills.
     var moved: [Results.Archive.Layout.sparse_prefix.blockLength(16)]u8 = undefined;
