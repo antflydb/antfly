@@ -774,14 +774,26 @@ def _constraint_probe_outcome(response, expected_error):
 
 
 def _assert_constraint_rejected(
-    cluster, session, table, inserts, expected_error, *, timeout_s=90.0
+    cluster,
+    session,
+    table,
+    inserts,
+    expected_error,
+    *,
+    timeout_s=90.0,
+    offline_data=(),
 ):
     deadline = time.monotonic() + timeout_s
     observations = []
+    api_url = next(
+        url
+        for index, url in enumerate(cluster.data_api_urls)
+        if index not in offline_data
+    )
 
     try:
         while True:
-            cluster.assert_processes_alive()
+            cluster.assert_processes_alive(offline_data=offline_data)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -789,7 +801,7 @@ def _assert_constraint_rejected(
             # the explicit non-commit responses below authorize another probe.
             try:
                 response = session.post(
-                    f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+                    f"{api_url}/tables/{table}/batch",
                     json={"inserts": inserts},
                     timeout=min(20.0, remaining),
                 )

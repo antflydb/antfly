@@ -1141,6 +1141,47 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.apply.write_source.findMedianKeyForTableGroup(a, group, root_generation, self.binding.table);
         }
 
+        fn requireSplitIntegrityCutover(
+            self: *Self,
+            a: std.mem.Allocator,
+            request: split_cutover.Request,
+            record: transition_state.SplitTransitionRecord,
+            storage: TableStorageSettings,
+        ) !void {
+            const contract = record.table_contract;
+            if (!try runtime.DataServer.transitionHasCoordinatedConstraints(a, contract)) return;
+            const group = request.group();
+            const is_source = request.role == .source;
+            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            const identity = if (is_source) contract.source_identity else contract.target_identity;
+            var descriptor = try owner.loadTransitionDescriptor(a, group, contract, identity, storage);
+            defer descriptor.deinit(a);
+            var lease = try owner.leaseTransitionOwner(group, self.binding.table, descriptor.view());
+            defer lease.deinit();
+            if ((try lease.relationalTopologyStatus()).fence != null) return error.SplitBootstrapIncomplete;
+
+            const Topology = local.storage_db_relational_integrity_topology_contract;
+            const Handoff = local.storage_db_relational_integrity_handoff_contract;
+            const mode = if (is_source) "prune_progress" else "completed";
+            const bytes = try lease.readRelationalTopologyJson(a, mode);
+            defer a.free(bytes);
+            const fence = if (is_source) fence: {
+                var progress = try std.json.parseFromSlice(?Handoff.PruneProgress, a, bytes, .{});
+                defer progress.deinit();
+                const value = progress.value orelse return error.SplitSourceProjectionNotReady;
+                if (!value.complete) return error.SplitSourceProjectionNotReady;
+                break :fence value.fence;
+            } else fence: {
+                var completed = try std.json.parseFromSlice(?Topology.Fence, a, bytes, .{});
+                defer completed.deinit();
+                break :fence completed.value orelse return error.SplitBootstrapIncomplete;
+            };
+            if (fence.transition_id != record.transition_id or fence.attempt != record.attempt_epoch or
+                fence.owner_group_id != group or
+                fence.peer_group_id != (if (is_source) record.destination_group_id else record.source_group_id) or
+                fence.role != (if (is_source) Topology.Role.split_source else .split_destination)) return error.TopologyChanged;
+        }
+
         fn attestSplitCutover(ptr: *anyopaque, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, context: operation.RequestContext) !split_cutover.Observation {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
@@ -1205,6 +1246,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             }, scope_at_cut.sequence);
                         },
                     }
+                    try mount.requireSplitIntegrityCutover(capture.alloc, capture.request, capture.record, capture.storage);
                     capture.cut = cut;
                 }
             };
@@ -1696,35 +1738,50 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const split = for (snapshot.split_transitions) |record| {
                 if (record.destination_group_id == group and std.meta.eql(scope.reservation, placement.SplitReservation.fromRecord(record))) break record;
             } else return error.TopologyChanged;
-            if (!placement.SplitReservation.allowsDestination(split)) return error.TopologyChanged;
             const contract = split.table_contract;
             try contract.validateForSplit();
             const table = catalog.findTableByName(snapshot.tables, binding.table) orelse return error.TopologyChanged;
             if (table.table_id != binding.table_id or table.storage.engine != .local or table.storage_migration != null or table.sql_persistence != null or
                 contract.table_id != table.table_id or !std.mem.eql(u8, contract.table_name, table.name) or
                 !std.mem.eql(u8, contract.schema_json, table.schema_json) or !std.mem.eql(u8, contract.read_schema_json, table.read_schema_json) or
-                !std.mem.eql(u8, contract.indexes_json, table.indexes_json) or contract.integrity_protocol != .none or
-                try runtime.DataServer.transitionHasCoordinatedConstraints(a, contract)) return error.TopologyChanged;
+                !std.mem.eql(u8, contract.indexes_json, table.indexes_json)) return error.TopologyChanged;
+            const coordinated = try runtime.DataServer.transitionHasCoordinatedConstraints(a, contract);
             const range: types.ByteRange = .{ .start = split.split_key orelse return error.TopologyChanged, .end = split.source_range_end orelse "" };
             if (!replication.identity_namespace.eql(.{
                 .table_id = binding.table_id,
                 .shard_id = contract.target_identity.shard_id,
                 .range_id = contract.target_identity.range_id,
             })) return error.IdentityNamespaceMismatch;
-            try validateSplitImport(batch, replication, split.phase, range);
+            var ordered = batch;
+            if (batch.relational_topology) |control| {
+                if (!coordinated) return error.TopologyChanged;
+                try validateSplitDestinationIntegrityControl(batch, replication, split, range, control);
+                // The split binding authorizes transport. The kernel applies
+                // the integrity command on its own with the exact descriptor.
+                ordered.split_replication = null;
+            } else {
+                if (!placement.SplitReservation.allowsDestination(split)) return error.TopologyChanged;
+                try validateSplitImport(batch, replication, split.phase, range);
+                // A coordinated split copies a stable baseline while the
+                // source is fenced. No live mutation tail may cross this cut.
+                if (coordinated and replication.operation == .delta) return error.IntegrityHandoffSequenceChanged;
+            }
             var descriptor = try owner.loadSplitDestinationDescriptor(a, group, contract, table.storage);
             defer descriptor.deinit(a);
 
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = try projection.raftBatchProtocolVersionForRequest(group);
-            const required = @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, batch));
+            const required = @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, ordered));
             if (required > protocol.batch_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
             const time: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
-            const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(batch, required, time);
+            const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(ordered, required, time);
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, binding.table, proposal, required, time, descriptor.view());
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
-            const destination_protocol = protocol.batch_split_destination_protocol_version;
+            const destination_protocol = if (ordered.relational_topology == null)
+                protocol.batch_split_destination_protocol_version
+            else
+                @max(protocol.batch_split_destination_protocol_version, required);
             if (active < destination_protocol) {
                 try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, destination_protocol });
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, binding.table, destination_protocol);
@@ -1748,6 +1805,51 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 break;
             }
             return (try self.peer.slotBoundCommandResult(index, nonce, encoded, self.sink)).requireSuccess();
+        }
+
+        fn validateSplitDestinationIntegrityControl(
+            batch: types.BatchRequest,
+            replication: types.SplitReplicationContext,
+            split: transition_state.SplitTransitionRecord,
+            range: types.ByteRange,
+            control: TopologyCommand,
+        ) !void {
+            if (!std.meta.eql(batch, types.BatchRequest{ .sync_level = .write, .split_replication = replication, .relational_topology = control }) or
+                replication.operation != .bootstrap_chunk or replication.sequence != 0 or replication.previous_sequence != null)
+                return error.InvalidBatchRequest;
+            if (control.fence.role != .split_destination or
+                control.fence.owner_group_id != split.destination_group_id or control.fence.peer_group_id != split.source_group_id or
+                control.fence.transition_id != split.transition_id or control.fence.attempt != split.attempt_epoch or
+                control.fence.namespace.table_id != replication.identity_namespace.table_id or
+                control.fence.namespace.shard_id != replication.identity_namespace.shard_id or
+                control.fence.namespace.range_id != replication.identity_namespace.range_id) return error.TopologyChanged;
+            const expected: TopologyCommand = .{
+                .action = control.action,
+                .fence = control.fence,
+                .transfer = if (control.action == .transfer) control.transfer orelse return error.InvalidBatchRequest else null,
+            };
+            if (!std.meta.eql(control, expected)) return error.InvalidBatchRequest;
+            if ((replication.bootstrap_sequence != null) != (control.action == .begin or control.action == .transfer))
+                return error.InvalidBatchRequest;
+            if (control.transfer) |transfer| switch (transfer) {
+                .begin => |manifest| {
+                    const source = split.table_contract.source_identity;
+                    if (!std.mem.eql(u8, manifest.lower, range.start) or !std.mem.eql(u8, manifest.upper, range.end) or
+                        !std.mem.eql(u8, manifest.source_range_end, range.end) or
+                        manifest.source.namespace.shard_id != source.shard_id or manifest.source.namespace.range_id != source.range_id or
+                        manifest.primary_sequence != replication.bootstrap_sequence.?) return error.TopologyChanged;
+                },
+                .page, .finish => {},
+            };
+
+            const rolling_back = split.rollback_reason != null or split.phase == .rolling_back;
+            const allowed = switch (control.action) {
+                .begin, .transfer => !rolling_back and split.phase == .bootstrap_peer,
+                .release => !rolling_back and split.phase == .finalizing,
+                .abort_transition => rolling_back and split.phase != .rolled_back and split.phase != .finalized,
+                else => false,
+            };
+            if (!allowed) return error.TopologyChanged;
         }
 
         fn validateSplitImport(batch: types.BatchRequest, replication: types.SplitReplicationContext, phase: transition_state.TransitionPhase, range: types.ByteRange) !void {
@@ -2294,6 +2396,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (req.sync_level != .write or work_token != null or identity != null)
                         return error.UnsupportedTableCommand;
                     try local.storage_db_relational_integrity_topology_contract.validateBackupControlBatch(req);
+                } else if (control.fence.role == .split_source) {
+                    if (work_token == null or identity != null or self.binding.fk_reservation != null or self.binding.restore_binding != null or
+                        fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.ShardWorkChanged;
+                    if (!std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .relational_topology = control }) or
+                        !std.meta.eql(control, TopologyCommand{ .action = control.action, .fence = control.fence }))
+                        return error.InvalidBatchRequest;
                 } else if (!generation_control) try validateRetirementControl(req);
                 if (control.fence.role == .document_retirement_source and work_token == null) return error.ShardWorkChanged;
                 if (control.fence.owner_group_id != group or !control.fence.namespace.eql(.{
@@ -2648,7 +2756,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     var topology_arena = std.heap.ArenaAllocator.init(a);
                     defer topology_arena.deinit();
                     const temp = topology_arena.allocator();
-                    const check_split = req.split_transition == null and req.split_checkpoint == null;
+                    const split_integrity = if (req.relational_topology) |control|
+                        if (control.fence.role == .split_source) control else null
+                    else
+                        null;
+                    if (split_integrity) |control|
+                        try self.requireSplitSourceIntegrityAuthority(temp, fence, control, deadline, cancellation);
+                    const check_split = req.split_transition == null and req.split_checkpoint == null and split_integrity == null;
                     const batch_admission = if (check_split and !online_merge)
                         try projection.observeBatchAdmission(temp, group)
                     else
@@ -3164,6 +3278,46 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             acknowledge,
         };
 
+        fn requireSplitSourceIntegrityAuthority(
+            self: *Self,
+            a: std.mem.Allocator,
+            fence: metadata.CatalogRouteFence,
+            control: TopologyCommand,
+            deadline: u64,
+            cancellation: types.CancellationToken,
+        ) !void {
+            const authority = self.split_authority orelse return error.UnsupportedTableCommand;
+            var snapshot = (try authority.linearizableSnapshot(.{
+                .deadline_ns = deadline,
+                .deadline_io = self.apply.write_source.catalog.budget(null).io,
+                .cancellation = cancellation,
+            })) orelse return error.CatalogRoutingUnavailable;
+            defer authority.freeAdminSnapshot(&snapshot);
+            if (snapshot.peer_view or snapshot.planning_view or snapshot.status.metadata_group_id != fence.metadata_group_id or
+                !std.meta.eql(snapshot.status.metadata_incarnation, fence.metadata_incarnation)) return error.TopologyChanged;
+            const record = for (snapshot.split_transitions) |split| {
+                if (split.transition_id == control.fence.transition_id and split.attempt_epoch == control.fence.attempt and
+                    split.source_group_id == control.fence.owner_group_id and split.destination_group_id == control.fence.peer_group_id)
+                    break split;
+            } else return error.TopologyChanged;
+            const contract = record.table_contract;
+            const table = catalog.findTableByName(snapshot.tables, self.binding.table) orelse return error.TopologyChanged;
+            if (contract.table_id != fence.table_id or table.table_id != fence.table_id or
+                !std.mem.eql(u8, contract.table_name, table.name) or !std.mem.eql(u8, contract.schema_json, table.schema_json) or
+                !std.mem.eql(u8, contract.read_schema_json, table.read_schema_json) or !std.mem.eql(u8, contract.indexes_json, table.indexes_json) or
+                contract.source_identity.shard_id != fence.route.identity_namespace.shard_id or
+                contract.source_identity.range_id != fence.route.range_id or
+                !try runtime.DataServer.transitionHasCoordinatedConstraints(a, contract)) return error.TopologyChanged;
+            const rolling_back = record.rollback_reason != null or record.phase == .rolling_back;
+            const allowed = switch (control.action) {
+                .begin => !rolling_back and record.phase == .prepare,
+                .prune => !rolling_back and record.phase == .finalizing,
+                .abort_transition => rolling_back and record.phase != .rolled_back and record.phase != .finalized,
+                else => false,
+            };
+            if (!allowed) return error.TopologyChanged;
+        }
+
         fn checkSplitAuthority(
             self: *@This(),
             a: std.mem.Allocator,
@@ -3214,7 +3368,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     contract.source_identity.range_id != fence.route.range_id or
                     !std.mem.eql(u8, record.split_key orelse return error.TopologyChanged, command.split_key) or
                     !std.mem.eql(u8, record.source_range_end orelse "", source_range.end_key orelse "")) return error.TopologyChanged;
-                if (try runtime.DataServer.transitionHasCoordinatedConstraints(a, contract)) return error.UnsupportedTableCommand;
+                _ = try runtime.DataServer.transitionHasCoordinatedConstraints(a, contract);
                 const rolling_back = record.rollback_reason != null or record.phase == .rolling_back;
                 const replaying = record.phase.allowsSplitReplay();
                 const allowed = switch (permission) {

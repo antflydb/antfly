@@ -147,8 +147,7 @@ fn CaptureFor(comptime Store: type) type {
             }
             const splits = if (self.backend == .quepaxa) try self.store.listSplitTransitions(self.a, self.group) else &.{};
             for (splits) |record| {
-                if (record.phase != .bootstrap_peer or record.rollback_reason != null or
-                    record.table_contract.integrity_protocol != .none or used.contains(record.destination_group_id)) continue;
+                if (record.phase != .bootstrap_peer or record.rollback_reason != null or used.contains(record.destination_group_id)) continue;
                 const destination = initial.splitDestination(record) orelse continue;
                 const source = for (self.ranges) |range| {
                     if (range.group_id == record.source_group_id) break range;

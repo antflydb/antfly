@@ -3498,6 +3498,7 @@ const QuePaxaWorkHandoff = struct {
             defer decoded.deinit();
             try std.testing.expect(decoded.value.fence == null);
         }
+        try std.testing.expectError(error.GroupLeaderUnavailable, recovered.topologyRead(a, split.destination_group, binding.table, topology_read, .none));
         var wrong_attempt = topology_read;
         wrong_attempt.attempt_epoch += 1;
         try std.testing.expectError(error.TopologyChanged, receiver_ops.topologyRead(a, split.destination_group, binding.table, wrong_attempt, .none));

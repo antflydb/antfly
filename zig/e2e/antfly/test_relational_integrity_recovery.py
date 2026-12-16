@@ -15,6 +15,7 @@
 
 """Distributed UNIQUE and foreign-key recovery under owner-link faults."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -592,6 +593,153 @@ def _schema(parent=None):
             }
         ]
     return result
+
+
+@backups._replication_backends(auth_enabled=True, automatic_split_bytes=32 * 1024)
+@pytest.mark.parametrize(
+    "with_references", [False, True], ids=["unique", "foreign-key"]
+)
+def test_unique_claims_follow_automatic_split_after_cold_majority(
+    three_by_three_backup_cluster, with_references
+):
+    cluster = three_by_three_backup_cluster
+    table = "unique_split"
+    schema = _schema()
+    schema["document_schemas"]["row"]["schema"]["properties"]["payload"] = {
+        "type": "string"
+    }
+    rows = {
+        f"row:{index:03d}": {
+            "id": index,
+            "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
+        }
+        for index in range(64)
+    }
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": schema}
+        )
+        initial = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert initial, cluster.debug_logs()
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], table
+        ), cluster.debug_logs()
+        child = "split_references"
+        if with_references:
+            if cluster.backend == "quepaxa":
+                cluster._enroll_store_roots()
+            child_schema = _schema(table)
+            child_schema["foreign_keys"][0]["not_valid"] = True
+            backups._create_cluster_table_when_admitted(
+                cluster, session, child, {"num_shards": 1, "schema": child_schema}
+            )
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(child, shard_count=1),
+                timeout_s=90,
+            ), cluster.debug_logs()
+            assert backups._wait_for_constraints_enforced(
+                session, cluster.data_api_urls[0], child
+            ), cluster.debug_logs()
+            backups._batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts={"row:000": {"id": 0}, "row:063": {"id": 63}},
+            )
+            backups._batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                child,
+                inserts={"left-child": {"id": 0}, "right-child": {"id": 63}},
+            )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=rows, timeout_s=90
+        )
+        split = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=180,
+        )
+        assert split, cluster.debug_logs()
+        assert split[0] == initial[0] and initial[1] < split[1]
+        catalog = cluster.metadata_snapshot(0, request_timeout_s=5)
+        right = next(
+            entry
+            for entry in catalog["ranges"]
+            if int(entry["group_id"]) in split[1] - initial[1]
+        )
+        moved = next(
+            key
+            for key in reversed(rows)
+            if key >= right["start_key"]
+            and (right["end_key"] is None or key < right["end_key"])
+        )
+        retained = next(key for key in rows if key < right["start_key"])
+
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+        for key, duplicate in ((moved, "a:duplicate"), (retained, "z:duplicate")):
+
+            def row_visible(key=key):
+                try:
+                    response = session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    )
+                except requests.RequestException:
+                    return False
+                return response.status_code == 200 and response.json() == rows[key]
+
+            assert wait_until(row_visible, timeout_s=45), cluster.debug_logs()
+            backups._assert_constraint_rejected(
+                cluster,
+                session,
+                table,
+                {duplicate: {"id": rows[key]["id"]}},
+                "UniqueConstraintViolation",
+                offline_data=(2,),
+            )
+
+        if with_references:
+            assert moved == "row:063"
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            deletes=(moved,),
+            offline_data=(2,),
+        )
+        if with_references:
+
+            def child_references_match():
+                try:
+                    left, right = (
+                        session.get(
+                            f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
+                            params={"consistency": "read_index"},
+                            timeout=5,
+                        )
+                        for key in ("left-child", "right-child")
+                    )
+                except requests.RequestException:
+                    return False
+                return left.status_code == 200 and right.status_code == 404
+
+            assert wait_until(child_references_match, timeout_s=45), (
+                cluster.debug_logs()
+            )
+
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={"a:reclaimed": {"id": rows[moved]["id"]}},
+            offline_data=(2,),
+        )
 
 
 @backups._replication_backends(auth_enabled=True)

@@ -55981,7 +55981,7 @@ pub const ApplyStore = struct {
         const split = try decodeSplitTransitionRecord(a, encoded);
         if (!std.meta.eql(proof, initial_placement.SplitReservation.fromRecord(split)) or
             split.destination_group_id != destination or split.table_contract.table_id != table_id or
-            split.table_contract.integrity_protocol != .none or !initial_placement.SplitReservation.allowsDestination(split) or
+            !initial_placement.SplitReservation.allowsDestination(split) or
             (placing and split.phase != .bootstrap_peer)) return null;
         try split.table_contract.validateForSplit();
         if (try stagingGet(txn, try rangeKeyForGroup(&key, group, destination)) != null or

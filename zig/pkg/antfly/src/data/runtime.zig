@@ -26054,6 +26054,13 @@ pub const DataServer = struct {
             return error.TopologyChanged;
         antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
         const token = try self.splitSourceWork(mount, group);
+        const coordinated = try transitionHasCoordinatedConstraints(self.alloc, selected.table_contract);
+        if (kind == .prepare and coordinated)
+            try self.prepareQuePaxaSplitSourceIntegrity(mount, fence, token, selected, .{
+                .deadline_ns = budget.deadline_ns,
+                .deadline_io = budget.io,
+                .cancellation = budget.cancellation,
+            });
         try mount.batchOwned(self.alloc, fence, table, .{ .sync_level = .write, .split_transition = .{
             .kind = kind,
             .transition_id = selected.transition_id,
@@ -26061,20 +26068,53 @@ pub const DataServer = struct {
             .destination_group_id = selected.destination_group_id,
             .split_key = key,
         } }, budget.cancellation, token);
+        if (coordinated and (kind == .finalize or kind == .rollback or kind == .cancel))
+            try self.finishQuePaxaSplitIntegrity(mount, selected, token, kind != .finalize);
         return true;
+    }
+
+    fn prepareQuePaxaSplitSourceIntegrity(
+        self: *DataServer,
+        mount: *@import("quepaxa_table.zig").TableHost,
+        route: antfly.metadata_api.CatalogRouteFence,
+        token: @import("quepaxa_table.zig").WorkToken,
+        record: antfly.metadata.SplitTransitionRecord,
+        context: antfly.public_api.operation.RequestContext,
+    ) !void {
+        const group = record.source_group_id;
+        var status = try self.readQuePaxaSplitTopology(IntegrityTopologyStatus, self.alloc, group, record, .status, &.{}, context);
+        defer status.deinit();
+        if (status.value.fence == null) {
+            var identity = try self.readQuePaxaSplitTopology(IntegrityTopology.Identity, self.alloc, group, record, .identity, &.{}, context);
+            defer identity.deinit();
+            const fence = splitIntegrityFence(record, identity.value, .split_source);
+            try mount.batchOwned(self.alloc, route, record.table_contract.table_name, .{
+                .sync_level = .write,
+                .relational_topology = .{ .action = .begin, .fence = fence },
+            }, context.cancellation, token);
+            const observed = try self.readQuePaxaSplitTopology(IntegrityTopologyStatus, self.alloc, group, record, .status, &.{}, context);
+            status.deinit();
+            status = observed;
+        }
+        try checkSplitIntegrityFence(record, status.value.fence orelse return error.IntegrityTopologyFenceMissing, .split_source);
+        if (!status.value.drained) return error.TransactionTopologyBusy;
     }
 
     fn localObserveSplit(ptr: *anyopaque, _: u64, record: antfly.metadata.SplitTransitionRecord) !antfly.metadata.transition_state.SplitObservation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try record.table_contract.validateForSplit();
         if (comptime linked_storage) if (try self.quepaxaSplitSource(record.source_group_id)) |mount| {
-            _ = try self.splitSourceWork(mount, record.source_group_id);
+            const token = try self.splitSourceWork(mount, record.source_group_id);
             var observed = mount.observeSplitSource(self.alloc, record.source_group_id) catch |err| switch (err) {
                 error.TableNotMounted => return error.GroupLeaderUnavailable,
                 else => return err,
             };
             defer observed.deinit(self.alloc);
             var status = try splitStatusFromObservation(observed, record.transition_id, record.attempt_epoch, record.destination_group_id);
+            if ((status.phase == .finalized or status.phase == .rolled_back) and
+                record.phase != .finalized and record.phase != .rolled_back and
+                try transitionHasCoordinatedConstraints(self.alloc, record.table_contract))
+                try self.finishQuePaxaSplitIntegrity(mount, record, token, status.phase == .rolled_back);
             if (status.phase == .finalized) {
                 // Finalization clears the source delta log. Its matching
                 // acknowledgement still records the exact final sequence.
@@ -26432,15 +26472,8 @@ pub const DataServer = struct {
         const fence = try captureQuePaxaWriteFence(a, source, job.source_group_id, table, budget);
         if (fence.metadata_group_id != snapshot.status.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, snapshot.status.metadata_incarnation))
             return error.TopologyChanged;
-        var endpoints: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer endpoints.deinit(a);
-        for (snapshot.placement_intents) |intent| {
-            if (intent.record.group_id != job.destination_group_id or intent.record.bootstrap_mode != .quepaxa_genesis or
-                intent.record.local_node_id == token.node) continue;
-            const store = findSnapshotStore(snapshot.stores, intent.store_id) orelse continue;
-            if (store.node_id != intent.record.local_node_id or store.api_url.len == 0) continue;
-            try endpoints.append(a, store.api_url);
-        }
+        const endpoints = try quepaxaSplitDestinationEndpoints(a, snapshot, record.destination_group_id, token.node);
+        defer a.free(endpoints);
 
         const identity: antfly.metadata_api.CatalogIdentity = .{
             .metadata_group_id = fence.metadata_group_id,
@@ -26455,12 +26488,122 @@ pub const DataServer = struct {
             .fence = fence,
             .token = token,
             .context = context,
-            .endpoints = endpoints.items,
+            .endpoints = endpoints,
         };
         return switch (job.kind) {
             .bootstrap => transfer.bootstrap(),
             .catch_up => transfer.replay(),
         };
+    }
+
+    fn quepaxaSplitDestinationEndpoints(a: std.mem.Allocator, snapshot: antfly.metadata_api.AdminSnapshot, group: u64, local_node: u64) ![][]const u8 {
+        var endpoints: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer endpoints.deinit(a);
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id != group or intent.record.bootstrap_mode != .quepaxa_genesis or
+                intent.record.local_node_id == local_node) continue;
+            const store = findSnapshotStore(snapshot.stores, intent.store_id) orelse continue;
+            if (store.node_id != intent.record.local_node_id or store.api_url.len == 0) continue;
+            try endpoints.append(a, store.api_url);
+        }
+        return endpoints.toOwnedSlice(a);
+    }
+
+    fn finishQuePaxaSplitIntegrity(
+        self: *DataServer,
+        mount: *@import("quepaxa_table.zig").TableHost,
+        record: antfly.metadata.SplitTransitionRecord,
+        token: @import("quepaxa_table.zig").WorkToken,
+        rollback: bool,
+    ) !void {
+        const group = record.source_group_id;
+        var lane = self.replicated_transition_action_lanes.tryAcquire(group) orelse return error.TransitionOperationBusy;
+        defer lane.deinit();
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.replicated_transition_action_shutdown };
+        const source = self.write_source.catalog;
+        var budget = source.budget(null);
+        budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+        budget.cancellation = cancellation.token();
+        const context: antfly.public_api.operation.RequestContext = .{ .cancellation = budget.cancellation, .deadline_ns = budget.deadline_ns, .deadline_io = budget.io };
+        var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.MetadataSnapshotUnavailable;
+        defer self.status_source.freeAdminSnapshot(&snapshot);
+        try checkTransitionReadCatalog(snapshot, mount);
+        const current = for (snapshot.split_transitions) |candidate| {
+            if (candidate.transition_id == record.transition_id and candidate.attempt_epoch == record.attempt_epoch and
+                candidate.source_group_id == group and candidate.destination_group_id == record.destination_group_id and
+                candidate.table_contract.eql(record.table_contract)) break candidate;
+        } else return error.TopologyChanged;
+        if (rollback) {
+            if (current.phase == .rolled_back) return;
+            if (current.rollback_reason == null and current.phase != .rolling_back) return error.TopologyChanged;
+        } else {
+            if (current.phase == .finalized) return;
+            if (current.phase != .finalizing or current.rollback_reason != null) return error.TopologyChanged;
+        }
+
+        const fence = try captureQuePaxaWriteFence(self.alloc, source, group, record.table_contract.table_name, budget);
+        if (fence.metadata_group_id != snapshot.status.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, snapshot.status.metadata_incarnation))
+            return error.TopologyChanged;
+        const endpoints = try quepaxaSplitDestinationEndpoints(self.alloc, snapshot, current.destination_group_id, token.node);
+        defer self.alloc.free(endpoints);
+        const transfer: QuePaxaSplitTransfer = .{
+            .server = self,
+            .alloc = self.alloc,
+            .mount = mount,
+            .record = current,
+            .identity = .{ .metadata_group_id = fence.metadata_group_id, .metadata_incarnation = fence.metadata_incarnation orelse return error.TopologyChanged },
+            .fence = fence,
+            .token = token,
+            .context = context,
+            .endpoints = endpoints,
+        };
+        if (rollback) return transfer.abortIntegrity();
+        return transfer.finalizeIntegrity();
+    }
+
+    fn readQuePaxaSplitTopology(
+        self: *DataServer,
+        comptime T: type,
+        a: std.mem.Allocator,
+        group: u64,
+        record: antfly.metadata.SplitTransitionRecord,
+        mode: @FieldType(@import("../raft/shard_ops.zig").TopologyReadRequest, "mode"),
+        endpoints: []const []const u8,
+        context: antfly.public_api.operation.RequestContext,
+    ) !std.json.Parsed(T) {
+        const request: @import("../raft/shard_ops.zig").TopologyReadRequest = .{
+            .transition_id = record.transition_id,
+            .attempt_epoch = record.attempt_epoch,
+            .mode = mode,
+        };
+        const table = record.table_contract.table_name;
+        if (self.localShardOperationAdapter().topologyRead(a, group, table, request, context.cancellation)) |bytes| {
+            defer a.free(bytes);
+            return std.json.parseFromSlice(T, a, bytes, .{ .allocate = .alloc_always });
+        } else |err| switch (err) {
+            error.GroupLeaderUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.RaftApplyWriterUnavailable => if (endpoints.len == 0) return err,
+            else => return err,
+        }
+        var lane = try self.acquireDataRaftForwardLane();
+        defer lane.release();
+        var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+        defer executor.deinit();
+        var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        const encoded = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer a.free(encoded);
+        for (endpoints) |uri| {
+            try context.ensureActive();
+            const timeout = @min((try context.remainingTimeoutMs()) orelse 5_000, 5_000);
+            var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
+            var response = client.fetchGroupLookupWithOptions(uri, group, table, "", null, "read_index", timeout, &signal, .{ .relational_topology_json = encoded }) catch |err| switch (err) {
+                error.UnknownGroup, error.GroupLeaderUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.LeaderUnavailable, error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream, error.Timeout => continue,
+                else => return err,
+            };
+            defer response.deinit(a);
+            return std.json.parseFromSlice(T, a, response.body, .{ .allocate = .alloc_always });
+        }
+        return error.GroupLeaderUnavailable;
     }
 
     const QuePaxaSplitTransfer = struct {
@@ -26519,12 +26662,81 @@ pub const DataServer = struct {
             } }, self.context.cancellation, self.token);
         }
 
+        fn sendIntegrity(self: *const @This(), binding: antfly.db.types.SplitReplicationContext, command: IntegrityTopology.Command) !void {
+            try self.send(.{
+                .table = self.record.table_contract.table_name,
+                .catalog = self.identity,
+                .replication = binding,
+                .relational_topology = command,
+            });
+        }
+
+        fn transferIntegrity(
+            self: *const @This(),
+            binding: antfly.db.types.SplitReplicationContext,
+            range: antfly.db.types.ByteRange,
+            sequence: u64,
+        ) !void {
+            const a = self.alloc;
+            const source = self.record.source_group_id;
+            const destination = self.record.destination_group_id;
+            var status = try self.server.readQuePaxaSplitTopology(IntegrityTopologyStatus, a, source, self.record, .status, &.{}, self.context);
+            defer status.deinit();
+            const source_fence = status.value.fence orelse return error.IntegrityTopologyFenceMissing;
+            try checkSplitIntegrityFence(self.record, source_fence, .split_source);
+            if (!status.value.drained) return error.TransactionTopologyBusy;
+
+            var receiver = try self.server.readQuePaxaSplitTopology(IntegrityTopologyStatus, a, destination, self.record, .status, self.endpoints, self.context);
+            defer receiver.deinit();
+            const target_fence = receiver.value.fence orelse fence: {
+                var identity = try self.server.readQuePaxaSplitTopology(IntegrityTopology.Identity, a, destination, self.record, .identity, self.endpoints, self.context);
+                defer identity.deinit();
+                const new = splitIntegrityFence(self.record, identity.value, .split_destination);
+                try self.sendIntegrity(binding, .{ .action = .begin, .fence = new });
+                break :fence new;
+            };
+            try checkSplitIntegrityFence(self.record, target_fence, .split_destination);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const manifest = manifest: {
+                var owner = try self.server.leaseReplicatedTransitionOwner(source, self.record.table_contract, .source, .exact);
+                defer owner.release();
+                break :manifest try owner.relationalHandoffManifest(arena.allocator(), source_fence, target_fence, range.start, range.end, sequence);
+            };
+            try self.sendIntegrity(binding, .{ .action = .transfer, .fence = target_fence, .transfer = .{ .begin = manifest } });
+            const deadline = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
+            for (0..32) |index| {
+                if (index != 0 and platform_time.monotonicNs() >= deadline) break;
+                try self.context.ensureActive();
+                var progress = try self.server.readQuePaxaSplitTopology(IntegrityHandoff.Progress, a, destination, self.record, .handoff_progress, self.endpoints, self.context);
+                defer progress.deinit();
+                if (progress.value.ready) return;
+                if (progress.value.exhausted) {
+                    try self.sendIntegrity(binding, .{ .action = .transfer, .fence = target_fence, .transfer = .{
+                        .finish = .{ .sequence = progress.value.sequence, .digest = progress.value.digest },
+                    } });
+                    continue;
+                }
+                var page_arena = std.heap.ArenaAllocator.init(a);
+                defer page_arena.deinit();
+                const page = page: {
+                    var owner = try self.server.leaseReplicatedTransitionOwner(source, self.record.table_contract, .source, .exact);
+                    defer owner.release();
+                    break :page try owner.relationalHandoffPage(page_arena.allocator(), manifest, progress.value);
+                };
+                try self.sendIntegrity(binding, .{ .action = .transfer, .fence = target_fence, .transfer = .{ .page = page } });
+            }
+            return error.TransitionOperationBusy;
+        }
+
         fn bootstrap(self: *const @This()) !void {
             const a = self.alloc;
             var page = try self.mount.splitSourcePage(a, self.fence, self.record, null, 128, self.context, self.token);
             defer page.deinit(a);
             const sequence = page.handoff.base_delta_sequence;
             const binding = try self.replication(sequence);
+            if (try transitionHasCoordinatedConstraints(a, self.record.table_contract))
+                try self.transferIntegrity(binding, page.handoff.byte_range, sequence);
             try self.checkpoint(binding, sequence, .destination_begin, null);
             while (true) {
                 if (page.rows.entries.len != 0) {
@@ -26548,8 +26760,83 @@ pub const DataServer = struct {
             try self.acknowledge(sequence);
         }
 
+        fn finalizeIntegrity(self: *const @This()) !void {
+            const a = self.alloc;
+            const destination = self.record.destination_group_id;
+            var receiver = try self.server.readQuePaxaSplitTopology(IntegrityTopologyStatus, a, destination, self.record, .status, self.endpoints, self.context);
+            defer receiver.deinit();
+            if (receiver.value.fence) |target| {
+                try checkSplitIntegrityFence(self.record, target, .split_destination);
+                try self.sendIntegrity(try self.replication(null), .{ .action = .release, .fence = target });
+            }
+
+            const source = self.record.source_group_id;
+            var completed = try self.server.readQuePaxaSplitTopology(?IntegrityTopology.Fence, a, source, self.record, .completed, &.{}, self.context);
+            defer completed.deinit();
+            const fence = completed.value orelse return error.IntegrityTopologyFenceMissing;
+            try checkSplitIntegrityFence(self.record, fence, .split_source);
+            const deadline = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
+            for (0..32) |index| {
+                if (index != 0 and platform_time.monotonicNs() >= deadline) break;
+                try self.context.ensureActive();
+                var progress = try self.server.readQuePaxaSplitTopology(?IntegrityHandoff.PruneProgress, a, source, self.record, .prune_progress, &.{}, self.context);
+                defer progress.deinit();
+                if (progress.value) |value| if (value.complete and value.fence.eql(fence)) return;
+                try self.sendSourceIntegrity(.{ .action = .prune, .fence = fence });
+            }
+            return error.TransitionOperationBusy;
+        }
+
+        fn sendSourceIntegrity(self: *const @This(), command: IntegrityTopology.Command) !void {
+            try self.mount.batchOwned(self.alloc, self.fence, self.record.table_contract.table_name, .{
+                .sync_level = .write,
+                .relational_topology = command,
+            }, self.context.cancellation, self.token);
+        }
+
+        fn abortIntegrity(self: *const @This()) !void {
+            const source = self.record.source_group_id;
+            const destination = self.record.destination_group_id;
+            var identity = try self.server.readQuePaxaSplitTopology(IntegrityTopology.Identity, self.alloc, source, self.record, .identity, &.{}, self.context);
+            defer identity.deinit();
+            // The reserved destination is discarded with the attempt on
+            // rollback. Its binding is never reused for a later attempt.
+            if (self.endpoints.len != 0 or self.server.quepaxa_shards.?.mountedPlacementVersion(destination) != null) {
+                var target = self.server.readQuePaxaSplitTopology(IntegrityTopology.Identity, self.alloc, destination, self.record, .identity, self.endpoints, self.context) catch |err| switch (err) {
+                    error.GroupLeaderUnavailable, error.TableNotMounted => null,
+                    else => return err,
+                };
+                if (target) |*value| {
+                    defer value.deinit();
+                    try self.sendIntegrity(try self.replication(null), .{
+                        .action = .abort_transition,
+                        .fence = splitIntegrityFence(self.record, value.value, .split_destination),
+                    });
+                }
+            }
+            try self.sendSourceIntegrity(.{
+                .action = .abort_transition,
+                .fence = splitIntegrityFence(self.record, identity.value, .split_source),
+            });
+        }
+
         fn replay(self: *const @This()) !void {
             const a = self.alloc;
+            if (try transitionHasCoordinatedConstraints(a, self.record.table_contract)) {
+                var page = try self.mount.splitSourceDeltas(a, self.fence, self.record, null, self.context, self.token);
+                defer page.deltas.deinit(a);
+                if (page.after != page.through) return error.IntegrityHandoffSequenceChanged;
+                var progress = try self.server.readQuePaxaSplitTopology(IntegrityHandoff.Progress, a, self.record.destination_group_id, self.record, .handoff_progress, self.endpoints, self.context);
+                defer progress.deinit();
+                if (!progress.value.ready) return error.IntegrityHandoffIncomplete;
+                var manifest = try self.server.readQuePaxaSplitTopology(?IntegrityHandoff.Manifest, a, self.record.destination_group_id, self.record, .handoff_manifest, self.endpoints, self.context);
+                defer manifest.deinit();
+                const accepted = manifest.value orelse return error.IntegrityHandoffIncomplete;
+                try checkSplitIntegrityFence(self.record, accepted.source, .split_source);
+                try checkSplitIntegrityFence(self.record, accepted.destination, .split_destination);
+                if (accepted.primary_sequence != page.through) return error.IntegrityHandoffSequenceChanged;
+                return;
+            }
             const binding = try self.replication(null);
             var through: ?u64 = null;
             while (true) {
@@ -26877,7 +27164,8 @@ pub const DataServer = struct {
         // A quorum/apply barrier precedes the managed-owner lease: holding a
         // writer/transition activity while waiting for apply could deadlock.
         const host = self.quepaxa_shards;
-        switch (if (host) |active| active.route(group_id) else .raft) {
+        const route = if (host) |active| active.route(group_id) else .raft;
+        switch (route) {
             .mounted => |mounted| {
                 try checkTransitionReadCatalog(snapshot, mounted);
                 if (resolved.split_reservation) |reservation|
@@ -26895,12 +27183,21 @@ pub const DataServer = struct {
                 try checkTransitionReadCatalog(snapshot, mounted);
                 try mounted.waitSplitTopologyRead(group_id, reservation, cancellation);
             },
-            .raft => if (self.data_raft != null)
-                try self.waitDataReadSafeWithCancellation(group_id, "transition-topology", 5_000, cancellation),
+            .raft => {
+                if (resolved.split_reservation) |reservation| {
+                    for (snapshot.placement_intents) |intent| {
+                        if ((intent.record.group_id == group_id or intent.record.group_id == reservation.source_group_id) and
+                            intent.record.bootstrap_mode == .quepaxa_genesis)
+                            return error.GroupLeaderUnavailable;
+                    }
+                }
+                if (self.data_raft != null)
+                    try self.waitDataReadSafeWithCancellation(group_id, "transition-topology", 5_000, cancellation);
+            },
         }
         try cancellation.check();
-        if (comptime linked_storage) if (host) |active| {
-            if (resolved.split_reservation != null and active.route(group_id) != .raft) {
+        if (comptime linked_storage) {
+            if (resolved.split_reservation != null and route != .raft) {
                 const table = findTableById(snapshot.tables, resolved.contract.table_id) orelse return error.TopologyChanged;
                 const source = try self.ensureKernelOwnerSource();
                 const identity = if (resolved.role == .source) resolved.contract.source_identity else resolved.contract.target_identity;
@@ -26910,7 +27207,7 @@ pub const DataServer = struct {
                 defer owner.deinit();
                 return owner.readRelationalTopologyJson(alloc, @tagName(request.mode));
             }
-        };
+        }
         var owner = self.leaseReplicatedTransitionOwner(group_id, resolved.contract, resolved.role, .exact) catch |err| {
             std.log.debug("transition topology owner unavailable group_id={} mode={s} err={s}", .{ group_id, @tagName(request.mode), @errorName(err) });
             return err;
@@ -27001,6 +27298,28 @@ pub const DataServer = struct {
     const IntegrityTopology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
     const IntegrityHandoff = @import("antfly_local_sources").storage_db_relational_integrity_handoff_contract;
     const IntegrityTopologyStatus = struct { fence: ?IntegrityTopology.Fence, drained: bool };
+
+    fn splitIntegrityFence(record: antfly.metadata.SplitTransitionRecord, identity: IntegrityTopology.Identity, role: IntegrityTopology.Role) IntegrityTopology.Fence {
+        const source = role == .split_source;
+        return .{
+            .admission_epoch = identity.next_epoch,
+            .transition_id = record.transition_id,
+            .attempt = record.attempt_epoch,
+            .owner_group_id = if (source) record.source_group_id else record.destination_group_id,
+            .peer_group_id = if (source) record.destination_group_id else record.source_group_id,
+            .role = role,
+            .namespace = identity.namespace,
+            .catalog_digest = identity.catalog_digest,
+        };
+    }
+
+    fn checkSplitIntegrityFence(record: antfly.metadata.SplitTransitionRecord, fence: IntegrityTopology.Fence, role: IntegrityTopology.Role) !void {
+        const source = role == .split_source;
+        const owner = if (source) record.source_group_id else record.destination_group_id;
+        const peer = if (source) record.destination_group_id else record.source_group_id;
+        if (fence.transition_id != record.transition_id or fence.attempt != record.attempt_epoch or fence.role != role or
+            fence.owner_group_id != owner or fence.peer_group_id != peer) return error.IntegrityTopologyChanged;
+    }
 
     fn ensureRelationalSplitFence(self: *DataServer, group_id: u64, peer_id: u64, transition_id: u64, attempt: u64, role: IntegrityTopology.Role, contract: antfly.metadata.TransitionTableContract) !IntegrityTopology.Fence {
         var status = self.readRelationalTopologyValue(IntegrityTopologyStatus, self.alloc, group_id, contract.table_name, transition_id, attempt, "status") catch |err| {
