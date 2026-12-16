@@ -803,9 +803,10 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub const Start = Log.ConditionalProposal;
+        const StartedValue = struct { proposal: Start, requested_value: u256 };
 
         pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
-            return self.startAfter(null, request_id, bytes, false);
+            return (try self.startAfter(null, request_id, bytes, false)).proposal;
         }
 
         /// Validate local admission before retaining payload or contacting a voter.
@@ -814,12 +815,15 @@ pub fn Peer(comptime Log: type) type {
                 return error.FrameTooLarge;
         }
 
-        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
+        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !StartedValue {
             try self.validateProposalSize(bytes.len);
             const value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
-            return self.startLocked(prefix, request_id, bytes, control, value);
+            return .{
+                .proposal = try self.startLocked(prefix, request_id, bytes, control, value),
+                .requested_value = value,
+            };
         }
 
         fn startLocked(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool, value: u256) !Start {
@@ -1064,7 +1068,7 @@ pub fn Peer(comptime Log: type) type {
         fn submitValue(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize, control: bool) !u64 {
             var steps: usize = 0;
             while (true) {
-                var p = switch (try self.startAfter(null, request_id, bytes, control)) {
+                var p = switch ((try self.startAfter(null, request_id, bytes, control)).proposal) {
                     .committed => |index| return index,
                     .proposal => |p| p,
                 };
@@ -1191,8 +1195,8 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
-            const expected = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
-            return self.finishAfter(try self.startAfter(prefix, request_id, bytes, control), expected, random, max_rounds);
+            const started = try self.startAfter(prefix, request_id, bytes, control);
+            return self.finishAfter(started.proposal, started.requested_value, random, max_rounds);
         }
 
         fn finishAfter(self: *Self, started: Start, expected: u256, random: std.Random, max_rounds: usize) !u64 {
