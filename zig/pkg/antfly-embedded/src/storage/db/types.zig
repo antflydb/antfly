@@ -2500,6 +2500,8 @@ pub const QueryReadiness = struct {
 };
 
 pub const ReadMode = enum { published, at_least, snapshot };
+pub const max_statement_lag: u64 = 1024;
+
 pub const SearchRequest = struct {
     pub fn usesInferenceBinding(self: @This()) bool {
         if (self.evaluation_limit > 0) return true;

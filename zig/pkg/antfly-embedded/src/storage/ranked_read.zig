@@ -30,6 +30,8 @@ pub const Read = struct {
     schema_version: ?u32,
     identity_generation: u64,
     range_digest: [32]u8,
+    /// Physical primary lineage. Only the complete tuple with read
+    /// revision, schema, identity and range identifies a published view.
     publication: ?[16]u8 = null,
 
     /// Bind both byte strings without exporting document keys in the RPC.

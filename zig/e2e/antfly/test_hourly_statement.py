@@ -1,0 +1,193 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regress #2164 with per-prefix distributions that change every batch."""
+
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
+import time
+
+import pytest
+import requests
+from conftest import finish_create_table
+
+
+@pytest.mark.parametrize(
+    "mode,n,shards,rounds",
+    [
+        ("backfill", 8192, 1, 0),
+        ("plain", 8192, 4, 40),
+        ("indexed", 8192, 4, 40),
+        ("plain", 32000, 1, 80),
+        ("indexed", 32000, 1, 80),
+        ("distributed", 120000, 16, 20),
+    ],
+)
+def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
+    api = stateful_api
+    name = f"hourly_{mode}_{time.time_ns()}"
+    table = f"/tables/{name}"
+    field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
+    recipe = {
+        "type": "algebraic",
+        "derive_from_schema": True,
+        "aggregates": [{"name": "h", "op": "count", "time": "at", "bucket": "hour"}],
+    }
+    config = {
+        "num_shards": shards,
+        "schema": {
+            "default_type": "trip",
+            "document_schemas": {
+                "trip": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"at": field, "other": field},
+                    }
+                }
+            },
+        },
+        "indexes": {} if mode in ("plain", "backfill") else {"counts": recipe},
+    }
+    finish_create_table(api, name, api._request("POST", table, config))
+    hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
+    prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
+    expected = Counter(hours[i % 24] for i in range(n))
+
+    def write(ids, shift):
+        docs = {
+            prefixes[i % 12] + str(i): {
+                "at": hours[(i + shift) % 24],
+                "other": hours[0],
+            }
+            for i in ids
+        }
+        result = api.batch_write(name, inserts=docs, sync_level="full_index")
+        assert result["status"] == "committed" and result["inserted"] == len(docs)
+
+    for start in range(0, n, 5000):
+        write(range(start, min(n, start + 5000)), 0)
+
+    bounded = mode == "distributed"
+
+    def read(session, keys="h", restrict=bounded):
+        payload = {
+            "limit": 0,
+            "count": True,
+            "profile": True,
+            "aggregations": {
+                k: {
+                    "type": "date_histogram",
+                    "field": "at" if k == "h" else "other",
+                    "calendar_interval": "hour",
+                    "min_doc_count": 1,
+                }
+                for k in keys
+            },
+        }
+        if restrict:
+            span = {
+                "field": "at",
+                "start": hours[0],
+                "end": "2026-12-02T00:00:00Z",
+                "inclusive_start": True,
+                "inclusive_end": False,
+            }
+            payload["query"] = {"bool": {"filter": [span]}}
+        response = session.post(api.url + table + "/query", json=payload, timeout=180)
+        if response.status_code != 200:
+            return (f"http_{response.status_code}",)
+        payload = response.json()
+        result = payload.get("responses", [payload])[0]
+        if result["status"] != 200:
+            return (f"query_{result['status']}",)
+        total = result["hits"]["total"]
+        errors = []
+        if total["relation"] != "exact" or total["value"] != n:
+            errors.append("inexact_total")
+        for key in keys:
+            buckets = result["aggregations"][key].get("buckets", [])
+            desired = expected if key == "h" else {hours[0]: n}
+            if sum(b["doc_count"] for b in buckets) != n:
+                errors.append(f"{key}_wrong_mass")
+            if (
+                len(buckets) != len(desired)
+                or {b["key"]: b["doc_count"] for b in buckets} != desired
+            ):
+                errors.append(f"{key}_mixed_bins")
+        route = result.get("profile", {}).get("aggregation_execution")
+        if restrict and route != "materialized_temporal":
+            errors.append(f"unexpected_{route}")
+        return tuple(errors) or (route,)
+
+    def successful(outcome):
+        return len(outcome) == 1 and (
+            outcome[0] in ("scan", "materialized_temporal")
+            or str(outcome[0]).startswith("scan_")
+        )
+
+    if bounded:
+        control = read(api.s, restrict=False)
+        assert control in (("http_422",), ("query_422",)) or successful(control), (
+            control
+        )
+    quiet = read(api.s)
+    assert successful(quiet), quiet
+    if mode == "backfill":
+        api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
+        for _ in range(180):
+            sample = read(api.s)
+            assert successful(sample), sample
+            if sample == ("materialized_temporal",):
+                break
+            time.sleep(0.25)
+        else:
+            pytest.fail("materialization never became available")
+        for keys in ("hx", "xh"):
+            sample = read(api.s, keys)
+            assert successful(sample) and sample != ("materialized_temporal",), sample
+        return
+
+    # The shared test client serializes requests. Give each reader a separate
+    # connection with the same test principal and no implicit query retries.
+    ready = Barrier(5, timeout=60)
+    stop = Event()
+
+    def reader():
+        counts = Counter()
+        with requests.Session() as session:
+            session.headers.update(api.s.headers)
+            session.auth = api.s.auth
+            session.cookies.update(api.s.cookies)
+            ready.wait()
+            while True:
+                counts[read(session)] += 1
+                if stop.is_set():
+                    return counts
+
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(reader) for _ in range(4)]
+        try:
+            ready.wait()
+            for i in range(rounds):
+                # Every full batch preserves every bin. Any torn cross-shard
+                # publication can change the distribution without losing mass.
+                write(range(24 if i % 2 == 0 else 120), i + 1)
+        finally:
+            stop.set()
+    results = sum((job.result() for job in jobs), Counter())
+    final = read(api.s)
+    assert successful(final), final
+    assert sum(results.values()) > 4 and all(map(successful, results)), results

@@ -21,57 +21,90 @@ const std = @import("std");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const time = @import("antfly_platform").time;
 
-/// The immutable route owns bounded witnesses without pinning readers. An
-/// independently acquired lagging set is usable only if these exact native
-/// publications overlapped under all fences in an earlier current read.
+/// A witness describes primary versions coexisting under all owner fences.
+/// The engine has already bound each index, scope and document reader to
+/// that owner's primary version. No query plans, readers or grants live here.
 pub const Frontier = struct {
-    // A table can serve several independent text indexes. Keep a small
-    // MRU of complete cuts so one lookup does not evict every other shape.
-    // An eviction changes availability only. Never combine two witnesses.
-    const capacity = 4;
+    const Witness = struct { ordinal: u128, digest: [32]u8 };
+    const max_lag = @import("antfly_local_sources").storage_statement_read_fence.max_statement_lag;
 
+    alloc: std.mem.Allocator,
     mutex: std.atomic.Mutex = .unlocked,
-    cuts: [capacity][32]u8 = undefined,
-    len: usize = 0,
+    observations: std.AutoHashMapUnmanaged(u128, Witness) = .empty,
+    high_water: u128 = 0,
+
+    pub fn init(alloc: std.mem.Allocator) Frontier {
+        return .{ .alloc = alloc };
+    }
+
+    /// The last routing generation reference owns this call.
+    pub fn deinit(self: *Frontier) void {
+        self.observations.deinit(self.alloc);
+        self.* = undefined;
+    }
 
     fn verify(self: *Frontier, readers: anytype, opts: Options) !void {
-        var digest = std.crypto.hash.Blake3.init(.{});
-        var current = true;
+        var observed = std.crypto.hash.Blake3.init(.{});
+        var target = std.crypto.hash.Blake3.init(.{});
+        var observed_key: u128 = 0;
+        var target_key: u128 = 0;
         var complete = true;
         for (readers) |*entry| {
             try opts.check();
             const p = entry.proof;
-            current = current and p.read_revision == p.target_revision;
+            if (p.read_revision > p.target_revision) return error.CatalogGenerationChanged;
+            if (p.target_revision - p.read_revision > max_lag) return error.IndexRebuilding;
+            observed_key += p.read_revision;
+            target_key += p.target_revision;
             if (p.publication == null or p.range_digest == null) {
                 complete = false;
                 continue;
             }
-            for ([_]u64{ p.table_id, p.group_id, p.topology_epoch, if (p.schema_version) |v| v else std.math.maxInt(u64), p.read_revision, p.identity_generation }) |value| {
-                digest.update(std.mem.asBytes(&value));
+            for ([_]u64{ p.table_id, p.group_id, p.topology_epoch, if (p.schema_version) |v| v else std.math.maxInt(u64), p.identity_generation }) |v| {
+                observed.update(std.mem.asBytes(&v));
+                target.update(std.mem.asBytes(&v));
             }
-            digest.update(&p.range_digest.?);
-            digest.update(&p.publication.?);
+            observed.update(&p.range_digest.?);
+            target.update(&p.range_digest.?);
+            observed.update(&p.publication.?);
+            target.update(&p.publication.?);
+            observed.update(std.mem.asBytes(&p.read_revision));
+            target.update(std.mem.asBytes(&p.target_revision));
         }
+        const current = observed_key == target_key;
         if (!complete) {
             if (!current) return error.IndexRebuilding;
             return;
         }
-        var result: [32]u8 = undefined;
-        digest.final(&result);
+        var wanted: [32]u8 = undefined;
+        var fenced: [32]u8 = undefined;
+        observed.final(&wanted);
+        target.final(&fenced);
+        // The sum is only a sparse ring address. Every owner can lag by
+        // max_lag commits. Even if they all advance independently, no
+        // two distinct sums in the recoverable window alias a slot.
+        // Only an exact ordered digest can prove a read, never arithmetic.
+        const span = @as(u128, max_lag) * readers.len + 1;
         while (!self.mutex.tryLock()) {
             try opts.check();
             std.atomic.spinLoopHint();
         }
         defer self.mutex.unlock();
-        const position = for (self.cuts[0..self.len], 0..) |*cut, i| {
-            if (std.mem.eql(u8, cut, &result)) break i;
-        } else blk: {
-            if (!current) return error.IndexRebuilding;
-            self.len = @min(self.len + 1, capacity);
-            break :blk self.len - 1;
-        };
-        if (position != 0) std.mem.copyBackwards([32]u8, self.cuts[1 .. position + 1], self.cuts[0..position]);
-        self.cuts[0] = result;
+        const prior = self.observations.get(observed_key % span);
+        const proven = current or (prior != null and prior.?.ordinal == observed_key and std.mem.eql(u8, &prior.?.digest, &wanted));
+        // After validating all fences, even a lagging read has observed
+        // an exact primary target vector. Remember it for later replay.
+        // A delayed coordinator must not evict a newer observation.
+        if (self.high_water -| target_key < span) {
+            self.high_water = @max(self.high_water, target_key);
+            self.observations.put(self.alloc, target_key % span, .{ .ordinal = target_key, .digest = fenced }) catch {
+                // Failure to save optional history cannot invalidate a
+                // current or previously certified statement.
+                if (!proven) return error.IndexRebuilding;
+                return;
+            };
+        }
+        if (!proven) return error.IndexRebuilding;
     }
 };
 
@@ -392,15 +425,16 @@ test "retained read client search cohort rejects incomplete and duplicate routes
 
 test "retained read client search cohort binds lag to validated publications on every owner" {
     const a = std.testing.allocator;
-    var frontier = Frontier{};
+    var frontier = Frontier.init(a);
+    defer frontier.deinit();
     var state = Fixture{ .fault = .lost, .frontier = &frontier };
     try std.testing.expectError(error.ReadUnavailable, state.run(a));
-    try std.testing.expect(frontier.len == 0);
+    try std.testing.expect(frontier.observations.count() == 0);
     state = .{ .fault = .stale, .frontier = &frontier };
     try std.testing.expectError(error.IndexRebuilding, state.run(a));
     state = .{ .frontier = &frontier };
     try state.run(a);
-    const expected = frontier.cuts[0];
+    const expected = frontier.observations.count();
     // Change the current participant while its peer lags. Even identical
     // local sequences cannot prove that a replacement coexisted with it.
     for ([_]@FieldType(Fixture, "changed"){ .missing, .replaced, .identity, .bounds }) |change| {
@@ -408,29 +442,51 @@ test "retained read client search cohort binds lag to validated publications on 
         try std.testing.expectError(error.IndexRebuilding, state.run(a));
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
-        try std.testing.expectEqualSlices(u8, &expected, &frontier.cuts[0]);
+        try std.testing.expectEqual(expected, frontier.observations.count());
     }
     state = .{ .fault = .stale, .frontier = &frontier };
     try state.run(a);
-    try std.testing.expectEqual(1, frontier.len);
-    for ([_]@FieldType(Fixture, "changed"){ .replaced, .bounds, .identity }) |change| {
-        state = .{ .frontier = &frontier, .changed = change };
-        try state.run(a);
+    try std.testing.expectEqual(expected, frontier.observations.count());
+}
+
+test "retained read client search cohort remembers fenced primaries through replay without mixing owners" {
+    var frontier = Frontier.init(std.testing.allocator);
+    defer frontier.deinit();
+    const opts = Options{ .table_id = 7, .topology_epoch = 8 };
+    const Entry = struct { proof: Proof };
+    var rows: [2]Entry = undefined;
+    for (&rows, 1..) |*row, n| row.* = .{ .proof = .{
+        .table_id = 7,
+        .group_id = n,
+        .topology_epoch = 8,
+        .read_revision = 1,
+        .target_revision = 2,
+        .identity_generation = 4,
+        .publication = @splat(@intCast(n)),
+        .range_digest = @splat(@intCast(n)),
+    } };
+    // No evidence for [1,1]. The validated primary fences prove [2,2]
+    // even though neither index has caught up.
+    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    for (&rows) |*row| row.proof.read_revision = 2;
+    for (3..64) |step| {
+        for (&rows) |*row| row.proof.target_revision = step;
+        try frontier.verify(&rows, opts);
     }
-    try std.testing.expectEqual(Frontier.capacity, frontier.len);
-    state = .{ .frontier = &frontier, .fault = .stale };
-    try state.run(a);
-    try std.testing.expectEqualSlices(u8, &expected, &frontier.cuts[0]);
-    // A fifth complete observation only evicts the least recently used
-    // combination. It cannot certify a stale mix or retain any data.
-    const fresh = Proof{ .table_id = 7, .group_id = 10, .topology_epoch = 8, .schema_version = 9, .read_revision = 1231, .target_revision = 1231, .identity_generation = 10, .publication = @splat(11), .range_digest = @splat(10) };
-    const observation = [_]struct { proof: Proof }{.{ .proof = fresh }};
-    try frontier.verify(&observation, .{ .table_id = 7, .topology_epoch = 8 });
-    try std.testing.expectEqual(Frontier.capacity, frontier.len);
-    state = .{ .fault = .stale, .frontier = &frontier, .changed = .replaced };
-    try std.testing.expectError(error.IndexRebuilding, state.run(a));
-    try std.testing.expectEqual(0, state.held);
-    try std.testing.expectEqual(0, state.pinned);
-    state = .{ .fault = .stale, .frontier = &frontier };
-    try state.run(a);
+    rows[0].proof.read_revision = 3;
+    rows[1].proof.read_revision = 1;
+    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    rows[1].proof.read_revision = 3;
+    try frontier.verify(&rows, opts);
+    // Wrap the retention horizon and reject a stale collision.
+    const capacity = 2 * Frontier.max_lag + 1;
+    for (64..capacity + 70) |step| {
+        rows[0].proof.target_revision = step;
+        rows[0].proof.read_revision = step;
+        rows[1].proof.read_revision = 63;
+        try frontier.verify(&rows, opts);
+    }
+    try std.testing.expect(frontier.observations.count() <= capacity);
+    rows[0].proof.read_revision -= Frontier.max_lag + 1;
+    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
 }

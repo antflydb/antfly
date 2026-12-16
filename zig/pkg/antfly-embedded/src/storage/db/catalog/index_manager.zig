@@ -2002,7 +2002,6 @@ pub const IndexManager = struct {
     // publications have no text snapshot and cannot satisfy a text read.
     pub const TextCut = StatementCut;
     pub const StatementCut = struct {
-        publication: ?[16]u8 = null,
         alloc: Allocator,
         refs: std.atomic.Value(usize) = .init(1),
         primary: docstore_mod.DocStore.Txn,
@@ -2042,9 +2041,6 @@ pub const IndexManager = struct {
         /// catalog lock while it waits, then reject a delete/recreate ABA
         /// before publishing a plan derived from the old schema.
         instance_id: u64 = 0,
-        // Seed once at open. Allocation is serialized by cut_mutex and
-        // independent of sequence numbers, which can recur after restore.
-        next_publication: ?u128 = null,
         backfill_active: std.atomic.Value(u32) = .init(0),
         /// Protected by analysis_mutex. Planning captures this revision so a
         /// runtime schema or analyzer configuration refresh cannot invalidate
@@ -2258,42 +2254,25 @@ pub const IndexManager = struct {
             old.?.release();
         }
 
-        fn publicationSeed(io: std.Io) ?u128 {
-            if (comptime builtin.os.tag == .freestanding) return null;
-            var seed: u128 = undefined;
-            io.randomSecure(std.mem.asBytes(&seed)) catch return null;
-            return seed;
-        }
-
-        pub fn publishCut(self: *TextIndex, a: Allocator, primary: *docstore_mod.DocStore.Txn, snapshot: *index_mod.IndexSnapshot, revision: u64, identity: u64, binding: TextCut.Binding) ?[16]u8 {
-            if (!snapshot.private_visibility) return null;
+        pub fn publishCut(self: *TextIndex, a: Allocator, primary: *docstore_mod.DocStore.Txn, snapshot: *index_mod.IndexSnapshot, revision: u64, identity: u64, binding: TextCut.Binding) void {
+            if (!snapshot.private_visibility) return;
             if (self.acquireCut()) |old| {
                 defer old.release();
-                if (old.revision >= revision and std.meta.eql(old.binding, binding)) return null;
+                if (old.revision >= revision and std.meta.eql(old.binding, binding)) return;
             }
-            const candidate = a.create(TextCut) catch return null;
+            const candidate = a.create(TextCut) catch return;
             const fork = primary.forkStatementRead() catch {
                 a.destroy(candidate);
-                return null;
+                return;
             };
-            // Identity belongs to the immutable cut, including across owner
-            // restarts. A failed or racing installation has no witness.
             candidate.* = .{ .alloc = a, .primary = fork, .snapshot = snapshot.retain(), .revision = revision, .identity = identity, .binding = binding };
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.cut;
             const install = old == null or old.?.revision < revision or !std.meta.eql(old.?.binding, binding);
-            if (install) {
-                if (self.next_publication) |id| {
-                    candidate.publication = @bitCast(id);
-                    self.next_publication = id +% 1;
-                }
-                self.cut = candidate;
-            }
-            const publication = candidate.publication;
+            if (install) self.cut = candidate;
             self.cut_mutex.unlock();
             if (self.takePendingThrough(revision)) |pending| pending.release();
             if (!install) candidate.release() else if (old) |cut| cut.release();
-            return if (install) publication else null;
         }
 
         pub fn lockAnalysisShared(self: *TextIndex) void {
@@ -6867,7 +6846,7 @@ pub const IndexManager = struct {
 
     // Bound inactive cuts as the journal advances, including indexes whose
     // replay has stopped. Existing readers own independent pins.
-    pub const max_text_cut_lag: u64 = 1024;
+    pub const max_text_cut_lag = types.max_statement_lag;
     pub fn beginTextReplayRead(self: *IndexManager, store: *docstore_mod.DocStore, name: []const u8, sequence: u64) !docstore_mod.DocStore.Txn {
         // Take a stable fallback before checking for a pending publication.
         // Selecting the input fences overlapping pin requests. Otherwise
@@ -26529,7 +26508,6 @@ pub const IndexManager = struct {
 
                 var entry = TextIndex{
                     .instance_id = self.allocateTextIndexInstanceId(),
-                    .next_publication = TextIndex.publicationSeed(self.checkpointIo()),
                     .apply_mutex = apply_mutex,
                     .io = self.checkpointIo(),
                     .config = owned_config.config,

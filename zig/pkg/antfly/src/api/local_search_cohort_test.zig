@@ -567,7 +567,8 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             try std.testing.expect(try right.executor.pauseWorker("text"));
             defer right.executor.resumeWorker("text");
             try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .write });
-            var cold = sc.Frontier{};
+            var cold = sc.Frontier.init(alloc);
+            defer cold.deinit();
             try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, &cold));
             try std.testing.expectError(error.IndexRebuilding, Owner.acquire(&coordinator, alloc, shard, false));
             {
@@ -737,13 +738,14 @@ fn namedTextLists() !void {
     defer cohort.deinit();
     var first: Group = .{ .db = &left, .request = &shard, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
     var second: Group = .{ .db = &right, .request = &shard, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
-    var witness = sc.Frontier{};
-    var ranked = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5, .frontier = &witness });
+    var witness = sc.Frontier.init(a);
+    defer witness.deinit();
+    var ranked = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
     defer ranked.deinit();
     try std.testing.expect(first.held == null and second.held == null);
     {
-        // A query against another index combination on the same route
-        // must not invalidate the already proven alpha + beta pair.
+        // Only alpha + primary certifies this primary vector. The first
+        // witnessed alpha + beta query below arrives during beta replay.
         var other = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5, .frontier = &witness });
         defer other.deinit();
     }

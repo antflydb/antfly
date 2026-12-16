@@ -35,6 +35,7 @@ pub const RankedInput = struct {
     request: types.SearchRequest,
 };
 
+pub const max_statement_lag = types.max_statement_lag;
 pub const RankedRead = @import("ranked_read.zig").Read;
 
 pub const Fence = struct {
