@@ -7449,7 +7449,10 @@ After restart, repeat an eight-client wave and compare ordered digests.
 Keep inputs, membership keys and per-query receipts on the private host.
 
 Run `python3 scripts/bench/passage_throughput.py CONTROL_DIR ROWS_DIR`
-on the private host. Ratios are incremental divided by control. Repeat
+on the private host for storage-only changes. Each ordered result digest
+must match across all waves, both arms and restart. The report omits
+the digests and flags rate drops or latency increases of 5% or more
+in `outside_budget`. Ratios are incremental divided by control. Repeat
 with reversed arm order before attributing small changes to the setting.
 Keep the capped open-loop qualification separate from these throughput
 tests. These comparisons alone cannot qualify a new default.
