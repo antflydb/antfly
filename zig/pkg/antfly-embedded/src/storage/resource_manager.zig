@@ -205,6 +205,8 @@ pub const Slice = enum(u8) {
     /// Private inventory arrays and immutable deletion cells, charged
     /// independently from file-backed segment residency.
     full_text_statement_visibility,
+    /// Temporary primary bodies and numeric parsing during statement reduction.
+    search_aggregation_working_set,
 
     pub fn name(self: Slice) []const u8 {
         return switch (self) {
@@ -246,6 +248,7 @@ pub const Slice = enum(u8) {
             .sql_execution_working_set => "sql.execution_working_set",
             .graph_predicate_cache => "graph.predicate_cache",
             .full_text_statement_visibility => "full_text.statement_visibility",
+            .search_aggregation_working_set => "search.aggregation_working_set",
         };
     }
 };
@@ -491,6 +494,7 @@ pub const Options = struct {
             .lsm_read_working_set = .{ .soft_limit_bytes = 64 * 1024 * 1024, .hard_limit_bytes = 128 * 1024 * 1024 },
             .sql_execution_working_set = .{ .soft_limit_bytes = 256 * 1024 * 1024, .hard_limit_bytes = 512 * 1024 * 1024 },
             .graph_predicate_cache = .{ .soft_limit_bytes = 48 * 1024 * 1024, .hard_limit_bytes = 64 * 1024 * 1024 },
+            .search_aggregation_working_set = .{ .soft_limit_bytes = 48 * MiB, .hard_limit_bytes = 64 * MiB },
             .full_text_statement_visibility = .{ .soft_limit_bytes = 48 * 1024 * 1024, .hard_limit_bytes = 64 * 1024 * 1024 },
         }).values;
     }
@@ -535,6 +539,7 @@ pub const Options = struct {
             .lsm_read_working_set = .{ .soft_action = .report, .hard_action = .reject_work },
             .sql_execution_working_set = .{ .soft_action = .report, .hard_action = .reject_work },
             .graph_predicate_cache = .{ .soft_action = .shrink_cache, .hard_action = .shrink_cache },
+            .search_aggregation_working_set = .{ .soft_action = .defer_background_work, .hard_action = .reject_work },
             .full_text_statement_visibility = .{ .soft_action = .defer_background_work, .hard_action = .reject_work },
         }).values;
     }

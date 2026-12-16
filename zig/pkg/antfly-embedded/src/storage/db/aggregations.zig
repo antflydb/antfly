@@ -7106,51 +7106,92 @@ fn computeNumericMetricAggregation(
 ) !SearchAggregationResult {
     if (request.field.len == 0) return error.InvalidAggregation;
 
-    var sum: f64 = 0;
-    var sum_squares: f64 = 0;
-    var count: i64 = 0;
-    var min_value: f64 = std.math.inf(f64);
-    var max_value: f64 = -std.math.inf(f64);
-
+    var metric: NumericMetric = .{};
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => continue,
-        };
-        defer parsed.deinit();
-        const value = extractValueAtPath(parsed.value, request.field) orelse continue;
-        accumulateNumericJsonValue(value, &sum, &sum_squares, &count, &min_value, &max_value);
+        try metric.add(alloc, request.field, stored);
+    }
+    return metric.finish(alloc, request, kind);
+}
+
+/// One accumulator per requested metric, independent of row or batch count.
+/// Reuse the ordinary source-value parser and serializer in both paths.
+pub const NumericMetric = struct {
+    sum: f64 = 0,
+    sum_squares: f64 = 0,
+    count: i64 = 0,
+    min_value: f64 = std.math.inf(f64),
+    max_value: f64 = -std.math.inf(f64),
+
+    pub fn supports(requests: []const SearchAggregationRequest) bool {
+        if (requests.len == 0 or !supportsStatementRows(requests)) return false;
+        for (requests) |request| {
+            if (request.aggregations.len != 0 or request.field.len == 0 or std.meta.stringToEnum(NumericMetricKind, request.type) == null) return false;
+        }
+        return true;
     }
 
-    const value_json = switch (kind) {
-        .sum => try std.fmt.allocPrint(alloc, "{d}", .{sum}),
-        .min => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{min_value}),
-        .max => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{max_value}),
-        .avg => if (count == 0)
-            try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0}")
-        else
-            try std.fmt.allocPrint(alloc, "{{\"count\":{d},\"sum\":{d},\"avg\":{d}}}", .{ count, sum, sum / @as(f64, @floatFromInt(count)) }),
-        .sumsquares => try std.fmt.allocPrint(alloc, "{d}", .{sum_squares}),
-        .stats => blk: {
-            if (count == 0) break :blk try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0,\"min\":null,\"max\":null,\"sum_squares\":0,\"variance\":0,\"std_dev\":0}");
-            const avg = sum / @as(f64, @floatFromInt(count));
-            const variance = (sum_squares / @as(f64, @floatFromInt(count))) - (avg * avg);
-            const non_negative_variance = if (variance < 0) 0 else variance;
-            break :blk try std.fmt.allocPrint(
-                alloc,
-                "{{\"count\":{d},\"sum\":{d},\"avg\":{d},\"min\":{d},\"max\":{d},\"sum_squares\":{d},\"variance\":{d},\"std_dev\":{d}}}",
-                .{ count, sum, avg, min_value, max_value, sum_squares, non_negative_variance, @sqrt(non_negative_variance) },
-            );
-        },
-    };
-    return .{
-        .name = request.name,
-        .field = request.field,
-        .type = request.type,
-        .value_json = value_json,
-    };
-}
+    pub fn add(self: *@This(), alloc: Allocator, path: []const u8, stored: []const u8) !void {
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer parsed.deinit();
+        const value = extractValueAtPath(parsed.value, path) orelse return;
+        accumulateNumericJsonValue(value, &self.sum, &self.sum_squares, &self.count, &self.min_value, &self.max_value);
+    }
+
+    pub fn results(alloc: Allocator, requests: []const SearchAggregationRequest, metrics: []const NumericMetric) ![]SearchAggregationResult {
+        const out = try alloc.alloc(SearchAggregationResult, metrics.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (out[0..initialized]) |*item| item.deinit(alloc);
+            alloc.free(out);
+        }
+        for (requests, metrics, out) |request, metric, *item| {
+            const kind = std.meta.stringToEnum(NumericMetricKind, request.type) orelse return error.InvalidAggregation;
+            item.* = try metric.finish(alloc, request, kind);
+            initialized += 1;
+            try cloneSearchAggregationResultLabelsDeep(alloc, item);
+        }
+        return out;
+    }
+
+    fn finish(self: @This(), alloc: Allocator, request: SearchAggregationRequest, kind: NumericMetricKind) !SearchAggregationResult {
+        const sum = self.sum;
+        const sum_squares = self.sum_squares;
+        const count = self.count;
+        const min_value = self.min_value;
+        const max_value = self.max_value;
+        const value_json = switch (kind) {
+            .sum => try std.fmt.allocPrint(alloc, "{d}", .{sum}),
+            .min => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{min_value}),
+            .max => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{max_value}),
+            .avg => if (count == 0)
+                try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0}")
+            else
+                try std.fmt.allocPrint(alloc, "{{\"count\":{d},\"sum\":{d},\"avg\":{d}}}", .{ count, sum, sum / @as(f64, @floatFromInt(count)) }),
+            .sumsquares => try std.fmt.allocPrint(alloc, "{d}", .{sum_squares}),
+            .stats => blk: {
+                if (count == 0) break :blk try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0,\"min\":null,\"max\":null,\"sum_squares\":0,\"variance\":0,\"std_dev\":0}");
+                const avg = sum / @as(f64, @floatFromInt(count));
+                const variance = (sum_squares / @as(f64, @floatFromInt(count))) - (avg * avg);
+                const non_negative_variance = if (variance < 0) 0 else variance;
+                break :blk try std.fmt.allocPrint(
+                    alloc,
+                    "{{\"count\":{d},\"sum\":{d},\"avg\":{d},\"min\":{d},\"max\":{d},\"sum_squares\":{d},\"variance\":{d},\"std_dev\":{d}}}",
+                    .{ count, sum, avg, min_value, max_value, sum_squares, non_negative_variance, @sqrt(non_negative_variance) },
+                );
+            },
+        };
+        return .{
+            .name = request.name,
+            .field = request.field,
+            .type = request.type,
+            .value_json = value_json,
+        };
+    }
+};
 
 fn computeCardinalityAggregation(
     alloc: Allocator,
