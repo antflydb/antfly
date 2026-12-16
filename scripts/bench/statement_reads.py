@@ -71,6 +71,11 @@ def parse(log, rate, buckets=False):
                 "rank_p99_us",
             )
         }
+        # Old comparison binaries only reported the combined cleanup cost.
+        for stage in ("projection", "release", "handoff"):
+            column = f"{stage}_p99_us"
+            if column in fields:
+                row[column] = int(fields[column])
         for name in RESOURCES:
             peak = int(fields[f"{name}_peak"])
             if name != "ledger" and peak < int(fields[f"{name}_live"]):
@@ -220,6 +225,7 @@ def report(datasets):
         "rank_p99_us max_lag max_catchup_us total_mismatches",
         *(f"{name}_peak_bytes" for name in RESOURCES),
         "setup_p99_us gate_p99_us capture_p99_us cleanup_p99_us",
+        "projection_p99_us release_p99_us handoff_p99_us",
     )
     for key in sorted(datasets[0]):
         lite, mixed, locked = key
@@ -242,6 +248,10 @@ def report(datasets):
             values["gate_p99_us"],
             values["capture_p99_us"],
             values["cleanup_p99_us"],
+            *(
+                values.get(f"{stage}_p99_us", "-") if not locked else "-"
+                for stage in ("projection", "release", "handoff")
+            ),
         )
 
 

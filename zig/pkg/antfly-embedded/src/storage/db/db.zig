@@ -51165,6 +51165,9 @@ pub const DB = struct {
             statement.reader.release();
             statement.arena.deinit();
             if (statement.policy) |*lease| lease.release();
+            if (builtin.is_test) if (statement_trace) |trace| {
+                trace.released = platform_time.monotonicNs();
+            };
             statement.* = undefined;
         }
 
@@ -52082,6 +52085,9 @@ pub const DB = struct {
         }
         try externalizeSearchResultArtifactIds(a, &result);
         try statement.validateCurrent();
+        if (builtin.is_test) if (statement_trace) |trace| {
+            trace.projected = platform_time.monotonicNs();
+        };
         return .{ .request = request, .result = result };
     }
 
@@ -52419,7 +52425,7 @@ pub const DB = struct {
 
     // Test-only stage timestamps permit attributing the tail of a single
     // query without adding an observer or a runtime clock read in production.
-    const StatementTrace = struct { waiting: u64 = 0, acquired: u64 = 0, admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0 };
+    const StatementTrace = struct { waiting: u64 = 0, acquired: u64 = 0, admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0, projected: u64 = 0, released: u64 = 0 };
     threadlocal var statement_trace: ?*StatementTrace = null;
 
     threadlocal var test_before_passage_expansion: @TypeOf(test_snapshot_before_scoring) = null;
@@ -124844,6 +124850,9 @@ test "published text query pins one document generation under continuous replay"
             capture: u64,
             rank: u64,
             cleanup: u64,
+            projection: u64,
+            release: u64,
+            handoff: u64,
 
             fn less(_: void, left: @This(), right: @This()) bool {
                 return left.total < right.total;
@@ -124994,6 +125003,9 @@ test "published text query pins one document generation under continuous replay"
                             .capture = trace.captured -| trace.admitted,
                             .rank = trace.ranked -| trace.captured,
                             .cleanup = if (bench) end -| trace.ranked else 0,
+                            .projection = if (locked) 0 else trace.projected -| trace.ranked,
+                            .release = if (locked) 0 else trace.released -| trace.projected,
+                            .handoff = if (locked or !bench) 0 else end -| trace.released,
                         };
                         defer result.deinit();
                         if (!locked) {
@@ -125058,7 +125070,13 @@ test "published text query pins one document generation under continuous replay"
                     // in different statements and their p99s do not add.
                     const stage = try a.alloc(u64, samples.len);
                     defer a.free(stage);
-                    inline for (.{ "setup", "wait", "gate", "capture", "rank", "cleanup" }) |name| {
+                    // Cleanup includes projection, arena retirement and the
+                    // outer policy check. Preserve the original total and
+                    // report the individual components on native executions.
+                    if (!locked) for (samples) |item| {
+                        try std.testing.expectEqual(item.cleanup, item.projection + item.release + item.handoff);
+                    };
+                    inline for (.{ "setup", "wait", "gate", "capture", "rank", "cleanup", "projection", "release", "handoff" }) |name| {
                         for (samples, stage) |item, *value| value.* = @field(item, name);
                         std.mem.sort(u64, stage, {}, std.sort.asc(u64));
                         std.debug.print("{s}_p99_us={d} ", .{ name, stage[percentile] / 1000 });
