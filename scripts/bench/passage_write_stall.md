@@ -7782,6 +7782,7 @@ Search statements own either a detached bundle of compatible ANN, exact-vector, 
 For separate experimental arms set the following variables on the server.
 
 * `ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE=1` allows staged publication at the committed base of a compatible native replay capture. Combine with `ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD=1` for shorter source windows when a checkpoint completes.
+* `ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1` lets age-only row consolidation ride the next WAL checkpoint during replay. Structural pressure, deletion pressure and genuine idle work remain eligible.
 * `ANTFLY_EXPERIMENT_STORAGE_IO=1` enables shared work admission. Up to six interactive readers, three replay readers (one under interactive load) and one checkpoint builder can run per resource manager. Vector read helpers inherit the submitting role. This bounds scheduled work, not kernel page faults. Over the existing backlog threshold, ordinary local ingestion pauses for 1–10 ms before admission. Shutdown can interrupt an optional full rewrite with less than 32 MiB of recoverable WAL. On restart the database replays the sealed tail and recomputes maintenance debt.
 * `ANTFLY_EXPERIMENT_HOT_POSTING_MIB=128` allows Linux mapped readers to promote repeatedly accessed leaves. Compare 64, 128 and 256 MiB against zero. Identical retained base mappings share copies across publication. A changed base competes within the same process budget and falls back to mapped reads until retiring generations release capacity.
 

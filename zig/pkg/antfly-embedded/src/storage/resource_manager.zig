@@ -1101,77 +1101,161 @@ test "dense aggregate resource manager bounds callers and helpers together" {
 pub const StorageIo = struct {
     pub const Class = enum { interactive, replay, checkpoint };
     pub threadlocal var current: Class = .interactive;
+    const Queue = admission.Fifo(u64);
     const Lane = struct {
-        next: std.atomic.Value(u64) = .init(0),
-        head: std.atomic.Value(u64) = .init(0),
-        active: std.atomic.Value(u32) = .init(0),
-        waits: std.atomic.Value(u64) = .init(0),
+        queue: Queue = .{},
+        queued: u32 = 0,
+        active: u32 = 0,
+        waits: u64 = 0,
+        wait_ns: u64 = 0,
     };
     pub const Lease = struct {
-        lane: ?*Lane = null,
+        owner: ?*StorageIo = null,
+        class: Class = .interactive,
         pub fn release(self: *@This()) void {
-            const lane = self.lane orelse return;
-            const old = lane.active.fetchSub(1, .release);
-            std.debug.assert(old > 0);
-            self.lane = null;
+            const owner = self.owner orelse return;
+            self.owner = null;
+            lockAtomic(&owner.mutex);
+            defer owner.mutex.unlock();
+            const lane = &owner.lanes[@backingInt(self.class)];
+            std.debug.assert(lane.active != 0);
+            lane.active -= 1;
+            owner.dispatch();
         }
     };
     enabled: bool = false,
+    mutex: std.atomic.Mutex = .unlocked,
     lanes: [3]Lane = .{ .{}, .{}, .{} },
 
     fn limit(self: *StorageIo, class: Class) u32 {
         const queries = &self.lanes[@backingInt(Class.interactive)];
         return switch (class) {
             .interactive => 6,
-            .replay => if (queries.active.load(.acquire) != 0 or queries.head.load(.acquire) != queries.next.load(.acquire)) 1 else 3,
+            .replay => if (queries.active != 0 or queries.queued != 0) 1 else 3,
             .checkpoint => 1,
         };
     }
 
-    pub fn acquire(self: *StorageIo, class: Class) Lease {
-        if (!self.enabled) return .{};
-        const lane = &self.lanes[@backingInt(class)];
-        const ticket = lane.next.fetchAdd(1, .monotonic);
-        var waited = false;
-        while (lane.head.load(.acquire) != ticket or lane.active.load(.acquire) >= self.limit(class)) {
-            if (!waited) _ = lane.waits.fetchAdd(1, .monotonic);
-            waited = true;
-            shared_platform_time.sleepNs(100 * std.time.ns_per_us);
+    // A release in one lane can change admission in another. Dispatch
+    // foreground first, then always leave at least one lane for replay.
+    fn dispatch(self: *StorageIo) void {
+        inline for (.{ Class.interactive, Class.replay, Class.checkpoint }) |class| {
+            const lane = &self.lanes[@backingInt(class)];
+            while (lane.active < self.limit(class)) {
+                const waiter = lane.queue.pop() orelse break;
+                lane.queued -= 1;
+                lane.active += 1;
+                lane.wait_ns +|= platform_time.monotonicNs() -| waiter.payload;
+                waiter.handoff.publish();
+            }
         }
-        _ = lane.active.fetchAdd(1, .monotonic);
-        lane.head.store(ticket +% 1, .release);
-        return .{ .lane = lane };
     }
 
-    pub fn acquireFor(manager: ?*ResourceManager, class: Class) Lease {
-        return if (manager) |m| m.storage_io.acquire(class) else .{};
+    fn acquire(self: *StorageIo, class: Class, io: ?std.Io, stop: ?DenseSearchCancellation) error{Canceled}!Lease {
+        if (!self.enabled) return .{};
+        if (stop) |token| if (token.is_cancelled(token.ptr)) return error.Canceled;
+        const lane = &self.lanes[@backingInt(class)];
+        lockAtomic(&self.mutex);
+        if (lane.queue.head == null and lane.active < self.limit(class)) {
+            lane.active += 1;
+            self.mutex.unlock();
+        } else {
+            var waiter: Queue.Waiter = .{ .payload = platform_time.monotonicNs(), .handoff = .{ .io = io } };
+            lane.queue.enqueue(&waiter);
+            lane.queued += 1;
+            lane.waits +|= 1;
+            self.mutex.unlock();
+            waiter.handoff.wait(stop) catch {
+                lockAtomic(&self.mutex);
+                defer self.mutex.unlock();
+                if (waiter.handoff.isAdmitted()) {
+                    lane.active -= 1;
+                } else {
+                    const removed = lane.queue.remove(&waiter);
+                    std.debug.assert(removed);
+                    lane.queued -= 1;
+                }
+                self.dispatch();
+                return error.Canceled;
+            };
+        }
+        return .{ .owner = self, .class = class };
+    }
+
+    pub fn acquireFor(manager: ?*ResourceManager, class: Class, io: ?std.Io) error{Canceled}!Lease {
+        const m = manager orelse return .{};
+        if (!m.storage_io.enabled) return .{};
+        const Stop = struct {
+            fn stopping(raw: *const anyopaque) bool {
+                const rm: *const ResourceManager = @ptrCast(@alignCast(raw));
+                return rm.physical_maintenance_stopping.load(.acquire);
+            }
+        };
+        return m.storage_io.acquire(class, io, if (class == .checkpoint) .{ .ptr = m, .is_cancelled = Stop.stopping } else null);
     }
 
     pub fn ingestDelayNs(self: *StorageIo) u64 {
         if (!self.enabled) return 0;
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
         const replay = &self.lanes[@backingInt(Class.replay)];
-        const queued = replay.next.load(.acquire) -| replay.head.load(.acquire);
-        return @as(u64, @min(10, 1 +| queued)) * std.time.ns_per_ms;
+        return @as(u64, @min(10, 1 +| replay.queued)) * std.time.ns_per_ms;
     }
 };
 
 test "storage io reservations preserve replay and interactive progress under checkpoint pressure" {
     var io: StorageIo = .{};
-    var off = io.acquire(.interactive);
-    try std.testing.expect(off.lane == null);
+    var off = try io.acquire(.interactive, null, null);
+    try std.testing.expect(off.owner == null);
     off.release();
     io.enabled = true;
-    var cp = io.acquire(.checkpoint);
+    var cp = try io.acquire(.checkpoint, null, null);
     defer cp.release();
     try std.testing.expectEqual(3, io.limit(.replay));
     var readers: [6]StorageIo.Lease = undefined;
-    for (&readers) |*r| r.* = io.acquire(.interactive);
+    for (&readers) |*r| r.* = try io.acquire(.interactive, null, null);
     try std.testing.expectEqual(1, io.limit(.replay));
-    var replay = io.acquire(.replay);
-    try std.testing.expectEqual(1, replay.lane.?.active.load(.acquire));
-    replay.release();
+    var replay = try io.acquire(.replay, null, null);
+    defer replay.release();
+    const Probe = struct {
+        calls: usize = 0,
+        fn cancel(raw: *const anyopaque) bool {
+            const probe: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            probe.calls += 1;
+            return probe.calls == 2;
+        }
+    };
+    var probe = Probe{};
+    try std.testing.expectError(error.Canceled, io.acquire(.replay, std.testing.io, .{ .ptr = &probe, .is_cancelled = Probe.cancel }));
+    try std.testing.expectEqual(2, probe.calls);
+    try std.testing.expectEqual(0, io.lanes[@backingInt(StorageIo.Class.replay)].queued);
+    const Job = struct {
+        budget: *StorageIo,
+        done: std.Io.Event = .unset,
+        fn run(job: *@This()) void {
+            var lease = job.budget.acquire(.replay, std.testing.io, null) catch unreachable;
+            defer lease.release();
+            job.done.set(std.testing.io);
+        }
+    };
+    var job: Job = .{ .budget = &io };
+    const thread = try std.Thread.spawn(.{}, Job.run, .{&job});
+    defer {
+        replay.release();
+        thread.join();
+    }
+    const start = platform_time.monotonicNs();
+    while (io.ingestDelayNs() == std.time.ns_per_ms) {
+        if (platform_time.monotonicNs() -| start > 2 * std.time.ns_per_s) return error.MissingReplayWaiter;
+        platform_time.yieldBriefly();
+    }
+    // Releasing foreground demand must wake the queued replay reader
+    // without first draining the active replay or checkpoint.
     for (&readers) |*r| r.release();
+    try job.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
     try std.testing.expectEqual(3, io.limit(.replay));
+    var next = try io.acquire(.replay, null, null);
+    next.release();
     try std.testing.expectEqual(std.time.ns_per_ms, io.ingestDelayNs());
 }
 
@@ -1237,6 +1321,7 @@ pub const ResourceManager = struct {
     storage_io: StorageIo = .{},
     dense_checkpoint_during_capture: bool = false,
     dense_checkpoint_yield: bool = false,
+    dense_defer_age_repack: bool = false,
     dense_deferred_source_capture: bool = false,
     dense_coalesced_replay_deletes: bool = false,
     dense_reused_delete_vectors: bool = false,
@@ -1354,6 +1439,7 @@ pub const ResourceManager = struct {
             .dense_certified_subgroups = dense_perf.enabled("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"),
             .storage_io = .{ .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO") },
             .dense_checkpoint_during_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE"),
+            .dense_defer_age_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_AGE_REPACK"),
             .dense_checkpoint_yield = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD"),
             .dense_deferred_source_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"),
             .dense_coalesced_replay_deletes = dense_perf.enabled("ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES"),

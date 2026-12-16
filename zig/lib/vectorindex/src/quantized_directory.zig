@@ -1610,6 +1610,15 @@ pub const VerifiedReader = struct {
         return index < self.verification.len and self.verification[index].load(.acquire) == unknown;
     }
 
+    /// A successor can own a hot copy before verifying its own mapping.
+    /// Only the search path consumes that copy. Maintenance still verifies
+    /// the original representation independently.
+    pub fn hotSearchReady(self: *const VerifiedReader, index: usize) bool {
+        if (self.hot.limit == 0 or index >= self.verification.len) return false;
+        const slots = self.hot.slots.load(.acquire) orelse return false;
+        return slots[index].phase.load(.acquire) == .ready;
+    }
+
     pub fn canGroupColdEntry(self: *const VerifiedReader, index: usize) bool {
         return self.mapped_checksum_reads and self.needsVerificationAt(index) and self.reader.projectionRange(index).len == 0;
     }
@@ -2925,7 +2934,9 @@ test "hot posting copies share a hard budget across generations and refuse corru
                 same.hot.counter = &used;
                 same.mapped_checksum_reads = true;
                 same.enableHotLeaves(limit);
+                try std.testing.expect(!same.hotSearchReady(0));
                 try std.testing.expect(same.inheritHotLeaves(&old));
+                try std.testing.expect(same.hotSearchReady(0));
                 try std.testing.expectEqual(copied.codes.ptr, (try same.getSearchAt(0, 7)).codes.ptr);
                 try std.testing.expect(!same.inheritHotLeaves(&old));
             }
