@@ -1410,8 +1410,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             {
                                 const key = try intent.receiptKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
                                 errdefer alloc.free(key);
-                                const receipt = intent.newReceipt(&encoded);
-                                const value = try alloc.dupe(u8, &receipt);
+                                const receipt: []const u8 = if (only_incomplete_assets) &intent.incompleteReceipt(&encoded) else &intent.newReceipt(&encoded);
+                                const value = try alloc.dupe(u8, receipt);
                                 errdefer alloc.free(value);
                                 try artifact_writes.append(alloc, .{ .key = key, .value = value });
                             }

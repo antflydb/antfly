@@ -21642,6 +21642,7 @@ fn applyAssetProducerBatchOutput(
 }
 
 const ExtractionReprocess = struct {
+    only_incomplete: bool = false,
     pending: bool = false,
     sequence: u64 = 0,
 };
@@ -21681,7 +21682,7 @@ fn runtimeDocumentExtractionReprocess(
     defer if (receipt) |raw| runtime.alloc.free(raw);
     if (receipt) |raw| if (intent.receiptSequence(raw, requested)) |sequence| {
         if (!intent.isPublished(sequence, target, published.reprocess_sequence, published.generation))
-            return .{ .pending = true, .sequence = sequence };
+            return .{ .pending = true, .sequence = sequence, .only_incomplete = intent.incompleteOnly(raw) };
         return .{};
     };
     return .{ .pending = target > published.generation };
@@ -22109,7 +22110,15 @@ fn processDocumentExtractionAsset(
     );
     defer publication_spool.deinit();
 
+    var previous_state = RuntimeDocumentExtractionPreviousState{};
+    defer previous_state.deinit(runtime.alloc);
+    const resume_pdf = reprocess.only_incomplete and source_is_pdf and existing_state != null and existing_manifest != null and
+        documentExtractionStateFingerprintMatches(runtime.alloc, existing_state.?, source_fingerprint) and
+        documentExtractionStateHasChunkUnitFingerprints(runtime.alloc, existing_state.?) and
+        try @import("document_extraction_completion.zig").canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint);
+    if (resume_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
+        .resume_units = if (previous_state.recovered_from_store_scan) &.{} else previous_state.unit_descriptors,
         .runtime = runtime,
         .alloc = collection_alloc,
         .config = config,
@@ -22303,10 +22312,10 @@ fn processDocumentExtractionAsset(
         deletes.deinit(runtime.alloc);
     }
 
-    var previous_state = RuntimeDocumentExtractionPreviousState{};
-    defer previous_state.deinit(runtime.alloc);
-    if (existing_state) |state| {
-        previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, state);
+    if (!resume_pdf) {
+        if (existing_state) |state| {
+            previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, state);
+        }
     }
 
     var desired_unit_key_set = borrowedRuntimeKeySet(collection_alloc, desired_unit_keys.items) catch |err| {
@@ -23256,7 +23265,41 @@ pub const ReservedWorkingSetAllocator = struct {
 /// Stable, document-scoped PDF state. The object is heap allocated because the
 /// Reader retains allocator and cancellation-probe pointers into this object;
 /// moving it after initialization would invalidate those pointers.
+// One recovery allowance per document, shared across generated-text batches.
+// Charge elapsed render work only, excluding provider waits between windows.
+// The render lane owns this state until its future has joined.
+const PdfRenderRecovery = struct {
+    remaining_ns: ?u64 = null,
+
+    fn start(self: *@This(), timeout_ms: u64) void {
+        if (self.remaining_ns == null) self.remaining_ns = timeout_ms *| std.time.ns_per_ms;
+    }
+
+    fn cap(self: @This(), now: u64, deadline: u64) u64 {
+        return @min(deadline, now +| (self.remaining_ns orelse return deadline));
+    }
+
+    fn charge(self: *@This(), elapsed: u64) void {
+        if (self.remaining_ns) |*remaining| remaining.* -|= elapsed;
+    }
+};
+
+test "OCR timeout isolation cannot renew a document recovery allowance" {
+    var budget = PdfRenderRecovery{};
+    budget.charge(123);
+    try std.testing.expectEqual(@as(u64, 999), budget.cap(1, 999));
+    budget.start(1);
+    budget.charge(std.time.ns_per_ms - 17);
+    budget.start(10);
+    try std.testing.expectEqual(@as(u64, 117), budget.cap(100, 999));
+    try std.testing.expectEqual(@as(u64, 103), budget.cap(100, 103));
+    budget.charge(18);
+    budget.start(10);
+    try std.testing.expectEqual(@as(u64, 100), budget.cap(100, 999));
+}
+
 const RuntimePdfOcrCoordinator = struct {
+    recovery: PdfRenderRecovery = .{},
     owner_alloc: Allocator,
     budgeted: ?resource_manager_mod.BudgetedAllocator = null,
     reservation: ReservedWorkingSetAllocator,
@@ -25196,7 +25239,7 @@ const PdfWindowCompositeLease = struct {
         if (!self.scratch_admission_contended) return;
         switch (batch) {
             inline else => |value| for (value.results) |result| {
-                if (result.failure) |err| if (isPdfScratchPressure(err))
+                if (result.failure) |err| if (needsScratchRetry(result, err))
                     return error.ResourceTemporarilyUnavailable;
             },
         }
@@ -26088,6 +26131,18 @@ fn renderAdmittedPdfWindowBatchAlloc(
     return batch;
 }
 
+fn needsScratchRetry(result: anytype, err: anyerror) bool {
+    if (result.denial) |denial| if (denial.kind == .output) return false;
+    return isPdfScratchPressure(err);
+}
+
+test "PDF render scratch retry skips a retained output denial" {
+    var result = @import("antfly_pdf").PageRenderResult{ .page_number = 1, .denial = .{ .kind = .output, .requested = 9, .limit = 8, .live = 0, .width = 1, .height = 1 } };
+    try std.testing.expect(!needsScratchRetry(result, error.RenderWorkerMemoryLimitExceeded));
+    result.denial.?.kind = .shared;
+    try std.testing.expect(needsScratchRetry(result, error.RenderWorkerMemoryLimitExceeded));
+}
+
 fn isPdfScratchPressure(err: anyerror) bool {
     return err == error.RenderWorkerMemoryLimitExceeded or err == error.RenderBatchAdmissionExceeded;
 }
@@ -26106,7 +26161,7 @@ const PdfDeferredRenderRetry = struct {
         var count: usize = 0;
         switch (batch) {
             inline else => |value| for (value.results) |result| {
-                if (result.failure) |err| if (isPdfScratchPressure(err)) {
+                if (result.failure) |err| if (needsScratchRetry(result, err)) {
                     count += 1;
                 };
             },
@@ -26118,7 +26173,7 @@ const PdfDeferredRenderRetry = struct {
         var cursor: usize = 0;
         switch (batch) {
             inline else => |value| for (value.results, 0..) |result, index| {
-                if (result.failure) |err| if (isPdfScratchPressure(err)) {
+                if (result.failure) |err| if (needsScratchRetry(result, err)) {
                     selected[cursor] = plans[index];
                     indices[cursor] = index;
                     cursor += 1;
@@ -26182,7 +26237,7 @@ fn renderPdfWindowWithScratchRetry(renderer: anytype, lease: *PdfWindowComposite
     switch (batch) {
         inline else => |value| {
             for (value.results, 0..) |result, index| {
-                if (result.failure) |err| if (isPdfScratchPressure(err)) try failed.append(lease.owner_alloc, index);
+                if (result.failure) |err| if (needsScratchRetry(result, err)) try failed.append(lease.owner_alloc, index);
             }
         },
     }
@@ -26714,7 +26769,10 @@ fn pdfWindowCancellationProbe(preparer: anytype) document_extraction_mod.PdfCanc
     return .{ .context = preparer, .is_cancelled_fn = Preparer.isCancelled, .cancellation_error_fn = Probe.classify };
 }
 
+// Once an ordinary (non-speculative) window expires, isolate pages for
+// the rest of this document. All attempts retain the owner guard.
 const RuntimePdfRenderWindowPreparer = struct {
+    isolated: bool = false,
     runtime: *EnrichmentRuntime,
     // Snapshot the owner's guard before dispatch: shared consumers may change
     // runtime.active_provider_guard while a speculative window is rendering.
@@ -26745,6 +26803,23 @@ const RuntimePdfRenderWindowPreparer = struct {
         return pdfWindowCancellationProbe(self);
     }
 
+    fn prepareIsolated(self: *@This(), idx: usize) !RuntimePdfRenderWindow {
+        if (self.coordinator.recovery.remaining_ns != null) {
+            self.isolated = true;
+            self.batch_policy.render_items = 1;
+        }
+        return self.prepare(idx) catch |err| {
+            if (err != error.PdfRenderTimeout) return err;
+            try self.guard.check();
+            self.coordinator.recovery.start(self.runtime.syncWaitTimeoutMs());
+            const retry = self.batch_policy.collectionItems() > 1 and idx + 1 < self.units.len;
+            self.batch_policy.render_items = 1;
+            self.isolated = true;
+            if (!retry) return err;
+            return self.prepare(idx);
+        };
+    }
+
     fn prepare(self: *const @This(), start_index: usize) !RuntimePdfRenderWindow {
         return self.prepareMode(start_index, false);
     }
@@ -26752,9 +26827,14 @@ const RuntimePdfRenderWindowPreparer = struct {
     fn prepareMode(self: *const @This(), start_index: usize, speculative: bool) !RuntimePdfRenderWindow {
         try self.guard.check();
         if (self.lifecycle.isCancelled() or self.cancel_requested.load(.acquire)) return error.Canceled;
+        const started = platform_time.monotonicNs();
+        const recovery = &self.coordinator.recovery;
+        if (recovery.remaining_ns == 0) return error.PdfRenderTimeout;
+        defer recovery.charge(platform_time.monotonicNs() -| started);
         self.coordinator.beginOperation(self.runtime.syncWaitTimeoutMs());
+        self.coordinator.deadline.deadline_ns = recovery.cap(started, self.coordinator.deadline.deadline_ns);
         self.coordinator.session.setCancellationProbe(self.cancellationProbe());
-        if (!speculative) if (self.runtime.document_prefetch) |pipeline| {
+        if (!speculative and !self.isolated) if (self.runtime.document_prefetch) |pipeline| {
             if (pipeline.takeWindow(self.source_fingerprint, self.producer_config_json, self.batch_policy, self.config, self.source_bytes, self.units, start_index, self.use_borrowed_rasters)) |window| return window;
         };
         const available_bytes = try self.coordinator.availableRenderBytes();
@@ -27043,6 +27123,11 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
         if (pdf_prefetch_future) |*future| {
             if (pdf_prefetch_io) |io| future.await(io);
         }
+        // The shared session outlives this batch and its stack-owned cancellation flag.
+        if (pdf_window_preparer) |*preparer| {
+            const coordinator = preparer.coordinator;
+            coordinator.session.setCancellationProbe(coordinator.deadline.probe());
+        }
         if (pdf_prefetch_job.window) |*window| window.deinit();
         const content_alloc = if (pdf_render_window) |*window| window.allocator() else working_alloc;
         clearRuntimeGeneratedTextBatchParts(content_alloc, &parts_values);
@@ -27128,22 +27213,42 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                             // bounded backpressure preserves serial behavior.
                             try checkPdfPrefetchRetry(err);
                             window_started_ns = runtime.clock.nowRealtimeNs();
-                            pdf_render_window = preparer.prepare(idx) catch |sync_err| {
-                                logRuntimePdfRenderWindowProfile(runtime, source_fingerprint, units, &.{}, null, @errorName(sync_err), window_started_ns);
-                                return sync_err;
-                            };
                         } else {
                             pdf_render_window = pdf_prefetch_job.window orelse return error.MissingPdfRenderWindow;
                             pdf_prefetch_job.window = null;
                         }
-                    } else {
-                        pdf_render_window = preparer.prepare(idx) catch |err| {
+                    }
+                    if (pdf_render_window == null) {
+                        pdf_render_window = preparer.prepareIsolated(idx) catch |err| {
                             logRuntimePdfRenderWindowProfile(runtime, source_fingerprint, units, &.{}, null, @errorName(err), window_started_ns);
+                            if (err == error.PdfRenderTimeout) {
+                                try preparer.guard.check();
+                                if (preparer.lifecycle.isCancelled() or preparer.cancel_requested.load(.acquire)) return error.EnrichmentWaitCanceled;
+                                try setRuntimeGeneratedUnitFailureStage(alloc, &units[idx], kind, "render");
+                                try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, err);
+                                continue;
+                            }
                             return err;
                         };
                     }
                     if (pdf_render_window.?.deferred_render != null) preparer.coordinator.beginOperation(runtime.syncWaitTimeoutMs());
-                    try PdfDeferredRenderRetry.retryAfterRelease(&pdf_render_window.?.deferred_render, runtime, &preparer.coordinator.session, pdf_render_window.?.lease, &pdf_render_window.?.batch, preparer.cancellationProbe());
+                    PdfDeferredRenderRetry.retryAfterRelease(&pdf_render_window.?.deferred_render, runtime, &preparer.coordinator.session, pdf_render_window.?.lease, &pdf_render_window.?.batch, preparer.cancellationProbe()) catch |err| {
+                        if (err != error.PdfRenderTimeout) return err;
+                        try preparer.guard.check();
+                        if (preparer.lifecycle.isCancelled() or preparer.cancel_requested.load(.acquire)) return error.EnrichmentWaitCanceled;
+                        preparer.coordinator.recovery.start(runtime.syncWaitTimeoutMs());
+                        preparer.isolated = true;
+                        // A deferred retry touches only scratch failures. Keep
+                        // the successful siblings and their original leases.
+                        switch (pdf_render_window.?.batch) {
+                            inline else => |batch| for (batch.results) |*result| {
+                                if (result.failure) |failure| if (needsScratchRetry(result.*, failure)) {
+                                    result.failure = err;
+                                    result.denial = null;
+                                };
+                            },
+                        }
+                    };
                     logRuntimePdfRenderWindowProfile(runtime, source_fingerprint, units, pdf_render_window.?.unit_indices, &pdf_render_window.?, null, window_started_ns);
                     pdf_render_cursor = 0;
 
@@ -27155,7 +27260,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                         .started_ns = runtime.clock.nowRealtimeNs(),
                     };
                     var prefetch = PdfWindowPrefetchStart{
-                        .io = if (next_start_index < units.len and generatedPdfRenderPrefetchBatches() != 0) pdf_prefetch_io else null,
+                        .io = if (!preparer.isolated and next_start_index < units.len and generatedPdfRenderPrefetchBatches() != 0) pdf_prefetch_io else null,
                         .context = &pdf_prefetch_job,
                         .run_fn = RuntimePdfRenderWindowPrefetch.run,
                         .future = &pdf_prefetch_future,
@@ -27180,7 +27285,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                             logRuntimeOcrRenderProfile(runtime, source_fingerprint, unit.page_number, config.ocr_render_dpi, null, null, null, null, batch_result.render_elapsed_ns, @errorName(err));
                             if (!shouldIsolateOcrPageRenderFailure(err)) return err;
                             try setRuntimeGeneratedUnitFailureStage(alloc, &units[idx], kind, "render");
-                            try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, err);
+                            try markOcrRenderFailure(alloc, &units[idx], method, err, batch_result, config.pdf_render_max_inflight_bytes);
                             if (err == error.RenderedPageOutputTooLarge) {
                                 const previous = units[idx].extraction_warning.?;
                                 const detail = try std.fmt.allocPrint(alloc, "{s} (producer allowance {d} bytes, effective page cap {?d} bytes, codecs {s})", .{ previous, admitted_batch_policy.pdfAttachmentLimit(), batch_result.max_output_bytes, @tagName(admitted_batch_policy.pdf_codecs) });
@@ -27202,7 +27307,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                             logRuntimeOcrRenderProfile(runtime, source_fingerprint, unit.page_number, config.ocr_render_dpi, null, null, null, null, batch_result.render_elapsed_ns, @errorName(err));
                             if (!shouldIsolateOcrPageRenderFailure(err)) return err;
                             try setRuntimeGeneratedUnitFailureStage(alloc, &units[idx], kind, "render");
-                            try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, err);
+                            try markOcrRenderFailure(alloc, &units[idx], method, err, batch_result, config.pdf_render_max_inflight_bytes);
                             continue;
                         }
                         const rendered_page = try takeRuntimePdfOcrPage(alloc, &units[idx], batch_result);
@@ -28156,6 +28261,19 @@ fn isDocumentWideOcrFailure(err: anyerror) bool {
     };
 }
 
+// The worker already attempted in-grant growth and serial replay. Only a
+// proven hard ceiling is terminal. Contended reservations remain retryable.
+fn markOcrRenderFailure(alloc: Allocator, unit: *document_extraction_mod.Unit, method: []const u8, err: anyerror, result: anytype, max_scratch: usize) !void {
+    const denial = result.denial orelse return markRuntimeGeneratedUnitTextFailure(alloc, unit, method, .ocr, err);
+    const terminal = denial.kind == .output or (denial.kind == .scratch and denial.limit >= max_scratch) or
+        (denial.kind == .shared and denial.limit >= max_scratch and denial.requested > max_scratch);
+    try markRuntimeGeneratedUnitTextFailureNamed(alloc, unit, method, .ocr, @errorName(err), !terminal and isRetryableEnrichmentError(err));
+    const previous = unit.extraction_warning.?;
+    const detail = try std.fmt.allocPrint(alloc, "{s}; budget={s} limit={d} live={d} requested={d} width={d} height={d} elapsed_ns={d}", .{ previous, @tagName(denial.kind), denial.limit, denial.live, denial.requested, denial.width, denial.height, result.render_elapsed_ns });
+    alloc.free(previous);
+    unit.extraction_warning = detail;
+}
+
 fn shouldIsolateOcrPageRenderFailure(err: anyerror) bool {
     // Rendering is local to one page and performs no remote I/O, so decoder,
     // validation, and platform-renderer failures are deterministic for that
@@ -28831,7 +28949,46 @@ fn runtimeGeneratedTextKind(config: document_extraction_mod.Config, route_type: 
     return null;
 }
 
+fn resumableOcrPage(a: Allocator, page: document_extraction_mod.Unit) !bool {
+    if (!page.ocr_attempted or page.ocr_failure_stage != null or page.ocr_failure_retryable != null) return false;
+    const status = page.extraction_status orelse return false;
+    if (!page.ocr_used) {
+        const blank = std.mem.trim(u8, page.text, &std.ascii.whitespace).len == 0;
+        return std.mem.eql(u8, status, if (blank) "completed_no_text" else "completed_embedded_preferred");
+    }
+    if (!std.mem.eql(u8, status, "completed")) return false;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    return !try @import("antfly_documents").tabular.unresolvedOcr(scratch.allocator(), page.text);
+}
+
+test "OCR resume retains successful blank and embedded pages but rejects inconsistent outcomes" {
+    const a = std.testing.allocator;
+    var page = document_extraction_mod.Unit{
+        .unit_id = &.{},
+        .unit_type = &.{},
+        .method = &.{},
+        .text = &.{},
+        .ocr_attempted = true,
+        .extraction_status = @constCast("completed_no_text"),
+    };
+    try std.testing.expect(try resumableOcrPage(a, page));
+    page.text = @constCast("native");
+    try std.testing.expect(!try resumableOcrPage(a, page));
+    page.extraction_status = @constCast("completed_embedded_preferred");
+    try std.testing.expect(try resumableOcrPage(a, page));
+    page.ocr_failure_stage = @constCast("reader");
+    try std.testing.expect(!try resumableOcrPage(a, page));
+    page.ocr_failure_stage = null;
+    page.ocr_used = true;
+    page.extraction_status = @constCast("completed");
+    try std.testing.expect(try resumableOcrPage(a, page));
+    page.text = @constCast("<table>");
+    try std.testing.expect(!try resumableOcrPage(a, page));
+}
+
 const RuntimeDocumentExtractionCollectContext = struct {
+    resume_units: []const DocumentExtractionUnitDescriptor = &.{},
     runtime: *EnrichmentRuntime,
     /// Owns every retained collection allocation and charges its actual
     /// allocator capacity directly to the document-extraction resource slice.
@@ -28911,6 +29068,34 @@ const RuntimeDocumentExtractionCollectContext = struct {
     fn onUnit(ptr: *anyopaque, unit: *document_extraction_mod.Unit) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const generated_kind = runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
+        if (generated_kind == .ocr and self.resume_units.len != 0 and try self.resumePage(unit)) return;
+        return self.acceptUnit(unit, generated_kind);
+    }
+
+    // Load one page at a time. Never trust ordinal alone or carry forward
+    // missing, damaged, incomplete, or ambiguous output.
+    fn resumePage(self: *@This(), unit: *document_extraction_mod.Unit) !bool {
+        const number = unit.page_number orelse return false;
+        if (number == 0 or number > self.resume_units.len) return false;
+        const descriptor = self.resume_units[number - 1];
+        const a = self.alloc;
+        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return false;
+        defer ref.deinit(a);
+        if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, self.doc_key) or !std.mem.eql(u8, ref.name, self.artifact_name) or
+            !std.mem.eql(u8, ref.unit_id orelse return false, unit.unit_id)) return false;
+        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return false;
+        defer a.free(bytes);
+        var saved = @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = self.doc_key, .producer = self.artifact_name, .unit = unit.unit_id, .fingerprint = descriptor.fingerprint }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        defer saved.deinit();
+        if (saved.unit.page_number != number or !try resumableOcrPage(a, saved.unit)) return false;
+        try self.acceptUnit(&saved.unit, null);
+        return true;
+    }
+
+    fn acceptUnit(self: *@This(), unit: *document_extraction_mod.Unit, generated_kind: ?RuntimeGeneratedUnitTextKind) !void {
         if (generated_kind) |kind| {
             if (self.pending_generated_kind != null and self.pending_generated_kind.? != kind) {
                 try self.flushPendingGeneratedText();

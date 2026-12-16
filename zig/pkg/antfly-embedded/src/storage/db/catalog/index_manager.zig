@@ -55097,6 +55097,9 @@ test "detached posting input pins native references across source replacement an
     try std.testing.expectEqual(@as(usize, 0), prepared.input_rows);
     try std.testing.expect(entry.apply_mutex.tryLock());
     entry.apply_mutex.unlock();
+    // Prepared vectors are in the index's rotated coordinate system.
+    var expected: [2]f32 = undefined;
+    _ = prepared.rot.transform(&.{ 1, 2 }, &expected);
     // CURRENT now contains a tombstone. Detached work must retain the old
     // source and old metadata, never consult this replacement generation.
     try ann.appendBatch(2, &.{.{ .kind = .tombstone, .key = artifact_key, .source_sequence = 2, .revision = 2 }}, 2, .{});
@@ -55104,7 +55107,7 @@ test "detached posting input pins native references across source replacement an
     manager.installVectorBlockGeneration(next);
     try std.testing.expect(try manager.remove(&primary, "model"));
     try prepared.build();
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, prepared.vectors);
+    try std.testing.expectEqualSlices(f32, &expected, prepared.vectors);
     try std.testing.expectEqual(@as(usize, 1), prepared.input_rows);
     try std.testing.expect(prepared.input == null);
     const result = try manager.publishPreparedDensePostingRefresh(prepared);
