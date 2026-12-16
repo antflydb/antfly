@@ -364,6 +364,7 @@ pub const RoutingGeneration = struct {
     refs: std.atomic.Value(usize) = .init(1),
     alloc: std.mem.Allocator,
     indexed: RoutingSession,
+    frontiers: []@import("search_cohort.zig").Frontier = &.{},
 
     pub fn create(alloc: std.mem.Allocator, snapshot: metadata_api.CatalogRoutingSnapshot, budget: RoutingBudget) !*RoutingGeneration {
         const self = try alloc.create(RoutingGeneration);
@@ -374,6 +375,9 @@ pub const RoutingGeneration = struct {
             .value = try cloneRoutingSnapshot(alloc, snapshot, budget),
         };
         self.indexed = try RoutingSession.initOwned(alloc, emptyCatalogSource(), owned, false, budget);
+        errdefer self.indexed.deinit();
+        self.frontiers = try alloc.alloc(@import("search_cohort.zig").Frontier, self.indexed.snapshot.value.tables.len);
+        @memset(self.frontiers, .{});
         return self;
     }
 
@@ -391,6 +395,7 @@ pub const RoutingGeneration = struct {
         std.debug.assert(previous > 0);
         if (previous != 1) return;
         const alloc = self.alloc;
+        alloc.free(self.frontiers);
         self.indexed.deinit();
         alloc.destroy(self);
     }
@@ -632,6 +637,15 @@ pub const RoutingSession = struct {
                 ns.table_id != view.table_id or ns.range_id != range or ns.shard_id != metadata_table_manager.rangeDocIdentityShardId(record.*))
                 return error.CatalogGenerationChanged;
         }
+    }
+
+    // Only shared generations can witness an earlier coordinated read.
+    // Keep mutable state separate from the copyable routing projection.
+    pub fn rankedFrontier(self: *const RoutingSession, table_id: u64) ?*@import("search_cohort.zig").Frontier {
+        const generation = self.generation orelse return null;
+        const index = self.table_id_indexes.get(table_id) orelse return null;
+        if (index >= generation.frontiers.len) return null;
+        return &generation.frontiers[index];
     }
 
     pub fn tableRanges(self: *const RoutingSession, table_id: u64) []const *const metadata_table_manager.RangeRecord {

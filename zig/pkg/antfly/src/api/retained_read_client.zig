@@ -128,13 +128,14 @@ pub const Client = struct {
             var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
             const revision = parsed.value.ranked_revision orelse return error.InvalidRetainedReadResponse;
-            if (revision.read_revision != revision.target_revision) return error.CatalogGenerationChanged;
+            if (revision.read_revision > revision.target_revision or (revision.read_revision < revision.target_revision and revision.publication == null)) return error.CatalogGenerationChanged;
             if (c.schema_version != 0 and revision.schema_version != c.schema_version) return error.SchemaVersionChanged;
             self.proof.schema_version = revision.schema_version;
             self.proof.read_revision = revision.read_revision;
             self.proof.target_revision = revision.target_revision;
             self.proof.identity_generation = revision.identity_generation;
             self.proof.range_digest = revision.range_digest;
+            self.proof.publication = revision.publication;
             self.pinned = true;
         }
 
@@ -161,7 +162,7 @@ pub const Client = struct {
             const c = self.client;
             var response = try self.invoke(a, .{ .operation = .ranked_search, .schema_version = c.schema_version, .token = c.token, .ranked_lists = lists });
             defer response.deinit(a);
-            var result = try @import("antfly_local_sources").api_local_query_contract.parsePinnedSearchResult(a, response.body, self.proof.read_revision);
+            var result = try @import("antfly_local_sources").api_local_query_contract.parsePinnedSearchResult(a, response.body, self.proof.read_revision, self.proof.target_revision);
             errdefer result.deinit();
             if (self.cancelled) |token| try token.check();
             return result;
