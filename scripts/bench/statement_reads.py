@@ -70,10 +70,12 @@ def main():
     parser.add_argument("binary", type=Path, help="built storage test executable")
     parser.add_argument("directory", type=Path, help="new directory for raw logs")
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--rate", type=int, default=200)
+    parser.add_argument(
+        "--rate", type=int, default=200, help="writes/sec, 0 for unpaced ingestion"
+    )
     args = parser.parse_args()
-    if args.rounds < 1 or args.rate < 1:
-        parser.error("rounds and rate must be positive")
+    if args.rounds < 1 or args.rate < 0:
+        parser.error("rounds must be positive and rate must be nonnegative")
     args.directory.mkdir(parents=True)
     env = dict(
         os.environ,

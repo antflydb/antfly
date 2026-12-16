@@ -24,7 +24,9 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify hybrid significant-term counts and scores on Lite and LSM during physical text replacement. See the scoped background regression below.
 - [x] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
 - [x] Reduce grouped scalar assets and passages by source parent. Check projected labels across replacement and paused replay.
-- [ ] Cover multiple vector lists, multiple text indexes, unit grouping, background statistics and joins with compatible readers.
+- [x] Verify multiple vector lists with one text reader, including duplicate physical indexes, independent replay and pressure.
+- [x] Verify the pending primary enrollment race and repeat mixed reads on both engines.
+- [ ] Cover standalone multi-vector queries, multiple text indexes, unit grouping, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [ ] Verify candidate limits, allocation failures and cleanup of partially built results.
@@ -560,3 +562,90 @@ The locked comparison invokes the internal executor directly and can return stal
 - Bind all query callbacks to the lease, including hierarchy and deferred projection. Verify hybrid participation before advertising vector support.
 - Verify the parser and response contract through each deployed HTTP route and its storage owner. Gate the Sources adapter on a positive capability for that route. Never downgrade a malformed proof.
 - Run the embedded storage tests on both branches. Also exercise the real public route during sustained multi-source writes, slow readers, replacement, deletes, revocation, cancellation and shutdown. Require matching versions, convergence, bounded retained bytes and no response failures due solely to advancing the target.
+
+## Hybrid reads with multiple vector lists
+
+Before this change (main `76fff37afc`, v0.3.x `602c87a61e`), the
+two-engine regression returned `UnsupportedQueryRequest`. Each statement now
+owns one pin per distinct vector index. List order and duplicate weighting
+remain part of scoring. An incomplete capture releases its partial readers
+before trying a previously published set. All legs must agree on the text
+snapshot, identity, schema, root and revision. When replay finishes out of
+order, the last completion revisits recently requested peers. Demand expires
+after the retention window. Hard pressure can release owner references
+without invalidating a running statement.
+
+## Replay selection during primary enrollment
+
+One Lite stress run returned the wrong key and a hidden payload at revision
+17. Twenty-four further rounds per branch did not repeat it. A separate
+deterministic test pauses replay, opens a candidate primary, advances the
+store and makes replay choose its input before the candidate enters the
+pending slot. Both branches accepted revision 1 after replay selected 2.
+This demonstrates a race, without identifying the exact interleaving of
+the earlier stress failure or establishing a production cause.
+
+Replay advances an epoch under the pending slot mutex when choosing input.
+A request samples the epoch before opening the transaction and checks it
+again at installation. A conflict releases the candidate and keeps the
+existing publication. No storage operation runs under that mutex.
+
+Both branches passed all 38 storage tests and four ranked API cases after the fence. Each binary
+also passed 35 consecutive repetitions of eight tests covering enrollment,
+mixed reads, multi-vector fusion and text and hybrid aggregation on Lite
+and LSM. Run the following from each branch's Zig directory with the
+storage test binary from the build above. Use separate output directories.
+
+```sh
+python3 ../scripts/bench/statement_reads.py "$binary" unpaced --rounds 2 --rate 0
+python3 ../scripts/bench/statement_reads.py "$binary" paced --rounds 2 --rate 200
+```
+
+Stripped Debug, two rows swapped by one writer. Each round runs 512
+queries per case unpaced or 4,096 paced. Rates and p99 are medians,
+lag and convergence time are maxima, and errors count incorrect hits
+across both rounds. Only native reads report revisions, so locked
+lag is unmeasured. The locked path checks count and payload while
+the native path also checks the document key against revision parity.
+
+| Branch | Write cap | Engine | Load | Path | QPS | p99 ms | Writes/s | Lag | Catch-up µs | Errors |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| main | 0 | LSM | read | native | 10944 | 0.151 | 0.0 | 0 | 1 | 0 |
+| main | 0 | LSM | read | locked | 11348 | 0.165 | 0.0 | 0 | 0 | 0 |
+| main | 0 | LSM | mixed | native | 1186 | 2.220 | 1333.5 | 48 | 6888 | 0 |
+| main | 0 | LSM | mixed | locked | 1212 | 3.640 | 887.0 | 0 | 7924 | 765 |
+| main | 0 | Lite | read | native | 9528 | 0.203 | 0.0 | 0 | 0 | 0 |
+| main | 0 | Lite | read | locked | 9926 | 0.216 | 0.0 | 0 | 0 | 0 |
+| main | 0 | Lite | mixed | native | 3320 | 1.052 | 1430.0 | 9 | 3331 | 0 |
+| main | 0 | Lite | mixed | locked | 1878 | 1.879 | 733.5 | 0 | 56803 | 842 |
+| main | 200 | LSM | read | native | 10712 | 0.134 | 0.0 | 0 | 0 | 0 |
+| main | 200 | LSM | read | locked | 11204 | 0.192 | 0.0 | 0 | 0 | 0 |
+| main | 200 | LSM | mixed | native | 6356 | 0.827 | 188.0 | 2 | 3810 | 0 |
+| main | 200 | LSM | mixed | locked | 5379 | 1.408 | 187.0 | 0 | 3315 | 5934 |
+| main | 200 | Lite | read | native | 10294 | 0.135 | 0.0 | 0 | 0 | 0 |
+| main | 200 | Lite | read | locked | 9524 | 0.284 | 0.0 | 0 | 0 | 0 |
+| main | 200 | Lite | mixed | native | 3364 | 0.629 | 113.5 | 2 | 2463 | 0 |
+| main | 200 | Lite | mixed | locked | 2685 | 1.181 | 113.0 | 0 | 50298 | 4812 |
+| v0.3.x | 0 | LSM | read | native | 10816 | 0.143 | 0.0 | 0 | 0 | 0 |
+| v0.3.x | 0 | LSM | read | locked | 11592 | 0.130 | 0.0 | 0 | 1 | 0 |
+| v0.3.x | 0 | LSM | mixed | native | 1381 | 1.679 | 1490.0 | 52 | 9949 | 0 |
+| v0.3.x | 0 | LSM | mixed | locked | 1176 | 2.173 | 856.5 | 0 | 12638 | 755 |
+| v0.3.x | 0 | Lite | read | native | 10116 | 0.136 | 0.0 | 0 | 1 | 0 |
+| v0.3.x | 0 | Lite | read | locked | 9938 | 0.136 | 0.0 | 0 | 1 | 0 |
+| v0.3.x | 0 | Lite | mixed | native | 369 | 8.424 | 362.5 | 14 | 18077 | 0 |
+| v0.3.x | 0 | Lite | mixed | locked | 387 | 5.366 | 383.5 | 0 | 49031 | 543 |
+| v0.3.x | 200 | LSM | read | native | 10400 | 0.194 | 0.0 | 0 | 1 | 0 |
+| v0.3.x | 200 | LSM | read | locked | 11186 | 0.177 | 0.0 | 0 | 0 | 0 |
+| v0.3.x | 200 | LSM | mixed | native | 6849 | 0.694 | 190.5 | 2 | 6103 | 0 |
+| v0.3.x | 200 | LSM | mixed | locked | 4741 | 1.495 | 187.0 | 0 | 9748 | 6246 |
+| v0.3.x | 200 | Lite | read | native | 9906 | 0.161 | 0.0 | 0 | 1 | 0 |
+| v0.3.x | 200 | Lite | read | locked | 9803 | 0.165 | 0.0 | 0 | 1 | 0 |
+| v0.3.x | 200 | Lite | mixed | native | 5280 | 1.433 | 188.0 | 3 | 6218 | 0 |
+| v0.3.x | 200 | Lite | mixed | locked | 2998 | 2.344 | 186.0 | 0 | 4133 | 6344 |
+
+All 73,728 native queries across the two branches matched. Paced
+mixed reads improved throughput and p99 on both engines. Unpaced Lite
+on v0.3.x had worse native p99 (8.424 ms vs 5.366 ms), with 7.667 ms
+at p99 for admission wait alone. The write rates varied substantially
+between runs. LSM read-only throughput remained slower. Repeat at
+matched load in an optimized build before drawing capacity conclusions.
