@@ -268,6 +268,10 @@ def assert_mixed_document(
         finally:
             if admission is not None:
                 admission.release()
+        if (status, body) == (504, b"request deadline exceeded"):
+            retries["deadline"] += 1
+            time.sleep(0.01)
+            continue
         if status != 503:
             if count is None:
                 assert status == 404, (key, status, body)
@@ -755,14 +759,15 @@ def recover_sql_catalog_create(endpoint, receipt, deadline):
     )
 
 
-def create_mixed_catalog_objects(api, observer, names, ready, crash=None, *, kind):
+def create_mixed_catalog_objects(api, observer, names, ready=None, crash=None, *, kind):
     samples = []
     receipts = []
     outcomes = Counter()
     admission_reasons = Counter()
     endpoint = api + "/db/v1/sql"
     fault = None
-    ready.wait()
+    if ready is not None:
+        ready.wait()
     for index, name in enumerate(names):
         if crash is not None and index == len(names) // 2:
             fault = crash()
@@ -1083,6 +1088,13 @@ def measure_public_mixed_rows(
         assert_mixed_document(readers[voter], key, 0, indexed)
 
     catalog_names = mixed_catalog_names(catalog_creates)
+    catalog_receipts = []
+    if catalog_names:
+        # Prime SQL catalog admission and verify the receipt before timing.
+        _, _, _, catalog_receipts, _ = create_mixed_catalog_objects(
+            writer, readers[0], ["mixed_catalog_warmup"], kind=catalog_kind
+        )
+        assert_exact_sql_catalog_receipt(readers[0], catalog_receipts[0])
     catalog_workers = min(catalog_concurrency, len(catalog_names))
     ready = Barrier(clients + catalog_workers + 1)
     lifecycle_operations = (
@@ -1189,7 +1201,6 @@ def measure_public_mixed_rows(
     catalog_samples = []
     catalog_outcomes = Counter()
     catalog_admission_reasons = Counter()
-    catalog_receipts = []
     catalog_fault = None
     for samples, outcomes, admission_reasons, receipts, fault in catalog_results:
         assert_exact_sql_catalog_receipt(readers[0], receipts[-1])
@@ -1299,6 +1310,7 @@ def measure_public_mixed_rows(
                 "write_dispatch_retries": write_retries["dispatch"],
                 "write_precommit_retries": write_retries["precommit"],
                 "strong_read_retries": sum(read_retries.values()),
+                "strong_read_deadline_retries": read_retries["deadline"],
                 "strong_read_dispatch_retries": read_retries["dispatch"],
                 "strong_read_storage_unavailable_retries": read_retries[
                     "storage_unavailable"

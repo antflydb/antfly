@@ -281,12 +281,13 @@ strong point read on a different voter. The timed workload emits operations
 per second and separate update and read latency percentiles as JSON. Initial
 seeding, final verification, cleanup, and the rest of the recovery suite are
 outside the timed interval. The client retries explicitly unavailable strong
-reads within eight seconds and honors `Retry-After` for writes rejected by the
-public admission gate within a 35-second write budget. It also retries the
-HTTP/1 `REQUEST_DISPATCH_UNAVAILABLE` response within the same budget. This
+reads and read deadline responses within eight seconds. It honors `Retry-After`
+for writes rejected by the public admission gate within a 35-second write budget.
+It also retries HTTP/1 `REQUEST_DISPATCH_UNAVAILABLE` within the same budget. This
 response identifies transport rejection before the application handler ran.
-For concurrent catalog creates, the harness retries SQL execution capacity
-rejections when the server explicitly reports that the one-shot statement
+For concurrent catalog creates, the harness verifies one warm-up receipt before
+timing and checks it again after the cold restart. It retries SQL execution
+capacity rejections when the server explicitly reports that the one-shot statement
 was never admitted. It honors `Retry-After` within the original request
 budget. If SQL instead returns an unknown mutation outcome with a receipt,
 the harness looks up that receipt.
