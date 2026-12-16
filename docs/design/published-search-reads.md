@@ -1,5 +1,39 @@
 # Published search reads
 
+## Living requirements checklist
+
+Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
+
+### Active capability — statement-consistent aggregations
+
+- [x] Compute primary text buckets and nested metrics over the complete scoped domain on Lite and LSM. Preserve the original page and projection during replacement. See the primary aggregation section for embedded and bound API checks.
+- [x] Union primary text matches with one dense window on Lite and LSM. Deduplicate overlaps and preserve filters and freshness through replay lag.
+- [ ] Check hybrid bucket scores and index replacement during reduction.
+- [ ] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
+- [ ] Cover multiple vector lists, multiple text indexes, grouped members, background statistics and joins with compatible readers.
+- [ ] Verify empty domains, count-only queries, candidate limits, cancellation, and cleanup of partially built results.
+- [ ] Verify implicit and explicit public responses across the Lite C API, bound, hosted and provisioned routes. Prove shard and Lake reductions use compatible frontiers.
+- [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
+
+### Native statement ownership
+
+- [x] Exercise single primary text, single dense and one text plus one dense reader on Lite and LSM independently of Cloud. Check projected documents and writer progress during paused reads.
+- [x] Verify primary highlights, omitted source fields and cancellation on both engines.
+- [ ] Finish consistent defaults across all ranked shapes, including derived highlights, deferred projection and scoped predicates. Bind schema, identity, primary and all index readers once. Release apply before execution.
+- [ ] Verify shared copy-on-write deletion masks and immutable segment lifetimes across updates, deletes, replacement, compaction and cancellation.
+- [ ] Close missed publication windows during ingestion and index replacement. Coalesce replay work, preserve the last compatible view and account for retained pages, segments and obsolete files without per-commit pins or database copies.
+- [ ] Verify bounded minimum waits, optional retained snapshots, and separate consistency and freshness diagnostics across supported routes.
+- [ ] Coordinate distributed shard frontiers and Lake manifest, segment and WAL boundaries. Test incompatible frontiers and partial acquisition cleanup.
+- [ ] Recheck current authorization before delivery, including revocations during a slow read.
+
+### Qualification and consumers
+
+- [ ] Repeat embedded concurrency tests with continuous ingestion, slow readers, updates, deletes, replacement, cancellation and revocation. Require zero mixed revisions, unauthorized results or spurious rebuilding failures, writer progress and eventual convergence.
+- [ ] Compare throughput and p99 at matched read-only and mixed load on both branches. Bound memory and disk retention and verify recovery after restart.
+- [ ] Once storage evidence holds, remove normal Sources index probes, generation comparisons and consistency retries. Verify compatibility with older servers.
+- [ ] Keep publication and authorization in Colony. Verify JobsAF scheduling, progress, partial import recovery and provider permission renewal.
+- [ ] Verify grepaf and Nectar use public search and freshness diagnostics. Test Engineering, private Drive, Gmail, Calendar and delegated Slack across users. Separate confirmed production findings from local reproductions.
+
 ## Contract and rollout
 
 A ranked read can be consistent and behind. The reader must see the same document versions during scoring, filtering, grouping, highlighting and projection. Source authorization is always current and is checked again before delivery.
@@ -82,9 +116,17 @@ At 074e2ac2f1 and b7e5ea0810, an explicit published request with a terms aggrega
 
 For a supported primary text statement, ranking and aggregation share the same pinned index reader, document transaction, schema, analyzer and filter bindings. The storage owner reduces an already complete set of full rows directly. When the page is full, projected or incomplete, the owner uses the same text executor to collect full matching rows within the existing aggregation candidate budget. It checks completeness before reduction and preserves the original ranked page. An exact total from the expanded scan supersedes a page-local count. These scans can still materialize all matching rows up to the budget. Retained byte accounting and streaming reduction remain open.
 
-The local response metadata takes ownership of completed buckets and nested labels. A failed or unused result releases them itself. The Lite envelope can identify a primary hit as a member or a parent. Grouped derived members, background statistics, joins, hybrid aggregation domains and distributed merging still need distinct proofs. The legacy query lease remains available for unsupported implicit requests.
+The local response metadata takes ownership of completed buckets and nested labels. A failed or unused result releases them itself. The Lite envelope can identify a primary hit as a member or a parent. Grouped derived members, background statistics, joins, multiple vector windows and distributed merging still need distinct proofs. The legacy query lease remains available for unsupported implicit requests.
 
 The two embedded cases use a one-hit projected page, two matching keys and an excluded third key. A writer replaces a value after ranking while the old reader is paused. The old terms bucket has count 2 and sum 5. The next statement observes sum 9. Both branches passed all 27 focused tests and 50 further iterations per engine with no reported leaks. The `antfly-api-aggregation-test` suite also passed on both branches. Its bound local API case checks one encoded hit, a two-row sum and consistency metadata for implicit and explicit published requests. The separate C API entry points still need runtime verification.
+
+### Primary hybrid aggregations
+
+The dense executor records the selected document keys before fusion. The aggregation planner expands the text component on the captured reader and hydrates only the original dense window. Both legs retain their filters. The existing union deduplicates by document identity. Page projection does not restrict metric inputs.
+
+On both branches the initial embedded regression returned `UnsupportedQueryRequest` on Lite and LSM. The first repeat after adding hybrid reduction found a second failure on Lite, `DenseSnapshotNeedsPrimary`. Text publication can precede vector mapping writes at the same document revision. Lite now pairs the immutable text index with the primary transaction checked after vector replay. A retained reader continues to own its original pair.
+
+The regression forces text publication before vector replay. It checks a one-hit projected page, a sum of 12 for the complete union, 5 under the tenant filter, 12 during replay lag and 10 after the new nearest neighbor overlaps a text match. A paused reader still sees 12. The bound API fixture checks implicit and explicit reads with reciprocal rank fusion. These are local reproductions. They do not identify the cause of a specific production 503.
 
 ## Source-scoped scalar assets
 
