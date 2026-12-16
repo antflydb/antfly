@@ -371,6 +371,7 @@ pub const Results = struct {
             .index = existing.index,
             .layout = existing.layout,
             .scope = existing.scope,
+            .sparse_tail_bytes = existing.sparse_tail_bytes,
         } else null;
         errdefer if (archive) |value| value.file.close(self.io);
         return .{
@@ -405,6 +406,7 @@ pub const Results = struct {
         archive_buffer: [archive_buffer_len]u8 = undefined,
         buffered_frames: usize = 0,
         next_frame: usize = 0,
+        sparse_block: [Archive.Block.max_bytes]u8 = undefined,
 
         fn take(self: *JournalReader) !Frame {
             if (self.archive) |archive| if (self.archived_frames_read < archive.index - self.base) {
@@ -413,7 +415,7 @@ pub const Results = struct {
                     const first = self.base + self.archived_frames_read;
                     const remaining = archive.index - first;
                     self.next_frame = 0;
-                    const limit = if (archive.layout == .blocked_prefix) blocks_per_read * Archive.Block.capacity else 128;
+                    const limit = if (archive.layout.isBlocked()) blocks_per_read * Archive.Block.capacity else 128;
                     self.buffered_frames = @intCast(@min(limit, remaining));
                     const position = try archive.layout.length(self.base, first);
                     const end = try archive.layout.length(self.base, first + self.buffered_frames);
@@ -421,18 +423,23 @@ pub const Results = struct {
                     if (try archive.file.readPositionalAll(self.io, buffer, position) != buffer.len)
                         return error.InvalidApplicationResultsLength;
                 }
-                const record_offset = if (archive.layout == .blocked_prefix) blk: {
+                const record = if (archive.layout.isBlocked()) blk: {
                     const block = self.next_frame / Archive.Block.capacity;
                     const within = self.next_frame % Archive.Block.capacity;
-                    const start = block * Archive.Block.max_bytes;
+                    const start = block * archive.layout.blockLength(Archive.Block.capacity);
+                    const count = @min(Archive.Block.capacity, self.buffered_frames - block * Archive.Block.capacity);
+                    const encoded = self.archive_buffer[start..][0..archive.layout.blockLength(count)];
                     if (within == 0) {
-                        const count = @min(Archive.Block.capacity, self.buffered_frames - self.next_frame);
                         const first = self.base + self.archived_frames_read;
-                        try Archive.Block.verify(archive.scope, first, self.archive_buffer[start..][0..Archive.Block.encodedLen(count)]);
+                        if (archive.layout == .sparse_prefix) {
+                            try archive.expandSparseBlock(self.io, self.base, first, count, encoded, &self.sparse_block);
+                        } else {
+                            try Archive.Block.verify(archive.scope, first, encoded);
+                        }
                     }
-                    break :blk start + Archive.Block.header_size + within * record_len;
-                } else self.next_frame * record_len;
-                const record = self.archive_buffer[record_offset..][0..record_len];
+                    const records = if (archive.layout == .sparse_prefix) &self.sparse_block else encoded;
+                    break :blk records[Archive.Block.header_size + within * Archive.Block.record_size ..][0..Archive.Block.record_size];
+                } else self.archive_buffer[self.next_frame * record_len ..][0..record_len];
                 const index = self.base + self.archived_frames_read + 1;
                 const hash = if (archive.layout != .full_prefix) blk: {
                     const proof = self.proof orelse return error.WrongApplicationHistory;
@@ -496,7 +503,7 @@ pub const Results = struct {
         try input.seekTo(position);
         const file = try dir.createFile(io, Archive.filename, .{ .exclusive = true });
         defer file.close(io);
-        writeArchive(log, index, io, file, &input.interface, len, encoding, observer, .blocked_prefix) catch |err|
+        writeArchive(log, index, io, file, &input.interface, len, encoding, observer, .sparse_prefix) catch |err|
             return journalReadError(input, err);
     }
 
@@ -506,7 +513,7 @@ pub const Results = struct {
         var atomic = try dir.createFileAtomic(self.io, Archive.filename, .{ .replace = true });
         defer atomic.deinit(self.io);
         var input = std.Io.Reader.fixed(bytes);
-        try writeArchive(log, index, self.io, atomic.file, &input, bytes.len, encoding, self.observer, .blocked_prefix);
+        try writeArchive(log, index, self.io, atomic.file, &input, bytes.len, encoding, self.observer, .sparse_prefix);
         try atomic.replace(self.io);
         const archive = try Archive.open(self.io, dir, log);
         errdefer archive.file.close(self.io);
@@ -530,25 +537,34 @@ pub const Results = struct {
         std.crypto.hash.Blake3.hash(header[0..68], header[68..100], .{});
         var output_buffer: [64 * 1024]u8 = undefined;
         var output = file.writer(io, &output_buffer);
-        var block: Archive.Block.Writer = .{ .scope = header[68..100].*, .first = base };
+        const block_end = try layout.length(base, index);
+        var code_buffer: [16 * 1024]u8 = undefined;
+        var codes = file.writer(io, &code_buffer);
+        if (layout == .sparse_prefix) try codes.seekTo(block_end);
+        var block: Archive.Block.Writer = .{
+            .scope = header[68..100].*,
+            .first = base,
+            .codes = if (layout == .sparse_prefix) &codes.interface else null,
+        };
         const writer: JournalWriter = .{
             .writer = &output.interface,
             .format = .compact,
             .tags = observer.compact_tags,
             .archive = layout,
-            .block = if (layout == .blocked_prefix) &block else null,
+            .block = if (layout.isBlocked()) &block else null,
         };
         output.interface.writeAll(&header) catch |err| return output.err orelse err;
         (switch (encoding) {
             .frames => verifySnapshotReader(log, index, len, input, observer.rejection, writer),
             .outcomes => unpackSnapshot(log, index, len, input, observer.rejection, writer),
         }) catch |err| switch (err) {
-            error.WriteFailed => return output.err orelse err,
+            error.WriteFailed => return output.err orelse (codes.err orelse err),
             else => return err,
         };
-        if (writer.block) |buffered| buffered.flush(writer.writer) catch |err| return output.err orelse err;
+        if (writer.block) |buffered| buffered.flush(writer.writer) catch |err| return output.err orelse (codes.err orelse err);
         output.interface.flush() catch |err| return output.err orelse err;
-        if (try file.length(io) != try layout.length(base, index)) return error.InvalidApplicationResultsLength;
+        if (layout == .sparse_prefix) codes.interface.flush() catch |err| return codes.err orelse err;
+        if (try file.length(io) != try std.math.add(u64, block_end, block.code_bytes)) return error.InvalidApplicationResultsLength;
         try file.sync(io);
     }
 
@@ -559,17 +575,33 @@ pub const Results = struct {
         index: u64,
         layout: Layout,
         scope: [32]u8,
+        sparse_tail_bytes: u64 = 0,
 
         const Layout = enum {
             full_prefix,
             derived_prefix,
             blocked_prefix,
+            sparse_prefix,
+
+            fn isBlocked(self: Layout) bool {
+                return self == .blocked_prefix or self == .sparse_prefix;
+            }
+
+            fn blockOverhead(self: Layout) usize {
+                const header: usize = if (self == .sparse_prefix) Block.sparse_header_size else Block.header_size;
+                return header + Block.tag_size;
+            }
+
+            fn blockLength(self: Layout, count: usize) usize {
+                return self.blockOverhead() + count * self.recordLen();
+            }
 
             fn magic(self: Layout) [4]u8 {
                 return switch (self) {
                     .full_prefix => "QRA1".*,
                     .derived_prefix => "QRA2".*,
                     .blocked_prefix => "QRA3".*,
+                    .sparse_prefix => "QRA4".*,
                 };
             }
 
@@ -578,15 +610,16 @@ pub const Results = struct {
                     .full_prefix => 84,
                     .derived_prefix => 52,
                     .blocked_prefix => Block.record_size,
+                    .sparse_prefix => 32,
                 };
             }
 
             fn length(self: Layout, base: u64, end: u64) !u64 {
                 const records = end - base;
                 const bytes = try std.math.mul(u64, records, self.recordLen());
-                if (self != .blocked_prefix) return std.math.add(u64, header_size, bytes);
+                if (!self.isBlocked()) return std.math.add(u64, header_size, bytes);
                 const blocks = records / Block.capacity + @intFromBool(records % Block.capacity != 0);
-                const overhead = try std.math.mul(u64, blocks, Block.header_size + Block.tag_size);
+                const overhead = try std.math.mul(u64, blocks, self.blockOverhead());
                 return std.math.add(u64, header_size, try std.math.add(u64, bytes, overhead));
             }
         };
@@ -598,6 +631,9 @@ pub const Results = struct {
             const capacity = 16;
             const record_size = 36;
             const header_size = 42;
+            // Two bitsets mark rejections and expiry. The offset addresses
+            // only nonzero rejection codes after the fixed history blocks.
+            const sparse_header_size = 54;
             const tag_size = 32;
             const max_bytes = Block.header_size + capacity * record_size + tag_size;
 
@@ -607,11 +643,11 @@ pub const Results = struct {
 
             fn verify(scope: [32]u8, first: u64, bytes: []const u8) !void {
                 const end = bytes.len - tag_size;
-                if (!std.mem.eql(u8, bytes[end..], &tag(scope, first, bytes[0..end])))
+                if (!std.mem.eql(u8, bytes[end..], &tag(scope, first, bytes[0..end], &.{})))
                     return error.InvalidApplicationResult;
             }
 
-            fn tag(scope: [32]u8, first: u64, payload: []const u8) [tag_size]u8 {
+            fn tag(scope: [32]u8, first: u64, payload: []const u8, codes: []const u8) [tag_size]u8 {
                 var hash = std.crypto.hash.Blake3.init(.{});
                 hash.update("antfly/quepaxa/result-archive-block/v1");
                 hash.update(&scope);
@@ -619,6 +655,7 @@ pub const Results = struct {
                 std.mem.writeInt(u64, &index, first, .little);
                 hash.update(&index);
                 hash.update(payload);
+                hash.update(codes);
                 var digest: [tag_size]u8 = undefined;
                 hash.final(&digest);
                 return digest;
@@ -631,6 +668,8 @@ pub const Results = struct {
                 epoch: u64 = 0,
                 cuts: u16 = 0,
                 buffer: [max_bytes]u8 = undefined,
+                codes: ?*std.Io.Writer = null,
+                code_bytes: u64 = 0,
 
                 fn append(self: *Writer, output: *std.Io.Writer, value: u256, code: u32, epoch: u64, prior: [32]u8) !void {
                     if (self.count == 0) {
@@ -652,11 +691,46 @@ pub const Results = struct {
                 fn flush(self: *Writer, output: *std.Io.Writer) !void {
                     if (self.count == 0) return;
                     std.mem.writeInt(u16, self.buffer[40..42], self.cuts, .little);
-                    const end = Block.header_size + self.count * record_size;
-                    self.buffer[end..][0..tag_size].* = tag(self.scope, self.first, self.buffer[0..end]);
-                    try output.writeAll(self.buffer[0 .. end + tag_size]);
+                    if (self.codes) |codes| {
+                        try self.flushSparse(output, codes);
+                    } else {
+                        const end = Block.header_size + self.count * record_size;
+                        self.buffer[end..][0..tag_size].* = tag(self.scope, self.first, self.buffer[0..end], &.{});
+                        try output.writeAll(self.buffer[0 .. end + tag_size]);
+                    }
                     self.first += self.count;
                     self.count = 0;
+                }
+
+                fn flushSparse(self: *Writer, output: *std.Io.Writer, codes: *std.Io.Writer) !void {
+                    var scratch: [max_bytes]u8 = undefined;
+                    var encoded_codes: [capacity * 4]u8 = undefined;
+                    var rejected: u16 = 0;
+                    var expired: u16 = 0;
+                    var code_len: usize = 0;
+                    scratch[0..Block.header_size].* = self.buffer[0..Block.header_size].*;
+                    for (0..self.count) |slot| {
+                        const record = self.buffer[Block.header_size + slot * record_size ..][0..record_size];
+                        scratch[sparse_header_size + slot * 32 ..][0..32].* = record[0..32].*;
+                        const code = std.mem.readInt(u32, record[32..36], .little);
+                        const bit = @as(u16, 1) << @intCast(slot);
+                        if (code == expired_code) {
+                            expired |= bit;
+                        } else if (code != 0) {
+                            rejected |= bit;
+                            encoded_codes[code_len..][0..4].* = record[32..36].*;
+                            code_len += 4;
+                        }
+                    }
+                    std.mem.writeInt(u16, scratch[42..44], rejected, .little);
+                    std.mem.writeInt(u16, scratch[44..46], expired, .little);
+                    std.mem.writeInt(u64, scratch[46..54], self.code_bytes, .little);
+                    const end = sparse_header_size + self.count * 32;
+                    const code_slice = encoded_codes[0..code_len];
+                    scratch[end..][0..tag_size].* = tag(self.scope, self.first, scratch[0..end], code_slice);
+                    try output.writeAll(scratch[0 .. end + tag_size]);
+                    try codes.writeAll(code_slice);
+                    self.code_bytes = try std.math.add(u64, self.code_bytes, code_len);
                 }
             };
         };
@@ -666,7 +740,9 @@ pub const Results = struct {
             errdefer file.close(io);
             var header: [header_size]u8 = undefined;
             if (try file.readPositionalAll(io, &header, 0) != header.len) return error.InvalidApplicationResult;
-            const layout: Layout = if (std.mem.eql(u8, header[0..4], "QRA3"))
+            const layout: Layout = if (std.mem.eql(u8, header[0..4], "QRA4"))
+                .sparse_prefix
+            else if (std.mem.eql(u8, header[0..4], "QRA3"))
                 .blocked_prefix
             else if (std.mem.eql(u8, header[0..4], "QRA2"))
                 .derived_prefix
@@ -683,8 +759,13 @@ pub const Results = struct {
                 std.mem.readInt(u64, header[12..20], .little) != log.config.application or
                 std.mem.readInt(u64, header[20..28], .little) != base or index <= base or
                 !std.mem.eql(u8, header[36..68], &try log.prefixHash(index))) return error.WrongApplicationHistory;
-            if (try file.length(io) != try layout.length(base, index)) return error.InvalidApplicationResultsLength;
-            return .{ .file = file, .index = index, .layout = layout, .scope = checksum };
+            const expected = try layout.length(base, index);
+            const actual = try file.length(io);
+            if (actual < expected) return error.InvalidApplicationResultsLength;
+            const tail = actual - expected;
+            if (if (layout == .sparse_prefix) tail % 4 != 0 or tail / 4 > index - base else tail != 0)
+                return error.InvalidApplicationResultsLength;
+            return .{ .file = file, .index = index, .layout = layout, .scope = checksum, .sparse_tail_bytes = tail };
         }
 
         pub fn reuse(io: std.Io, source: std.Io.Dir, target: std.Io.Dir) !void {
@@ -699,18 +780,59 @@ pub const Results = struct {
             };
         }
 
+        fn expandSparseBlock(self: Archive, io: std.Io, base: u64, first: u64, count: usize, packed_bytes: []const u8, expanded: []u8) !void {
+            const rejected = std.mem.readInt(u16, packed_bytes[42..44], .little);
+            const expired = std.mem.readInt(u16, packed_bytes[44..46], .little);
+            const active = @as(u16, std.math.maxInt(u16)) >> @as(u4, @intCast(Block.capacity - count));
+            if ((rejected & expired) != 0 or ((rejected | expired) & ~active) != 0) return error.InvalidApplicationResult;
+            const code_offset = std.mem.readInt(u64, packed_bytes[46..54], .little);
+            const len: usize = @as(usize, @popCount(rejected)) * 4;
+            if ((first == base and code_offset != 0) or code_offset % 4 != 0 or
+                code_offset > self.sparse_tail_bytes or len > self.sparse_tail_bytes - code_offset or
+                (first + count == self.index and code_offset + len != self.sparse_tail_bytes)) return error.InvalidApplicationResultsLength;
+            var codes: [Block.capacity * 4]u8 = undefined;
+            if (len != 0) {
+                const start = try std.math.add(u64, try self.layout.length(base, self.index), code_offset);
+                if (try self.file.readPositionalAll(io, codes[0..len], start) != len) return error.InvalidApplicationResultsLength;
+            }
+            const end = packed_bytes.len - Block.tag_size;
+            if (!std.mem.eql(u8, packed_bytes[end..], &Block.tag(self.scope, first, packed_bytes[0..end], codes[0..len])))
+                return error.InvalidApplicationResult;
+            expanded[0..Block.header_size].* = packed_bytes[0..Block.header_size].*;
+            var cursor: usize = 0;
+            for (0..count) |slot| {
+                const bit = @as(u16, 1) << @intCast(slot);
+                const record = expanded[Block.header_size + slot * Block.record_size ..][0..Block.record_size];
+                record[0..32].* = packed_bytes[Block.sparse_header_size + slot * 32 ..][0..32].*;
+                const code = if (expired & bit != 0) expired_code else if (rejected & bit != 0) code: {
+                    const value = std.mem.readInt(u32, codes[cursor..][0..4], .little);
+                    if (value == 0 or value == expired_code) return error.InvalidApplicationResult;
+                    cursor += 4;
+                    break :code value;
+                } else 0;
+                std.mem.writeInt(u32, record[32..36], code, .little);
+            }
+        }
+
         fn readBlock(self: Archive, io: std.Io, base: u64, first: u64, buffer: []u8) ![]const u8 {
             const count: usize = @intCast(@min(Block.capacity, self.index - first));
-            const bytes = buffer[0..Block.encodedLen(count)];
+            var encoded: [Block.max_bytes]u8 = undefined;
+            const bytes = encoded[0..self.layout.blockLength(count)];
             if (try self.file.readPositionalAll(io, bytes, try self.layout.length(base, first)) != bytes.len)
                 return error.InvalidApplicationResultsLength;
-            try Block.verify(self.scope, first, bytes);
-            return bytes[0 .. bytes.len - Block.tag_size];
+            const expanded = buffer[0 .. Block.encodedLen(count) - Block.tag_size];
+            if (self.layout == .sparse_prefix) {
+                try self.expandSparseBlock(io, base, first, count, bytes, expanded);
+            } else {
+                try Block.verify(self.scope, first, bytes);
+                @memcpy(expanded, bytes[0..expanded.len]);
+            }
+            return expanded;
         }
 
         fn read(self: Archive, io: std.Io, group: u64, application: u64, base: u64, index: u64, hash: [32]u8, tags: ?TagCodec) !Frame {
             if (index <= base or index > self.index) return error.InvalidApplicationResult;
-            if (self.layout == .blocked_prefix) {
+            if (self.layout.isBlocked()) {
                 const within: usize = @intCast((index - base - 1) % Block.capacity);
                 const first = index - within - 1;
                 var buffer: [Block.max_bytes]u8 = undefined;
@@ -745,9 +867,9 @@ pub const Results = struct {
             compact[28..60].* = record[0..32].*;
             compact[60..92].* = switch (self.layout) {
                 .full_prefix => record[32..64].*,
-                .derived_prefix, .blocked_prefix => hash orelse return error.WrongApplicationHistory,
+                .derived_prefix, .blocked_prefix, .sparse_prefix => hash orelse return error.WrongApplicationHistory,
             };
-            if (self.layout == .blocked_prefix) {
+            if (self.layout.isBlocked()) {
                 compact[92..96].* = record[32..36].*;
                 return decodeCompactBody(&compact, tags);
             }
@@ -824,7 +946,7 @@ pub const Results = struct {
                     try self.writer.writeAll(compact[28..60]);
                     try self.writer.writeAll(compact[92..112]);
                 },
-                .blocked_prefix => unreachable,
+                .blocked_prefix, .sparse_prefix => unreachable,
             }
         }
     };
@@ -1213,15 +1335,15 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     var rotated = compact_results;
     rotated.file = tail_file;
     rotated.archive = archive;
-    try std.testing.expectEqual(.blocked_prefix, archive.layout);
-    try std.testing.expectEqual(100 + 42 + 3 * 36 + 32, try archive.file.length(io));
+    try std.testing.expectEqual(.sparse_prefix, archive.layout);
+    try std.testing.expectEqual(100 + 54 + 3 * 32 + 32 + 2 * 4, try archive.file.length(io));
     // The compact archive is identical whether its source is a packed
     // outcome stream or the original checksummed journal frames.
     const framed_archive = try dir.dir.createFile(io, "framed-archive", .{ .read = true });
     defer framed_archive.close(io);
     var framed_input = std.Io.Reader.fixed(&original);
-    try Results.writeArchive(log, 7, io, framed_archive, &framed_input, original.len, .frames, compact_results.observer, .blocked_prefix);
-    var archived_bytes: [100 + 42 + 3 * 36 + 32]u8 = undefined;
+    try Results.writeArchive(log, 7, io, framed_archive, &framed_input, original.len, .frames, compact_results.observer, .sparse_prefix);
+    var archived_bytes: [100 + 54 + 3 * 32 + 32 + 2 * 4]u8 = undefined;
     var framed_bytes: @TypeOf(archived_bytes) = undefined;
     try std.testing.expectEqual(archived_bytes.len, try archive.file.readPositionalAll(io, &archived_bytes, 0));
     try std.testing.expectEqual(framed_bytes.len, try framed_archive.readPositionalAll(io, &framed_bytes, 0));
@@ -1253,9 +1375,11 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const pruned_file = try dir.dir.createFile(io, "pruned", .{ .read = true });
     defer pruned_file.close(io);
     var to_prune = std.Io.Reader.fixed(&original);
-    try Results.writeArchive(retention_log, 7, io, pruned_file, &to_prune, original.len, .frames, compact_results.observer, .blocked_prefix);
+    try Results.writeArchive(retention_log, 7, io, pruned_file, &to_prune, original.len, .frames, compact_results.observer, .sparse_prefix);
     var pruned = rotated;
     pruned.archive.?.file = pruned_file;
+    pruned.archive.?.sparse_tail_bytes = 4;
+    try std.testing.expectEqual(archived_bytes.len - 4, try pruned_file.length(io));
     try std.testing.expectError(error.RequestExpired, pruned.outcome(6, 12, try log.prefixHash(6)));
     try std.testing.expect((try pruned.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
     var pruned_pin = archive_pin;
@@ -1324,16 +1448,17 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     defer multi_file.close(io);
     const success: [16]u8 = @splat(0);
     const buffered_slots = Results.JournalReader.blocks_per_read * Results.Archive.Block.capacity;
-    const trailing_success: [buffered_slots + 1]u8 = @splat(0);
-    const multi_results = success ++ [_]u8{ 2, 8 } ++ "Conflict".* ++ trailing_success;
-    const archived_slots = success.len + 1 + trailing_success.len;
+    const trailing_success: [buffered_slots]u8 = @splat(0);
+    const multi_results = success ++ [_]u8{ 2, 8 } ++ "Conflict".* ++ trailing_success ++ [_]u8{ 1, 8 } ++ "Conflict".* ++ [_]u8{0};
+    const archived_slots = success.len + 1 + trailing_success.len + 2;
     const end = 4 + archived_slots;
     var multi_input = std.Io.Reader.fixed(&multi_results);
-    try Results.writeArchive(log, end, io, multi_file, &multi_input, multi_results.len, .outcomes, compact_results.observer, .blocked_prefix);
+    try Results.writeArchive(log, end, io, multi_file, &multi_input, multi_results.len, .outcomes, compact_results.observer, .sparse_prefix);
     const blocks = try Results.Archive.open(io, multi_dir, log);
     defer blocks.file.close(io);
     const block_count = archived_slots / 16 + 1;
-    try std.testing.expectEqual(100 + archived_slots * 36 + block_count * (42 + 32), try blocks.file.length(io));
+    const code_start = 100 + archived_slots * 32 + block_count * (54 + 32);
+    try std.testing.expectEqual(code_start + 8, try blocks.file.length(io));
     var scanned = rotated;
     scanned.archive = blocks;
     const exact_success = try scanned.outcome(20, 40, try log.prefixHash(20));
@@ -1342,6 +1467,7 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try std.testing.expectEqual(error.Conflict, exact_rejection.rejection.?);
     try std.testing.expect(exact_rejection.primary_effect_absent);
     try std.testing.expectEqual(null, (try scanned.outcome(end, end * 2, try log.prefixHash(end))).rejection);
+    try std.testing.expectEqual(error.Conflict, (try scanned.outcome(end - 1, (end - 1) * 2, try log.prefixHash(end - 1))).rejection.?);
     var multi_pin = archive_pin;
     multi_pin.archive = blocks;
     multi_pin.proof.end = .{ .index = end, .hash = try log.prefixHash(end) };
@@ -1351,8 +1477,16 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try pinned_blocks.writePackedTo(&multi_writer);
     try std.testing.expectEqualSlices(u8, &multi_results, multi_writer.buffered());
 
+    // Rejection codes are authenticated together with their fixed block.
+    var second_code: [4]u8 = undefined;
+    try std.testing.expectEqual(4, try multi_file.readPositionalAll(io, &second_code, code_start + 4));
+    try multi_file.writePositionalAll(io, &.{second_code[0] ^ 1}, code_start + 4);
+    try std.testing.expectError(error.InvalidApplicationResult, scanned.outcome(end - 1, (end - 1) * 2, try log.prefixHash(end - 1)));
+    try std.testing.expectError(error.InvalidApplicationResult, multi_pin.validate());
+    try multi_file.writePositionalAll(io, &second_code, code_start + 4);
+
     // The checksum also binds blocks read after the streaming buffer refills.
-    var moved: [Results.Archive.Block.max_bytes]u8 = undefined;
+    var moved: [Results.Archive.Layout.sparse_prefix.blockLength(16)]u8 = undefined;
     try std.testing.expectEqual(moved.len, try multi_file.readPositionalAll(io, &moved, Results.Archive.header_size));
     try multi_file.writePositionalAll(io, &moved, Results.Archive.header_size + Results.JournalReader.blocks_per_read * moved.len);
     const relocated = 5 + buffered_slots;

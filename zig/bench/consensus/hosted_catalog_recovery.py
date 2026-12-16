@@ -326,16 +326,22 @@ def compact_receipt_archive_bytes(path, cut):
         header = file.read(header_size)
     assert len(header) == header_size, path
     magic = header[:4]
-    assert magic in (b"QRA2", b"QRA3"), (path, magic)
+    assert magic in (b"QRA2", b"QRA3", b"QRA4"), (path, magic)
     assert int.from_bytes(header[20:28], "little") == 0, path
     assert int.from_bytes(header[28:36], "little") == cut and cut > 0, (path, cut)
-    if magic == b"QRA3":
-        block_count = (cut + 15) // 16
-        expected = header_size + cut * 36 + block_count * (42 + 32)
-    else:
-        expected = header_size + cut * 52
     actual = path.stat().st_size
-    assert actual == expected, (path, magic, actual, expected)
+    block_count = (cut + 15) // 16
+    if magic == b"QRA4":
+        fixed = header_size + cut * 32 + block_count * (54 + 32)
+        codes = actual - fixed
+        assert 0 <= codes <= cut * 4 and codes % 4 == 0, (path, actual, fixed)
+    else:
+        expected = (
+            header_size + cut * 36 + block_count * (42 + 32)
+            if magic == b"QRA3"
+            else header_size + cut * 52
+        )
+        assert actual == expected, (path, magic, actual, expected)
     return actual
 
 

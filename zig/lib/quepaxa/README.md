@@ -60,6 +60,9 @@ checkpoint boundary with an expiry marker. Snapshots preserve that marker
 and validate its eligibility against the committed history and snapshot cut.
 A lookup of a retired outcome returns the expiry error. Opaque outcomes and
 the outcome at the checkpoint boundary remain available from the archive.
+The archive stores a compact per-block expiry bitmap and allocates
+result codes only for retained rejections. It retains each slot's decision
+digest to verify the committed prefix.
 On a grouped-append WAL, a follower can persist a predecessor's decision
 and the next vote in one durability barrier when their windowed IDs differ.
 If both carry the same ID, the follower learns the predecessor before
