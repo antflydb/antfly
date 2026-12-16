@@ -383,6 +383,9 @@ pub const PublishedText = struct {
 };
 
 pub const SearchTextQueryExecutor = struct {
+    /// Internal second pass for one source selected on this same snapshot.
+    /// This ordinal is never taken from the public request.
+    pinned_parent_ordinal: ?u32 = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
@@ -17305,7 +17308,21 @@ pub fn searchTextQuery(
     // filter through to postprocess unresolved; applyStoredSearchPatternFilters
     // matches it against each hit's resolved parent id instead.
     const member_mode_for_filter = effective_req.return_mode == .member or effective_req.return_mode == .chunk;
-    const suppress_native_resolved_doc_filter = chunk_backed and member_mode_for_filter;
+    const suppress_native_resolved_doc_filter = chunk_backed and member_mode_for_filter and executor.pinned_parent_ordinal == null;
+    var selected_parent: doc_set.ResolvedDocFilter = .{};
+    var selected_ordinal: [1]u32 = undefined;
+    if (executor.pinned_parent_ordinal) |ordinal| {
+        // The selected parent and these members share an ordinal namespace.
+        // Keep ordinary member filters on their parent-aware residual path.
+        if (!chunk_backed or effective_req.return_mode != .chunk or
+            effective_req.resolved_doc_filter != null or effective_req.resolved_text_doc_filter != null or
+            effective_req.filter_query_json.len != 0 or effective_req.exclusion_query_json.len != 0 or
+            effective_req.filter_doc_ids_positive or effective_req.filter_doc_ids.len != 0 or effective_req.exclude_doc_ids.len != 0 or
+            !try text_source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+        selected_ordinal[0] = ordinal;
+        selected_parent.include = .{ .ordinals = &selected_ordinal };
+        effective_req.resolved_doc_filter = &selected_parent;
+    }
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
