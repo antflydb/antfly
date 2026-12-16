@@ -3390,8 +3390,12 @@ test "api query contract published consistency is independent of freshness" {
     try std.testing.expect(worker.req.read_mode == .at_least and worker.req.minimum_revision == 93);
     var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
     try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", worker.req, .{}, result));
+    try std.testing.expect(try observedRead(a, .{}, result) == null);
     result.read_revision = 103;
     result.target_revision = 105;
+    const implicit = (try observedRead(a, .{}, result)).?;
+    try std.testing.expectEqualStrings("published", implicit.mode);
+    try std.testing.expectEqual(@as(u64, 103), implicit.read_revision);
     var response = try encodeQueryResponses(a, "docs", worker.req, .{}, result);
     defer response.deinit(a);
     var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
@@ -4690,7 +4694,7 @@ test "api query contract response timing includes coordinator planning" {
 }
 
 fn observedRead(a: std.mem.Allocator, req: db_mod.types.SearchRequest, result: db_mod.types.SearchResult) !?metadata_openapi.SearchReadObservation {
-    const mode = req.read_mode orelse return null;
+    const mode = req.read_mode orelse if (result.read_revision != null) db_mod.types.ReadMode.published else return null;
     // A continuation already carries its authenticated snapshot proof.
     if (mode == .snapshot) return null;
     const revision = result.read_revision orelse return error.UnsupportedQueryRequest;
