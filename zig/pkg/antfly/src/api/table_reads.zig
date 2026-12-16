@@ -3420,7 +3420,11 @@ pub const ProvisionedTableReadSource = struct {
             return @ptrCast(@alignCast(raw));
         }
 
-        fn deinit(self: *@This()) void {
+        pub fn participant(self: *@This()) sc.Participant(RoutedRankedPin) {
+            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin };
+        }
+
+        pub fn deinit(self: *@This()) void {
             std.debug.assert(self.held == null);
             if (self.prepared_remote) |*remote| remote.deinit();
             self.route.deinit(self.alloc);
@@ -3516,7 +3520,7 @@ pub const ProvisionedTableReadSource = struct {
                 if (encoded == null) encoded = try local_query_contract.encodeQueryRequestWithGraphWireMode(a, req, false, true, true);
                 state.encoded = encoded.?;
             }
-            participant.* = .{ .ctx = state, .group_id = group, .admit = RankedGroup.admit, .capture = RankedGroup.capture, .pin = RankedGroup.pin };
+            participant.* = state.participant();
         }
         return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation });
     }
@@ -5307,6 +5311,29 @@ pub const ProvisionedTableReadSource = struct {
         unreachable;
     }
 
+    fn finishRankedQuery(
+        self: *ProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        req: db_mod.types.SearchRequest,
+        groups: []const u64,
+        pins: anytype,
+        start_ns: u64,
+        delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+    ) !query_api.QueryResponse {
+        var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
+        defer meta.deinit(alloc);
+        var merged = try executeRankedCohort(alloc, groups, req, pins, &meta);
+        defer merged.deinit();
+        try applyQueryPostProcessing(alloc, req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table));
+        // Siblings can spend time scoring after the first owner replies.
+        // Revalidate every lease before delivering any output.
+        for (pins.readers) |*entry| try entry.value.validateCurrent();
+        try checkQueryDeadline(req);
+        meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
+        return query_api.encodeQueryResponsesWithDelivery(alloc, table, req, meta, merged, delivery);
+    }
+
     fn queryAttempt(
         self: *ProvisionedTableReadSource,
         alloc: std.mem.Allocator,
@@ -5338,8 +5365,8 @@ pub const ProvisionedTableReadSource = struct {
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
-        {
-            if (group_ids.len > 1 and prepared.full_ranked_span and routed.local_read_source != null and
+        if (group_ids.len > 1 and prepared.full_ranked_span) {
+            if (routed.local_read_source != null and
                 routed.local_read_source.?.remote_statement_fences_safe and req.aggregations_json.len == 0 and
                 !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
                 req.field_projection_json.len == 0 and req.include_stored and req.include_all_fields)
@@ -5347,37 +5374,19 @@ pub const ProvisionedTableReadSource = struct {
                 if (try rankedShardRequest(alloc, req)) |shard| {
                     var pins = try routed.acquireOwnerRankedCohort(alloc, table_name, &prepared, shard, consistency);
                     defer pins.deinit();
-                    var meta: query_api.QueryResponseMeta = .{ .shard_count = logical_shard_count, .merged = true };
-                    defer meta.deinit(alloc);
-                    var merged = try executeRankedCohort(alloc, group_ids, req, &pins, &meta);
-                    defer merged.deinit();
-                    try applyQueryPostProcessing(alloc, req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
-                    // A sibling may have spent time scoring since the first
-                    // owner replied. Revalidate every lease before delivery.
-                    for (pins.readers) |*entry| try entry.value.validateCurrent();
-                    try checkQueryDeadline(req);
-                    meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
-                    return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, merged, delivery);
+                    return try routed.finishRankedQuery(alloc, table_name, req, group_ids, &pins, start_ns, delivery);
                 }
             }
-        }
-        if (comptime !control_only_storage_sources) {
-            if (group_ids.len > 1 and routed.local_read_source == null and routed.distributed_router == null and prepared.full_ranked_span) {
-                if (try rankedShardRequest(alloc, req)) |shard| capture: {
-                    var ranked = routed.acquireLocalRankedCohort(alloc, table_name, &prepared, shard) catch |err| switch (err) {
-                        error.UnsupportedQueryRequest => break :capture,
-                        else => return err,
-                    };
-                    defer ranked.deinit();
-                    var meta: query_api.QueryResponseMeta = .{ .shard_count = logical_shard_count, .merged = true };
-                    defer meta.deinit(alloc);
-                    var merged = try executeRankedCohort(alloc, group_ids, req, &ranked.pins, &meta);
-                    defer merged.deinit();
-                    try applyQueryPostProcessing(alloc, req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
-                    for (ranked.pins.readers) |*entry| try entry.value.validateCurrent();
-                    try checkQueryDeadline(req);
-                    meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
-                    return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, merged, delivery);
+            if (comptime !control_only_storage_sources) {
+                if (routed.local_read_source == null and routed.distributed_router == null) {
+                    if (try rankedShardRequest(alloc, req)) |shard| capture: {
+                        var ranked = routed.acquireLocalRankedCohort(alloc, table_name, &prepared, shard) catch |err| switch (err) {
+                            error.UnsupportedQueryRequest => break :capture,
+                            else => return err,
+                        };
+                        defer ranked.deinit();
+                        return try routed.finishRankedQuery(alloc, table_name, req, group_ids, &ranked.pins, start_ns, delivery);
+                    }
                 }
             }
         }
@@ -32254,7 +32263,7 @@ fn implementationTests() type {
         }
 
         test "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" {
-            try @import("local_search_cohort_test.zig").rankedAggregation(RoutedRankedPin);
+            try @import("local_search_cohort_test.zig").rankedAggregation(RoutedRankedPin, ProvisionedTableReadSource.RankedGroup);
         }
 
         test "aggregation completeness over pinned ranked rows reaches the bound response" {

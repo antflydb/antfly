@@ -75,7 +75,7 @@ fn statsAllocationFailure(a: std.mem.Allocator) !void {
     return error.MissingStats;
 }
 
-pub fn rankedAggregation(comptime Pin: type) !void {
+pub fn rankedAggregation(comptime Pin: type, comptime Owner: type) !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
@@ -91,8 +91,8 @@ pub fn rankedAggregation(comptime Pin: type) !void {
     try groupedParents(true, .unit_numeric);
     try groupedParents(true, .unit_rows);
     try groupedParents(true, .unit_keys);
-    try checkOwnerPair(Pin, false);
-    try checkOwnerPair(Pin, true);
+    try checkOwnerPair(Pin, Owner, false);
+    try checkOwnerPair(Pin, Owner, true);
 }
 
 const WirePeer = struct {
@@ -104,6 +104,7 @@ const WirePeer = struct {
     const reads = @import("antfly_local_sources").api_table_read_source;
     const rpc = @import("retained_read_rpc.zig");
     const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 5, .route = .{ .group_id = 34, .range_id = 34, .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
+    reject_pin: bool = false,
     db: *db_mod.DB,
     lifetime: *registry.Registry,
     held: ?db_mod.DB.StatementReadFence = null,
@@ -122,7 +123,8 @@ const WirePeer = struct {
     }
     fn pin(ptr: *anyopaque, a: std.mem.Allocator, input: native.RankedInput) !native.RankedRead {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        return native.RankedRead.capture(a, self.db, &self.held.?, input);
+        if (self.reject_pin) return error.SchemaVersionChanged;
+        return self.db.captureRankedReadAtFence(a, &self.held.?, input);
     }
     fn release(ptr: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -144,32 +146,29 @@ const WirePeer = struct {
         return .{ .status = 200, .body = bytes, .headers = headers };
     }
 
-    fn acquire(self: *@This(), comptime Pin: type, left: *db_mod.DB, a: std.mem.Allocator, shard: types.SearchRequest) !sc.Cohort(Pin) {
-        const Client = @import("retained_read_client.zig").Client;
-        const transport = http.RequestExecutor{ .ptr = self, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = execute } };
+    fn source(self: *@This()) reads.TableReadSource {
+        return .{ .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } };
+    }
+
+    fn acquire(comptime Pin: type, comptime Owner: type, coordinator: *@import("table_reads.zig").ProvisionedTableReadSource, a: std.mem.Allocator, shard: types.SearchRequest, remote_first: bool) !sc.Cohort(Pin) {
         const contract = @import("antfly_local_sources").api_local_query_contract;
         const body = try contract.encodeQueryRequestWithGraphWireMode(a, shard, false, true, true);
         defer a.free(body);
-        var remote = try Client.Ranked.prepare(a, transport, "http://peer", "docs", route, 0, body, null, null);
-        errdefer remote.deinit();
-        const entries = try a.alloc(sc.Reader(Pin), 2);
-        errdefer a.free(entries);
-        var first = (try left.tryStatementReadFence()) orelse return error.Backpressured;
-        defer first.release();
-        const second = (try Client.capture(a, transport, "http://peer", "docs", route, 0, null)).?;
+        var local_route = route;
+        local_route.route.group_id = 21;
+        local_route.route.range_id = 21;
+        local_route.route.identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 };
+        var first = Owner{ .alloc = a, .source = coordinator, .table = "docs", .route = .local, .catalog_fence = local_route, .request = &shard, .encoded = "", .consistency = .stale };
+        defer first.deinit();
+        var second = Owner{ .alloc = a, .source = coordinator, .table = "docs", .route = .{ .remote = .{ .node_id = 2, .base_uri = try a.dupe(u8, "http://peer") } }, .catalog_fence = route, .request = &shard, .encoded = body, .consistency = .stale };
         defer second.deinit();
-        const local = try native.RankedRead.capture(a, left, &first, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = shard });
-        errdefer local.deinit();
-        try remote.pin(second);
-        try second.validate();
-        try std.testing.expectEqual(local.schema_version, remote.proof.schema_version);
-        entries[0] = .{ .proof = .{ .table_id = 7, .group_id = 21, .topology_epoch = 5, .read_revision = local.read_revision, .target_revision = local.target_revision, .identity_generation = local.identity_generation, .schema_version = local.schema_version }, .value = .{ .request = shard, .owner = .{ .local = local } } };
-        entries[1] = .{ .proof = remote.proof, .value = .{ .request = shard, .owner = .{ .remote = remote } } };
-        return .{ .alloc = a, .readers = entries };
+        const opts = sc.Options{ .table_id = 7, .topology_epoch = 5 };
+        if (remote_first) return sc.acquireRouted(Pin, a, &.{ second.participant(), first.participant() }, &.{ 34, 21 }, opts);
+        return sc.acquireRouted(Pin, a, &.{ first.participant(), second.participant() }, &.{ 21, 34 }, opts);
     }
 };
 
-fn checkOwnerPair(comptime Pin: type, reopen: bool) !void {
+fn checkOwnerPair(comptime Pin: type, comptime Owner: type, reopen: bool) !void {
     const alloc = std.testing.allocator;
     var left_path = try TestDirectory.init("ranked-cohort-left");
     defer left_path.cleanup();
@@ -230,16 +229,31 @@ fn checkOwnerPair(comptime Pin: type, reopen: bool) !void {
     var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 4, 4, 30 * std.time.ns_per_s);
     defer registry.deinit();
     var peer = WirePeer{ .lifetime = &registry, .db = &right };
-    var mixed = try peer.acquire(Pin, &left, alloc, shard);
+    var local = WirePeer{ .lifetime = &registry, .db = &left, .reject_pin = true };
+    var coordinator = @import("table_reads.zig").ProvisionedTableReadSource{
+        .replica_root_dir = "",
+        .catalog = undefined,
+        .read_safety_barrier = undefined,
+        .local_read_source = local.source(),
+        .distributed_executor = .{ .ptr = &peer, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = WirePeer.execute } },
+    };
+    // Fail after the remote pin has transferred to the cohort. Repeated
+    // failures must release all owner slots and both acquisition fences.
+    for (0..6) |_| {
+        try std.testing.expectError(error.SchemaVersionChanged, WirePeer.acquire(Pin, Owner, &coordinator, alloc, shard, true));
+        try std.testing.expect(local.held == null and peer.held == null);
+    }
+    local.reject_pin = false;
+    var mixed = try WirePeer.acquire(Pin, Owner, &coordinator, alloc, shard, false);
     defer mixed.deinit();
     try std.testing.expect(peer.held == null);
     const retained = blk: {
         var fence = (try right.tryStatementReadFence()) orelse return error.Backpressured;
         defer fence.release();
         var input = Native.RankedInput{ .table = "docs", .table_id = 7, .schema_version = 999, .request = owned_req };
-        try std.testing.expectError(error.SchemaVersionChanged, Native.RankedRead.capture(alloc, &right, &fence, input));
+        try std.testing.expectError(error.SchemaVersionChanged, right.captureRankedReadAtFence(alloc, &fence, input));
         input.schema_version = null;
-        break :blk try Native.RankedRead.capture(alloc, &right, &fence, input);
+        break :blk try right.captureRankedReadAtFence(alloc, &fence, input);
     };
     defer retained.deinit();
     const ids = [_]u64{ 21, 34 };
@@ -378,7 +392,23 @@ fn checkOwnerPair(comptime Pin: type, reopen: bool) !void {
         try std.testing.expectEqual(@as(?f64, if (all) 1 else 0), metric.buckets[0].score);
     }
 
-    try right.local_execution.row_policy_gate.beginPreparing(.disabled);
+    {
+        var lease = try left.beginQueryReadLease();
+        defer lease.release();
+        try left.local_execution.row_policy_gate.beginPreparing(.disabled);
+        try std.testing.expectError(error.RowPolicyCatalogChanged, lease.search(alloc, shard));
+    }
+    const Change = struct {
+        fn duringScoring(raw: *anyopaque) void {
+            const db: *db_mod.DB = @ptrCast(@alignCast(raw));
+            db.local_execution.row_policy_gate.beginPreparing(.disabled) catch unreachable;
+        }
+    };
+    {
+        db_mod.DB.test_snapshot_before_scoring = .{ .ctx = &right, .pause = Change.duringScoring };
+        defer db_mod.DB.test_snapshot_before_scoring = null;
+        try std.testing.expectError(error.RowPolicyCatalogChanged, right.search(alloc, shard));
+    }
     try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).componentStats(alloc, 0));
     try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).searchShard(alloc, &.{right_stats}));
     try std.testing.expectError(error.RowPolicyCatalogChanged, mixed.readers[1].value.owner.remote.validateCurrent());

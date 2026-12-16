@@ -5821,7 +5821,7 @@ pub const StorageRelationalRead = struct {
         pub fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: antfly.capi_dependencies.statement_read_fence.RankedInput) !antfly.capi_dependencies.statement_read_fence.RankedRead {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try validate(ptr);
-            const read = try antfly.capi_dependencies.statement_read_fence.RankedRead.capture(alloc, self.db, &self.fence, input);
+            const read = try self.db.captureRankedReadAtFence(alloc, &self.fence, input);
             errdefer read.deinit();
             try validate(ptr);
             return read;

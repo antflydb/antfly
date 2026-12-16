@@ -22,7 +22,10 @@ exercises the owner registry, transport and cancellation lifetime.
 - [x] Verify retained owner admission, expiry, authorization revision changes, transport cleanup and independent cancellation controls using the owner fixture on both branches.
 - [x] Combine physical local and loopback remote full-text readers after writes on both owners. Verify scope filtering, global scores, projection, original document value, distinct revisions and release.
 - [x] Begin row-policy publication with local and remote pins open. Check that neither returns new statistics or results after revocation. Reject a changed registry scope during the last validation RPC.
-- [ ] Check revocation during ordinary scoring and on a reused transaction. Compile the storage engine and coordinator boundary for each branch.
+- [x] Check revocation during ordinary scoring and on a reused transaction. Both branches passed all five ranked cohort tests with no leaks.
+- [ ] Compile the storage engine and coordinator boundary for each branch.
+- [x] Exercise production participant callbacks against two databases. Both branches passed six consecutive failures after remote pin transfer against four registry slots, followed by successful scoring. The fixture supplies resolved routes and uses stale admission.
+- [ ] Check narrow and ID-only projection, candidate accounting and metadata rollback before delivery on both branches.
 - [ ] Integrate remote readers into routed ranking. Enforce compatible projections, document ownership, per-shard identity and candidate budgets before returning results.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 

@@ -67,7 +67,10 @@ pub fn For(comptime DB: type, comptime SearchResult: type) type {
         }
 
         pub fn search(self: *QueryReadLease, alloc: std.mem.Allocator, req: types.SearchRequest) !SearchResult {
-            const result = try self.db.queryLeaseSearchOwned(alloc, req, !self.generation_exposed);
+            try self.row_policy_lease.checkCurrent();
+            var result = try self.db.queryLeaseSearchOwned(alloc, req, !self.generation_exposed);
+            errdefer result.result.deinit();
+            try self.row_policy_lease.checkCurrent();
             self.generation_exposed = true;
             return result;
         }
