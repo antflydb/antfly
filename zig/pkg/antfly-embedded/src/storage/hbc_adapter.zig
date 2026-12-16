@@ -3838,6 +3838,29 @@ const NativePostingRowDebt = struct {
         return if (self.stats.needsRepack(.{}, 0)) 0 else self.observed_ns +| (posting_rows.Policy{}).max_age_ns;
     }
 };
+// An idle maintenance turn can run in every gap between source commits.
+// Only allow it to use idle thresholds after actual source quiescence.
+// While busy, let ordinary WAL checkpoints absorb the oldest due leaves.
+// Bound age-only attempts to one per age interval, even if the next overlay
+// inherits overdue debt that the last bounded repack could not fit.
+const RowCheckpointSchedule = struct {
+    const quiet_ns = 2 * std.time.ns_per_s;
+    const Phase = enum { ingest, idle };
+    last_commit: AtomicU64 = .init(0),
+    last_start: AtomicU64 = .init(0),
+
+    fn due(self: *const @This(), phase: Phase, at: u64, ingest: u64, idle: u64) bool {
+        // Existing structural and deletion pressure always bypasses pacing.
+        if (ingest == 0) return true;
+        const commit = self.last_commit.load(.acquire);
+        if (phase == .idle and (commit == 0 or at -| commit >= quiet_ns))
+            return idle <= at;
+        if (ingest > at) return false;
+        const started = self.last_start.load(.acquire);
+        return started == 0 or at -| started >= (posting_rows.Policy{}).max_age_ns;
+    }
+};
+
 const NativePostingRowDebts = std.AutoHashMapUnmanaged(u64, ?NativePostingRowDebt);
 
 const NativePostingRowDebtPlan = struct {
@@ -5713,6 +5736,7 @@ pub const HBCIndex = struct {
     native_acceleration_retry: NativeAccelerationRetry = .{},
     experimental_posting_overlay_collapsed_wal_bytes: u64 = 0,
     experimental_posting_capture_started_ns: u64 = 0,
+    row_checkpoint_schedule: RowCheckpointSchedule = .{},
     posting_publication_lock_deferrals: @import("antfly_platform").atomic.Value(u64) = .init(0),
     /// Native authority can become durable while an opportunistic checkpoint
     /// still borrows storage owned by the compatibility LSM. Record the
@@ -10148,6 +10172,17 @@ pub const HBCIndex = struct {
         posting_store: *posting_segment_store_mod.Store,
         kind_override: ?ExperimentalPostingCheckpointKind,
     ) !bool {
+        return self.startPostingCheckpointFor(posting_store, kind_override, .explicit);
+    }
+
+    const CheckpointTrigger = enum { explicit, wal, row_ingest, row_idle, idle_wal, obsolete, acceleration, readiness, capacity };
+
+    fn startPostingCheckpointFor(
+        self: *HBCIndex,
+        posting_store: *posting_segment_store_mod.Store,
+        kind_override: ?ExperimentalPostingCheckpointKind,
+        trigger: CheckpointTrigger,
+    ) !bool {
         // Reserve the build slot for the complete construction and task
         // handoff. Publication and teardown may run from independent
         // maintenance/recovery notifications.
@@ -10274,14 +10309,16 @@ pub const HBCIndex = struct {
             };
         }
         self.experimental_posting_checkpoint_build = build;
+        self.row_checkpoint_schedule.last_start.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
-        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={}", .{
+        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s}", .{
             build.segment_generation,
             build.covered_source_sequence,
             build.flattened_wal_bytes,
             @tagName(build.kind),
             checkpoint.delta_segment_count,
             if (root) |state| state.obsolete_delta_scan_bytes else 0,
+            @tagName(trigger),
         });
         return true;
     }
@@ -10568,7 +10605,7 @@ pub const HBCIndex = struct {
         if (self.paceActiveServingCheckpoint()) {
             _ = try self.publishReadyExperimentalPostingCheckpointForRecovery();
         } else {
-            _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
+            _ = try self.startPostingCheckpointFor(posting_store, null, .obsolete);
         }
         return self.servingCheckpointDue();
     }
@@ -10615,14 +10652,11 @@ pub const HBCIndex = struct {
                 });
             }
         }
+        const wal_due = shouldStartExperimentalPostingCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            posting_store.checkpoint != null and
-            (self.rowRepackDue(.ingest) or shouldStartExperimentalPostingCheckpoint(
-                posting_store.wal_committed_bytes,
-                posting_store.deltaSegmentCount(),
-            )))
+            posting_store.checkpoint != null and (wal_due or self.rowRepackDue(.ingest)))
         {
-            if (!try self.startExperimentalPostingCheckpointBuild(posting_store, null)) {
+            if (!try self.startPostingCheckpointFor(posting_store, null, if (wal_due) .wal else .row_ingest)) {
                 // A deferred live build still owns its retry policy. Only
                 // recovery without an immutable generation needs the LSM scan.
                 if (self.retainCurrentExperimentalPostingReadGeneration()) |live| {
@@ -10635,7 +10669,7 @@ pub const HBCIndex = struct {
         if (posting_store.wal_committed_bytes >= managedPostingIdleCheckpointWalBytes and
             !postingCheckpointRunsInline(posting_store.storage) and
             self.servingCheckpointDue() and !self.paceActiveServingCheckpoint())
-            _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
+            _ = try self.startPostingCheckpointFor(posting_store, null, .obsolete);
     }
 
     /// Starts or publishes opportunistic posting compaction at an explicit
@@ -10671,13 +10705,12 @@ pub const HBCIndex = struct {
         // A bounded chain alone is not a reason to rewrite it; measured dead
         // serving rows, however, must eventually be reclaimed even if no new
         // WAL traffic arrives. That build still yields to foreground work.
+        const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            (self.rowRepackDue(.idle) or compact_obsolete_scans or shouldStartExperimentalPostingIdleCheckpoint(
-                posting_store.wal_committed_bytes,
-                posting_store.deltaSegmentCount(),
-            )))
+            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle)))
         {
-            _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
+            const trigger: CheckpointTrigger = if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
+            _ = try self.startPostingCheckpointFor(posting_store, null, trigger);
         }
         const generation_after = posting_store.latestSegmentGeneration() orelse 0;
         const progressed = generation_after != generation_before or
@@ -10745,7 +10778,7 @@ pub const HBCIndex = struct {
             posting_store.wal_has_state_records,
             posting_store.deltaSegmentCount(),
         )) return false;
-        return try self.startExperimentalPostingCheckpointBuild(posting_store, .full);
+        return try self.startPostingCheckpointFor(posting_store, .full, .readiness);
     }
 
     /// Completes the stable-tip checkpoint requested above and atomically
@@ -10896,9 +10929,10 @@ pub const HBCIndex = struct {
                 // native capacity recovery.
                 const wal_authoritative = self.experimental_posting_wal_authoritative.load(.acquire);
                 if (wal_authoritative and !self.experimentalPostingCheckpointBuildPresent()) {
-                    _ = self.startExperimentalPostingCheckpointBuild(
+                    _ = self.startPostingCheckpointFor(
                         &self.experimental_posting_write_store.?,
                         .full,
+                        .capacity,
                     ) catch |start_err| {
                         // The capacity error remains the retry contract. Keep
                         // the compactor failure visible without replacing it
@@ -11361,6 +11395,7 @@ pub const HBCIndex = struct {
             return error.PostingWalCaptureSequenceOutsideLease;
         }
         defer self.experimental_posting_cache_capture_active.store(false, .release);
+        const source_commit = self.experimental_posting_capture_owner == .source;
         self.observeCompletedCheckpointCaptureOverlap();
         self.experimental_posting_capture_enabled = false;
         self.experimental_posting_capture_owner = .none;
@@ -11525,6 +11560,10 @@ pub const HBCIndex = struct {
             touched_keys,
             covered_source_sequence,
         );
+        // Aborts, coverage-only commits and maintenance do not extend the
+        // activity window. Only count rows visible in the committed view.
+        if (source_commit and touched_keys.len != 0)
+            self.row_checkpoint_schedule.last_commit.store(nowNs(), .release);
         if (trace_capture) publication_finished = nowNs();
         const posting_store = &self.experimental_posting_write_store.?;
         const append_stats: PostingWalAppendStats = .{
@@ -13718,7 +13757,7 @@ pub const HBCIndex = struct {
             if (self.posting_repair_batch.shouldWait(store.covered_source_sequence, store.latestSegmentGeneration() orelse 0, nowNs(), pressure))
                 return false;
         }
-        const requested = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
+        const requested = try self.startPostingCheckpointFor(&self.experimental_posting_write_store.?, null, .acceleration);
         // The current base is already searchable. Let acceleration catch up
         // in bounded slices during foreground traffic; WAL capacity recovery
         // can independently promote this same builder if it becomes mandatory.
@@ -18248,11 +18287,11 @@ pub const HBCIndex = struct {
         return .{ .rabit = try snapshot.materialize(self.alloc) };
     }
 
-    fn rowRepackDue(self: *const HBCIndex, phase: enum { ingest, idle }) bool {
+    fn rowRepackDue(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase) bool {
         const generation = @constCast(self).retainCurrentExperimentalPostingReadGeneration() orelse return false;
         defer generation.release();
-        const deadline = if (phase == .ingest) generation.row_ingest_deadline_ns else generation.row_debt_deadline_ns;
-        return deadline <= nowNs();
+        if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return false;
+        return self.row_checkpoint_schedule.due(phase, nowNs(), generation.row_ingest_deadline_ns, generation.row_debt_deadline_ns);
     }
 
     fn storeNativePostingRows(self: *HBCIndex, txn: anytype, node_id: u64, qs: *const QuantizedSet) !bool {
@@ -32733,6 +32772,28 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     const early = NativePostingRowDebt.observe(burst, null, 100);
     try std.testing.expectEqual(@as(u64, 0), early.deadline());
     try std.testing.expectEqual(100 + (posting_rows.Policy{}).max_age_ns, early.ingestDeadline());
+    // Simulate ten source commits/s with an idle worker scheduled in each
+    // gap. The legacy idle rule would request 900 small checkpoints. An
+    // overdue stream should still get an opportunity every 30 seconds.
+    var schedule = RowCheckpointSchedule{};
+    var starts: usize = 0;
+    var last: u64 = 0;
+    for (1..901) |i| {
+        last = 100 + i * (std.time.ns_per_s / 10);
+        schedule.last_commit.store(last, .release);
+        for ([_]RowCheckpointSchedule.Phase{ .ingest, .idle }) |phase| {
+            if (schedule.due(phase, last, early.ingestDeadline(), early.deadline())) {
+                starts += 1;
+                schedule.last_start.store(last, .release);
+            }
+        }
+    }
+    try std.testing.expectEqual(3, starts);
+    try std.testing.expect(!schedule.due(.idle, last + RowCheckpointSchedule.quiet_ns - 1, early.ingestDeadline(), early.deadline()));
+    try std.testing.expect(schedule.due(.idle, last + RowCheckpointSchedule.quiet_ns, early.ingestDeadline(), early.deadline()));
+    try std.testing.expect(schedule.due(.ingest, last, 0, 0));
+    try std.testing.expect(schedule.due(.idle, last, 0, 0));
+    try std.testing.expect(shouldStartExperimentalPostingCheckpoint(managedPostingDeltaCheckpointWalBytes, 0));
     burst.chunks = 17;
     burst.runs = 17;
     try std.testing.expectEqual(@as(u64, 0), NativePostingRowDebt.observe(burst, null, 100).ingestDeadline());

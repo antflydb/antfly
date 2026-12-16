@@ -7588,3 +7588,34 @@ skips, versus 82.7% and 83.6% in the other 51. This association does
 not establish which operation reclaimed the pages or whether protected
 copies improve end-to-end throughput. Keep the release gate on scheduled
 arrivals, scope, rankings, sustained ingestion and replacement catch-up.
+
+### Diagnosing replacement checkpoints
+
+Use the same acknowledged row boundary on each arm, for example
+
+```sh
+python3 passage_throughput.py control/q4/full rows/q4/full --diagnostic-prefix 524288
+```
+
+Choose a multiple of 16,384 with complete accounting marks and all scheduled
+requests settled. The diagnostic includes the first ceil(2 × elapsed seconds)
+arrivals in each arm, even if they finished later. The writer and reader
+start on separate threads, so alignment is approximate. Device deltas include
+concurrent activity. The check counts HTTP 200 responses with 100 hits and
+zero reported scope errors. Ordered rankings and replacement convergence
+require separate verification. Omit the option for the full comparison.
+
+At that boundary on 68dca20dc9, control and incremental publication sustained
+348 and 335 acknowledged rows/s respectively. The incremental arm issued
+948,633 device reads versus 254,976 and skipped 1,144/3,133 scheduled reads
+versus 691/3,011. Each arm built its own serving index with its own settings.
+This comparison cannot isolate the cost of writing replacement checkpoints
+from that of searching different serving layouts. Keep incremental publication
+experimental.
+
+New builds log the checkpoint trigger alongside generation and WAL prefix
+size. During source ingestion, a gap shorter than two seconds retains the
+ingest thresholds. Age alone can request another checkpoint 30 seconds after
+the previous start. Structural row pressure, WAL thresholds and required
+checkpoints bypass that delay. Check the trigger distribution and applied
+sequence progress when comparing runs.

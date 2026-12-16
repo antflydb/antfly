@@ -14,13 +14,67 @@
 # limitations under the License.
 
 import unittest
+import tempfile
+import json
+from pathlib import Path
 import hashlib
 from types import SimpleNamespace
 
-from passage_throughput import checked_search, distribution, wave
+from passage_throughput import checked_search, distribution, wave, diagnostic_prefix
 
 
 class Throughput(unittest.TestCase):
+    def test_equal_prefix_reports_skips_and_rejects_incomplete_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+
+            def write(name, items):
+                with (Path(directory) / (name + ".jsonl")).open("w") as out:
+                    for item in items:
+                        print(json.dumps(item), file=out)
+
+            write(
+                "b-acks",
+                [
+                    dict(
+                        offset=i * 128,
+                        count=(i + 1) * 128,
+                        latency=0.01,
+                        elapsed=(i + 1) / 64,
+                    )
+                    for i in range(128)
+                ],
+            )
+            write(
+                "account",
+                [
+                    dict(
+                        stage=stage,
+                        at=i,
+                        io=dict(rios=i, wios=i, rbytes=i * 512, wbytes=i * 512),
+                    )
+                    for i, stage in enumerate(("b-begin", "b-16384"))
+                ],
+            )
+            arrivals = [
+                dict(ordinal=1, status="skipped"),
+                dict(ordinal=0, status=200, count=100, scope_errors=0, seconds=1.5),
+                dict(ordinal=4, status=503),
+                dict(ordinal=3, status=200, count=100, scope_errors=1, seconds=0.1),
+                dict(ordinal=2, status=503),
+            ]
+            write("loaded", arrivals)
+            result = diagnostic_prefix(directory, 16384)
+            self.assertTrue(result["diagnostic_only"])
+            self.assertEqual(
+                (result["valid"], result["errors"], result["skipped"]), (1, 2, 1)
+            )
+            self.assertEqual(result["valid_search_s"]["p95"], 1.5)
+            self.assertEqual(result["io"]["rios"], 1)
+            for incomplete in (arrivals[:-1], arrivals + [arrivals[0]]):
+                write("loaded", incomplete)
+                with self.assertRaises(ValueError):
+                    diagnostic_prefix(directory, 16384)
+
     def test_wave(self):
         for width in (1, 8):
             samples = iter([{"rios": 10}, {"rios": 14}])
