@@ -1236,13 +1236,34 @@ pub const StorageIo = struct {
             }
             return lease;
         }
+        if (class == .checkpoint) return acquireCheckpoint(m, io, null);
+        return m.storage_io.acquire(class, io, null);
+    }
+
+    /// A single index can retire while another index still owns the
+    /// checkpoint lane. Its stop flag lives until the builder has joined.
+    pub fn acquireCheckpoint(manager: ?*ResourceManager, io: ?std.Io, local_stop: ?*const std.atomic.Value(bool)) error{Canceled}!Lease {
+        const m = manager orelse return .{};
+        if (!m.storage_io.enabled) return .{};
         const Stop = struct {
+            manager: *const ResourceManager,
+            local: ?*const std.atomic.Value(bool),
+
             fn stopping(raw: *const anyopaque) bool {
-                const rm: *const ResourceManager = @ptrCast(@alignCast(raw));
-                return rm.physical_maintenance_stopping.load(.acquire);
+                const control: *const @This() = @ptrCast(@alignCast(raw));
+                if (control.local) |stop| if (stop.load(.acquire)) return true;
+                return control.manager.physical_maintenance_stopping.load(.acquire);
             }
         };
-        return m.storage_io.acquire(class, io, if (class == .checkpoint) .{ .ptr = m, .is_cancelled = Stop.stopping } else null);
+        const control = Stop{ .manager = m, .local = local_stop };
+        var lease = try m.storage_io.acquire(.checkpoint, io, .{ .ptr = &control, .is_cancelled = Stop.stopping });
+        // Admission can race the stop request. Relinquish the grant before
+        // returning so the next queued builder can proceed immediately.
+        if (Stop.stopping(&control)) {
+            lease.release();
+            return error.Canceled;
+        }
+        return lease;
     }
 
     pub fn ingestDelayNs(self: *StorageIo) u64 {
