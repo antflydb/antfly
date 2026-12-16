@@ -7105,6 +7105,8 @@ pub fn searchPublicQueryJson(
         pub fn run(_: @This(), h: *Handle, req: db_mod.types.SearchRequest) !Result {
             var search = try h.database().*.search(h.alloc, req);
             errdefer search.deinit();
+            var meta: query_api.QueryResponseMeta = .{};
+            if (meta.takeStatementAggregations(&search)) return .{ .search = search, .meta = meta };
             const aggregations = try liteQueryAggregationsAlloc(h, req, &search);
             return .{ .search = search, .meta = .{ .aggregation_results = aggregations } };
         }

@@ -687,9 +687,21 @@ pub const QueryResponseMeta = struct {
     aggregation_results: []aggregations_mod.SearchAggregationResult = &.{},
     aggregation_execution: ?[]const u8 = null,
 
+    statement_allocator: ?std.mem.Allocator = null,
+
+    pub fn takeStatementAggregations(self: *QueryResponseMeta, result: *db_mod.types.SearchResult) bool {
+        if (result.statement_aggregations.len == 0) return false;
+        std.debug.assert(self.aggregation_results.len == 0);
+        self.aggregation_results = result.statement_aggregations;
+        self.statement_allocator = result.alloc;
+        self.aggregation_execution = "scan";
+        result.statement_aggregations = &.{};
+        return true;
+    }
+
     pub fn deinit(self: *QueryResponseMeta, alloc: std.mem.Allocator) void {
         if (self.evaluation_json) |data| alloc.free(data);
-        aggregations_mod.deinitResults(alloc, self.aggregation_results);
+        aggregations_mod.deinitResults(self.statement_allocator orelse alloc, self.aggregation_results);
         self.* = undefined;
     }
 };

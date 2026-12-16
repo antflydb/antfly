@@ -76,6 +76,16 @@ The regression pauses the statement after ranking, replaces the document and ver
 
 Both branches passed 25 tests in `antfly-storage-db-text-query-test` and 30 additional iterations each of five tests covering highlights, hybrid replacement and continuous replay. The replay test drains scheduled merges after the timed interval. A canceled WAL open observed once on v0.3.x before the drain did not recur in these iterations. Three main runs reported deferred retired segment directory sync on cancellation. The cleanup code leaves retirement metadata pending when sync fails. These runs do not establish eventual cleanup after restart.
 
+### Primary text aggregations
+
+At 074e2ac2f1 and b7e5ea0810, an explicit published request with a terms aggregation failed with `UnsupportedQueryRequest` on both Lite and LSM. The local table API could also take a separate apply-shared lease and run a second database query for partial pages. An identity generation alone cannot establish that two such queries saw identical search postings.
+
+For a supported primary text statement, ranking and aggregation share the same pinned index reader, document transaction, schema, analyzer and filter bindings. The storage owner reduces an already complete set of full rows directly. When the page is full, projected or incomplete, the owner uses the same text executor to collect full matching rows within the existing aggregation candidate budget. It checks completeness before reduction and preserves the original ranked page. An exact total from the expanded scan supersedes a page-local count. These scans can still materialize all matching rows up to the budget. Retained byte accounting and streaming reduction remain open.
+
+The local response metadata takes ownership of completed buckets and nested labels. A failed or unused result releases them itself. The Lite envelope can identify a primary hit as a member or a parent. Grouped derived members, background statistics, joins, hybrid aggregation domains and distributed merging still need distinct proofs. The legacy query lease remains available for unsupported implicit requests.
+
+The two embedded cases use a one-hit projected page, two matching keys and an excluded third key. A writer replaces a value after ranking while the old reader is paused. The old terms bucket has count 2 and sum 5. The next statement observes sum 9. Both branches passed all 27 focused tests and 50 further iterations per engine with no reported leaks. The `antfly-api-aggregation-test` suite also passed on both branches. Its bound local API case checks one encoded hit, a two-row sum and consistency metadata for implicit and explicit published requests. The separate C API entry points still need runtime verification.
+
 ## Source-scoped scalar assets
 
 A Sources text stream can select the `text` output of a `text/plain` asset. The input may have a different field name or use a template. Both inline collection and replay use the explicit output selector. Unqualified indexes keep the input field for compatibility. This change affects newly projected data. An index that already skipped scalar values needs a rebuild or replay of the affected rows.
