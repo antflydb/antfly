@@ -3090,8 +3090,8 @@ From `zig/`, run the local negative controls with
 
 ```sh
 zig test -lc --test-filter 'metadata admission fences' \
-  --dep antfly_vectorindex -Mroot=pkg/antfly-embedded/src/storage/vector_admission_bench.zig \
-  --dep antfly_hash -Mantfly_vectorindex=lib/vectorindex/src/mod.zig \
+  --dep vector_block -Mroot=pkg/antfly-embedded/src/storage/vector_admission_bench.zig \
+  --dep antfly_hash -Mvector_block=lib/vectorindex/src/vector_block.zig \
   -Mantfly_hash=lib/hash/src/mod.zig
 ```
 
@@ -3870,6 +3870,24 @@ missed the 500 ms write p95 gate and the last missed the two-second
 targeted visibility gate. These observations support a lock contention
 diagnosis, not a controlled estimate of a speedup or full qualification.
 
+### Separating sidecar preparation from publication on v0.3.x
+
+For background flushes with a checkpoint file, measure
+`stage_file_ns` outside apply admission separately from `file_ns` inside
+publication. The former includes loading the old map, merging, encoding,
+writing and syncing scratch bytes. The latter includes revocation when
+needed, rename and directory sync. `installed=true` identifies a successful
+speculative publication. When a competing sidecar writer or dense count
+change invalidates the staged bytes, `file_ns` also includes a fresh merge
+and sync. Compare `publish_ns` with actual exclusive writer waits. Do not
+add stage timings to `total_ns`, which already includes them.
+
+Forced flushes and batches containing authoritative posting WAL updates
+keep the synchronous path. Storage without a checkpoint file uses its
+existing metadata transaction. Main uses a separate progress transaction
+with deferred durability for ordinary background updates. The table above
+predates speculative sidecar preparation.
+
 ### Checkpoint admission profile
 
 With stall tracing enabled, the Python write-stall receipt records
@@ -4165,6 +4183,29 @@ restart below 2 s. Require no read failures, skipped arrivals or tenant
 violations. Verify same-process catch-up to the final acknowledged
 sequence and rank one before testing restart. The longer-term 5 s and
 7 s targets belong to the follow-up.
+
+### v0.3.x prepared text checkpoint handoff
+
+For an opportunistic text-only checkpoint, revision validation, completion
+revocation when required, and atomic rename still take place under shared
+apply admission. The file publisher retains the checkpoint mutex and a
+catalog lifetime pin across the parent directory sync. It releases shared
+apply admission after rename, so a foreground write can commit during the
+sync. It releases both the pin and the file mutex before reentering apply
+and checking the manager, catalog generation and projection root again.
+The trace reports directory sync and reentry in `sync_and_reentry_ns`.
+That interval remains part of `file_ns` and is excluded from the shared
+lease estimate `publish_ns`.
+
+Replay truncation must retain the log while a renamed checkpoint is
+awaiting durability, including after a failed directory sync. Run
+`zig build antfly-cold-split-test` and check the pinned text preparation
+case. It injects a post-rename error, checks the actual replay entries,
+then acknowledges a write during the retry. Retiring the old prefix must
+preserve the new write. In the negative control, bypassing the async
+truncation guard lost the previously acknowledged entry. Forced, dense and
+mixed checkpoints retain their original admission. Main uses a different
+progress commit protocol and has no equivalent sidecar handoff.
 
 ### Bounded retained-index trial on 72b8ff4c4d
 
@@ -5698,8 +5739,8 @@ From `zig/`, run the production two-way k-means partitioner and the
 RaBitQ codec without building the server.
 
 ```sh
-zig test --test-filter 'four bit split routing' --dep antfly_vector -Mroot=lib/vectorindex/src/hbc_index.zig --dep antfly_tile -Mantfly_vector=lib/vector/src/mod.zig -Mantfly_tile=lib/tile/src/mod.zig
-zig test --test-filter 'posting row selection' --dep antfly_vector -Mroot=lib/vectorindex/src/hbc_runtime.zig --dep protobuf --dep antfly_tile -Mantfly_vector=lib/vector/src/mod.zig -Mantfly_tile=lib/tile/src/mod.zig -Mprotobuf=lib/protobuf/src/root.zig
+zig test --test-filter 'four bit split routing' --dep antfly_vector -Mroot=lib/vectorindex/src/hbc_index.zig -Mantfly_vector=lib/vector/src/mod.zig
+zig test --test-filter 'posting row selection' --dep antfly_vector -Mroot=lib/vectorindex/src/hbc_runtime.zig --dep protobuf -Mantfly_vector=lib/vector/src/mod.zig -Mprotobuf=lib/protobuf/src/root.zig
 ```
 
 Each distribution uses 512 synthetic unit vectors in 768 dimensions,
