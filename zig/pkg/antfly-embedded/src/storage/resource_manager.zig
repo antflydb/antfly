@@ -1095,6 +1095,87 @@ test "dense aggregate resource manager bounds callers and helpers together" {
     manager.dense_driver_admission.assertIdle();
 }
 
+/// Shared across all indexes on this manager. These are concurrent work
+/// slots, not a count of kernel requests (mmap and read-ahead can fan out).
+/// Never hold a read slot while joining helpers or waiting on publication.
+/// A dedicated builder slot cannot consume a replay or query reservation.
+pub const StorageIo = struct {
+    pub const Class = enum { interactive, replay, checkpoint };
+    pub threadlocal var current: Class = .interactive;
+    const Lane = struct {
+        next: std.atomic.Value(u64) = .init(0),
+        head: std.atomic.Value(u64) = .init(0),
+        active: std.atomic.Value(u32) = .init(0),
+        waits: std.atomic.Value(u64) = .init(0),
+    };
+    pub const Lease = struct {
+        lane: ?*Lane = null,
+        pub fn release(self: *@This()) void {
+            const lane = self.lane orelse return;
+            const old = lane.active.fetchSub(1, .release);
+            std.debug.assert(old > 0);
+            self.lane = null;
+        }
+    };
+    enabled: bool = false,
+    lanes: [3]Lane = .{ .{}, .{}, .{} },
+
+    fn limit(self: *StorageIo, class: Class) u32 {
+        const queries = &self.lanes[@backingInt(Class.interactive)];
+        return switch (class) {
+            .interactive => 6,
+            .replay => if (queries.active.load(.acquire) != 0 or queries.head.load(.acquire) != queries.next.load(.acquire)) 1 else 3,
+            .checkpoint => 1,
+        };
+    }
+
+    pub fn acquire(self: *StorageIo, class: Class) Lease {
+        if (!self.enabled) return .{};
+        const lane = &self.lanes[@backingInt(class)];
+        const ticket = lane.next.fetchAdd(1, .monotonic);
+        var waited = false;
+        while (lane.head.load(.acquire) != ticket or lane.active.load(.acquire) >= self.limit(class)) {
+            if (!waited) _ = lane.waits.fetchAdd(1, .monotonic);
+            waited = true;
+            shared_platform_time.sleepNs(100 * std.time.ns_per_us);
+        }
+        _ = lane.active.fetchAdd(1, .monotonic);
+        lane.head.store(ticket +% 1, .release);
+        return .{ .lane = lane };
+    }
+
+    pub fn acquireFor(manager: ?*ResourceManager, class: Class) Lease {
+        return if (manager) |m| m.storage_io.acquire(class) else .{};
+    }
+
+    pub fn ingestDelayNs(self: *StorageIo) u64 {
+        if (!self.enabled) return 0;
+        const replay = &self.lanes[@backingInt(Class.replay)];
+        const queued = replay.next.load(.acquire) -| replay.head.load(.acquire);
+        return @as(u64, @min(10, 1 +| queued)) * std.time.ns_per_ms;
+    }
+};
+
+test "storage io reservations preserve replay and interactive progress under checkpoint pressure" {
+    var io: StorageIo = .{};
+    var off = io.acquire(.interactive);
+    try std.testing.expect(off.lane == null);
+    off.release();
+    io.enabled = true;
+    var cp = io.acquire(.checkpoint);
+    defer cp.release();
+    try std.testing.expectEqual(3, io.limit(.replay));
+    var readers: [6]StorageIo.Lease = undefined;
+    for (&readers) |*r| r.* = io.acquire(.interactive);
+    try std.testing.expectEqual(1, io.limit(.replay));
+    var replay = io.acquire(.replay);
+    try std.testing.expectEqual(1, replay.lane.?.active.load(.acquire));
+    replay.release();
+    for (&readers) |*r| r.release();
+    try std.testing.expectEqual(3, io.limit(.replay));
+    try std.testing.expectEqual(std.time.ns_per_ms, io.ingestDelayNs());
+}
+
 pub const ResourceManager = struct {
     // Scheduling hint only. Includes finished builders until handoff or
     // cancellation. Never consulted for visibility or WAL coverage.
@@ -1154,6 +1235,8 @@ pub const ResourceManager = struct {
     dense_global_subgroup_routing: bool = false,
     dense_compact_subgroup_routing: bool = false,
     dense_certified_subgroups: bool = false,
+    storage_io: StorageIo = .{},
+    dense_checkpoint_during_capture: bool = false,
     dense_checkpoint_yield: bool = false,
     dense_deferred_source_capture: bool = false,
     dense_coalesced_replay_deletes: bool = false,
@@ -1270,6 +1353,8 @@ pub const ResourceManager = struct {
             .dense_global_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_GLOBAL_SUBGROUP_ROUTING"),
             .dense_compact_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_COMPACT_SUBGROUP_ROUTING"),
             .dense_certified_subgroups = dense_perf.enabled("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"),
+            .storage_io = .{ .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO") },
+            .dense_checkpoint_during_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE"),
             .dense_checkpoint_yield = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD"),
             .dense_deferred_source_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"),
             .dense_coalesced_replay_deletes = dense_perf.enabled("ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES"),

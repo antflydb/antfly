@@ -1969,6 +1969,9 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
                 session.runtime.mutex.unlock(io);
                 if (stopping) return error.WorkerStopping;
             }
+            const old_class = resource_manager_mod.StorageIo.current;
+            resource_manager_mod.StorageIo.current = .replay;
+            defer resource_manager_mod.StorageIo.current = old_class;
             return session.runtime.apply_fn(session.runtime.ctx, batch, index_ref, session.worker.catch_up_token);
         }
     };

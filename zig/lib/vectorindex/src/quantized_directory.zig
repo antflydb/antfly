@@ -1676,6 +1676,19 @@ pub const VerifiedReader = struct {
         self.hot.limit = limit;
     }
 
+    /// Both mappings must still be pinned. An appended delta can reuse
+    /// exactly the same immutable base allocation. Equality of posting IDs
+    /// or offsets alone says nothing about the underlying bytes.
+    pub fn inheritHotLeaves(self: *VerifiedReader, old: *const VerifiedReader) bool {
+        if (self.hot.limit == 0 or self.hot.limit != old.hot.limit or self.hot.counter != old.hot.counter or
+            self.reader.data.ptr != old.reader.data.ptr or self.reader.data.len != old.reader.data.len or
+            self.verification.len != old.verification.len or self.hot.slots.load(.acquire) != null) return false;
+        const slots = old.hot.slots.load(.acquire) orelse return false;
+        _ = slots[0].owners.fetchAdd(1, .monotonic);
+        self.hot.slots.store(slots, .release);
+        return true;
+    }
+
     /// Only search handles count toward promotion. Maintenance and mutation
     /// reads must neither populate the cache nor copy from it during rebuild.
     pub fn getSearchAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
@@ -1756,6 +1769,7 @@ const HotLeaves = struct {
     var used: Counter = .init(0);
     const Slot = struct {
         const Phase = enum(u8) { cold, seen, copying, ready };
+        owners: std.atomic.Value(usize) = .init(1), // only slot zero owns the array
         phase: std.atomic.Value(Phase) = .init(.cold),
         value: VerifiedReader.OwnedView = undefined,
     };
@@ -1794,7 +1808,7 @@ const HotLeaves = struct {
             self.release(charge);
             return null;
         };
-        for (slots) |*item| item.phase = .init(.cold);
+        for (slots) |*item| item.* = .{};
         if (self.slots.cmpxchgStrong(null, slots.ptr, .acq_rel, .acquire)) |existing| {
             std.heap.page_allocator.free(slots);
             self.release(charge);
@@ -1805,6 +1819,7 @@ const HotLeaves = struct {
 
     fn deinit(self: *HotLeaves, count: usize) void {
         const ptr = self.slots.load(.acquire) orelse return;
+        if (ptr[0].owners.fetchSub(1, .acq_rel) != 1) return;
         const slots = ptr[0..count];
         var charge = rounded(slots.len * @sizeOf(Slot));
         for (slots) |*item| if (item.phase.load(.acquire) == .ready) {
@@ -2903,6 +2918,17 @@ test "hot posting copies share a hard budget across generations and refuse corru
             try std.testing.expectEqualSlices(f32, mapped.ex_factors, copied.ex_factors);
             try std.testing.expectEqualSlices(u64, mapped.member_ids, copied.member_ids);
             try std.testing.expectError(error.InvalidQuantizedDirectory, old.getSearchAt(0, 9));
+            try std.testing.expect(!successor.inheritHotLeaves(&old));
+            {
+                var same = try VerifiedReader.init(alloc, data);
+                defer same.deinit();
+                same.hot.counter = &used;
+                same.mapped_checksum_reads = true;
+                same.enableHotLeaves(limit);
+                try std.testing.expect(same.inheritHotLeaves(&old));
+                try std.testing.expectEqual(copied.codes.ptr, (try same.getSearchAt(0, 7)).codes.ptr);
+                try std.testing.expect(!same.inheritHotLeaves(&old));
+            }
             const fresh = try successor.getSearchAt(0, 7);
             try std.testing.expectEqual(100, fresh.member_ids[0]);
             try std.testing.expectEqual(fresh.codes.ptr, (try successor.getSearchAt(0, 7)).codes.ptr);

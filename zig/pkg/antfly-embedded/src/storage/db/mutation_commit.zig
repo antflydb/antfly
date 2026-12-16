@@ -478,6 +478,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (S.ownerField(self, "enrichment_runtime").*) |runtime| runtime.notifySequence(replay_sequence);
                 self.notifyResolverReplayRuntimes(replay_sequence);
             };
+            if (S.ownerField(self, "core").*.index_manager.resource_manager) |manager| {
+                // Soft delay before apply admission only. Never wait for a
+                // replay frontier after committing the caller's primary WAL.
+                if (manager.storage_io.enabled and opts.checked_native_atomic == null and
+                    opts.transaction_resolution == null and !opts.bypass_replication_write_gate and
+                    S.ownerField(self, "executor").*.backlogThrottleTargetSequence() != null)
+                {
+                    sleepNs(manager.storage_io.ingestDelayNs());
+                    if (opts.preparation_context) |context| try context.check();
+                }
+            }
             var replication_mutation = if (opts.checked_native_atomic) |checked| moved: {
                 const owned = checked.replication_owner.*;
                 checked.replication_owner.* = null;

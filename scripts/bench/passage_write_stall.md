@@ -7726,3 +7726,22 @@ Forced drains and explicitly multi-window plans retain their policy.
 Use `ANTFLY_EXPERIMENT_CAPTURE_STAGES=1` only for diagnostics. Check
 `slices`, `applied_windows` and `checkpoint_yield` alongside the actual
 handoff times. A notification alone does not establish publication.
+
+### Independent HBC publication and resource isolation
+
+Use `zig build antfly-cold-split-test antfly-storage-index-worker-lifecycle-test antfly-posting-frontier-test` from the Zig workspace before a matched trial. Run `zig build lib-vectorindex-test` to exercise the shared hot-leaf budget. The two checkpoint tests hold different boundaries.
+
+* The suffix test holds a completed consolidation at source sequence 4. Querying the live overlay must return the vector at 5 first and omit the deleted vector. The held reader keeps its previous result through publication.
+* The capture test starts a mutation that splits a leaf. A disabled handoff and a changed source fence must each decline. A physical publication at the old sequence must preserve the committed view, including when the mutation subsequently aborts. Both outcomes are checked after reopening.
+
+For an authoritative native HBC shard, `dense_posting_frontier` describes source sequences. Durable includes the synced posting WAL tail. Applied describes the committed logical posting generation. Searchable reports that generation only when the corresponding replay and exact-vector checks permit it. Consolidated is the immutable checkpoint boundary, which can include delta segments. Missing proofs are unknown. These are local diagnostic observations. They neither replace the normal request consistency checks nor prove primary or enrichment freshness. Use individual shard status for distributed tables. Shards have independent clocks.
+
+Search statements own either a detached bundle of compatible ANN, exact-vector, primary, identity, schema and lowered filter inputs or guarded execution with the existing admission and provider retry rules. Composed execution retains its consistency checks. The current implementation does not supply historical primary versions for a lagging index.
+
+For separate experimental arms set the following variables on the server.
+
+* `ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE=1` allows staged publication at the committed base of a compatible native replay capture. Combine with `ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD=1` for shorter source windows when a checkpoint completes.
+* `ANTFLY_EXPERIMENT_STORAGE_IO=1` enables shared work admission. Up to six interactive readers, three replay readers (one under interactive load) and one checkpoint builder can run per resource manager. Vector read helpers inherit the submitting role. This bounds scheduled work, not kernel page faults. Over the existing backlog threshold, ordinary local ingestion pauses for 1–10 ms before admission. Shutdown can interrupt an optional full rewrite with less than 32 MiB of recoverable WAL. On restart the database replays the sealed tail and recomputes maintenance debt.
+* `ANTFLY_EXPERIMENT_HOT_POSTING_MIB=128` allows Linux mapped readers to promote repeatedly accessed leaves. Compare 64, 128 and 256 MiB against zero. Identical retained base mappings share copies across publication. A changed base competes within the same process budget and falls back to mapped reads until retiring generations release capacity.
+
+Hold four-bit parameters, seed, tenant filters, projections and arrival schedule fixed. Record individual flags, binary revision, cache state, peak disk use, memory and device counters. Compare skips and errors on the entire schedule before interpreting successful latency percentiles. Report checkpoint build, wait and installation separately. A faster foreground with indefinitely growing replay debt fails the gate.

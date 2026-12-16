@@ -2669,6 +2669,10 @@ const ExperimentalPostingReadState = struct {
         directory: vectorindex_quantized_directory.VerifiedReader,
     };
     alloc: Allocator,
+    // Borrowed only while opening an unpublished reader on its builder.
+    staging_build: ?*ExperimentalPostingCheckpointBuild = null,
+    stage_visits: u6 = 0,
+    consolidated_source_sequence: ?u64 = null,
     covered_source_sequence: u64,
     wal_generation: u64,
     peer_checkpoint: ?vectorindex_posting_wal.Checkpoint = null,
@@ -3128,6 +3132,7 @@ const ExperimentalPostingReadState = struct {
             var keys = segment.reverseKeys();
             var next = try keys.next();
             while (next) |first| {
+                try self.checkStage();
                 var row: ?vectorindex_posting_segment.EntryKeyView = null;
                 var mutation: ?u64 = null;
                 while (next) |key| {
@@ -3222,13 +3227,46 @@ const ExperimentalPostingReadState = struct {
         return &block.directory;
     }
 
+    // A writer may have built the new delta over an arbitrarily long WAL
+    // suffix. Reuse derived summaries only for the same retained physical
+    // prefix, never for a similar descriptor or a root with a replay overlay.
+    fn canReuseRowDebt(self: *@This(), previous: *@This()) !bool {
+        if (previous.materialized.count() != 0 or previous.segments.len >= self.segments.len or
+            previous.segments.len == 0 or !try previous.hasValue(0, .row_chunk)) return false;
+        for (previous.segments, self.segments[0..previous.segments.len]) |old, current| {
+            if (old.reader.data.ptr != current.reader.data.ptr or old.reader.data.len != current.reader.data.len) return false;
+        }
+        return true;
+    }
+
+    fn checkStage(self: *@This()) !void {
+        const build = self.staging_build orelse return;
+        self.stage_visits +%= 1;
+        if (self.stage_visits == 1) try yieldExperimentalCheckpointForForeground(build.resource_manager, &build.pacing);
+    }
+
     fn rebuildRowDebt(self: *ExperimentalPostingReadState) !void {
         if (!try self.hasValue(0, .row_chunk)) return;
         var ids = std.AutoHashMapUnmanaged(u64, void).empty;
         defer ids.deinit(self.alloc);
-        for (self.segments) |*segment| {
+        var skip: usize = 0;
+        if (self.staging_build) |build| {
+            if (build.kind == .delta) {
+                const previous = experimentalPostingRootState(build.source_generation) orelse return error.Corrupted;
+                if (try self.canReuseRowDebt(previous)) {
+                    skip = previous.segments.len;
+                    self.row_layouts = try previous.row_layouts.clone(self.alloc);
+                    self.row_debts = try previous.row_debts.clone(self.alloc);
+                    self.row_manifests = try previous.row_manifests.clone(self.alloc);
+                }
+            }
+        }
+        for (self.segments[skip..]) |*segment| {
             var keys = segment.keys();
             while (try keys.next()) |key| {
+                try self.checkStage();
+                if (key.kind == .quantized_checkpoint_patch or key.kind == .quantized_checkpoint_tombstone)
+                    try ids.put(self.alloc, key.id, {});
                 if (key.kind == .quantized_checkpoint) {
                     try ids.put(self.alloc, key.id, {});
                     const bytes = (try segment.getValue(key.id, .quantized_checkpoint)) orelse return error.Corrupted;
@@ -3244,6 +3282,9 @@ const ExperimentalPostingReadState = struct {
         }
         var iter = ids.keyIterator();
         while (iter.next()) |id| {
+            try self.checkStage();
+            _ = self.row_debts.remove(id.*);
+            _ = self.row_manifests.remove(id.*);
             var resolved = (try self.resolveValueAlloc(self.alloc, id.*, .quantized_checkpoint)) orelse continue;
             defer resolved.deinit(self.alloc);
             if (posting_rows.isManifest(resolved.bytes)) {
@@ -3285,6 +3326,7 @@ const ExperimentalPostingReadState = struct {
         // Discover their compact keys without touching unrelated payloads.
         var base_keys = self.segments[0].keys();
         while (try base_keys.next()) |key| {
+            try self.checkStage();
             if (key.kind == .quantized_checkpoint) try changed.put(self.alloc, key.id, {});
         }
         if (self.quantized_directory) |*directory| {
@@ -3306,6 +3348,7 @@ const ExperimentalPostingReadState = struct {
         }
         var ids = changed.keyIterator();
         while (ids.next()) |posting_id| {
+            try self.checkStage();
             if (try self.deltaScanBlockIfCurrent(posting_id.*)) |directory| {
                 const bytes: vectorindex_quantized_directory.ScanBytes = .{
                     .unfiltered = directory.scanBytes(posting_id.*, false).?,
@@ -4099,6 +4142,9 @@ const ExperimentalPostingReadGeneration = struct {
     /// Highest source-journal sequence durably represented by this immutable
     /// generation. This comes from the posting checkpoint/WAL commit boundary,
     /// not from the projection metadata value stored inside the generation.
+    // A successful sync may precede immutable overlay installation. This
+    // value is diagnostic only and must never authorize a query or WAL trim.
+    synced_tail: @import("antfly_platform").atomic.Value(u64) = .init(0),
     covered_source_sequence: @import("antfly_platform").atomic.Value(u64),
     /// Exact durable WAL boundary represented by this logical generation.
     /// Source sequences alone are insufficient because multiple ordered
@@ -5276,6 +5322,12 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.build_error = err;
             return;
         };
+        var builder_slot = resource_manager_mod.StorageIo.acquireFor(self.resource_manager, .checkpoint);
+        defer builder_slot.release();
+        if (self.resource_manager) |manager| if (manager.physical_maintenance_stopping.load(.acquire)) {
+            self.build_error = error.Canceled;
+            return;
+        };
         admitted_ns = nowNs();
         admission_pause_ns = self.pacing.waited_ns;
         cpu_start = platform.time.threadCpuNs();
@@ -5299,7 +5351,8 @@ const ExperimentalPostingCheckpointBuild = struct {
             // admission rebuild. Open its retained readers while the worker
             // owns the sealed segment, before taking the publication lane.
             if ((!postingCheckpointRunsInline(self.staging_store.storage) and
-                shouldStagePostingReaders(self.kind, value.result.segment_len)) or
+                (shouldStagePostingReaders(self.kind, value.result.segment_len) or
+                    (self.resource_manager != null and self.resource_manager.?.dense_checkpoint_during_capture))) or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
@@ -5350,10 +5403,14 @@ const ExperimentalPostingCheckpointBuild = struct {
             &opened,
             self.covered_source_sequence,
             false,
+            self,
         );
         errdefer {
             state.deinit();
             read_alloc.destroy(state);
+        }
+        if (state.quantized_directory) |*dir| {
+            if (root.quantized_directory) |*old| _ = dir.inheritHotLeaves(old);
         }
         state.inheritRowDebt(self.source_generation);
         return ExperimentalPostingReadGeneration.createRoot(read_alloc, state);
@@ -5498,7 +5555,7 @@ const ExperimentalPostingCheckpointBuild = struct {
 // Only the checkpoint builder touches the time slice. The publication owner
 // may force progress at any time, and shutdown has precedence over both.
 const PostingCheckpointPacing = struct {
-    stop: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
+    stop: std.atomic.Value(bool) = .init(false),
     pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     forced: std.atomic.Value(bool) = .init(false),
     serving_debt: std.atomic.Value(bool) = .init(false),
@@ -5530,7 +5587,7 @@ fn yieldExperimentalCheckpointForForeground(
     resource_manager: ?*resource_manager_mod.ResourceManager,
     pacing: ?*PostingCheckpointPacing,
 ) !void {
-    if (builtin.is_test) if (pacing) |worker| if (worker.stop.load(.acquire)) return error.Canceled;
+    if (pacing) |worker| if (worker.stop.load(.acquire)) return error.Canceled;
     const manager = resource_manager orelse return;
     const worker = pacing orelse {
         // Synchronous callers retain their existing admission policy.
@@ -5549,7 +5606,7 @@ fn yieldExperimentalCheckpointForForeground(
         const elapsed = elapsedSince(start);
         if (elapsed >= budget) break;
         platform.time.sleepNs(@min(std.time.ns_per_ms, budget - elapsed));
-        if ((builtin.is_test and worker.stop.load(.acquire)) or manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        if (worker.stop.load(.acquire) or manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
         if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
     }
     worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
@@ -5826,6 +5883,7 @@ pub const HBCIndex = struct {
     experimental_posting_delta_base_state: ?*ExperimentalPostingReadState = null,
     experimental_posting_write_store: ?posting_segment_store_mod.Store = null,
     experimental_posting_checkpoint_build: ?*ExperimentalPostingCheckpointBuild = null,
+    after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// Serializes ownership transfer of the asynchronous checkpoint build.
     /// Write, idle-maintenance, and recovery lanes can all observe one
@@ -9709,6 +9767,33 @@ pub const HBCIndex = struct {
         return generation.covered_source_sequence.load(.acquire);
     }
 
+    pub const PostingFrontier = struct {
+        durable: u64,
+        applied: u64,
+        searchable: ?u64,
+        consolidated: ?u64,
+    };
+
+    /// Conservative source-sequence proofs from one committed generation.
+    /// A synced append may lead logical publication. Never sample the
+    /// mutable writer or infer
+    /// consolidation from the WAL tail. A missing proof is distinct from 0.
+    pub fn postingFrontier(self: *HBCIndex) ?PostingFrontier {
+        if (!self.experimentalPostingWalAuthoritative()) return null;
+        const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse return null;
+        defer generation.release();
+        const root = experimentalPostingRootState(generation) orelse return null;
+        const sequence = generation.covered_source_sequence.load(.acquire);
+        const checkpoint = root.consolidated_source_sequence;
+        if (checkpoint) |seq| if (seq > sequence) return null;
+        return .{
+            .durable = @max(sequence, generation.synced_tail.load(.acquire)),
+            .applied = sequence,
+            .searchable = if (self.experimentalPostingReadsEnabled() and !self.generationRepairPending()) sequence else null,
+            .consolidated = checkpoint,
+        };
+    }
+
     fn collapseExperimentalPostingReadOverlays(self: *HBCIndex) !u64 {
         // The common no-reader case transfers map/blob ownership in place.
         // When a reader pins an older view, publish a compact replacement that
@@ -10447,21 +10532,23 @@ pub const HBCIndex = struct {
     // can leave its sealed WAL for reopen. Publish a completed build, including
     // one that finishes between the stop request and the join.
     fn joinPostingCheckpointForClose(self: *HBCIndex) bool {
-        // Leaving a large sealed tail increased cold recovery time more
-        // than it saved on shutdown. Keep this experiment test-only.
-        if (!builtin.is_test or (!self.pause_checkpoint_for_close_test and
-            !platform.env.getenvBool("ANTFLY_BENCH_DEFER_CLOSE_CHECKPOINT")))
+        // Bound recovery debt. Large tails were slower to replay than
+        // finishing the build. Only abandon an optional, reconstructible
+        // rewrite below the in-memory overlay threshold.
+        const interruptible = if (self.resource_manager) |manager| manager.storage_io.enabled else false;
+        if (!interruptible and !(builtin.is_test and (self.pause_checkpoint_for_close_test or
+            platform.env.getenvBool("ANTFLY_BENCH_DEFER_CLOSE_CHECKPOINT"))))
             return self.forceExperimentalPostingCheckpointBuild(true);
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return false;
         if (self.experimental_posting_write_store) |*store| {
             if (build.kind == .full and self.experimentalPostingWalAuthoritative() and
-                !platform.env.getenvBool("ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT") and
+                !(builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT")) and
                 store.checkpoint != null and !store.poisoned and
                 store.wal_generation == build.wal_generation and
                 store.wal_committed_bytes >= build.flattened_wal_bytes and
-                store.wal_committed_bytes < managedPostingCheckpointHardWalBytes and
+                store.wal_committed_bytes < managedPostingOverlayCollapseBytes and
                 store.covered_source_sequence >= build.covered_source_sequence and
                 !build.completed.load(.acquire) and !build.pacing.forced.load(.acquire))
                 build.pacing.stop.store(true, .release);
@@ -10666,9 +10753,13 @@ pub const HBCIndex = struct {
         // reclaim a build after a publisher has acquired its pointer.
         self.notifyCheckpointBuildClaimedForTest();
         build.awaitCompletion();
+        // Never turn a staging allocation failure into a synchronous open
+        // under a live mutation. Leave it for the normal end-of-batch path.
+        if (self.experimental_posting_capture_enabled and build.staged_readers == null) return false;
         if (build.build_error == null and build.staged_readers != null and build.rebase_source == null and
             !build.pacing.forced.load(.acquire) and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
+            (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE") or
+                self.experimental_posting_capture_enabled))
         stage_rebase: {
             // Source/maintenance ownership is checked by the caller. Capture
             // the complete live identity before releasing the writer lane.
@@ -10868,9 +10959,21 @@ pub const HBCIndex = struct {
         var generation_owned = true;
         defer if (generation_owned) generation.release();
         const metadata = try self.metadataFromExperimentalPostingGeneration(generation);
-        const flight = try self.preparePublishedSearchStateCommit();
-        var flight_owned = true;
-        defer if (flight_owned) self.releasePublishedSearchStateFlightRef(flight);
+        // A source transaction owns self.metadata and may already have split
+        // leaves. Publishing those fields would expose an unfinished mutation.
+        // A physical checkpoint instead preserves the committed search view.
+        const physical_only = self.experimental_posting_capture_enabled;
+        if (physical_only) {
+            const old = previous orelse return error.PostingCheckpointSourceBoundaryMismatch;
+            if (captured == null or !self.canPublishDuringSourceCapture(posting_store) or
+                self.experimental_posting_mutation_base_generation != old or
+                prepared.next.covered_source_sequence != self.experimental_posting_capture_base_source_sequence or
+                !std.meta.eql(metadata, try self.metadataFromExperimentalPostingGeneration(old)))
+                return error.PostingCheckpointSourceBoundaryMismatch;
+        }
+        const flight = if (physical_only) null else try self.preparePublishedSearchStateCommit();
+        var flight_owned = !physical_only;
+        defer if (flight_owned) self.releasePublishedSearchStateFlightRef(flight.?);
         // Retire a potentially deep old overlay chain only after the serving
         // fence opens again; the pointer swap must not inherit its destructor.
 
@@ -10883,13 +10986,23 @@ pub const HBCIndex = struct {
             return err;
         };
         const durable_ns = nowNs();
-        self.beginPublishedSearchStateRefresh();
-        self.markPublishedSearchStateCommittingWithFlight(flight);
-        flight_owned = false;
-        self.metadata = metadata;
-        self.installExperimentalPostingReadGeneration(generation);
+        if (physical_only) {
+            // The apply lane serializes pointer replacement. The mutation
+            // retains its old base for rollback and borrowed row references.
+            // Subsequent commit encodes against the newly installed parent.
+            var view = previous.?.search_view;
+            view.storage_generation = posting_store.wal_generation;
+            view.storage_committed_bytes = posting_store.wal_committed_bytes;
+            self.installExperimentalPostingReadGenerationWithView(generation, null, view) catch unreachable;
+        } else {
+            self.beginPublishedSearchStateRefresh();
+            self.markPublishedSearchStateCommittingWithFlight(flight.?);
+            flight_owned = false;
+            self.metadata = metadata;
+            self.installExperimentalPostingReadGeneration(generation);
+            self.finishPublishedSearchStateRefresh();
+        }
         generation_owned = false;
-        self.finishPublishedSearchStateRefresh();
         const installed_ns = nowNs();
         self.experimental_posting_sidecar_managed = true;
         self.discardExperimentalPostingDeltaBaseState();
@@ -11054,6 +11167,25 @@ pub const HBCIndex = struct {
         return progressed;
     }
 
+    fn canPublishDuringSourceCapture(self: *HBCIndex, store: *posting_segment_store_mod.Store) bool {
+        const manager = self.resource_manager orelse return false;
+        if (!manager.dense_checkpoint_during_capture or
+            self.experimental_posting_capture_owner != .source or
+            self.experimental_posting_maintenance_capture_active or
+            self.write_session_depth > 1 or
+            (self.write_session_depth != 0 and self.write_session_kind != .streaming_replay) or
+            self.generationRepairPending() or store.poisoned or
+            store.storage.requiresForegroundPublication()) return false;
+        const base = self.experimental_posting_mutation_base_generation orelse return false;
+        const current = self.acquireExperimentalPostingReadGeneration() orelse return false;
+        defer current.release();
+        return current == base and
+            store.covered_source_sequence == self.experimental_posting_capture_base_source_sequence and
+            base.covered_source_sequence.load(.acquire) == store.covered_source_sequence and
+            base.wal_generation.load(.acquire) == store.wal_generation and
+            base.wal_committed_bytes.load(.acquire) == store.wal_committed_bytes;
+    }
+
     /// Publishes only a checkpoint that has already finished staging. Unlike
     /// optional maintenance admission, this handoff remains eligible during
     /// sustained foreground traffic: it performs no corpus scan and is the
@@ -11061,12 +11193,15 @@ pub const HBCIndex = struct {
     pub fn publishReadyExperimentalPostingCheckpointForRecovery(self: *HBCIndex) !bool {
         if (!self.experimental_posting_sidecar_managed or
             !self.experimental_posting_wal_authoritative.load(.acquire) or
-            self.write_session_depth != 0 or
-            self.experimental_posting_capture_enabled or
             self.experimental_posting_maintenance_capture_active)
         {
             return false;
         }
+        const capturing = self.experimental_posting_capture_enabled;
+        if (capturing) {
+            const store = if (self.experimental_posting_write_store) |*store| store else return false;
+            if (!self.canPublishDuringSourceCapture(store)) return false;
+        } else if (self.write_session_depth != 0) return false;
         if (!self.experimentalPostingCheckpointBuildCompleted()) return false;
         if (self.experimental_posting_write_store == null) {
             self.experimental_posting_write_store = try self.openExperimentalPostingStore();
@@ -11074,7 +11209,7 @@ pub const HBCIndex = struct {
         const progressed = try self.publishCompletedExperimentalPostingCheckpointBuild(
             &self.experimental_posting_write_store.?,
         );
-        self.drainLegacyLsmDetachAfterNativeActivationBestEffort();
+        if (!capturing) self.drainLegacyLsmDetachAfterNativeActivationBestEffort();
         return progressed;
     }
 
@@ -11232,6 +11367,26 @@ pub const HBCIndex = struct {
     /// if it did not, retry it once on the repaired/truncated WAL. A different
     /// next batch id means another writer violated the single-writer contract.
     fn appendExperimentalPostingBatchDurably(
+        self: *HBCIndex,
+        batch_id: u64,
+        records: []const posting_segment_store_mod.BatchRecord,
+        covered_source_sequence: u64,
+        options: ExperimentalPostingWalAppendOptions,
+        retain_writer_on_failure: ?*bool,
+    ) !void {
+        try self.appendPostingBatchWithRecovery(batch_id, records, covered_source_sequence, options, retain_writer_on_failure);
+        if (options.sync and self.experimentalPostingWalAuthoritative()) {
+            // The writer owns apply admission. Attach the receipt only to
+            // the current incarnation. A replacement or restore starts clean.
+            if (self.retainCurrentExperimentalPostingReadGeneration()) |generation| {
+                generation.synced_tail.store(covered_source_sequence, .release);
+                generation.release();
+            }
+            if (builtin.is_test) self.after_sync_test = self.postingFrontier();
+        }
+    }
+
+    fn appendPostingBatchWithRecovery(
         self: *HBCIndex,
         batch_id: u64,
         records: []const posting_segment_store_mod.BatchRecord,
@@ -13649,7 +13804,7 @@ pub const HBCIndex = struct {
     ) !*ExperimentalPostingReadState {
         var opened = source;
         defer opened.store.deinit();
-        return loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, expected_source_sequence, replay_wal);
+        return loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, expected_source_sequence, replay_wal, null);
     }
 
     fn loadExperimentalPostingStateFromOpenedOptions(
@@ -13660,6 +13815,7 @@ pub const HBCIndex = struct {
         opened: *posting_segment_store_mod.OpenedWithSegment,
         expected_source_sequence: ?u64,
         replay_wal: bool,
+        build: ?*ExperimentalPostingCheckpointBuild,
     ) !*ExperimentalPostingReadState {
         var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
         defer if (opened.wal) |*wal| wal.deinit();
@@ -13777,6 +13933,7 @@ pub const HBCIndex = struct {
         errdefer alloc.destroy(state);
         state.* = .{
             .alloc = alloc,
+            .consolidated_source_sequence = opened.store.checkpoint.?.covered_source_sequence,
             .covered_source_sequence = if (replay_wal) opened.store.covered_source_sequence else opened.store.checkpoint.?.covered_source_sequence,
             .wal_generation = opened.store.wal_generation,
             .peer_checkpoint = opened.store.checkpoint,
@@ -13800,6 +13957,8 @@ pub const HBCIndex = struct {
         try state.materializeWal(&wal);
         const wal_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_wal");
+        state.staging_build = build;
+        defer state.staging_build = null;
         try state.loadDeltaScanBlocks(metadata_config.dims, metadata_config.metric);
         const blocks_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_deltas");
@@ -13902,7 +14061,7 @@ pub const HBCIndex = struct {
         var opened = try self.takePostingActivationSnapshot(true);
         var store_owned = true;
         defer if (store_owned) opened.store.deinit();
-        const state = try loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, null, true);
+        const state = try loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, null, true, null);
         const retain_writer = self.env_owner == .native and self.experimental_posting_write_store == null and
             !opened.store.read_only and !postingCheckpointRunsInline(opened.store.storage);
         const covered_source_sequence = state.covered_source_sequence;
@@ -19499,6 +19658,8 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        var permit = resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current);
+        defer permit.release();
         const view = try self.nativeLeafScanView(try directory.getSearchAt(handle.entry_index, node_id));
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
@@ -29139,6 +29300,120 @@ test "experimental posting checkpoint reopens safely and publishes immutable gen
     try std.testing.expectEqual(@as(usize, 3), final_results.items.items.len);
 }
 
+test "checkpoint publication during capture keeps pending changes private across abort commit and restart" {
+    for ([_]bool{ false, true }) |commit| try testCheckpointDuringCapture(commit);
+}
+
+fn testCheckpointDuringCapture(commit: bool) !void {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    var runtime = std.Io.Threaded.init(alloc, .{});
+    defer runtime.deinit();
+    const Fixture = struct {
+        const vectors = [_][2]f32{ .{ 1, 0 }, .{ 0, 1 }, .{ 0.8, 0.2 }, .{ 0.2, 0.8 }, .{ 0.5, 0.5 } };
+        fn load(_: *anyopaque, a: Allocator, id: u64, _: []const u8) ![]f32 {
+            if (id == 0 or id > vectors.len) return error.NotFound;
+            return a.dupe(f32, &vectors[id - 1]);
+        }
+        fn insert(idx: *HBCIndex, id: u64) !void {
+            try idx.batchInsertWithMetadataOptions(&.{.{
+                .vector_id = id,
+                .vector = &vectors[id - 1],
+                .metadata = "document",
+            }}, .{ .skip_vector_store = true });
+        }
+    };
+    const options: HBCConfig = .{
+        .dims = 2,
+        .leaf_size = 2,
+        .branching_factor = 2,
+        .search_width = 8,
+        .use_quantization = true,
+        .storage_backend = .lsm,
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    var loader_context: u8 = 0;
+    {
+        var idx = try HBCIndex.open(alloc, path, options);
+        defer idx.close();
+        idx.setIo(runtime.io());
+        idx.attachResourceManager(&manager);
+        idx.setExternalVectorLoader(&loader_context, Fixture.load);
+        idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+        try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+        try idx.beginExperimentalPostingMutationCapture();
+        try Fixture.insert(&idx, 1);
+        try Fixture.insert(&idx, 2);
+        try idx.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
+        var old = idx.captureQuerySnapshot() orelse return error.MissingQuerySnapshot;
+        defer old.deinit();
+        try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .full));
+        idx.experimental_posting_checkpoint_build.?.awaitCompletion();
+        try idx.experimental_posting_checkpoint_build.?.stageReaders(idx.alloc);
+        try idx.beginExperimentalPostingMutationCapture();
+        const lease = idx.experimentalPostingMutationCaptureLease().?;
+        try idx.beginStreamingReplaySession();
+        try Fixture.insert(&idx, 3);
+        const pending = idx.metadata;
+        manager.dense_checkpoint_during_capture = false;
+        try std.testing.expect(!try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+        manager.dense_checkpoint_during_capture = true;
+        idx.experimental_posting_capture_base_source_sequence += 1;
+        try std.testing.expect(!try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+        idx.experimental_posting_capture_base_source_sequence -= 1;
+        try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+        try std.testing.expectEqualDeep(pending, idx.metadata);
+        try idx.validateExperimentalPostingCaptureLease(lease);
+        var middle = idx.captureQuerySnapshot() orelse return error.MissingQuerySnapshot;
+        defer middle.deinit();
+        try std.testing.expect(middle.generation != old.generation);
+        try std.testing.expectEqual(1, middle.sourceSequence());
+        try std.testing.expectEqual(2, middle.generation.search_view.active_count);
+        try std.testing.expect((try middle.generation.value(3, .vector_metadata)) == null);
+        if (commit) {
+            try idx.finishStreamingReplaySessionWithOptions(.{ .compact = false });
+            try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+        } else {
+            idx.abortStreamingReplaySession();
+            idx.cancelExperimentalPostingMutationCapture();
+        }
+        if (commit) {
+            const between = idx.after_sync_test.?;
+            try std.testing.expectEqual(2, between.durable);
+            try std.testing.expectEqual(1, between.applied);
+            try std.testing.expectEqual(1, between.consolidated.?);
+        }
+        const frontier = idx.postingFrontier().?;
+        const visible: u64 = if (commit) 2 else 1;
+        try std.testing.expectEqual(visible, frontier.durable);
+        try std.testing.expectEqual(visible, frontier.applied);
+        try std.testing.expectEqual(visible, frontier.searchable.?);
+        try std.testing.expectEqual(1, frontier.consolidated.?);
+        inline for (.{ &old, &middle }) |snapshot| {
+            snapshot.activate();
+            defer snapshot.deactivate();
+            var r = try idx.search(&Fixture.vectors[2], 3);
+            defer r.deinit();
+            try std.testing.expectEqual(2, r.getHits().len);
+            for (r.getHits()) |hit| try std.testing.expect(hit.vector_id != 3);
+        }
+    }
+    var reopened = try HBCIndex.open(alloc, path, options);
+    defer reopened.close();
+    reopened.setIo(runtime.io());
+    reopened.setExternalVectorLoader(&loader_context, Fixture.load);
+    try reopened.activateExperimentalPostingReads(if (commit) 2 else 1);
+    var r = try reopened.search(&Fixture.vectors[2], 3);
+    defer r.deinit();
+    try std.testing.expectEqual(@as(usize, if (commit) 3 else 2), r.getHits().len);
+    if (commit) try std.testing.expectEqual(3, r.getHits()[0].vector_id);
+}
+
 test "native suffix checkpoint preserves pinned readers tombstones and a concurrent WAL tail across restart" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -29271,6 +29546,17 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try idx.beginExperimentalPostingMutationCapture();
         try Fixture.insert(&idx, 5);
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(5, .{});
+        // The new row is already searchable while publication of the
+        // older compacted image is deliberately held back.
+        const during = idx.postingFrontier().?;
+        try std.testing.expectEqual(4, during.consolidated.?);
+        try std.testing.expectEqual(5, during.searchable.?);
+        {
+            var hits = try idx.search(&Fixture.vectors[4], 4);
+            defer hits.deinit();
+            try std.testing.expectEqual(5, hits.getHits()[0].vector_id);
+            for (hits.getHits()) |hit| try std.testing.expect(hit.vector_id != 1);
+        }
         if (idx.experimental_posting_checkpoint_build) |build| {
             build.awaitCompletion();
             try build.stageReaders(idx.alloc);
