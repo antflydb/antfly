@@ -31,6 +31,9 @@ pub const ReplicationReference = local.api_replication_source_reference.Referenc
 const ReplicationPermit = local.api_replication_source_apply.Permit;
 const ReplicationAck = local.api_replication_source_apply.AckCompletion;
 pub const max_bytes = 256 * 1024;
+const detached = @import("../metadata/hybrid_proof.zig").detached;
+const receipt_signature_bytes = @sizeOf(detached.EncodedSignature) + ",\"source_receipt_mldsa87\":\"\"".len;
+pub const max_mutation_bytes = max_bytes + max_participants * receipt_signature_bytes;
 pub const outcomes = @import("sequence_outcomes.zig");
 pub const Actor = @import("authorization.zig").Actor;
 
@@ -1149,7 +1152,7 @@ fn requireReplicationStage(a: A, group: u64, record: Record, receipt: @import(".
     const permit = receipt.value.permit;
     try record.requireRetainedReplicationPermit(a, group, permit);
     try receipt.require(permit, stage, a);
-    try verifier.requireTerminalRoot(receipt.ownerScope(), receipt.proof, receipt.value.position);
+    try verifier.requireTerminalRoot(a, receipt);
     return @as(u64, 1) << @intCast(permit.member);
 }
 
@@ -1747,6 +1750,7 @@ pub const Mutation = struct {
 
     pub fn validate(self: Mutation) !void {
         if (self.notification_control) |active| if (!active) return error.InvalidCatalogMutation;
+        _ = try validatedHybridReceiptCount(self);
         try self.admission.validate();
         try self.actor.validate();
         if (self.native_admin and self.actor.current_role != null) return error.InvalidCatalogMutation;
@@ -1828,6 +1832,41 @@ pub const Mutation = struct {
         }
     }
 };
+
+fn countReceiptRoster(receipts: anytype) !usize {
+    if (receipts.len > max_participants) return error.InvalidCatalogMutation;
+    var count: usize = 0;
+    for (receipts) |*receipt| {
+        if (receipt.source_receipt_mldsa87) |signature| {
+            if (signature.len != @sizeOf(detached.EncodedSignature)) return error.InvalidCatalogMutation;
+            count += 1;
+        }
+    }
+    if (count != 0 and count != receipts.len) return error.InvalidCatalogMutation;
+    return count;
+}
+
+fn validatedHybridReceiptCount(request: Mutation) !usize {
+    return switch (request.operation) {
+        .replication_ack_publish => |command| countReceiptRoster(command.receipts),
+        .replication_checkpoint => |command| countReceiptRoster(command.receipts),
+        .replication_advance => |command| switch (command.operation) {
+            .vote => |vote| countReceiptRoster(&[_]@TypeOf(vote.receipt){vote.receipt}),
+            .activate, .resolve => |receipt| countReceiptRoster(&[_]@TypeOf(receipt){receipt}),
+            else => 0,
+        },
+        else => 0,
+    };
+}
+
+/// Unvalidated frames never earn additional space for malformed or mixed rosters.
+pub fn hybridReceiptCount(request: Mutation) usize {
+    return validatedHybridReceiptCount(request) catch 0;
+}
+
+pub fn mutationByteLimit(request: Mutation) usize {
+    return max_bytes + hybridReceiptCount(request) * receipt_signature_bytes;
+}
 
 fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !void {
     try actor.validate();
@@ -2296,7 +2335,7 @@ pub fn verifyReplicationAcknowledged(a: A, decision: Record, receipts: []const @
         const expected = (try replicationAckForMember(a, decision, member)) orelse return error.ReplicationCutoverAuthorityLost;
         if (!std.meta.eql(receipt.value.completion, expected)) return error.ReplicationCutoverAuthorityLost;
         try receipt.validate(a);
-        try verifier.requireAcknowledgedRoot(receipt.ownerScope(), receipt.proof, receipt.value.position);
+        try verifier.requireAcknowledgedRoot(a, receipt);
         hash.update(&try receipt.proof.commitment(receipt.value.marker_digest));
     }
     var roster_commitment: [32]u8 = undefined;
@@ -2958,7 +2997,7 @@ test "subscription native transaction admission has separate recovery custody" {
     var store = try local.storage_docstore.DocStore.open(std.testing.allocator, path, .{});
     defer store.close();
     const Verifier = struct {
-        pub fn requireAcknowledgedRoot(_: @This(), _: anytype, _: anytype, _: anytype) !void {
+        pub fn requireAcknowledgedRoot(_: @This(), _: A, _: anytype) !void {
             return error.TestUnexpectedResult;
         }
     };
@@ -3174,18 +3213,19 @@ test "subscription native transaction admission rejoins exact participant permit
     const terminal: ReplicationPhase = .{ .resolve = .{ .status = .committed, .version = 30 } };
     try std.testing.expect(!try allowReplicationPhase(a, &txn, 1, incarnation, permit, "records", 21, .activate));
     const attestation = @import("../api/replication_source_apply_attestation.zig");
-    const root = @import("../metadata/store_root_attestation.zig");
     const Verifier = struct {
         allowed: bool,
         pub fn requirePublicationAction(_: @This(), _: A, _: Record, _: Action) !void {
             return error.ReplicationCutoverAuthorityLost;
         }
-        pub fn requireTerminalRoot(self: @This(), scope: root.OwnerScope, proof: attestation.Proof, position: @FieldType(local.api_replication_source_apply.ApplyReceipt, "position")) !void {
-            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or proof.authority.raft != 3 or position.raft.index != 40)
+        pub fn requireTerminalRoot(self: @This(), _: A, receipt: attestation.Receipt) !void {
+            const scope = receipt.ownerScope();
+            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or receipt.proof.authority.raft != 3 or receipt.value.position.raft.index != 40)
                 return error.ReplicationCutoverAuthorityLost;
         }
-        pub fn requireAcknowledgedRoot(self: @This(), scope: root.OwnerScope, proof: attestation.AckProof, position: @FieldType(local.api_replication_source_apply.ApplyReceipt, "position")) !void {
-            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or proof.authority.raft != 3 or position.raft.index != 41)
+        pub fn requireAcknowledgedRoot(self: @This(), _: A, receipt: attestation.Acknowledged) !void {
+            const scope = receipt.ownerScope();
+            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or receipt.proof.authority.raft != 3 or receipt.value.position.raft.index != 41)
                 return error.ReplicationCutoverAuthorityLost;
         }
     };
@@ -3288,6 +3328,93 @@ test "subscription native transaction admission rejoins exact participant permit
         .authority = .{ .raft = 3 },
         .signature = undefined,
     } }).sign(signer, a);
+    // Signature framing is checked before cryptographic verification. A fixed
+    // Base64 payload isolates size accounting from the signer in this fixture.
+    {
+        const signature: detached.EncodedSignature = @splat('A');
+        var hybrid = receipt;
+        hybrid.source_receipt_mldsa87 = &signature;
+        var hybrid_ack = signed;
+        hybrid_ack.source_receipt_mldsa87 = &signature;
+        var request: Mutation = .{
+            .admission = .{ .nonce = @splat(1), .head = 1 },
+            .incarnation = @splat(2),
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .database_id = 1,
+            .operation = .{ .replication_ack_publish = .{ .owner = owner, .reference = source, .expected_revision = 1, .receipts = &.{receipt} } },
+        };
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        const legacy_json = try std.json.Stringify.valueAlloc(a, request, .{});
+        request.operation.replication_ack_publish.receipts = &.{hybrid};
+        try request.validate();
+        const hybrid_json = try std.json.Stringify.valueAlloc(a, request, .{});
+        try std.testing.expectEqual(max_bytes + hybrid_json.len - legacy_json.len, mutationByteLimit(request));
+        const metadata = @import("../metadata/storage/apply_store.zig");
+        const limit = mutationByteLimit(request);
+        const padded = try a.alloc(u8, limit + 1);
+        @memcpy(padded[0..hybrid_json.len], hybrid_json);
+        @memset(padded[hybrid_json.len..], ' ');
+        const wire = try metadata.encodeTransitionCommand(a, .{ .apply_sql_prepared_transaction = padded[0..limit] });
+        const decoded_receipt = (try metadata.decodeTransitionCommand(a, wire)).?;
+        try std.testing.expectEqualSlices(u8, padded[0..limit], decoded_receipt.apply_sql_prepared_transaction);
+        try std.testing.expectError(error.CatalogCommandTooLarge, metadata.encodeTransitionCommand(a, .{ .apply_sql_prepared_transaction = padded }));
+        request.operation.replication_ack_publish.receipts = &.{ receipt, hybrid };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        const roster = try a.alloc(attestation.Receipt, max_participants + 1);
+        @memset(roster, hybrid);
+        request.operation.replication_ack_publish.receipts = roster[0..max_participants];
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, max_mutation_bytes), mutationByteLimit(request));
+        request.operation.replication_ack_publish.receipts = roster;
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        request.operation = .{ .replication_checkpoint = .{ .owner = owner, .reference = source, .expected_revision = 1, .receipts = &.{ hybrid_ack, signed } } };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        request.operation.replication_checkpoint.receipts = &.{hybrid_ack};
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, 1), hybridReceiptCount(request));
+        request.operation = .{ .replication_advance = .{ .owner = owner, .reference = source, .expected_revision = 1, .operation = .{ .vote = .{ .receipt = hybrid } } } };
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, 1), hybridReceiptCount(request));
+        hybrid.source_receipt_mldsa87 = signature[1..];
+        request.operation.replication_advance.operation = .{ .resolve = hybrid };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+    }
+    {
+        const signing = local.storage_db_root_signing_identity;
+        const pq_seed: [32]u8 = @splat(11);
+        var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+        const public = pq_pair.public_key.toBytes();
+        var pq: signing.PqIdentity = .{ .root_incarnation = 3, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+        var hybrid = receipt;
+        var hybrid_ack = signed;
+        const request: attestation.Request = .{ .stage = .{ .permit = permit, .stage = .applied } };
+        const legacy = try std.json.Stringify.valueAlloc(a, receipt, .{});
+        try std.testing.expect(std.mem.indexOf(u8, legacy, "source_receipt_mldsa87") == null);
+        try std.testing.expectError(error.Forbidden, hybrid.verifyPq(a, &public));
+        pq.root_incarnation += 1;
+        try std.testing.expectError(error.Forbidden, hybrid.countersign(a, &pq));
+        pq.root_incarnation -= 1;
+        try hybrid.countersign(a, &pq);
+        try hybrid_ack.countersign(a, &pq);
+        try hybrid.verifyPq(a, &public);
+        try hybrid_ack.verifyPq(a, &public);
+        try std.testing.expectEqual(try receipt.digest(a), try hybrid.digest(a));
+        const observed: attestation.Observation = .{ .stage = hybrid };
+        try observed.requireRequest(request.withHybrid(true));
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, observed.requireRequest(request));
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, (attestation.Observation{ .stage = receipt }).requireRequest(request.withHybrid(true)));
+        const encoded_receipt = try std.json.Stringify.valueAlloc(a, observed, .{});
+        const decoded_receipt = try std.json.parseFromSliceLeaky(attestation.Observation, a, encoded_receipt, .{});
+        try decoded_receipt.stage.verifyPq(a, &public);
+        hybrid_ack.source_receipt_mldsa87 = hybrid.source_receipt_mldsa87;
+        try std.testing.expectError(error.Forbidden, hybrid_ack.verifyPq(a, &public));
+        hybrid.source_receipt_mldsa87 = "invalid";
+        try std.testing.expectError(error.Forbidden, hybrid.verifyPq(a, &public));
+    }
     const acked_record = (try readOperation(a, &txn, 1, identity.operation_id)).?;
     _ = try verifyReplicationAcknowledged(a, acked_record, &.{signed}, Verifier{ .allowed = true });
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, verifyReplicationAcknowledged(a, acked_record, &.{}, Verifier{ .allowed = true }));

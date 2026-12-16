@@ -26,20 +26,39 @@ const Context = local.api_operation.RequestContext;
 pub const route_suffix = "/replication-apply-receipt";
 pub const max_request_bytes = 32 * 1024;
 pub const Request = union(enum) {
-    stage: struct { permit: apply.Permit, stage: apply.ApplyReceipt.Stage },
+    stage: Stage,
     acknowledged: apply.AckCompletion,
+    hybrid_stage: Stage,
+    hybrid_acknowledged: apply.AckCompletion,
+
+    const Stage = struct { permit: apply.Permit, stage: apply.ApplyReceipt.Stage };
+
+    pub fn hybrid(self: Request) bool {
+        return self == .hybrid_stage or self == .hybrid_acknowledged;
+    }
+
+    pub fn classical(self: Request) Request {
+        return self.withHybrid(false);
+    }
+
+    pub fn withHybrid(self: Request, enabled: bool) Request {
+        return switch (self) {
+            .stage, .hybrid_stage => |payload| if (enabled) .{ .hybrid_stage = payload } else .{ .stage = payload },
+            .acknowledged, .hybrid_acknowledged => |payload| if (enabled) .{ .hybrid_acknowledged = payload } else .{ .acknowledged = payload },
+        };
+    }
 
     pub fn permit(self: Request) apply.Permit {
         return switch (self) {
-            .stage => |stage| stage.permit,
-            .acknowledged => |completion| completion.permit,
+            .stage, .hybrid_stage => |stage| stage.permit,
+            .acknowledged, .hybrid_acknowledged => |completion| completion.permit,
         };
     }
 
     pub fn validate(self: Request) !void {
         switch (self) {
-            .stage => |stage| try stage.permit.validate(),
-            .acknowledged => |completion| try completion.validate(),
+            .stage, .hybrid_stage => |stage| try stage.permit.validate(),
+            .acknowledged, .hybrid_acknowledged => |completion| try completion.validate(),
         }
     }
 };
@@ -49,10 +68,15 @@ pub const Observation = union(enum) {
 
     pub fn requireRequest(self: Observation, request: Request) !void {
         const matches = switch (request) {
-            .stage => |query| self == .stage and self.stage.value.stage == query.stage and std.meta.eql(self.stage.value.permit, query.permit),
-            .acknowledged => |query| self == .acknowledged and std.meta.eql(self.acknowledged.value.completion, query),
+            .stage, .hybrid_stage => |query| self == .stage and self.stage.value.stage == query.stage and std.meta.eql(self.stage.value.permit, query.permit),
+            .acknowledged, .hybrid_acknowledged => |query| self == .acknowledged and std.meta.eql(self.acknowledged.value.completion, query),
         };
         if (!matches) return error.ReplicationCutoverAuthorityLost;
+        const encoded = switch (self) {
+            inline else => |receipt| receipt.source_receipt_mldsa87,
+        };
+        if ((encoded != null) != request.hybrid()) return error.ReplicationCutoverAuthorityLost;
+        if (encoded) |bytes| _ = try detached.decodeSignature(try signatureBytes(bytes));
     }
 };
 pub const Driver = struct {
@@ -60,10 +84,52 @@ pub const Driver = struct {
     observe: *const fn (*anyopaque, A, []const u8, Request, Context) anyerror!?Observation,
 };
 
+const detached = @import("../metadata/hybrid_proof.zig").detached;
+
+fn signatureBytes(encoded: []const u8) !*const detached.EncodedSignature {
+    if (encoded.len != @sizeOf(detached.EncodedSignature)) return error.Forbidden;
+    return encoded[0..@sizeOf(detached.EncodedSignature)];
+}
+
+// Bind the existing signed commitment without changing the terminal roster
+// digest. A retry after activation can re-attest the same durable grant.
+fn commitment(receipt: anytype, a: A) ![32]u8 {
+    const logical = if (@TypeOf(receipt) == Receipt) try receipt.value.digest(a) else receipt.value.marker_digest;
+    return receipt.proof.commitment(logical);
+}
+
+fn countersignReceipt(receipt: anytype, a: A, pq: *const signing.PqIdentity) !void {
+    try receipt.validate(a);
+    if (pq.root_incarnation != receipt.proof.identity.root_incarnation or receipt.source_receipt_mldsa87 != null) return error.Forbidden;
+    const encoded = try @TypeOf(receipt.*).family.sign(pq, &try commitment(receipt.*, a));
+    receipt.source_receipt_mldsa87 = try a.dupe(u8, &encoded);
+}
+
 pub const Proof = root.ProofFor(.source_apply);
 pub const Receipt = struct {
     value: apply.ApplyReceipt,
     proof: Proof,
+    source_receipt_mldsa87: ?[]const u8 = null,
+
+    const family: detached.Family = .source_apply;
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "source_receipt_mldsa87") and self.source_receipt_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../metadata/store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    pub fn countersign(self: *@This(), a: A, pq: *const signing.PqIdentity) !void {
+        try countersignReceipt(self, a, pq);
+    }
+
+    pub fn verifyPq(self: @This(), a: A, public: *const signing.PqPublicKey) !void {
+        const encoded = try signatureBytes(self.source_receipt_mldsa87 orelse return error.Forbidden);
+        try family.bind(public, encoded).verify(&try commitment(self, a));
+    }
+
     pub fn validate(self: @This(), a: A) !void {
         try self.value.validate();
         // Durable inbound ownership is permanent; SQL TEMP lifetime pins may
@@ -80,6 +146,7 @@ pub const Receipt = struct {
     pub fn sign(self: @This(), key: signing.State, a: A) !@This() {
         try self.value.validate();
         var result = self;
+        result.source_receipt_mldsa87 = null;
         result.proof = try self.proof.sign(key, try self.value.digest(a));
         return result;
     }
@@ -114,7 +181,7 @@ pub fn terminalCompletions(
         if (permit.member != member or !permit.reference.eql(permits[0].reference) or
             !permit.decision_owner.eql(permits[0].decision_owner)) return error.ReplicationCutoverAuthorityLost;
         try receipt.require(permit, stage, a);
-        try verifier.requireTerminalRoot(receipt.ownerScope(), receipt.proof, receipt.value.position);
+        try verifier.requireTerminalRoot(a, receipt);
         hash.update(&try receipt.proof.commitment(try receipt.value.digest(a)));
     }
     var terminal_digest: [32]u8 = undefined;
@@ -139,10 +206,31 @@ pub const AckProof = root.ProofFor(.source_physical_ack);
 pub const Acknowledged = struct {
     value: local.storage_db_replication_source_apply_store.AckRecord,
     proof: AckProof,
+    source_receipt_mldsa87: ?[]const u8 = null,
+
+    const family: detached.Family = .source_physical_ack;
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "source_receipt_mldsa87") and self.source_receipt_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../metadata/store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    pub fn countersign(self: *@This(), a: A, pq: *const signing.PqIdentity) !void {
+        try countersignReceipt(self, a, pq);
+    }
+
+    pub fn verifyPq(self: @This(), a: A, public: *const signing.PqPublicKey) !void {
+        const encoded = try signatureBytes(self.source_receipt_mldsa87 orelse return error.Forbidden);
+        try family.bind(public, encoded).verify(&try commitment(self, a));
+    }
 
     pub fn sign(self: @This(), key: signing.State, a: A) !@This() {
         try self.value.validate(a);
         var signed = self;
+        signed.source_receipt_mldsa87 = null;
         signed.proof = try self.proof.sign(key, self.value.marker_digest);
         try signed.validate(a);
         return signed;

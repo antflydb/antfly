@@ -34257,10 +34257,30 @@ pub const DataServer = struct {
     fn signedReplicationObservation(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: ReplicationReceipts.Request, context: antfly.public_api.operation.RequestContext) !?ReplicationReceipts.Observation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.validate();
-        return switch (request) {
+        var observed: ReplicationReceipts.Observation = switch (request.classical()) {
             .stage => |stage| .{ .stage = (try self.observeSignedReplicationStage(a, table, stage.permit, stage.stage, context)) orelse return null },
             .acknowledged => |completion| .{ .acknowledged = (try self.observeSignedReplicationAck(a, table, completion, context)) orelse return null },
+            else => unreachable,
         };
+        if (request.hybrid()) {
+            try context.ensureActive();
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            // Pin the countersigner to the exact root that observed the
+            // physical receipt. A concurrent root replacement must fail.
+            switch (observed) {
+                inline else => |*receipt| {
+                    var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, receipt.proof.identity.root_incarnation)) orelse
+                        return error.StoreRootEnrollmentChanged;
+                    defer std.crypto.secureZero(u8, &pq.seed);
+                    try receipt.countersign(a, &pq);
+                },
+            }
+        }
+        try context.ensureActive();
+        try observed.requireRequest(request);
+        return observed;
     }
 
     pub fn observeSignedReplicationStage(self: *DataServer, a: std.mem.Allocator, table: []const u8, permit: @import("antfly_local_sources").api_replication_source_apply.Permit, stage: @FieldType(@import("antfly_local_sources").api_replication_source_apply.ApplyReceipt, "stage"), context: antfly.public_api.operation.RequestContext) !?@import("../api/replication_source_apply_attestation.zig").Receipt {
@@ -34272,7 +34292,8 @@ pub const DataServer = struct {
         const result = observed.value orelse return null;
         if (result != .stage or result.stage.stage != stage or !std.meta.eql(result.stage.permit, permit)) return error.ReplicationCutoverAuthorityLost;
         const receipt = result.stage;
-        const signer = try self.publicationCaptureProof(proofs.Proof, a, permit.owner_group_id, permit.namespace, observed.root_generation, permit.semantic.metadata_incarnation, context);
+        var signer = try self.publicationCaptureProof(proofs.Proof, a, permit.owner_group_id, permit.namespace, observed.root_generation, permit.semantic.metadata_incarnation, context);
+        defer std.crypto.secureZero(u8, &signer.root.seed);
         if (receipt.position != .raft or signer.scope.completed_index < receipt.position.raft.index or signer.scope.leader_term < receipt.position.raft.term)
             return error.ReadUnavailable;
         try self.refreshPublicationReceiptStatus(a, permit.owner_group_id, table, context);
@@ -34289,7 +34310,8 @@ pub const DataServer = struct {
         const result = observed.value orelse return null;
         if (result != .acknowledged or !std.meta.eql(result.acknowledged.completion, completion)) return error.ReplicationCutoverAuthorityLost;
         const receipt = result.acknowledged;
-        const signer = try self.publicationCaptureProof(proofs.AckProof, a, permit.owner_group_id, permit.namespace, observed.root_generation, permit.semantic.metadata_incarnation, context);
+        var signer = try self.publicationCaptureProof(proofs.AckProof, a, permit.owner_group_id, permit.namespace, observed.root_generation, permit.semantic.metadata_incarnation, context);
+        defer std.crypto.secureZero(u8, &signer.root.seed);
         if (receipt.position != .raft or signer.scope.completed_index < receipt.position.raft.index or signer.scope.leader_term < receipt.position.raft.term)
             return error.ReadUnavailable;
         try self.refreshPublicationReceiptStatus(a, permit.owner_group_id, table, context);
@@ -34415,7 +34437,8 @@ pub const DataServer = struct {
         const reporter = try self.reporterIncarnation();
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.FileSystemIoUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         // Capture the actual completed proof and replica catalog in the SAME
         // accepting local ownership cut. A catalog revision is not a read
         // barrier incarnation and must never be substituted for one.

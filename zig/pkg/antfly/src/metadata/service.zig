@@ -3845,7 +3845,11 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
         else => 0,
     };
-    const envelope_version = @max(index_proof_version, audience_version);
+    const receipt_version = if (command == .apply_sql_prepared_transaction and wire.requiresReplicationReceiptsMldsa87(command.apply_sql_prepared_transaction))
+        GroupFloor.replication_receipts.version()
+    else
+        0;
+    const envelope_version = @max(index_proof_version, audience_version, receipt_version);
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -4845,6 +4849,19 @@ test "catalog projection schema reader facts require their decoder profile at fi
     // requirement rather than ordering it against a later index protocol.
     try std.testing.expect(protocol.clock_defaults_reader_version >= protocol.schema_reader_capability_version);
     try std.testing.expect(protocol.current_version >= protocol.clock_defaults_reader_version);
+}
+
+test "source receipt admission preserves the historical prepared decoder and gates escaped evidence" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(metadata_topology_protocol.sql_prepared_lock_handoff_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_prepared_transaction = "{}" }));
+    for ([_][]const u8{
+        \\{"operation":{"replication_checkpoint":{"receipts":[{"source_receipt_mldsa87":"proof"}]}}}
+        ,
+        \\{"operation":{"replication_advance":{"operation":{"resolve":{"source_receipt_mldsa\u00387":"proof"}}}}}
+        ,
+    }) |wire| {
+        try std.testing.expectEqual(GroupFloor.replication_receipts.version(), try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_prepared_transaction = wire }));
+    }
 }
 
 test "relational index publication admission requires its own coordinated decoder floor" {
@@ -6182,7 +6199,10 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
             GroupFloor.replication_bootstrap.version()
         else
             metadata_topology_protocol.sql_subscription_apply_version,
-        .replication_advance, .replication_ack_publish, .replication_checkpoint => metadata_topology_protocol.sql_subscription_apply_version,
+        .replication_advance, .replication_ack_publish, .replication_checkpoint => if (@import("../system_catalog/prepared_transactions.zig").hybridReceiptCount(request) != 0)
+            GroupFloor.replication_receipts.version()
+        else
+            metadata_topology_protocol.sql_subscription_apply_version,
         .admit => |admission| version: {
             const participant_floor = admission.identity.minimumParticipantDecoderVersion(admission.participants);
             for (admission.participants) |participant| if (participant.publication_capture != null) break :version @max(publisher, participant_floor);

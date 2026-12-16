@@ -6814,8 +6814,11 @@ pub const ApiHttpServer = struct {
 
     const ReplicationReceipts = @import("replication_source_apply_attestation.zig");
 
-    pub fn routedReplicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, request: ReplicationReceipts.Request, input: api_operation.RequestContext) !?ReplicationReceipts.Observation {
+    pub fn routedReplicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, requested: ReplicationReceipts.Request, input: api_operation.RequestContext) !?ReplicationReceipts.Observation {
         if (!input.setting_admin) return error.Forbidden;
+        // Select the algorithm before routing so a local owner and an HTTP
+        // leader must satisfy the same request, including after failover.
+        const request = requested.withHybrid(self.cfg.require_replication_bootstrap_mldsa87 or requested.hybrid());
         try request.validate();
         const permit = request.permit();
         const namespace = fence.route.identity_namespace;

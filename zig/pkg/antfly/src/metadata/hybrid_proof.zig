@@ -94,12 +94,14 @@ pub const Policy = enum {
 /// agree on the durable key, marker bytes and minimum decoder.
 pub const GroupFloor = enum {
     replication_bootstrap,
+    replication_receipts,
     initial_child,
     signed_manifest,
 
     pub fn version(self: GroupFloor) u16 {
         const protocol = @import("topology_protocol.zig");
         return switch (self) {
+            .replication_receipts => protocol.replication_receipts_mldsa87_version,
             .replication_bootstrap => protocol.replication_bootstrap_mldsa87_version,
             .initial_child => protocol.initial_child_mldsa87_version,
             .signed_manifest => protocol.native_restore_manifest_required_version,
@@ -117,6 +119,7 @@ pub const GroupFloor = enum {
 
     fn suffix(comptime self: GroupFloor) []const u8 {
         return switch (self) {
+            .replication_receipts => ":replication-receipts-mldsa87",
             .replication_bootstrap => ":replication-bootstrap-mldsa87",
             .initial_child => ":initial-child-mldsa87",
             .signed_manifest => ":native-restore-manifest-required",
@@ -131,7 +134,7 @@ pub const GroupFloor = enum {
                 }
             }.format,
             .marker = switch (self) {
-                .replication_bootstrap, .initial_child => "mldsa87",
+                .replication_bootstrap, .replication_receipts, .initial_child => "mldsa87",
                 .signed_manifest => "v1",
             },
             .version = self.version(),

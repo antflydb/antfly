@@ -862,6 +862,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = metadata_unit_baseline_mods[1],
         .filters = &.{
             "relational index publication admission requires its own coordinated decoder floor",
+            "source receipt admission preserves",
+            "prepared transition framing reserves",
             "metadata table topology protocol preserves ML-DSA",
             "store root enrollment activates the newest supported proof policy",
             "store root PQ migration pins authority",

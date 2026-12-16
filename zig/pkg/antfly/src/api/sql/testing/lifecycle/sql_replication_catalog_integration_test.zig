@@ -542,12 +542,12 @@ const ConnectedCampaign = struct {
         return error.SubscriptionRowsTimedOut;
     }
 
-    fn expectBootstrapDecoder(ctx: *fixture.Context) !void {
-        const protocol = @import("../../../../metadata/topology_protocol.zig");
+    fn expectReceiptDecoder(ctx: *fixture.Context, comptime floor: @import("../../../../metadata/hybrid_proof.zig").GroupFloor) !void {
+        const policy = comptime floor.descriptor();
         const svc = ctx.metadata.server.svc;
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
         const activated = (try store.topologyActivation(svc.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
-        try std.testing.expect(activated.version >= protocol.replication_bootstrap_mldsa87_version);
+        try std.testing.expect(activated.version >= policy.version);
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
@@ -562,9 +562,10 @@ const ConnectedCampaign = struct {
         try executeStatement(ctx, self.originals[0], "CREATE SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .enabled);
         try awaitRows(ctx, "usage_records", "[[\"1\",\"initial\"]]");
-        try expectBootstrapDecoder(ctx);
+        try expectReceiptDecoder(ctx, .replication_bootstrap);
         try self.mutatePublisher(ctx, "UPDATE usage_records SET payload='streamed' WHERE id=1; INSERT INTO usage_records VALUES (2,'second')");
         try awaitRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]");
+        try expectReceiptDecoder(ctx, .replication_receipts);
         try executeStatement(ctx, self.originals[2], "ALTER SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .disabled);
         try self.mutatePublisher(ctx, "INSERT INTO usage_records VALUES(3,'paused')");
@@ -573,7 +574,8 @@ const ConnectedCampaign = struct {
 
     pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
         ctx.headers = &.{};
-        try expectBootstrapDecoder(ctx);
+        try expectReceiptDecoder(ctx, .replication_bootstrap);
+        try expectReceiptDecoder(ctx, .replication_receipts);
         try awaitPhase(ctx, "usage_sub", .disabled);
         try checkRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]", .disabled);
         try executeStatement(ctx, self.originals[3], "ALTER SUBSCRIPTION");

@@ -86,6 +86,7 @@ pub const Family = enum {
     const Domains = struct {
         signature: []const u8,
         accepted: []const u8,
+        group_floor: ?@import("hybrid_proof.zig").GroupFloor = null,
         policy: ?@import("hybrid_proof.zig").Policy,
     };
 
@@ -107,8 +108,8 @@ pub const Family = enum {
             .schema_preparation => .{ .signature = "antfly/schema-validation-preparation/v1", .accepted = "antfly/schema-validation-preparation-accepted-root/v1", .policy = null },
             .schema_raft => .{ .signature = "antfly/schema-validation-raft-observation/v1", .accepted = "antfly/schema-validation-raft-accepted-root/v1", .policy = null },
             .schema_snapshot_parent => .{ .signature = "antfly/schema-validation-snapshot-parent/v1", .accepted = "antfly/schema-validation-snapshot-parent-accepted-root/v1", .policy = null },
-            .source_apply => .{ .signature = "antfly/source-apply/signature/v1\x00", .accepted = "antfly/source-apply/accepted/v1\x00", .policy = null },
-            .source_physical_ack => .{ .signature = "antfly/source-physical-ack/signature/v1\x00", .accepted = "antfly/source-physical-ack/accepted/v1\x00", .policy = null },
+            .source_apply => .{ .signature = "antfly/source-apply/signature/v1\x00", .accepted = "antfly/source-apply/accepted/v1\x00", .policy = null, .group_floor = .replication_receipts },
+            .source_physical_ack => .{ .signature = "antfly/source-physical-ack/signature/v1\x00", .accepted = "antfly/source-physical-ack/accepted/v1\x00", .policy = null, .group_floor = .replication_receipts },
         };
     }
 };
@@ -122,7 +123,8 @@ comptime {
         const pair = family.domains();
         // Only existing, not-yet-migrated transcripts can lack a hybrid
         // policy. Adding a family must select a coordinated decoder floor.
-        if (pair.policy == null) switch (family) {
+        if (pair.policy != null and pair.group_floor != null) @compileError("ambiguous proof policy");
+        if (pair.policy == null and pair.group_floor == null) switch (family) {
             .fk_generation,
             .logical_capture_abort_fence,
             .logical_capture_capacity,
@@ -136,8 +138,6 @@ comptime {
             .schema_preparation,
             .schema_raft,
             .schema_snapshot_parent,
-            .source_apply,
-            .source_physical_ack,
             => {},
             else => @compileError("new store root proof must declare a hybrid policy"),
         };
@@ -157,6 +157,7 @@ pub fn ProofFor(comptime family: Family) type {
     return struct {
         const Proof = @This();
         pub const hybrid_policy = domains.policy;
+        pub const group_floor = domains.group_floor;
         identity: enrollment.Identity,
         reporter_incarnation: u64,
         authority: Authority,

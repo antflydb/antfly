@@ -542,7 +542,10 @@ pub const sql_binding_pq_version: u16 = 340;
 /// standalone physical audits, source batches, target claims, source closures
 /// and consumption receipts.
 pub const index_ack_pq_version: u16 = 341;
-pub const current_version: u16 = index_ack_pq_version;
+/// Source stage and physical acknowledgment countersignatures. Older bootstrap
+/// enrollments alone do not require upgraded participant receipts.
+pub const replication_receipts_mldsa87_version: u16 = 342;
+pub const current_version: u16 = replication_receipts_mldsa87_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -806,6 +809,11 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.version = index_ack_pq_version;
     const index_ack = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(index_ack);
+    value.version = replication_receipts_mldsa87_version;
+    const receipts = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(receipts);
+    try requireRetainedProofActivation(a, index_ack, receipts);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, receipts, index_ack));
     try requireRetainedProofActivation(a, binding, index_ack);
     try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, index_ack, binding));
     try requireRetainedProofActivation(a, retirement, binding);

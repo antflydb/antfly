@@ -20,7 +20,6 @@ const initial_placement = @import("../initial_placement.zig");
 const quepaxa_split_cutover = @import("../quepaxa_split_cutover.zig");
 const native_return_cutover = @import("../native_return_cutover.zig");
 const successor_plan = @import("../quepaxa_successor_plan.zig");
-const replication_bootstrap_floor = GroupFloor.replication_bootstrap.descriptor();
 const initial_child_floor = GroupFloor.initial_child.descriptor();
 const signed_manifest_floor = GroupFloor.signed_manifest.descriptor();
 const GroupFloor = @import("../hybrid_proof.zig").GroupFloor;
@@ -5972,6 +5971,43 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         defer txn.abort();
         try target.requireSubscriptionSignerTxn(&txn, group, hybrid);
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, target.requireSubscriptionSignerTxn(&txn, group, legacy));
+    }
+
+    // Receipt verification is a separate floor. An enrolled bootstrap key
+    // cannot opt the group into the new receipt wire format on its own.
+    {
+        var txn = try source.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, true));
+    }
+    var upgraded = activation;
+    upgraded.version = GroupFloor.replication_receipts.version();
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    const before_receipts = try source.snapshotBuilder().buildSnapshot(a, group);
+    const empty: ApplyStore.PreparedTransactions.Plan = .{ .writes = &.{}, .deletes = &.{}, .result = .{ .revision = 1, .identity = null, .removed = 0 } };
+    for ([_]bool{ false, true }) |commit| {
+        var txn = try source.store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try source.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false);
+        const verifier = try source.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, true);
+        try std.testing.expectEqualSlices(u8, &public, verifier.?);
+        const planned = try ApplyStore.withSubscriptionFloor(a, &txn, group, .replication_receipts, empty);
+        try std.testing.expectEqual(1, planned.writes.len);
+        try planned.apply(&txn);
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, source.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false));
+        const repeated = try ApplyStore.withSubscriptionFloor(a, &txn, group, .replication_receipts, empty);
+        try std.testing.expectEqual(0, repeated.writes.len);
+        if (commit) try txn.commit() else txn.abort();
+    }
+    const after_receipts = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 4, after_receipts));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, target.snapshotBuilder().installSnapshot(a, group, 5, before_receipts));
+    {
+        var txn = try target.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false));
+        const verifier = try target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, true);
+        try std.testing.expectEqualSlices(u8, &public, verifier.?);
     }
 }
 
@@ -27809,7 +27845,7 @@ pub const ApplyStore = struct {
         const marker = (try stagingGet(txn, try policy.key(&buf, group))) orelse return false;
         if (!std.mem.eql(u8, marker, policy.marker)) return switch (floor) {
             .signed_manifest => error.InvalidRestoreJobRecord,
-            .initial_child, .replication_bootstrap => error.InvalidCatalogRecord,
+            .initial_child, .replication_bootstrap, .replication_receipts => error.InvalidCatalogRecord,
         };
         _ = try self.requireTopologyActivationTxn(txn, group, policy.version);
         return true;
@@ -43948,6 +43984,7 @@ pub const ApplyStore = struct {
         sql_sequence_counters,
         sql_prepared_transactions,
         replication_bootstrap_pq_floor,
+        replication_receipts_pq_floor,
         initial_child_pq_floor,
         native_restore_manifest_floor,
         sql_publication_decision_journal,
@@ -43997,6 +44034,7 @@ pub const ApplyStore = struct {
         fn forFloor(comptime floor: GroupFloor) FloorCapture {
             return switch (floor) {
                 .replication_bootstrap => .{ .projection = .replication_bootstrap_pq_floor, .writers = &.{.apply_sql_prepared_transaction} },
+                .replication_receipts => .{ .projection = .replication_receipts_pq_floor, .writers = &.{.apply_sql_prepared_transaction} },
                 .initial_child => .{ .projection = .initial_child_pq_floor, .writers = &.{.apply_fk_initial_create} },
                 .signed_manifest => .{ .projection = .native_restore_manifest_floor, .writers = &.{ .upsert_restore_job, .create_restore_job } },
             };
@@ -56801,7 +56839,11 @@ pub const ApplyStore = struct {
             }
         }
         const minimum_decoder = switch (request.operation) {
-            .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => topology_protocol.sql_subscription_apply_version,
+            .replication_admit => topology_protocol.sql_subscription_apply_version,
+            .replication_advance, .replication_ack_publish, .replication_checkpoint => if (PreparedTransactions.hybridReceiptCount(request) != 0)
+                GroupFloor.replication_receipts.version()
+            else
+                topology_protocol.sql_subscription_apply_version,
             .admit => |admission| version: {
                 if (admission.identity.catalog_participant != null) break :version topology_protocol.sql_catalog_atomic_admission_version;
                 const participant_floor = admission.identity.minimumParticipantDecoderVersion(admission.participants);
@@ -56986,18 +57028,30 @@ pub const ApplyStore = struct {
             };
         }
 
-        pub fn requireTerminalRoot(self: @This(), scope: @import("../store_root_attestation.zig").OwnerScope, proof: @import("../../api/replication_source_apply_attestation.zig").Proof, position: @import("antfly_local_sources").storage_db_receipt_position.Position) !void {
-            self.store.requireOwnerRootProofTxn(self.txn, self.group, scope, position, proof, null, .{ .require_source_authority = true }) catch |err| switch (err) {
-                error.IndexOwnerReceiptChanged, error.InvalidControlReceiptPosition => return error.ExternalTransactionDecisionChanged,
-                else => return err,
-            };
+        const attestation = @import("../../api/replication_source_apply_attestation.zig");
+
+        pub fn requireTerminalRoot(self: @This(), a: std.mem.Allocator, receipt: attestation.Receipt) !void {
+            try self.requireReceiptRoot(a, receipt);
         }
 
-        pub fn requireAcknowledgedRoot(self: @This(), scope: @import("../store_root_attestation.zig").OwnerScope, proof: @import("../../api/replication_source_apply_attestation.zig").AckProof, position: @import("antfly_local_sources").storage_db_receipt_position.Position) !void {
-            self.store.requireOwnerRootProofTxn(self.txn, self.group, scope, position, proof, null, .{ .require_source_authority = true }) catch |err| switch (err) {
+        pub fn requireAcknowledgedRoot(self: @This(), a: std.mem.Allocator, receipt: attestation.Acknowledged) !void {
+            try self.requireReceiptRoot(a, receipt);
+        }
+
+        fn requireReceiptRoot(self: @This(), a: std.mem.Allocator, receipt: anytype) !void {
+            self.store.requireOwnerRootProofTxn(self.txn, self.group, receipt.ownerScope(), receipt.value.position, receipt.proof, null, .{ .require_source_authority = true }) catch |err| switch (err) {
                 error.IndexOwnerReceiptChanged, error.InvalidControlReceiptPosition => return error.ExternalTransactionDecisionChanged,
                 else => return err,
             };
+            const hybrid = receipt.source_receipt_mldsa87 != null;
+            const verifier = try self.store.subscriptionProofVerifierTxn(self.txn, self.group, @TypeOf(receipt.proof).group_floor.?, receipt.proof.identity, hybrid);
+            if (hybrid) {
+                const public = verifier orelse return error.ExternalTransactionDecisionChanged;
+                receipt.verifyPq(a, public) catch |err| switch (@as(anyerror, err)) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.ExternalTransactionDecisionChanged,
+                };
+            }
         }
     };
 
@@ -57075,12 +57129,16 @@ pub const ApplyStore = struct {
         return .{ .source_point = snapshot.ready.source_point, .total_rows = snapshot.ready.total_rows, .capture_digest = snapshot.ready.capture.content_digest, .page_chain = snapshot.page_chain, .custody = .{ .purpose = held, .ready = snapshot.ready } };
     }
 
-    fn requireSubscriptionSignerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, proof: @import("../replication_initialization_attestation.zig").Proof) !void {
-        const enrolled = (self.storeRootEnrollmentTxn(txn, group, proof.identity) catch |err| switch (err) {
+    fn subscriptionProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor, identity: store_root_enrollment.Identity, hybrid: bool) !?*const StoreRootSigning.PqPublicKey {
+        const enrolled = (self.storeRootEnrollmentTxn(txn, group, identity) catch |err| switch (err) {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.ExternalTransactionDecisionChanged,
             else => return err,
         }) orelse return error.ExternalTransactionDecisionChanged;
-        const verifier = try self.groupProofVerifierTxn(txn, group, .replication_bootstrap, enrolled, proof.mldsa87 != null, error.ExternalTransactionDecisionChanged);
+        return self.groupProofVerifierTxn(txn, group, floor, enrolled, hybrid, error.ExternalTransactionDecisionChanged);
+    }
+
+    fn requireSubscriptionSignerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, proof: @import("../replication_initialization_attestation.zig").Proof) !void {
+        const verifier = try self.subscriptionProofVerifierTxn(txn, group, .replication_bootstrap, proof.identity, proof.mldsa87 != null);
         if (proof.mldsa87 != null) {
             proof.verifyPq(verifier orelse return error.ExternalTransactionDecisionChanged) catch
                 return error.ExternalTransactionDecisionChanged;
@@ -57134,7 +57192,29 @@ pub const ApplyStore = struct {
         };
     }
 
+    // The first verified hybrid operation installs the policy in the same
+    // transaction as its writes. Preparing or aborting it cannot pin a floor.
+    fn withSubscriptionFloor(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor, plan: PreparedTransactions.Plan) !PreparedTransactions.Plan {
+        const policy = comptime floor.descriptor();
+        var buf: [96]u8 = undefined;
+        const key = try policy.key(&buf, group);
+        if (try stagingGet(txn, key) != null) return plan;
+        var result = plan;
+        result.writes = try std.mem.concat(a, PreparedTransactions.Write, &.{ plan.writes, &.{.{
+            .key = try a.dupe(u8, key),
+            .value = policy.marker,
+        }} });
+        return result;
+    }
+
     fn planSqlPreparedTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: PreparedTransactions.Mutation) !PreparedTransactions.Plan {
+        const plan = try self.planSqlPreparedOperationTxn(a, txn, group, request);
+        if (PreparedTransactions.hybridReceiptCount(request) != 0)
+            return withSubscriptionFloor(a, txn, group, .replication_receipts, plan);
+        return plan;
+    }
+
+    fn planSqlPreparedOperationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: PreparedTransactions.Mutation) !PreparedTransactions.Plan {
         const Trace = struct {
             var reported: std.atomic.Value(u32) = .init(0);
         };
@@ -57471,18 +57551,7 @@ pub const ApplyStore = struct {
             if (subscription_update) |update|
                 planned.writes = try std.mem.concat(a, PreparedTransactions.Write, &.{ planned.writes, &.{update} });
             const attest = @import("../replication_initialization_attestation.zig");
-            if (attest.hasHybridProof(command)) {
-                var key_buf: [96]u8 = undefined;
-                const key = try replication_bootstrap_floor.key(&key_buf, group);
-                // Publish the floor in the same transaction as the verified
-                // admission. Aborted proposals cannot activate it.
-                if (try stagingGet(txn, key) == null) {
-                    planned.writes = try std.mem.concat(a, PreparedTransactions.Write, &.{ planned.writes, &.{.{
-                        .key = try a.dupe(u8, key),
-                        .value = replication_bootstrap_floor.marker,
-                    }} });
-                }
-            }
+            if (attest.hasHybridProof(command)) return withSubscriptionFloor(a, txn, group, .replication_bootstrap, planned);
             return planned;
         }
         phase = .plan;
@@ -57530,11 +57599,12 @@ pub const ApplyStore = struct {
     }
 
     fn applySqlPreparedTransactionTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
-        if (bytes.len > PreparedTransactions.max_bytes) return error.CatalogCommandTooLarge;
+        if (bytes.len > PreparedTransactions.max_mutation_bytes) return error.CatalogCommandTooLarge;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const request = try std.json.parseFromSliceLeaky(PreparedTransactions.Mutation, a, bytes, .{});
+        if (bytes.len > PreparedTransactions.mutationByteLimit(request)) return error.CatalogCommandTooLarge;
         self.validateSqlPreparedEnvelopeTxn(txn, group, request) catch |err| switch (err) {
             error.CatalogGenerationChanged, error.TableTopologyProtocolUpgradeRequired => return,
             else => return err,
@@ -64141,6 +64211,52 @@ fn readInitialPlacementProof(encoded: []const u8, pos: *usize) !fk_generation_pu
     return .{ .plan_id = plan_id, .plan_digest = plan_digest, .child_table_id = child_table_id, .range_id = range_id };
 }
 
+// Ordinary commands keep their original cap and avoid a second JSON parse.
+// Only detached signatures can justify larger prepared transaction frames.
+fn checkPreparedMutationSize(alloc: std.mem.Allocator, bytes: []const u8) !void {
+    const types = @import("../../system_catalog/prepared_transactions.zig");
+    if (bytes.len <= types.max_bytes) return;
+    if (bytes.len > types.max_mutation_bytes) return error.CatalogCommandTooLarge;
+    const parsed = std.json.parseFromSlice(types.Mutation, alloc, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.CatalogCommandTooLarge,
+    };
+    defer parsed.deinit();
+    if (bytes.len > types.mutationByteLimit(parsed.value)) return error.CatalogCommandTooLarge;
+}
+
+test "prepared transition framing reserves extra bytes only for detached signatures" {
+    const types = @import("../../system_catalog/prepared_transactions.zig");
+    const alloc = std.testing.allocator;
+    const request: types.Mutation = .{
+        .admission = .{ .nonce = @splat(1), .head = 1 },
+        .incarnation = @splat(2),
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .database_id = 1,
+        .operation = .{ .acknowledge_receipt = .{
+            .owner = .{ .metadata_incarnation = @splat('a'), .operation_id = @splat(3), .admission_digest = @splat(4), .expires_at_unix_ns = 1 },
+            .txn_id = @splat(5),
+        } },
+    };
+    const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
+    defer alloc.free(json);
+    const padded = try alloc.alloc(u8, types.max_bytes + 1);
+    defer alloc.free(padded);
+    @memcpy(padded[0..json.len], json);
+    @memset(padded[json.len..], ' ');
+    const encoded = try encodeTransitionCommand(alloc, .{ .apply_sql_prepared_transaction = padded[0..types.max_bytes] });
+    defer alloc.free(encoded);
+    var decoded = (try decodeTransitionCommand(alloc, encoded)).?;
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, padded[0..types.max_bytes], decoded.apply_sql_prepared_transaction);
+    try std.testing.expectError(error.CatalogCommandTooLarge, encodeTransitionCommand(alloc, .{ .apply_sql_prepared_transaction = padded }));
+    var oversized = std.ArrayListUnmanaged(u8).empty;
+    defer oversized.deinit(alloc);
+    try oversized.appendSlice(alloc, encoded[0 .. transition_magic.len + 1]);
+    try appendRequiredString(alloc, &oversized, padded);
+    try std.testing.expectError(error.CatalogCommandTooLarge, decodeTransitionCommand(alloc, oversized.items));
+}
+
 pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionCommand) ![]u8 {
     if (command == .compare_and_replace_table and command.compare_and_replace_table.relation_guard != null)
         try validateTransitionCommandDataGroupIds(command);
@@ -64238,7 +64354,7 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_sql_prepared_transaction => |bytes| {
-            if (bytes.len > @import("../../system_catalog/prepared_transactions.zig").max_bytes) return error.CatalogCommandTooLarge;
+            try checkPreparedMutationSize(alloc, bytes);
             try out.append(alloc, @backingInt(TransitionTag.apply_sql_prepared_transaction));
             try appendRequiredString(alloc, &out, bytes);
         },
@@ -64997,8 +65113,11 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             break :blk .{ .apply_sql_lock_scope = try readRequiredString(alloc, encoded, &pos) };
         },
         .apply_sql_prepared_transaction => blk: {
-            if (encoded.len > @import("../../system_catalog/prepared_transactions.zig").max_bytes + 16) return error.CatalogCommandTooLarge;
-            break :blk .{ .apply_sql_prepared_transaction = try readRequiredString(alloc, encoded, &pos) };
+            if (encoded.len > @import("../../system_catalog/prepared_transactions.zig").max_mutation_bytes + 16) return error.CatalogCommandTooLarge;
+            const bytes = try borrowRequiredString(encoded, &pos);
+            if (pos != encoded.len) return error.InvalidMetadataTransitionEncoding;
+            try checkPreparedMutationSize(alloc, bytes);
+            break :blk .{ .apply_sql_prepared_transaction = try alloc.dupe(u8, bytes) };
         },
         .apply_system_catalog => blk: {
             if (encoded.len > system_catalog.max_command_bytes + 16) return error.CatalogCommandTooLarge;
@@ -74978,6 +75097,7 @@ test "metadata raft apply store snapshot key registry covers every durable proje
         const mask = ApplyStore.transitionCommandProjectionMask(tag);
         try std.testing.expect(mask != 0);
         try std.testing.expectEqual(tag == .apply_sql_prepared_transaction, (mask & ApplyStore.metadataSnapshotProjectionBit(.replication_bootstrap_pq_floor)) != 0);
+        try std.testing.expectEqual(tag == .apply_sql_prepared_transaction, (mask & ApplyStore.metadataSnapshotProjectionBit(.replication_receipts_pq_floor)) != 0);
         try std.testing.expectEqual(tag == .apply_fk_initial_create, (mask & ApplyStore.metadataSnapshotProjectionBit(.initial_child_pq_floor)) != 0);
         try std.testing.expectEqual(tag == .upsert_restore_job or tag == .create_restore_job, (mask & ApplyStore.metadataSnapshotProjectionBit(.native_restore_manifest_floor)) != 0);
         command_mask |= mask;

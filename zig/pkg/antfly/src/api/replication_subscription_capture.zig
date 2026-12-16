@@ -897,7 +897,7 @@ test "subscription capture retains provider pages across bounded quanta" {
         } });
         try committed.plan.apply(&txn);
         const Verifier = struct {
-            pub fn requireAcknowledgedRoot(_: @This(), _: anytype, _: anytype, _: anytype) !void {
+            pub fn requireAcknowledgedRoot(_: @This(), _: anytype, _: anytype) !void {
                 return error.TestUnexpectedResult;
             }
         };

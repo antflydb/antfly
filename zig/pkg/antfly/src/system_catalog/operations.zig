@@ -503,7 +503,7 @@ pub fn mutateSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operat
     alloc.free(preview);
     const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
     defer alloc.free(bytes);
-    if (bytes.len > types.max_bytes) return error.CatalogCommandTooLarge;
+    if (bytes.len > types.mutationByteLimit(request)) return error.CatalogCommandTooLarge;
     try context.ensureActive();
     svc.lockCatalogMutation();
     var locked = true;

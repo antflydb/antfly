@@ -419,6 +419,7 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertTrue(
             {
                 "replication_bootstrap_mldsa87_version",
+                "replication_receipts_mldsa87_version",
                 "initial_child_mldsa87_version",
                 "native_restore_manifest_required_version",
                 "native_restore_mldsa87_version",

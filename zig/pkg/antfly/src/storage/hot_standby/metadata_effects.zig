@@ -28,14 +28,17 @@ pub const max_effect_bytes = 256 * 1024 * 1024;
 pub const max_row_bytes = 128 * 1024 * 1024;
 pub const legacy_magic = "AFMH";
 pub const native_restore_pq_magic = "AFMP";
+const PolicyBits = u6;
+
 /// Wire order is fixed. A reader must understand every proof policy in
 /// an effect or checkpoint before it can replay or promote that state.
-pub const ProofPolicies = packed struct(u5) {
+pub const ProofPolicies = packed struct(PolicyBits) {
     native_restore: bool = false,
     replication_bootstrap: bool = false,
     initial_child: bool = false,
     managed_checkpoint: bool = false,
     signed_manifest: bool = false,
+    replication_receipts: bool = false,
 
     /// A new group policy must have a named wire bit. The enum order is
     /// independent of the historical packed order used by both codecs.
@@ -67,48 +70,65 @@ pub const ProofPolicies = packed struct(u5) {
         return true;
     }
 
-    const effects = [_]*const [4]u8{
+    const effects = [1 << @bitSizeOf(PolicyBits)]*const [4]u8{
         legacy_magic, native_restore_pq_magic, "AFMQ", "AFMR", "AFMT", "AFMU", "AFMV", "AFMW",
         "AFC0",       "AFC1",                  "AFC2", "AFC3", "AFC4", "AFC5", "AFC6", "AFC7",
         "AFR0",       "AFR1",                  "AFR2", "AFR3", "AFR4", "AFR5", "AFR6", "AFR7",
         "AFR8",       "AFR9",                  "AFRa", "AFRb", "AFRc", "AFRd", "AFRe", "AFRf",
+        "AFT0",       "AFT1",                  "AFT2", "AFT3", "AFT4", "AFT5", "AFT6", "AFT7",
+        "AFT8",       "AFT9",                  "AFTa", "AFTb", "AFTc", "AFTd", "AFTe", "AFTf",
+        "AFTg",       "AFTh",                  "AFTi", "AFTj", "AFTk", "AFTl", "AFTm", "AFTn",
+        "AFTo",       "AFTp",                  "AFTq", "AFTr", "AFTs", "AFTt", "AFTu", "AFTv",
     };
     const checkpoints = blk: {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(200_000);
         var codes: [effects.len]*const [8]u8 = undefined;
         for (&codes, 1..) |*code, index| code.* = std.fmt.comptimePrint("AFMCHK{d:0>2}", .{index});
         break :blk codes;
     };
 
     fn effectMagic(self: ProofPolicies) *const [4]u8 {
-        return effects[@as(u5, @bitCast(self))];
+        return effects[@as(PolicyBits, @bitCast(self))];
     }
 
     fn fromEffect(magic: *const [4]u8) !ProofPolicies {
-        for (effects, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u5, @intCast(i)));
+        for (effects, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(PolicyBits, @intCast(i)));
         return error.InvalidMetadataHAEffect;
     }
 
     pub fn checkpointMagic(self: ProofPolicies) *const [8]u8 {
-        return checkpoints[@as(u5, @bitCast(self))];
+        return checkpoints[@as(PolicyBits, @bitCast(self))];
     }
 
     pub fn fromCheckpoint(magic: *const [8]u8) !ProofPolicies {
-        for (checkpoints, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u5, @intCast(i)));
+        for (checkpoints, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(PolicyBits, @intCast(i)));
         return error.InvalidMetadataHACheckpoint;
     }
 };
 
 test "metadata HA proof policy wire combinations" {
-    for (0..32) |i| {
-        const flags: ProofPolicies = @bitCast(@as(u5, @intCast(i)));
+    for (0..ProofPolicies.effects.len) |i| {
+        const flags: ProofPolicies = @bitCast(@as(PolicyBits, @intCast(i)));
         try std.testing.expectEqual(flags, try ProofPolicies.fromEffect(flags.effectMagic()));
         try std.testing.expectEqual(flags, try ProofPolicies.fromCheckpoint(flags.checkpointMagic()));
     }
     try std.testing.expectEqual(ProofPolicies{ .native_restore = true }, try ProofPolicies.fromEffect("AFMP"));
     try std.testing.expectEqual(ProofPolicies{ .replication_bootstrap = true }, try ProofPolicies.fromCheckpoint("AFMCHK03"));
+    var all: ProofPolicies = .{
+        .native_restore = true,
+        .replication_bootstrap = true,
+        .initial_child = true,
+        .managed_checkpoint = true,
+        .signed_manifest = true,
+    };
+    try std.testing.expectEqual(all, try ProofPolicies.fromEffect("AFRf"));
+    try std.testing.expectEqual(all, try ProofPolicies.fromCheckpoint("AFMCHK32"));
+    all.replication_receipts = true;
+    try std.testing.expectEqual(all, try ProofPolicies.fromEffect("AFTv"));
+    try std.testing.expectEqual(all, try ProofPolicies.fromCheckpoint("AFMCHK64"));
     try std.testing.expectError(error.InvalidMetadataHAEffect, ProofPolicies.fromEffect("AFMS"));
-    try std.testing.expectError(error.InvalidMetadataHACheckpoint, ProofPolicies.fromCheckpoint("AFMCHK33"));
+    try std.testing.expectError(error.InvalidMetadataHAEffect, ProofPolicies.fromEffect("AFTw"));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, ProofPolicies.fromCheckpoint("AFMCHK65"));
 }
 
 test "metadata HA proof policy binds every group marker to its historical wire bit" {
@@ -119,6 +139,7 @@ test "metadata HA proof policy binds every group marker to its historical wire b
             .replication_bootstrap => .{ ":replication-bootstrap-mldsa87", "mldsa87", "AFMQ", "AFMCHK03" },
             .initial_child => .{ ":initial-child-mldsa87", "mldsa87", "AFMT", "AFMCHK05" },
             .signed_manifest => .{ ":native-restore-manifest-required", "v1", "AFR0", "AFMCHK17" },
+            .replication_receipts => .{ ":replication-receipts-mldsa87", "mldsa87", "AFT0", "AFMCHK33" },
         };
         var buf: [96]u8 = undefined;
         const key = try policy.key(&buf, 0xabcd);
