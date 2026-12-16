@@ -1889,6 +1889,7 @@ pub const ApiHttpServerConfig = struct {
     online_merge_write: ?@import("../replication/online_merge_write.zig").Port = null,
     graph_request_claim: ?@import("graph_request_claim.zig").Port = null,
     windowed_batch_key_issuer: ?WindowedBatchKeyIssuer = null,
+    local_windowed_batch_key_issuer: ?WindowedBatchKeyIssuer = null,
     secret_store: ?*common_secrets.FileStore = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     inference_api_key: ?[]const u8 = null,

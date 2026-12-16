@@ -2139,6 +2139,7 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.routed_batch_suffix, httpx.Handler.bind(self, internalGroupRoutedBatch));
         try server.post(table_prefix ++ routes.identified_batch_suffix, httpx.Handler.bind(self, internalGroupIdentifiedBatch));
         try server.post(table_prefix ++ routes.windowed_batch_suffix, httpx.Handler.bind(self, internalGroupWindowedBatch));
+        try server.post(table_prefix ++ routes.windowed_batch_key_suffix, httpx.Handler.bind(self, internalGroupWindowedBatchKey));
         try server.post(table_prefix ++ routes.graph_request_claim_suffix, httpx.Handler.bind(self, internalGroupGraphRequestClaim));
         try server.post(table_prefix ++ routes.txn_begin_suffix, httpx.Handler.bind(self, internalTxnBegin));
         try server.post(table_prefix ++ routes.txn_prepare_suffix, httpx.Handler.bind(self, internalTxnPrepare));
@@ -5811,6 +5812,30 @@ pub const AntflyApiHandler = struct {
 
     fn internalGroupWindowedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.internalGroupAuthenticatedBatch(ctx, true);
+    }
+
+    fn internalGroupWindowedBatchKey(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var authenticated = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer authenticated.deinit(self.api_server.alloc);
+        if (!authenticated.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
+        defer params.deinit(ctx.allocator);
+        const issuer = self.api_server.cfg.local_windowed_batch_key_issuer orelse return textResponse(ctx, 404, "shard not mounted");
+        const raw_timeout = ctx.header(internal_batch_forwarding.remaining_ms_header) orelse return textResponse(ctx, 400, "missing issuance deadline");
+        const remaining = std.fmt.parseUnsigned(u32, raw_timeout, 10) catch return textResponse(ctx, 400, "invalid issuance deadline");
+        if (remaining == 0 or remaining > internal_batch_forwarding.max_remaining_ms)
+            return textResponse(ctx, 400, "invalid issuance deadline");
+        var request = operationContext(ctx, null).platformDeadline() catch |err| return internalGroupErrorResponse(ctx, err);
+        const deadline = platform_time.monotonicNs() +| (@as(u64, remaining) * std.time.ns_per_ms);
+        request.deadline_ns = @min(request.deadline_ns orelse deadline, deadline);
+        const issued = self.runWindowedBatchKeyIssuer(issuer, params.group_id, params.table_name, request) catch |err| return switch (err) {
+            error.IdentifiedBatchUnsupported => textResponse(ctx, 404, "shard not mounted"),
+            error.OutOfMemory => return err,
+            else => windowedBatchKeyIssueError(ctx, err),
+        };
+        try ctx.setHeader("Cache-Control", "no-store");
+        return ctx.json(issued);
     }
 
     fn internalGroupAuthenticatedBatch(self: *AntflyApiHandler, ctx: *httpx.Context, windowed: bool) !httpx.Response {
@@ -12203,6 +12228,35 @@ pub const AntflyApiHandler = struct {
         return .{ .group = group, .id = id };
     }
 
+    fn runWindowedBatchKeyIssuer(self: *AntflyApiHandler, issuer: http_server_mod.WindowedBatchKeyIssuer, group: u64, table: []const u8, request: operation_contract.RequestContext) !operation_contract.ShardWriteIdentity {
+        const issued = issued: {
+            const io = http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg) orelse
+                break :issued issuer.issue(group, table, request);
+            var future = try io.concurrent(http_server_mod.WindowedBatchKeyIssuer.issue, .{ issuer, group, table, request });
+            break :issued future.await(io);
+        } catch |err| return err;
+        if (issued.group != group or issued.id == 0 or issued.windowed_incarnation == null) return error.InvalidRequestIdentity;
+        return issued;
+    }
+
+    fn windowedBatchKeyIssueError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        return switch (err) {
+            error.IdentifiedBatchUnsupported => jsonErrorResponse(ctx, 400, "windowed batch keys unavailable for this shard"),
+            error.TopologyChanged, error.WrongRequestScope => jsonErrorResponse(ctx, 409, "shard routing changed"),
+            error.Timeout, error.DeadlineExceeded, error.Canceled => jsonErrorResponse(ctx, 504, "shard quorum timed out"),
+            error.ReadUnavailable,
+            error.QuorumUnavailable,
+            error.CatalogRoutingUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.ConcurrencyUnavailable,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            => jsonErrorResponse(ctx, 503, "shard quorum unavailable"),
+            error.OutOfMemory => return err,
+            else => internalGroupErrorResponse(ctx, err),
+        };
+    }
+
     fn issuePublicBatchKey(self: *AntflyApiHandler, ctx: *httpx.Context, table: []const u8, group_text: []const u8, identity: ?AuthenticatedIdentity, request: operation_contract.RequestContext) !httpx.Response {
         const token = @import("windowed_batch_token.zig");
         if (identity) |user| {
@@ -12214,28 +12268,8 @@ pub const AntflyApiHandler = struct {
         const cfg = self.api_server.cfg;
         const issuer = cfg.windowed_batch_key_issuer orelse return jsonErrorResponse(ctx, 400, "windowed batch keys unavailable");
         const secret = cfg.internal_service_secret orelse return jsonErrorResponse(ctx, 400, "windowed batch keys unavailable");
-        const issued = issued: {
-            const io = http_server_mod.ApiHttpServer.configuredDurableIo(cfg) orelse
-                break :issued issuer.issue(group, table, request);
-            var future = io.concurrent(http_server_mod.WindowedBatchKeyIssuer.issue, .{ issuer, group, table, request }) catch
-                return jsonErrorResponse(ctx, 503, "shard quorum unavailable");
-            break :issued future.await(io);
-        } catch |err| return switch (err) {
-            error.IdentifiedBatchUnsupported => jsonErrorResponse(ctx, 400, "windowed batch keys unavailable for this shard"),
-            error.TopologyChanged, error.WrongRequestScope => jsonErrorResponse(ctx, 409, "shard routing changed"),
-            error.Timeout, error.DeadlineExceeded, error.Canceled => jsonErrorResponse(ctx, 504, "shard quorum timed out"),
-            error.ReadUnavailable,
-            error.QuorumUnavailable,
-            error.CatalogRoutingUnavailable,
-            error.StorageReadTemporarilyUnavailable,
-            error.ConcurrencyUnavailable,
-            => jsonErrorResponse(ctx, 503, "shard quorum unavailable"),
-            error.OutOfMemory => return err,
-            else => internalGroupErrorResponse(ctx, err),
-        };
-        const incarnation = issued.windowed_incarnation orelse return error.InvalidRequestIdentity;
-        if (issued.group != group or issued.id == 0) return error.InvalidRequestIdentity;
-        const claims: token.Claims = .{ .scope = .{ .group = issued.group, .incarnation = incarnation }, .id = issued.id };
+        const issued = self.runWindowedBatchKeyIssuer(issuer, group, table, request) catch |err| return windowedBatchKeyIssueError(ctx, err);
+        const claims: token.Claims = .{ .scope = .{ .group = issued.group, .incarnation = issued.windowed_incarnation.? }, .id = issued.id };
         const signed = claims.issue(secret, .{ .table = table, .principal = batchPrincipal(identity) });
         _ = ctx.status(200);
         try ctx.setHeader("Cache-Control", "no-store");

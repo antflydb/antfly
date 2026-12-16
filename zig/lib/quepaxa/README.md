@@ -61,10 +61,10 @@ The internal `batch-windowed-v1` endpoint carries the group and incarnation
 to the destination and reports expired keys as a terminal retry error.
 
 For a single-shard document batch, send `POST /tables/{table}/batch` with a
-JSON body and `Idempotency-Key: issue:{group}` to a data server that hosts
-that QuePaxa shard. The response contains a signed `idempotency_key` and the
-issuance request performs no mutation. Use the returned key in the
-`Idempotency-Key` header on the write and every retry. The public handler
+JSON body and `Idempotency-Key: issue:{group}`. A gateway uses the current
+QuePaxa roster to obtain a key from a voter. The response contains a signed
+`idempotency_key` and the issuance request performs no mutation. Use the
+returned key in the `Idempotency-Key` header on the write and every retry. The public handler
 binds the token to the table and credential. An expired key returns HTTP
 410. Existing group-and-client-key headers keep their original semantics.
 

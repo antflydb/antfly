@@ -10209,12 +10209,14 @@ pub const DataServer = struct {
         api_server_cfg.native_history_publication = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPublicationOperation } else null;
         api_server_cfg.native_history_roots = if (linked_storage and (self.data_raft != null or self.remote_metadata != null)) self.historyRootsSource() else null;
         api_server_cfg.backend_runtime = self.backend_runtime;
+        if (self.quepaxa_shards != null or self.remote_metadata != null)
+            api_server_cfg.windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueQuePaxaWindowedKey };
         if (self.quepaxa_shards != null) {
             api_server_cfg.split_import = .{ .ptr = self, .apply = acceptQuePaxaSplitImport };
             api_server_cfg.shard_work_routing = .{ .ptr = self, .resolve = resolveQuePaxaShardWork };
             api_server_cfg.online_merge_write = self.onlineMergeWritePort();
             api_server_cfg.graph_request_claim = .{ .ptr = self, .claim_fn = claimQuePaxaGraphRequest };
-            api_server_cfg.windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueQuePaxaWindowedKey };
+            api_server_cfg.local_windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueLocalQuePaxaWindowedKey };
             api_server_cfg.split_cutover_receipt = .{ .ptr = self, .capture = captureQuePaxaSplitCutoverReceipt, .ready = quepaxaSplitCutoverReady };
         }
         api_server_cfg.restore_owner = .{ .ptr = self, .execute_fn = restoreOwnerControl };
@@ -10586,7 +10588,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn issueQuePaxaWindowedKey(ptr: *anyopaque, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !antfly.public_api.operation.ShardWriteIdentity {
+    fn issueLocalQuePaxaWindowedKey(ptr: *anyopaque, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !antfly.public_api.operation.ShardWriteIdentity {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const shards = self.quepaxa_shards orelse return error.IdentifiedBatchUnsupported;
         const key = switch (shards.route(group)) {
@@ -10595,6 +10597,71 @@ pub const DataServer = struct {
             .raft => return error.IdentifiedBatchUnsupported,
         };
         return .{ .group = key.group, .id = key.request, .windowed_incarnation = key.incarnation };
+    }
+
+    fn issueQuePaxaWindowedKey(ptr: *anyopaque, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !antfly.public_api.operation.ShardWriteIdentity {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return issueLocalQuePaxaWindowedKey(ptr, group, table, context) catch |err| switch (err) {
+            error.IdentifiedBatchUnsupported,
+            error.ReadUnavailable,
+            error.CatalogRoutingUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.ConcurrencyUnavailable,
+            => if (self.remote_metadata != null) self.issueRemoteQuePaxaWindowedKey(group, table, context) else err,
+            else => err,
+        };
+    }
+
+    fn issueRemoteQuePaxaWindowedKey(self: *DataServer, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !antfly.public_api.operation.ShardWriteIdentity {
+        const remote = self.remote_metadata orelse return error.IdentifiedBatchUnsupported;
+        if (self.api_server_cfg.internal_service_secret == null) return error.IdentifiedBatchUnsupported;
+        const bounded = try context.platformDeadline();
+        const remaining = if (bounded.deadline_ns) |end| end -| platform_time.monotonicNs() else data_raft_batch_leader_wait_ns;
+        if (remaining == 0) return error.DeadlineExceeded;
+        const deadline = self.dataRaftMonotonicNs() +| @min(remaining, data_raft_batch_leader_wait_ns);
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo());
+        const budget: antfly.public_api.table_router.RouteBudget = .{ .clock = clock, .cancellation = bounded.cancellation };
+        const local_node = if (self.store_registration) |registration| registration.node_id else 0;
+        var peers = try remote.acquireControlReadGeneration(budget);
+        defer peers.release();
+        var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(bounded.cancellation);
+        var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
+        defer lane.release();
+        var executor = antfly.common.http.IoHttpExecutor.init(self.alloc, lane.io(), .{});
+        defer executor.deinit();
+        var client = antfly.public_api.ApiHttpClient.init(self.alloc, executor.executor());
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        var last: anyerror = error.IdentifiedBatchUnsupported;
+        for (0..2) |attempt| {
+            if (peers.hasQuePaxaReadRoster(group)) {
+                const nodes = try peers.readingNodes(self.alloc, group);
+                defer self.alloc.free(nodes);
+                last = error.StorageReadTemporarilyUnavailable;
+                for (nodes) |node| {
+                    if (node == local_node) continue;
+                    const uri = peers.nodes.get(node) orelse continue;
+                    try bounded.ensureActive();
+                    const remaining_ms = (deadline -| clock.nowNs()) / std.time.ns_per_ms;
+                    if (remaining_ms == 0) return error.DeadlineExceeded;
+                    // Leave time for another voter when the first endpoint is
+                    // unreachable. Issuance has no application side effects.
+                    const timeout: u32 = @intCast(@min(remaining_ms, 1500));
+                    return client.fetchGroupWindowedBatchKey(uri, group, table, timeout, &cancellation) catch |err| switch (err) {
+                        error.ReadUnavailable, error.DeadlineExceeded => continue,
+                        error.TopologyChanged => {
+                            last = err;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                }
+            }
+            if (attempt != 0 or clock.nowNs() >= deadline) break;
+            const fresh = try remote.refreshControlReadGenerationAfterMiss(peers, budget);
+            peers.release();
+            peers = fresh;
+        }
+        return last;
     }
 
     pub fn onlineMergeWritePort(self: *DataServer) @import("../replication/online_merge_write.zig").Port {
@@ -20534,7 +20601,10 @@ pub const DataServer = struct {
             },
             .raft => {},
         };
-        if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
+        if (identity.windowed_incarnation != null) {
+            if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity)) return;
+            return error.StorageReadTemporarilyUnavailable;
+        }
         return self.commitNativeReturnBatch(alloc, fence, table_name, req, cancellation, identity.id);
     }
 

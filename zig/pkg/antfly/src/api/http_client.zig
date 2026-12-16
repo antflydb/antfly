@@ -4339,6 +4339,55 @@ pub const ApiHttpClient = struct {
         return self.fetchGroupBatchForwarded(base_uri, group_id, table_name, body, timeout_ms, forwarding, cancellation, encoded_route_fence, null);
     }
 
+    pub fn fetchGroupWindowedBatchKey(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group: u64,
+        table_name: []const u8,
+        timeout_ms: u32,
+        cancellation: *const http_common.RequestCancellation,
+    ) !@import("antfly_local_sources").api_operation.ShardWriteIdentity {
+        const Identity = @import("antfly_local_sources").api_operation.ShardWriteIdentity;
+        if (self.internal_service == null) return error.Unauthorized;
+        if (timeout_ms == 0) return error.DeadlineExceeded;
+        const table = try percentEncodePathComponent(self.alloc, table_name);
+        defer self.alloc.free(table);
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{
+            routes.Routes.internal_groups_prefix, group, routes.Routes.tables_prefix, table, routes.Routes.windowed_batch_key_suffix,
+        });
+        defer self.alloc.free(path);
+        const uri = try self.joinRoute(base_uri, path);
+        defer self.alloc.free(uri);
+        var remaining_buf: [10]u8 = undefined;
+        const remaining = try std.fmt.bufPrint(&remaining_buf, "{d}", .{timeout_ms});
+        var response = self.executeRequest(.{
+            .method = .POST,
+            .uri = uri,
+            .headers = &.{.{ .name = internal_batch_forwarding.remaining_ms_header, .value = remaining }},
+            .timeout_ms = timeout_ms,
+            .cancellation = cancellation,
+            .max_response_bytes = 1024,
+        }) catch |err| return switch (err) {
+            error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => err,
+            else => error.ReadUnavailable,
+        };
+        defer response.deinit(self.alloc);
+        switch (response.status) {
+            200 => {},
+            401 => return error.Unauthorized,
+            403 => return error.Forbidden,
+            404, 408, 503, 504 => return error.ReadUnavailable,
+            409 => return error.TopologyChanged,
+            else => return error.InvalidRemoteResponse,
+        }
+        const parsed = try std.json.parseFromSlice(Identity, self.alloc, response.body, .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        const identity = parsed.value;
+        if (identity.group != group or identity.id == 0 or identity.windowed_incarnation == null)
+            return error.InvalidRemoteResponse;
+        return identity;
+    }
+
     pub fn fetchGroupBatchForwarded(
         self: *ApiHttpClient,
         base_uri: []const u8,

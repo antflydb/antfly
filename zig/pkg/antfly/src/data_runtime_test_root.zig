@@ -1205,6 +1205,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             .internal_service_issuer = "quepaxa-table-test",
             .graph_request_claim = .{ .ptr = &table_host, .claim_fn = ClaimPort.claim },
             .windowed_batch_key_issuer = .{ .ptr = &table_host, .issue_fn = IssuePort.issue },
+            .local_windowed_batch_key_issuer = .{ .ptr = &table_host, .issue_fn = IssuePort.issue },
         }, .{
             .ptr = &fixture,
             .routing = try catalog.routingSource(),
@@ -1613,6 +1614,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         .id = future,
                         .windowed_scope = .{ .group = request.group, .incarnation = request.incarnation },
                     }));
+                    try std.testing.expectEqual(before + 1, try replica.appliedIndex());
+                    var cancellation = app.raft.transport.http_common.RequestCancellation.fromToken(.none);
+                    _ = client.withInternalServiceAuth("invalid-windowed-issuer-key", "quepaxa-table-test");
+                    try std.testing.expectError(error.Unauthorized, client.fetchGroupWindowedBatchKey(address, request.group, "docs", 3000, &cancellation));
+                    _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
+                    const remote_key = try client.fetchGroupWindowedBatchKey(address, request.group, "docs", 3000, &cancellation);
+                    try std.testing.expectEqual(request.group, remote_key.group);
+                    try std.testing.expectEqual(request.incarnation, remote_key.windowed_incarnation.?);
+                    try std.testing.expectEqual(before + 1, @as(u64, @truncate(remote_key.id >> 64)));
                     try std.testing.expectEqual(before + 1, try replica.appliedIndex());
                     const issue = try std.fmt.allocPrint(alloc, "issue:{d}", .{request.group});
                     defer alloc.free(issue);
