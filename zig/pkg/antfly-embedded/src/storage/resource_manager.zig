@@ -403,7 +403,12 @@ pub const Policy = struct {
     hard_action: PressureAction = .report,
 };
 
+// File extents are a retention charge, separate from resident heap bytes.
+pub const DenseFileBudget = cache_budget.CacheBudget;
+pub const default_dense_retained_file_bytes = 1024 * 1024 * 1024;
+
 pub const Options = struct {
+    dense_retained_file_bytes: usize = default_dense_retained_file_bytes,
     /// Aggregate host-memory budget for every memory slice owned by this
     /// manager. A zero limit preserves the legacy unlimited behavior for
     /// tests and callers that do not own a process envelope.
@@ -1200,6 +1205,7 @@ pub const ResourceManager = struct {
     disk_safety_floor_divisor: u64,
     disk_safety_floor_max_bytes: u64,
     capacity_domains: std.AutoHashMapUnmanaged(CapacityDomainId, MutableCapacityDomain) = .empty,
+    dense_retained_files: DenseFileBudget,
     query_embedding_cache_budget: cache_budget.CacheBudget,
     query_embedding_cache_ttl_ns: u64,
     query_embedding_max_inflight: usize,
@@ -1243,6 +1249,7 @@ pub const ResourceManager = struct {
             .disk_safety_floor_bytes = options.disk_safety_floor_bytes,
             .disk_safety_floor_divisor = options.disk_safety_floor_divisor,
             .disk_safety_floor_max_bytes = options.disk_safety_floor_max_bytes,
+            .dense_retained_files = DenseFileBudget.init(options.dense_retained_file_bytes),
             .query_embedding_cache_budget = cache_budget.CacheBudget.init(options.query_embedding_cache_bytes),
             .query_embedding_cache_ttl_ns = options.query_embedding_cache_ttl_ns,
             .query_embedding_max_inflight = @max(@as(usize, 1), options.query_embedding_max_inflight),

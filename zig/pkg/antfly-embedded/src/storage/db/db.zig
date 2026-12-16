@@ -6405,7 +6405,7 @@ pub const DB = struct {
         if (try ctx.store.lastReplaySequenceFromTxn(&primary, 0) != revision) return;
         const summary = try doc_identity.readVisibilitySummaryTxn(&primary) orelse return;
         const identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
-        if (!doc_identity.allVisibleFromSummary(summary, identity)) return;
+        // Primary statements resolve tombstones through this pinned txn.
         const view = try entry.persistent.writer.acquireStatementSnapshot();
         defer view.release();
         entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
@@ -6413,38 +6413,42 @@ pub const DB = struct {
 
     // Either component may finish last. Pair the default primary text
     // reader only with exact native vector generations at this watermark.
-    fn refreshHybridCut(ctx: *AsyncContext, name: []const u8, revision: u64) void {
-        if (ctx.publication_root_generation == null or ctx.projection_only or revision == 0) return;
+    fn refreshHybridCut(ctx: *AsyncContext, name: []const u8, revision: u64) enum { done, busy } {
+        if (ctx.publication_root_generation == null or ctx.projection_only or revision == 0) return .done;
         const manager = ctx.index_manager;
-        if (!manager.tryAcquireCatalogRead()) return;
+        if (!manager.tryAcquireCatalogRead()) return .busy;
         defer manager.releaseCatalogRead();
-        if (!manager.catalog_mutex.tryLockShared()) return;
+        if (!manager.catalog_mutex.tryLockShared()) return .busy;
         defer manager.catalog_mutex.unlockShared();
-        if ((!ctx.lite_publication and !manager.table_owns_embedding_artifacts) or manager.dense_indexes.items.len == 0) return;
+        if ((!ctx.lite_publication and !manager.table_owns_embedding_artifacts) or manager.dense_indexes.items.len == 0) return .done;
         const text = manager.textIndexEntry(null) orelse {
-            const registry = manager.schema_registry orelse return;
-            if (manager.textCutPressure()) return;
+            const registry = manager.schema_registry orelse return .done;
+            if (manager.textCutPressure()) return .done;
             for (manager.dense_indexes.items) |*entry| {
                 if (!std.mem.eql(u8, entry.config.name, name) or entry.memberBacked() or entry.embedding_names.len != 0 or
                     (!ctx.lite_publication and !manager.vectorBlockProjectionRequiredForDenseIndex(name))) continue;
                 if (entry.acquireStatement(null)) |held| {
                     var cached = held;
                     defer cached.release(entry);
-                    if (revision -| cached.text.revision < 64) return;
+                    const prior = cached.text.revision;
+                    if (revision <= prior or
+                        (revision - prior < 64 and entry.statement_requested.load(.acquire) <= prior)) return .done;
                 }
-                var pin = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch return else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch return) orelse return;
+                if (builtin.is_test and entry.test_miss_capture.swap(false, .acq_rel)) return .busy;
+                var pin = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch return .done else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch return .done) orelse return .busy;
                 defer pin.deinit();
-                const summary = (doc_identity.readVisibilitySummaryTxn(pin.documentReadTxn() catch return) catch return) orelse return;
+                const summary = (doc_identity.readVisibilitySummaryTxn(pin.documentReadTxn() catch return .done) catch return .done) orelse return .done;
                 const identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
-                if (doc_identity.allVisibleFromSummary(summary, identity))
-                    entry.publishVector(&pin, identity, ctx.publication_root_generation.?, registry.namespace_generation.load(.acquire), manager.activeSchemaVersion());
-                return;
+                // The pinned identity transaction supplies the deletion mask
+                // even when a later write has advanced the live summary.
+                entry.publishVector(&pin, identity, ctx.publication_root_generation.?, registry.namespace_generation.load(.acquire), manager.activeSchemaVersion());
+                return .done;
             }
-            return;
+            return .done;
         };
-        const cut = text.acquireCut() orelse return;
+        const cut = text.acquireCut() orelse return .done;
         defer cut.release();
-        if (cut.revision != revision or cut.binding.instance != text.instance_id or manager.textCutPressure()) return;
+        if (cut.revision != revision or cut.binding.instance != text.instance_id or manager.textCutPressure()) return .done;
         const text_finished = std.mem.eql(u8, text.config.name, name);
         for (manager.dense_indexes.items) |*entry| {
             if (!text_finished and !std.mem.eql(u8, entry.config.name, name)) continue;
@@ -6454,12 +6458,19 @@ pub const DB = struct {
             defer dense.deinit();
             entry.publishHybrid(cut, &dense);
         }
+        return .done;
     }
 
     fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64) void {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
         refreshTextCut(ctx, index_name, applied_sequence);
-        refreshHybridCut(ctx, index_name, applied_sequence);
+        // A try-lock miss must not silently consume the only completion
+        // edge. Retry after status publication with all leases released.
+        // Never park a worker behind a writer waiting for this watermark.
+        const attempt = refreshHybridCut(ctx, index_name, applied_sequence);
+        defer if (attempt == .busy) {
+            _ = refreshHybridCut(ctx, index_name, applied_sequence);
+        };
         // The executor invokes this only after persistence, publishing its live
         // applied watermark, and releasing its mutex. Dense lifecycle status
         // must be captured at this post-watermark boundary: the preceding
@@ -60842,6 +60853,10 @@ pub const DB = struct {
                 full.defer_stored_projection = false;
                 const domain = PinnedDomain{ .reader = self, .text = execution, .term = term, .keys = vector.keys orelse return error.IndexRebuilding };
                 collected = try plan.collectAggregationFullResult(a, scoped, full, domain, "hybrid statement");
+                if (scoped.count_only or scoped.limit == 0) {
+                    result.total_hits = collected.?.total_hits;
+                    result.total_hits_relation = collected.?.total_hits_relation;
+                }
             } else if (!complete) {
                 // Expand the domain without reacquiring the catalog. All key
                 // scopes, exclusions and identity bindings survive the pass.
@@ -61188,7 +61203,7 @@ pub const DB = struct {
                     return error.UnsupportedQueryRequest;
             } else if (req.return_mode != .parent and req.return_mode != .member) return error.UnsupportedQueryRequest;
             shape.aggregations_json = "";
-            if (req.dense_queries.len == 0) shape.count_only = false;
+            shape.count_only = false;
         }
         const hybrid = req.dense_queries.len == 1;
         if (hybrid) {
@@ -61335,7 +61350,8 @@ pub const DB = struct {
             scoped.exclusion_query_json = "";
             scoped.resolved_doc_filter = &parent_filter;
         }
-        const combined = scoped;
+        var combined = scoped;
+        if (aggregates.len != 0) combined.count_only = false;
         scoped.index_name = reader.source.name;
         scoped.full_text_queries = &.{};
         if (!statement.direct) scoped.full_text = term;
@@ -61353,11 +61369,14 @@ pub const DB = struct {
             .postprocess = TextStatement.finish,
             .all_docs_visible = TextStatement.all,
         };
-        const metrics_only = aggregates.len != 0 and !hybrid and (request.count_only or request.limit == 0);
+        const zero_vector_window = hybrid and request.limit == 0 and (request.merge_config == null or request.merge_config.?.window_size == 0);
+        const metrics_only = aggregates.len != 0 and (!hybrid or zero_vector_window) and (request.count_only or request.limit == 0);
         var selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
         if (metrics_only) {
             const plan = @import("../../api/aggregation_plan.zig");
             selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
+            selection.dense_queries = &.{};
+            selection.merge_config = null;
             selection.include_all_fields = true;
             selection.fields = &.{};
             selection.defer_stored_projection = false;
@@ -61365,6 +61384,7 @@ pub const DB = struct {
         var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
         const window = if (hybrid and aggregates.len != 0) &neighbors else null;
         var result = if (statement.vector_snapshot) |*dense_pin| blk: {
+            if (metrics_only) break :blk try db_query_search.searchTextQuery(a, selection, term, execution);
             try dense_pin.prepareReader();
             dense_pin.activate();
             defer dense_pin.deactivate();
@@ -61383,7 +61403,11 @@ pub const DB = struct {
                     .text_analysis = &reader.source.text_analysis,
                 }, &result);
                 try db_query_search.pageCapturedWindow(&result, 0, 0);
-            } else try reader.aggregate(aggregates, scoped, term, execution, window, &result);
+            } else {
+                try reader.aggregate(aggregates, scoped, term, execution, window, &result);
+                if (request.count_only or request.limit == 0)
+                    try db_query_search.pageCapturedWindow(&result, 0, 0);
+            }
         }
         if (request.highlight != null and result.hits.len != 0) {
             if (builtin.is_test) if (test_before_highlight) |hook| hook.pause(hook.ctx);
@@ -61657,7 +61681,11 @@ pub const DB = struct {
                 defer rows.deinit();
                 try TextStatement.reduce(requests, req, rows, .{ .identity_read_generation = self.identity_generation }, result);
             }
-            if (req.offset != 0) try db_query_search.pageCapturedWindow(result, @min(req.offset, result.hits.len), result.hits.len);
+            if (req.count_only or req.limit == 0) {
+                result.total_hits = @intCast(result.hits.len);
+                result.total_hits_relation = .exact;
+                try db_query_search.pageCapturedWindow(result, 0, 0);
+            } else if (req.offset != 0) try db_query_search.pageCapturedWindow(result, @min(req.offset, result.hits.len), result.hits.len);
         }
 
         fn from(ctx: ?*anyopaque) *@This() {
@@ -61789,7 +61817,7 @@ pub const DB = struct {
         }
         const reducing = req.aggregations_json.len != 0;
         if (reducing) {
-            if (!native or req.limit == 0 or req.dense == null or
+            if (!native or req.dense == null or
                 (req.return_mode != .parent and req.return_mode != .member)) return declineDenseSnapshot("aggregation_shape");
             const plan = @import("../../api/aggregation_plan.zig");
             switch (try plan.aggregationDomainPlan(req, req, plan.aggregationFullResultBudget())) {
@@ -61797,6 +61825,7 @@ pub const DB = struct {
                 .decomposed => |domain| if (domain.vector_window != req.limit +| req.offset) return declineDenseSnapshot("aggregation_window"),
             }
             shape.aggregations_json = "";
+            shape.count_only = false;
             if (req.include_all_fields and req.fields.len == 0) shape.include_stored = false;
             shape.return_mode = .parent;
             if (req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and req.graph_query_transport == null)
@@ -61844,6 +61873,8 @@ pub const DB = struct {
         else
             null;
         var captured: index_manager_mod.IndexManager.DenseReadSnapshot = capture: {
+            if (standalone and text_partner == null and target > entry.statement_requested.load(.acquire))
+                _ = entry.statement_requested.fetchMax(target, .release);
             const retained = if (standalone and !catalog.textCutPressure()) entry.acquireStatement(null) else null;
             var pair = retained;
             defer if (pair) |*cut| cut.release(entry);
@@ -61921,6 +61952,7 @@ pub const DB = struct {
         if (reducing and (aggregates.len == 0 or !aggregations_mod.supportsStatementRows(aggregates))) return declineDenseSnapshot("aggregation_kind");
         scope.req.aggregations_json = "";
         if (reducing) {
+            scope.req.count_only = false;
             scope.req.limit = req.limit +| req.offset;
             scope.req.offset = 0;
         }
@@ -61953,6 +61985,19 @@ pub const DB = struct {
         defer captured.deactivate();
         var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
         if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot captured=1 source_sequence={d} native_only={}", .{ captured.ann.sourceSequence(), captured.source.snapshot_native_only });
+        if (reducing and scope.req.limit == 0) {
+            var empty = types.SearchResult{
+                .alloc = alloc,
+                .hits = &.{},
+                .total_hits = 0,
+                .identity_read_generation = context.identity_generation,
+                .read_revision = captured.ann.sourceSequence(),
+                .target_revision = target,
+            };
+            errdefer empty.deinit();
+            try TextStatement.reduce(aggregates, snapshot_req, empty, .{ .identity_read_generation = context.identity_generation }, &empty);
+            return .{ .request = snapshot_req, .result = empty, .dense_profile = if (include_profile) .{ .search_route = "empty_window" } else null };
+        }
         const metric_name = entry.config.name;
         const started = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .vector, platform_time.monotonicNs() -| started);
@@ -137589,6 +137634,16 @@ test "published text query pins one document generation under continuous replay"
                         writer.stop.store(true, .release);
                         thread.join();
                     };
+                    // A short test can otherwise finish all reads and set
+                    // stop before the new thread is scheduled even once.
+                    // Preserve the benchmark's measured startup and cadence.
+                    if (mixed and !bench) {
+                        while (writer.commits.load(.acquire) == 0) {
+                            if (platform_time.monotonicNs() -| start >= 5 * std.time.ns_per_s)
+                                return error.StatementWriterStartupTimeout;
+                            sleepNs(100 * std.time.ns_per_us);
+                        }
+                    }
                     for (samples) |*sample| {
                         const before = platform_time.monotonicNs();
                         if (before - start > 45 * std.time.ns_per_s) return error.StatementBenchmarkTimeout;
@@ -137611,8 +137666,8 @@ test "published text query pins one document generation under continuous replay"
                         if (!locked) {
                             const revision = result.read_revision orelse return error.NoReadRevision;
                             const target = result.target_revision orelse return error.NoTargetRevision;
-                            try std.testing.expect(revision <= target);
-                            try std.testing.expect(revision >= observed);
+                            if (revision > target) return error.StatementAheadOfTarget;
+                            if (revision < observed) return error.StatementFrontierRegressed;
                             observed = revision;
                             max_lag = @max(max_lag, target - revision);
                             if (revision < target) stale += 1;
@@ -137636,7 +137691,7 @@ test "published text query pins one document generation under continuous replay"
                 const locks_after = database.core.apply_mutex.snapshot();
                 if (mixed) {
                     try writer.outcome;
-                    try std.testing.expect(writer.commits.load(.acquire) > 0);
+                    if (writer.commits.load(.acquire) == 0) return error.StatementWriterNeverCommitted;
                     try database.executor.waitForIndexes(database.core.nextDerivedSequence(), &.{"text"});
                 }
                 const caught_up = platform_time.monotonicNs();
@@ -138113,6 +138168,26 @@ fn checkHybridAggregation(comptime lite: bool) !void {
     try db.executor.waitForIndexes(1, &.{"vec"});
     try scoped.check(&db, 1, 1, .published, false, 12);
     try scoped.check(&db, 1, 1, null, true, 5);
+    // A zero window contributes no neighbors. A count-only response can
+    // still request a nonempty window without exposing its hits.
+    for ([_]u32{ 0, 1 }) |limit| {
+        var counts = try db.search(a, .{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+            .read_mode = .published,
+            .count_only = true,
+            .limit = limit,
+            .include_stored = false,
+            .aggregations_json = "{\"total\":{\"type\":\"sum\",\"field\":\"n\"}}",
+        });
+        defer counts.deinit();
+        try std.testing.expectEqual(@as(?u64, 1), counts.read_revision);
+        try std.testing.expectEqual(@as(usize, 0), counts.hits.len);
+        try std.testing.expectEqual(@as(u32, 2) + limit, counts.total_hits);
+        try std.testing.expectEqual(@as(usize, 1), counts.statement_aggregations.len);
+        try std.testing.expectEqual(@as(f64, if (limit == 0) 5 else 12), try std.fmt.parseFloat(f64, counts.statement_aggregations[0].value_json.?));
+    }
     var held: scoped = .{ .db = &db };
     {
         const thread = try std.Thread.spawn(.{}, scoped.read, .{&held});
@@ -138945,6 +139020,18 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     var first = scoped.aggregateRequest(false);
     first.read_mode = .published;
     try scoped.check(&db, first, "old", 1, 1);
+    for ([_]u32{ 0, 1 }) |limit| {
+        var req = first;
+        req.limit = limit;
+        req.count_only = true;
+        var counts = try db.search(a, req);
+        defer counts.deinit();
+        try std.testing.expectEqual(@as(?u64, 1), counts.read_revision);
+        try std.testing.expectEqual(@as(usize, 0), counts.hits.len);
+        try std.testing.expectEqual(limit, counts.total_hits);
+        try std.testing.expectEqual(@as(usize, 1), counts.statement_aggregations.len);
+        if (limit != 0) try std.testing.expectEqual(@as(f64, 2), try std.fmt.parseFloat(f64, counts.statement_aggregations[0].value_json.?));
+    }
     var reader: scoped = .{ .db = &db };
     {
         const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
@@ -138995,7 +139082,8 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     const manager = db.core.index_manager;
     const entry = manager.denseIndex("vec").?;
     var retained = entry.acquireStatement(null) orelse return error.NoPublishedVectorGeneration;
-    defer retained.release(entry);
+    var released = false;
+    defer if (!released) retained.release(entry);
     {
         var tracked: u64 = 0;
         resources.observeUsage(.lsm_compaction_work, &tracked, bound + 1);
@@ -139023,9 +139111,45 @@ fn checkStandaloneVector(comptime lite: bool) !void {
         defer db.executor.resumeWorker("vec");
         try db.batch(.{ .deletes = &.{"new"}, .sync_level = .write });
         try scoped.check(&db, first, "new", 2, 3);
+        entry.test_miss_capture.store(true, .release);
     }
     try db.executor.waitForIndexes(3, &.{"vec"});
+    // The worker marks replay applied before running the publication
+    // callback. Observe automatic publication without triggering a query.
+    const deadline = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+    var published = ready: while (true) {
+        if (entry.acquireStatement(null)) |pin| {
+            if (pin.text.revision == 3) break :ready pin;
+            var stale = pin;
+            stale.release(entry);
+        }
+        if (platform_time.monotonicNs() >= deadline) return error.NoAutomaticVectorPublication;
+        sleepNs(std.time.ns_per_ms);
+    };
+    defer published.release(entry);
+    try std.testing.expect(!entry.test_miss_capture.load(.acquire));
+    var current = first;
+    current.read_mode = .at_least;
+    current.minimum_revision = 3;
+    current.execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
+    try scoped.check(&db, current, "old", 3, 3);
     try scoped.check(&db, first, "old", 3, 3);
+    var bundle = try published.forkDense(entry);
+    defer bundle.deinit();
+    const txn = try bundle.documentReadTxn();
+    const live = try doc_identity.lookupLiveOrdinalTxn(a, txn, "old") orelse return error.MissingLiveOrdinal;
+    const removed = try doc_identity.lookupOrdinalTxn(a, txn, "new") orelse return error.MissingDeletedOrdinal;
+    const mapped = try bundle.lookupOrdinalMembers(a, &.{ @min(live, removed), @max(live, removed) });
+    defer a.free(mapped);
+    try std.testing.expectEqual(@as(usize, 1), mapped.len);
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, bundle.lookupOrdinalMembers(a, &.{std.math.maxInt(u32)}));
+    if (!lite) {
+        const budget = &resources.dense_retained_files;
+        try std.testing.expect(budget.stats().used_bytes > 0);
+        retained.release(entry);
+        released = true;
+        try std.testing.expectEqual(@as(usize, 0), budget.stats().used_bytes);
+    }
 }
 
 test "published text query pins Lite hybrid ranking and hydration during replacement" {
