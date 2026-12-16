@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+import os
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
@@ -6710,3 +6711,162 @@ def test_s3_and_gcs_recovery_agree_on_identical_bytes(pinned_s3_versions, tmp_pa
     assert result["status"] == evidence.UNVERIFIED
     assert set(result["fleet"]["unverified_scopes"]) == {"gcs", "s3"}
     assert "dependency_manifest" not in result
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
+)
+def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, capsys):
+    import secrets
+    import subprocess
+    from pathlib import Path
+
+    import verify_local_backup_recovery as local
+    import verify_retained_backup_keys as retention
+    from recovery.drills import document_digest
+
+    def write(path, data):
+        path.write_text(json.dumps(data))
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # Keep the synthetic live voter evidence separate from real, CLI-produced
+    # archive audits and recovery receipts.
+    approved, reports, _, _, publish, _ = voter_plan
+    tmp_path = tmp_path / "archives"
+    tmp_path.mkdir()
+    cli = Path(os.environ["ANTFLY_BIN"]).resolve()
+    for name in ("writer", "archive", "recovery"):
+        ring = tmp_path / name
+        ring.touch(mode=0o600)
+        write(
+            ring, {"active": name, "keys": [{"id": name, "key": secrets.token_hex(32)}]}
+        )
+    source = tmp_path / "source.aflite"
+    backup = tmp_path / "retained.afe"
+    document = {"value": "known", "nested": [1, 2]}
+    batch = tmp_path / "batch"
+    write(batch, {"inserts": {"record": document}})
+    for command in (
+        ("init", source),
+        ("batch", source, "--file", batch),
+        ("backup", source, "--out", backup, "--keyring", tmp_path / "archive"),
+    ):
+        subprocess.run(
+            [cli, "lite", "--file-keyring", tmp_path / "writer", *command],
+            check=True,
+            capture_output=True,
+        )
+    mirror = tmp_path / "mirror.afe"
+    mirror.write_bytes(backup.read_bytes())
+    copies = [
+        {
+            "ref": p.name,
+            "path": p.name,
+            "format": p.suffix[1:],
+            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        }
+        for p in (source, backup, mirror)
+    ]
+    inventory = tmp_path / "inventory.json"
+    pin = write(inventory, {"version": 1, "copies": copies})
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--antfly",
+                str(cli),
+                "--staging-dir",
+                str(tmp_path),
+                "--file-keyring",
+                str(tmp_path / "writer"),
+                "--archive-keyring",
+                str(tmp_path / "archive"),
+                "--require-key-descriptors",
+                "--retiring-key",
+                "archive",
+            ]
+        )
+        == 1
+    )
+    audit = json.loads(capsys.readouterr().out)
+    assert audit["inventory_sha256"] == pin
+    probes = {}
+    for row in copies:
+        probe = {
+            "document_key": "record",
+            "document_sha256": document_digest(document),
+            "file_keyring": "writer",
+        }
+        if row["format"] == "afe":
+            probe.update(archive_keyring="archive", file_keyring="recovery")
+        probes[row["ref"]] = probe
+    scope = {"inventory": inventory.name, "inventory_sha256": pin, "probes": probes}
+    plan = tmp_path / "plan.json"
+    config = {
+        "version": 1,
+        "recovery_identity": "isolated",
+        "scopes": {"archives": scope},
+    }
+    write(plan, config)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    args = [str(plan), "--antfly", str(cli), "--scratch-dir", str(scratch)]
+    assert local.main(args) == 0
+    raw = capsys.readouterr().out.encode()
+    recovery = tmp_path / "receipts.json"
+    recovery.write_bytes(raw)
+    reports["archives"] = audit
+    voters = next(entry for entry in approved["scopes"] if entry["id"] == "local")
+    approved.update(
+        version=5,
+        scopes=[
+            voters,
+            {
+                "id": "archives",
+                "audit": evidence.LOCAL,
+                "scope": {"repository_roots": [], "directory_envelope_roots": []},
+                "inventory": "archives/inventory.json",
+                "inventory_sha256": pin,
+                "report": "archives.json",
+                "retiring_keys": ["archive"],
+                "retiring_archive_ciphers": [],
+                "key_dependency_version": 1,
+            },
+        ],
+        fleet_retiring_keys=[*voters["retiring_keys"], "archive"],
+        backup_recovery={
+            "path": "archives/receipts.json",
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "recovery_identity": "isolated",
+        },
+    )
+    path = publish()
+    result = evidence.reconcile(
+        path, lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["fleet"]["backup_recovery"]["copy_count"] == 3
+    resources = manifest_scopes(result)["archives"]["resources"]
+    assert {resource["resource"]["ref"] for resource in resources} == {
+        row["ref"] for row in copies
+    }
+    for resource in resources:
+        assert (
+            resource["backup_recovery"]["report_sha256"]
+            == approved["backup_recovery"]["sha256"]
+        )
+    # Re-pinning a partial report cannot authorize retirement.
+    partial = json.loads(raw)
+    partial["copies"].pop()
+    approved["backup_recovery"]["sha256"] = write(recovery, partial)
+    incomplete = evidence.reconcile(
+        publish(), lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert incomplete["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in incomplete
+
+    probes[mirror.name]["document_sha256"] = "f" * 64
+    write(plan, config)
+    assert local.main(args) == 2
+    assert not capsys.readouterr().out
+    assert not list(scratch.iterdir())
