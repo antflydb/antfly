@@ -433,6 +433,9 @@ const DataRaftBatchRoute = struct {
     admission_deadline_ns: ?u64 = null,
     /// Local structural commands must not be forwarded into a successor term.
     required_local_term: ?u64 = null,
+    /// Borrowed from the owner-control lease for this synchronous proposal.
+    /// Never serialized or reconstructed from a forwarded request.
+    restore_control_owner: ?*antfly.db.DB = null,
     allow_remote_forward: bool = true,
     fail_on_remote_leader: bool = false,
     /// Borrowed only by local publication jobs. Once Raft assigns an index,
@@ -14497,7 +14500,9 @@ pub const DataServer = struct {
             self.provisioned_storage.attachBackendRuntime(runtime, &self.read_source, &self.write_source);
         }
         try self.provisioned_storage.attachSources(&self.read_source, &self.write_source);
-        if (api_server_cfg.restore_validation == null and api_server_cfg.restore_job_store != null) {
+        if (api_server_cfg.restore_validation == null and
+            (api_server_cfg.restore_job_store != null or api_server_cfg.restore_job_store_path != null))
+        {
             api_server_cfg.restore_validation = .{
                 .status = self.status_source,
                 .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.local(&self.read_source, &self.write_source),
@@ -20751,7 +20756,23 @@ pub const DataServer = struct {
         try context.ensureActive();
         if (input.action == .publish) try self.requirePublishedRestorePosition(alloc, table_name, group_id, input.scope.target_namespace, null, null, context);
         if (comptime linked_storage) return self.restoreOwnerControlCompiled(alloc, table_name, group_id, input, context, local_term, quepaxa, if (captured) |*value| value.descriptor else null, captured_progress);
-        var lease = try self.liveRuntimeWriteSource().leaseRestoreStagingOwner(alloc, table_name, group_id, input.scope.digest(), true);
+        const owner = self.liveRuntimeWriteSource();
+        var lease = owner.leaseRestoreStagingOwner(alloc, table_name, group_id, input.scope.digest(), true) catch |err| switch (err) {
+            error.ResidentDbRetryRequired => retry: {
+                // Staging owners are absent from the public topology. Resolve
+                // their private reservation before reacquiring a scoped lease.
+                captured = resolveRestoreOwner(self, alloc, group_id, table_name, input.scope.digest(), input.scope.plan_id, restoreOwnerDescriptorUse(input.action), context, &captured_progress, input.action) catch |failure| {
+                    reportRestoreOwnerFailure("private_reservation", group_id, input, if (captured_progress) |progress| progress.state else null, failure);
+                    return failure;
+                };
+                try context.ensureActive();
+                break :retry owner.leaseRestoreStagingOwner(alloc, table_name, group_id, input.scope.digest(), true) catch |failure| {
+                    reportRestoreOwnerFailure("reacquire", group_id, input, if (captured_progress) |progress| progress.state else null, failure);
+                    return failure;
+                };
+            },
+            else => return err,
+        };
         defer lease.release(alloc);
         const Proposal = struct {
             server: *DataServer,
@@ -20769,6 +20790,8 @@ pub const DataServer = struct {
                 if (proposal.term) |term| {
                     try proposal.server.proposeRaftBatchGroup(proposal.alloc, proposal.group_id, proposal.table_name, batch, .{
                         .discovery = .cached,
+                        .restore_control_owner = proposal.target,
+                        .allow_remote_forward = false,
                         .required_local_term = term,
                         .visibility_cancellation = operation_context.cancellation,
                     });
@@ -20792,7 +20815,10 @@ pub const DataServer = struct {
             .cache_path = cache_path,
             .location_options = .{ .secret_store = self.api_server_cfg.secret_store, .node_config = self.api_server_cfg.node_config, .network_io = runtime.apiIo(), .filesystem_io = io },
             .proposer = .{ .ptr = &proposal, .propose = Proposal.propose },
-        }, input, context);
+        }, input, context) catch |failure| {
+            reportRestoreOwnerFailure("resident", group_id, input, if (captured_progress) |progress| progress.state else null, failure);
+            return failure;
+        };
     }
 
     fn restoreParentActivationControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, input: antfly.public_api.restore_parent_activation.Request, context: antfly.public_api.operation.RequestContext) !antfly.public_api.restore_parent_activation.Response {
@@ -22835,6 +22861,10 @@ pub const DataServer = struct {
     }
 
     fn recoverRestoreDescriptorWithProgress(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
+        return resolveRestoreOwner(ptr, alloc, group_id, table_name, scope, plan_id, use, context, progress, null);
+    }
+
+    fn resolveRestoreOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress, prime_action: ?@FieldType(antfly.public_api.restore_owner.Request, "action")) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
         const stages = @import("../metadata/restore_staging.zig");
@@ -22880,6 +22910,28 @@ pub const DataServer = struct {
         const current = (if (authority) |capture| capture.progress else try self.status_source.getRestoreStagingProgress(alloc, plan_id, context)) orelse return error.RestoreStagingScopeChanged;
         if (current.state != job.value.state or current.revision != job.value.revision) return error.RestoreStagingProgressChanged;
         try context.ensureActive();
+        if (prime_action) |action| {
+            try requireRestoreOwnerControlPhase(action, current.state);
+            const target = for (job.value.plan.targets) |candidate| {
+                if (candidate.table.table_id == descriptor.descriptor.identity.table_id) break candidate;
+            } else return error.RestoreStagingScopeChanged;
+            const index = for (target.ranges, 0..) |candidate, index| {
+                if (candidate.group_id == group_id) break index;
+            } else return error.RestoreStagingScopeChanged;
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const bootstrap = try stages.ownerBootstrapForScope(arena.allocator(), job.value.plan, job.value.plan_digest, target, index, scope);
+            try self.primePrivateRestoreOwner(self.liveRuntimeWriteSource(), .{
+                .plan_id = plan_id,
+                .plan_digest = job.value.plan_digest,
+                .table = target.table,
+                .range = target.ranges[index],
+                .bootstrap = bootstrap,
+                .scope = bootstrap.scope,
+                .cancel_recovery = descriptor.descriptor.restore_cancel_recovery,
+                .native_reset = target.native_reset,
+            });
+        }
         if (progress) |out| out.* = current;
         return descriptor;
     }
@@ -28199,6 +28251,15 @@ pub const DataServer = struct {
                         // as a changed staging scope.
                         const restore_io = self.dataRaftIo();
                         restore_owner_descriptor = try owner_source.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, antfly.public_api.ProvisionedKernelOwnerSource.restoreDescriptorUseForBatch(req), .{ .deadline_ns = deadline_ns, .deadline_io = if (restore_io) |*io| @import("antfly_runtime_abi").io_abi.Borrow.init(io) else null, .cancellation = route.visibility_cancellation });
+                    } else if (route.restore_control_owner) |target| {
+                        // The begin and import controls advance a reservation
+                        // before ordinary scoped reads are permitted. Require
+                        // the exact leased owner again at Raft admission.
+                        if (route.required_local_term == null or req.restore_staging == null)
+                            return error.RestoreStagingScopeChanged;
+                        var lease = try admission_source.leaseRestoreStagingOwner(alloc, table_name, group_id, scope, false);
+                        defer lease.release(alloc);
+                        if (lease.db != target) return error.RestoreStagingScopeChanged;
                     } else try admission_source.validateRestoreStagingScope(alloc, table_name, group_id, scope);
                 } else if (route.write_route_fence) |fence| {
                     // Preserve the remaining duration in the catalog's own
