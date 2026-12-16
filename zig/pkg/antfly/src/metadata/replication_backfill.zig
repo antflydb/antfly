@@ -196,6 +196,7 @@ pub const SnapshotBackfillRunner = struct {
     write_source: table_writes_api.TableWriteSource,
     external_destination: ?ExternalStreamDestination = null,
     protected_native_bootstrap: bool = false,
+    native_bootstrap_admission: NativeBootstrapAdmission = .explicit_cutover,
     secret_store: ?*secrets.FileStore = null,
     batch_size: usize = 256,
     prepared_snapshot_timeout_ns: u64 = default_prepared_snapshot_timeout_ns,
@@ -1730,7 +1731,7 @@ fn runSelectedSnapshot(
     };
     if (comptime @hasDecl(Service, "admitFreshNativeReplicationBootstrap")) {
         if (existing == null and !runner.protected_native_bootstrap) {
-            if (try usesProtectedNativeBootstrap(runner.alloc, table, ordinal, runner.destination_authorizer)) {
+            if (try supportsProtectedNativeBootstrap(runner.alloc, table, ordinal, runner.destination_authorizer, runner.native_bootstrap_admission)) {
                 try service.admitFreshNativeReplicationBootstrap(try runner.workDeadlineNs());
                 runner.protected_native_bootstrap = true;
             }
@@ -1739,10 +1740,23 @@ fn runSelectedSnapshot(
     return runner.runTableSourceFromStatus(service, table, ordinal, start_offset, existing);
 }
 
-pub fn usesProtectedNativeBootstrap(a: Allocator, table: metadata_table_manager.TableRecord, ordinal: u32, authorizer: ?stored_destination_authorization.Authorizer) !bool {
+pub const NativeBootstrapAdmission = enum { explicit_cutover, default_cutover, all_native_sources };
+
+pub fn supportsProtectedNativeBootstrap(
+    a: Allocator,
+    table: metadata_table_manager.TableRecord,
+    ordinal: u32,
+    authorizer: ?stored_destination_authorization.Authorizer,
+    admission: NativeBootstrapAdmission,
+) !bool {
     var parsed = try parseReplicationSourceConfig(a, table.name, table.replication_sources_json, ordinal, authorizer);
     defer parsed.deinit(a);
-    if (!parsed.require_exact_cutover) return false;
+    const selected = switch (admission) {
+        .explicit_cutover => parsed.require_exact_cutover,
+        .default_cutover => parsed.require_exact_cutover or !parsed.exact_cutover_configured,
+        .all_native_sources => true,
+    };
+    if (!selected) return false;
     var external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(a, table.schema_json);
     defer if (external) |*binding| binding.deinit(a);
     return external == null;
@@ -2806,6 +2820,7 @@ const ParsedReplicationSourceConfig = struct {
     slot_name: []u8,
     publication_name: []u8,
     require_exact_cutover: bool = false,
+    exact_cutover_configured: bool = false,
     on_update_json: ?[]u8 = null,
     on_delete_json: ?[]u8 = null,
     publication_filter_json: ?[]u8 = null,
@@ -2909,7 +2924,8 @@ fn parseReplicationSourceConfig(
         break :blk try parseStringValueAlloc(alloc, value);
     } else try derivePublicationNameAlloc(alloc, table_name, postgres_table);
     errdefer alloc.free(publication_name);
-    const require_exact_cutover = if (source.object.get("require_exact_cutover")) |value| blk: {
+    const exact_cutover = source.object.get("require_exact_cutover");
+    const require_exact_cutover = if (exact_cutover) |value| blk: {
         switch (value) {
             .null => break :blk false,
             .bool => |enabled| break :blk enabled,
@@ -2929,6 +2945,7 @@ fn parseReplicationSourceConfig(
         .slot_name = slot_name,
         .publication_name = publication_name,
         .require_exact_cutover = require_exact_cutover,
+        .exact_cutover_configured = if (exact_cutover) |value| value != .null else false,
         .on_update_json = if (source.object.get("on_update")) |value|
             if (value == .null) null else try std.json.Stringify.valueAlloc(alloc, value, .{})
         else

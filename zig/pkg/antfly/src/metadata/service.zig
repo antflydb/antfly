@@ -15793,6 +15793,7 @@ pub const MetadataHttpService = struct {
             .registry = &self.cdc_backfill_registry,
             .write_source = write_source,
             .external_destination = lake_destination,
+            .native_bootstrap_admission = if (self.cdc_payload_store != null) .default_cutover else .explicit_cutover,
             .secret_store = self.secret_store,
             .work_permit = cdcWorkPermit(self),
             .destination_authorizer = self.destination_authorizer,

@@ -1638,8 +1638,9 @@ def cdc_merge_cluster(
 
 
 @backups.both_replication_backends
+@pytest.mark.parametrize("require_exact", [True, False], ids=["exact", "default"])
 def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
-    cdc_replication_spool, pg_cdc_source, three_by_three_backup_cluster
+    cdc_replication_spool, pg_cdc_source, three_by_three_backup_cluster, require_exact
 ):
     cluster = three_by_three_backup_cluster
     table = f"native_cdc_{time.time_ns()}"
@@ -1651,9 +1652,10 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
         "key_template": "id",
         "slot_name": pg_cdc_source["slot_name"],
         "publication_name": pg_cdc_source["publication_name"],
-        "require_exact_cutover": True,
         "on_delete": [{"op": "$delete_document"}],
     }
+    if require_exact:
+        source["require_exact_cutover"] = True
     with requests.Session() as session:
         session.headers["Connection"] = "close"
         backups._create_cluster_table_when_admitted(

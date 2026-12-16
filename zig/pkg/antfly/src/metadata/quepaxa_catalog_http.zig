@@ -2299,6 +2299,7 @@ pub fn runNativeSourceRound(
     guarded_hosted.policy_guard = worker.policyGuard();
     var guarded_runner = runner;
     guarded_runner.work_permit = worker.permit();
+    guarded_runner.native_bootstrap_admission = Adapter.NativeSourceWorker.native_bootstrap_admission;
     const backfill = @import("replication_backfill.zig");
     switch (phase) {
         .snapshot => _ = try backfill.runSnapshotRound(runner.alloc, &worker, guarded_runner, backfill.default_runtime_quantum_ns, cursor),

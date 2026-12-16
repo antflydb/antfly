@@ -32,6 +32,7 @@ const Status = manager.ReplicationSourceStatusRecord;
 pub fn Worker(comptime Session: type) type {
     return struct {
         const Self = @This();
+        pub const native_bootstrap_admission: backfill.NativeBootstrapAdmission = .all_native_sources;
 
         session: *Session,
         metadata_group_id: u64,
@@ -122,7 +123,7 @@ pub fn Worker(comptime Session: type) type {
                 if (control.isNativeBootstrapPhase(record.phase)) return true;
                 return false;
             }
-            return backfill.usesProtectedNativeBootstrap(self.alloc, table, ordinal, self.authorizer);
+            return backfill.supportsProtectedNativeBootstrap(self.alloc, table, ordinal, self.authorizer, native_bootstrap_admission);
         }
 
         pub fn admitFreshNativeReplicationBootstrap(self: *Self, limit: ?u64) !void {
