@@ -367,3 +367,33 @@ Implementation paths below are relative to `zig/`.
 | `BeginReadSnapshotSucceeds` | `Backend.snapshotMutableState` creates/clones state, reserves `retired_mutable_snapshots`, then publishes `mutable_read_snapshot`. |
 | `InvalidateMutableSnapshotWithActiveReader` | `invalidateMutableReadSnapshot` from mutable rotation/flush and direct bulk-ingest finish. |
 | `IndexRetiredAllocationFails` / `IndexRebuildFails` | `IndexWriter.removeSegments` OOM paths after `new_segments` and/or `retired` temporary allocation. |
+
+## QuePaxa membership and receipt retention
+
+Run these configurations from `zig/specs/tla` with TLC.
+
+```bash
+java -cp "$TLA2TOOLS" tlc2.TLC -config QuePaxaMembershipFive.cfg QuePaxaMembership.tla -workers 2 -deadlock
+java -cp "$TLA2TOOLS" tlc2.TLC -config QuePaxaReceiptWindow.cfg QuePaxaReceiptWindow.tla -workers 2 -deadlock
+java -cp "$TLA2TOOLS" tlc2.TLC -config QuePaxaReceiptWindowConcurrent.cfg QuePaxaReceiptWindow.tla -workers 2 -deadlock
+```
+
+`QuePaxaMembershipFive.cfg` checks a five-voter quorum with three competing
+successors at one cut. TLC explored 6,417,217 distinct states. Disabling
+`PrefixGate`, `CheckSuccessor`, `CheckImport`, or `FenceRead` violates
+`OldSuffix`, `HistoricalPrefix`, `HistoricalPrefix`, or `NoStaleRead`,
+respectively.
+
+`QuePaxaReceiptWindow.tla` checks the proposed contract for bounded public
+write receipts. A key carries the catalog incarnation, the committed slot it
+was issued at, and a nonce. A live retry recovers the original outcome or
+reports a conflict for different content. An expired key is rejected at the
+ordered application boundary, including if a proposal was prepared before
+expiry. Compaction keeps at most one window of receipts at its cut, plus one
+receipt per slot committed since that cut.
+
+TLC checked 271,464 distinct states with one nonce and 1,471,476 with two
+nonces available at each issuance slot. Disabling `RecheckAtApply` or
+`PreserveLive` produces a duplicate application. The model assumes
+single-slot agreement and durable preservation of the selected prefix
+through voter replacement. The proposed window is pending runtime integration.
