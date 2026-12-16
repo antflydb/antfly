@@ -562,3 +562,78 @@ func TestRankedPublishedRead(t *testing.T) {
 		}
 	}
 }
+
+type rankedHTTPFixture struct {
+	localManagement
+	ranked Federation
+}
+
+func (b rankedHTTPFixture) Federation() management.RankedService { return b.ranked }
+
+func TestGrepafDistributedPublishedRead(t *testing.T) {
+	bin := os.Getenv("GREPAF_TEST_BINARY")
+	if bin == "" {
+		t.Skip("set GREPAF_TEST_BINARY for the native ranked search contract")
+	}
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	proof := func(group, read, target uint64) any {
+		return map[string]any{"group_id": group, "consistency": map[string]any{
+			"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": read,
+		}, "freshness": map[string]any{"target_revision": target, "caught_up": read == target}}
+	}
+	var calls atomic.Int32
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var q map[string]json.RawMessage
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` || !strings.Contains(string(q["filter_query"]), testSourceID) {
+			http.Error(w, "expected one scoped query", 400)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{
+			"status": 200, "shard_reads": []any{proof(19, 103, 105), proof(23, 8, 8)},
+			"hits": map[string]any{"hits": []any{map[string]any{"_id": "decision", "_source": map[string]any{}}}},
+		}}})
+	}))
+	defer native.Close()
+	target := IndexedTarget(NewCatalogRecord(b, "google_workspace", "r1", Permissions{}), PublishedTextClient{&Publisher{Endpoint: native.URL}}, "policy")
+	svc := &Service{token: strings.Repeat("s", 32)}
+	backend := rankedHTTPFixture{localManagement{svc}, Federation{Scope: "standalone-admin", Resolve: func(context.Context) ([]SearchTarget, error) { return []SearchTarget{target}, nil }}}
+	handler := http.StripPrefix("/sources/v1", management.Handler(backend))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+svc.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	for _, machine := range []bool{false, true} {
+		args := []string{"--source", "drive", "--search", "protocol"}
+		if machine {
+			args = append(args, "--json")
+		}
+		cmd := exec.CommandContext(t.Context(), bin, args...)
+		cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
+		raw, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", raw)
+		if !machine {
+			require.Contains(t, string(raw), "drive is catching up on 1 of 2 shards.")
+			require.Contains(t, string(raw), "decision")
+			continue
+		}
+		var result management.RankedResponse
+		require.NoError(t, json.Unmarshal(raw, &result))
+		require.Len(t, result.Outcomes, 1)
+		out := result.Outcomes[0]
+		require.Nil(t, out.Freshness)
+		require.Equal(t, "published", out.Consistency)
+		require.Equal(t, []management.ShardFreshness{
+			{GroupId: 19, ReadRevision: 103, TargetRevision: 105},
+			{GroupId: 23, ReadRevision: 8, TargetRevision: 8, CaughtUp: true},
+		}, out.ShardFreshness)
+	}
+	require.Equal(t, int32(2), calls.Load())
+}
