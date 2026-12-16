@@ -3028,7 +3028,14 @@ fn searchProfiledRequestAttempt(
             }
             if (i % 64 == 0) try search_types.checkCancelled(req);
             profile.nodes_visited += 1;
-            const native_lookup_start = now_fn_u64();
+            var native_lookup_start = now_fn_u64();
+            if (comptime @hasDecl(Index, "rotateScanPermit")) {
+                if (try self.rotateScanPermit(&search_admission, req)) {
+                    profile.scan_admission_wait_ns += elapsed_fn_u64(native_lookup_start);
+                    self.noteSearchAdmissionProfile(&search_admission, &profile);
+                    native_lookup_start = now_fn_u64();
+                }
+            }
             const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe, &profile);
             profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start);
             if (native_leaf) |native_scan| {

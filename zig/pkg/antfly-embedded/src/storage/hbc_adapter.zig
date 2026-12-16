@@ -19595,6 +19595,7 @@ pub const HBCIndex = struct {
         estimated_scan_bytes: u64 = 0,
         selected_scan_bytes: u64 = 0,
         scan_credit_bytes: u64 = 0,
+        scan_slice_leaves: u8 = 0,
         scan_bandwidth_queue_ns: u64 = 0,
         peak_reserved_scan_bytes: u64 = 0,
         scan_reservations: u64 = 0,
@@ -19903,6 +19904,28 @@ pub const HBCIndex = struct {
         lease.scan_reservations +|= 1;
     }
 
+    /// At a leaf boundary there is no borrowed mutable posting or cache
+    /// mutex. Keep the immutable view and the original byte charge. Rejoin
+    /// the FIFO only under contention, without holding the previous permit.
+    pub fn rotateScanPermit(self: *HBCIndex, lease: *SearchAdmissionLease, req: SearchRequest) !bool {
+        // Compatibility transactions can own locks across traversal.
+        if (lease.generation_identity == null) return false;
+        return self.rotatePinnedScanPermit(lease, req);
+    }
+
+    fn rotatePinnedScanPermit(self: *HBCIndex, lease: *SearchAdmissionLease, req: SearchRequest) !bool {
+        const manager = lease.bandwidth.manager orelse return false;
+        if (!manager.dense_scan_rotation) return false;
+        if (lease.scan_slice_leaves < 16) {
+            lease.scan_slice_leaves += 1;
+            return false;
+        }
+        lease.scan_slice_leaves = 1;
+        if (manager.denseSearchAdmissionStats().queued_queries == 0) return false;
+        try self.reserveSelectedScanBandwidth(lease, lease.scan_credit_bytes, req);
+        return true;
+    }
+
     pub fn admitTreeLeafScan(
         self: *HBCIndex,
         lease: *SearchAdmissionLease,
@@ -19915,6 +19938,7 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse
             return error.PostingWalMutationStoreUnavailable;
         if (lease.generation_identity != generation) return error.StalePublishedSnapshot;
+        _ = try self.rotateScanPermit(lease, req);
         if (vectorindex_search_types.requiresExhaustiveCoverage(req)) {
             // Exact scoring loads authoritative f32 vectors, not just codes.
             // Reserve the full scan once rather than upgrading every posting.
@@ -25370,6 +25394,59 @@ test "native flat admission sums authenticated selected leaf costs" {
     try idx.admitTreeLeafScan(&old_tree_admission, &old_tree_txn, &probes[0], .{ .query = &.{ 0, 0 }, .k = 1 });
     try std.testing.expectEqual(@as(u64, 16), old_tree_admission.selected_scan_bytes);
     try std.testing.expect(probes[0].native_scan_handle.?.generation == @as(*const anyopaque, @ptrCast(generation)));
+}
+
+test "scan rotation yields the next slice to a queued reader and preserves the full charge" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_search_bandwidth_capacity_bytes = 10 });
+    defer manager.deinit(alloc);
+    var idx = try HBCIndex.open(alloc, path, .{ .dims = 2 });
+    defer idx.close();
+    idx.setIo(io);
+    idx.attachResourceManager(&manager);
+    const req = SearchRequest{ .query = &.{ 0, 0 }, .k = 1 };
+    var lease = HBCIndex.SearchAdmissionLease{};
+    defer lease.release();
+    try idx.reserveSelectedScanBandwidth(&lease, 20, req);
+    manager.dense_scan_rotation = true;
+    for (0..17) |_| try std.testing.expect(!try idx.rotatePinnedScanPermit(&lease, req));
+    try std.testing.expectEqual(1, lease.scan_reservations);
+    const Worker = struct {
+        fn run(m: *resource_manager_mod.ResourceManager, worker_io: std.Io, acquired: *std.atomic.Value(bool)) std.Io.Cancelable!void {
+            var grant = m.acquireDenseSearchBandwidth(1, null, worker_io) catch return;
+            defer grant.release();
+            acquired.store(true, .release);
+        }
+    };
+    var acquired = std.atomic.Value(bool).init(false);
+    var group = std.Io.Group.init;
+    defer {
+        lease.release();
+        group.cancel(io);
+    }
+    try group.concurrent(io, Worker.run, .{ &manager, io, &acquired });
+    const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (manager.denseSearchAdmissionStats().queued_queries != 1) {
+        if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
+        try io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+    }
+    for (0..15) |_| try std.testing.expect(!try idx.rotatePinnedScanPermit(&lease, req));
+    manager.dense_scan_rotation = false;
+    try std.testing.expect(!try idx.rotatePinnedScanPermit(&lease, req));
+    try std.testing.expect(!acquired.load(.acquire));
+    manager.dense_scan_rotation = true;
+    try std.testing.expect(!try idx.rotateScanPermit(&lease, req));
+    try std.testing.expect(try idx.rotatePinnedScanPermit(&lease, req));
+    try std.testing.expect(acquired.load(.acquire));
+    try group.await(io);
+    try std.testing.expectEqual(2, lease.scan_reservations);
+    try std.testing.expectEqual(20, lease.scan_credit_bytes);
+    try std.testing.expectEqual(10, manager.denseSearchAdmissionStats().active_bytes);
+    try std.testing.expectEqual(0, manager.denseSearchAdmissionStats().queued_queries);
 }
 
 test "progressive scan growth releases old permits before FIFO reacquisition" {
