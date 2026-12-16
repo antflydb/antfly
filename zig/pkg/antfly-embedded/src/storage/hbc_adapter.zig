@@ -6126,6 +6126,7 @@ pub const HBCIndex = struct {
     experimental_posting_write_store: ?posting_segment_store_mod.Store = null,
     experimental_posting_checkpoint_build: ?*ExperimentalPostingCheckpointBuild = null,
     after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
+    idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// Serializes ownership transfer of the asynchronous checkpoint build.
     /// Write, idle-maintenance, and recovery lanes can all observe one
@@ -11365,13 +11366,40 @@ pub const HBCIndex = struct {
 
     fn idleRowRewriteDue(self: *HBCIndex, root: *const ExperimentalPostingReadState) bool {
         const manager = self.resource_manager orelse return false;
-        if (root.retained_segments.len < 2 or !RowSpace.allowed(manager) or
-            !self.row_checkpoint_schedule.idleForRewrite(root.row_observed_ns, nowNs())) return false;
+        if (root.retained_segments.len < 2 or !RowSpace.allowed(manager)) return false;
+        if (builtin.is_test) if (self.idle_row_sample_test) |sample|
+            return self.row_checkpoint_schedule.idleForRewrite(root.row_observed_ns, sample.now) and
+                RowSpace.warrantsRewrite(sample.excess, sample.total);
+        if (!self.row_checkpoint_schedule.idleForRewrite(root.row_observed_ns, nowNs())) return false;
         const excess = root.row_space.excess(root.row_manifests.count(), self.config.dims);
         if (excess == 0) return false;
         var total: u64 = 0;
         for (root.retained_segments) |segment| total +|= segment.bytes().len;
         return RowSpace.warrantsRewrite(excess +| root.obsolete_delta_scan_bytes, total);
+    }
+
+    /// Called by the resident posting worker with the backup pin and index
+    /// apply lane. Do not activate a cold store or join a builder here. The
+    /// normal completion signal publishes the candidate under the same fences.
+    pub fn startIdleRowReclamation(self: *HBCIndex) !bool {
+        if (!self.experimental_posting_sidecar_managed or
+            !self.experimentalPostingWalAuthoritative() or !self.experimentalPostingReadsEnabled() or
+            self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
+            self.experimental_posting_maintenance_capture_active or self.generationRepairPending() or
+            self.treeLinkRepairPending()) return false;
+        const store = if (self.experimental_posting_write_store) |*active| active else return false;
+        if (store.poisoned or store.deltaSegmentCount() == 0 or postingCheckpointRunsInline(store.storage)) return false;
+        if (!self.experimental_posting_read_generation_mu.tryLock()) return false;
+        const eligible = blk: {
+            defer self.experimental_posting_read_generation_mu.unlock();
+            const generation = self.experimental_posting_read_generation orelse return false;
+            const root = experimentalPostingRootState(generation) orelse return false;
+            break :blk self.idleRowRewriteDue(root);
+        };
+        if (!eligible) return false;
+        // A rejected staging reservation must not cause a tight retry loop.
+        errdefer self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
+        return self.startPostingCheckpointFor(store, .full, .row_space);
     }
 
     /// Starts or publishes opportunistic posting compaction at an explicit
@@ -11398,13 +11426,10 @@ pub const HBCIndex = struct {
         // Maintenance discarded the builder if structural repair is pending.
         // Do not start a second build against the same failed generation.
         if (self.generationRepairPending()) return false;
-        var reclaim_rows = false;
         const compact_obsolete_scans = blk: {
             const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse break :blk false;
             defer generation.release();
             const root = experimentalPostingRootState(generation) orelse break :blk false;
-            if (!postingCheckpointRunsInline(posting_store.storage) and !root.compact_obsolete_scans)
-                reclaim_rows = self.idleRowRewriteDue(root);
             break :blk root.compact_obsolete_scans;
         };
         // Readiness is commonly followed immediately by query traffic. An
@@ -11415,10 +11440,10 @@ pub const HBCIndex = struct {
         // WAL traffic arrives. That build still yields to foreground work.
         const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            (reclaim_rows or compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
+            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
         {
-            const trigger: CheckpointTrigger = if (reclaim_rows) .row_space else if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
-            _ = try self.startPostingCheckpointFor(posting_store, if (reclaim_rows) .full else null, trigger);
+            const trigger: CheckpointTrigger = if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
+            _ = try self.startPostingCheckpointFor(posting_store, null, trigger);
         }
         const generation_after = posting_store.latestSegmentGeneration() orelse 0;
         const progressed = generation_after != generation_before or
@@ -34846,7 +34871,25 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             }
             try Fixture.checkpoint(&idx, .delta);
             try Fixture.check(&idx, &.{});
-            try Fixture.checkpoint(&idx, .full);
+            // Inject only the size and clock for a real, tiny native chain.
+            // The admission checks, builder and publication are unmodified.
+            try std.testing.expect(!try idx.startIdleRowReclamation());
+            idx.idle_row_sample_test = .{ .now = std.math.maxInt(u64), .total = 256 << 20, .excess = 64 << 20 };
+            manager.beginForegroundQuery();
+            const busy = idx.startIdleRowReclamation();
+            manager.finishForegroundQuery();
+            try std.testing.expect(!try busy);
+            manager.foreground_query_quiet_until_ns.store(0, .release);
+            manager.foreground_write_quiet_until_ns.store(0, .release);
+            try std.testing.expect(try idx.startIdleRowReclamation());
+            const idle_build = idx.experimental_posting_checkpoint_build.?;
+            try std.testing.expectEqual(ExperimentalPostingCheckpointKind.full, idle_build.kind);
+            idle_build.awaitCompletion();
+            try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+            try std.testing.expectEqual(0, idx.experimental_posting_write_store.?.deltaSegmentCount());
+            try std.testing.expect(!try idx.startIdleRowReclamation());
+            idx.idle_row_sample_test = null;
+            try Fixture.check(&idx, &.{});
             {
                 const serving = idx.retainCurrentExperimentalPostingReadGeneration().?;
                 defer serving.release();
