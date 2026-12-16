@@ -37,6 +37,10 @@ type corpusTableBinding struct {
 // Upgrade the client's understanding, never the table or its accepted receipts.
 // Keeping the stored description also keeps completed append/load bindings valid.
 func resolveCorpusDescription(state string, accepted []string, endpoint, table, tableID, stored string, indexes map[string]any, pages int) (string, error) {
+	return resolveBoundDescription(state, accepted, endpoint, table, tableID, stored, indexes, pages, true)
+}
+
+func resolveBoundDescription(state string, accepted []string, endpoint, table, tableID, stored string, indexes map[string]any, pages int, allowLegacyRender bool) (string, error) {
 	current := corpusDescription(indexes, pages)
 	if stored == current {
 		return stored, nil
@@ -64,6 +68,42 @@ func resolveCorpusDescription(state string, accepted []string, endpoint, table, 
 	// spelling permits a different model, source recipe, page window or table ID.
 	previousPolicyAware := strings.Replace(current, "grepstein-corpus-v2:", "grepstein-corpus-v1:", 1)
 	if stored != legacy && stored != previousPolicyAware {
+		// A resumed load never submits a recipe. Match the exact previous
+		// fingerprint, without recording an adaptive binding for an old table.
+		if allowLegacyRender {
+			raw, err := json.Marshal(indexes[corpusTextIndex])
+			if err != nil {
+				return "", err
+			}
+			var old map[string]any
+			if err = json.Unmarshal(raw, &old); err != nil {
+				return "", err
+			}
+			enrichments, _ := old["enrichments"].([]any)
+			for _, item := range enrichments {
+				asset, _ := item.(map[string]any)
+				encoded, _ := asset["producer_json"].(string)
+				if encoded == "" {
+					continue
+				}
+				var producer map[string]any
+				if err := json.Unmarshal([]byte(encoded), &producer); err != nil {
+					return "", err
+				}
+				config, _ := producer["config"].(map[string]any)
+				ocr, _ := config["ocr"].(map[string]any)
+				render, _ := ocr["render"].(map[string]any)
+				if render["resolution"] == "model_input" {
+					delete(render, "resolution")
+					data, err := json.Marshal(producer)
+					if err != nil {
+						return "", err
+					}
+					asset["producer_json"] = string(data)
+					return resolveBoundDescription(state, accepted, endpoint, table, tableID, stored, map[string]any{corpusTextIndex: old}, pages, false)
+				}
+			}
+		}
 		return "", fmt.Errorf("table configuration differs from this corpus; for an existing v1 table, first verify with its original creation reader configuration (including max_tokens), then update execution through artifact PUT")
 	}
 	if err := atomicCorpusJSON(filepath.Join(state, "table-binding.json"), expected); err != nil {
