@@ -3930,7 +3930,7 @@ fn groupedCandidateBudgetFromRaw(raw: ?[]const u8) u32 {
     return if (parsed == 0) std.math.maxInt(u32) else parsed;
 }
 
-fn groupedCandidateBudget() u32 {
+pub fn groupedCandidateBudget() u32 {
     return groupedCandidateBudgetFromRaw(getenv("ANTFLY_GROUPED_QUERY_CANDIDATE_BUDGET"));
 }
 
