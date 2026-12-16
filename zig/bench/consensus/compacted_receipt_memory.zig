@@ -15,6 +15,44 @@ fn fingerprint(bytes: []const u8) !?Log.RequestFingerprint {
 pub fn main(init: std.process.Init) !void {
     try measure(init.gpa, true);
     try measure(init.gpa, false);
+    try measureWindowed(init.gpa);
+}
+
+fn measureWindowed(a: std.mem.Allocator) !void {
+    const count = 65_536;
+    const config: Log.Config = .{
+        .node = 1,
+        .group = 7,
+        .epoch = 1,
+        .members = .{ 1, 2, 3 },
+        .ordered_membership = true,
+        .incarnation = @splat(18),
+    };
+    const bytes = "windowed update";
+    var wal: Wal = .{ .allocator = a };
+    defer wal.deinit();
+    {
+        var source = try Log.create(a, &wal, config);
+        defer source.deinit();
+        for (1..count + 1) |index| {
+            const request = Log.windowedRequest(0, index);
+            try source.catchUp(2, try source.slot(index), Log.windowedDigest(request, bytes), request, bytes);
+        }
+    }
+    var meter = std.testing.FailingAllocator.init(a, .{});
+    var voter = try Log.recover(meter.allocator(), &wal, config);
+    defer voter.deinit();
+    const retained_bytes = meter.allocated_bytes - meter.freed_bytes;
+    const before = wal.reads;
+    for (1..count + 1) |index| {
+        const request = Log.windowedRequest(0, index);
+        const receipt = (try voter.committedWindowedRequest(request)) orelse return error.ReceiptMismatch;
+        if (receipt.index != index or receipt.value != Log.windowedDigest(request, bytes))
+            return error.ReceiptMismatch;
+    }
+    const reads = wal.reads - before;
+    if (reads != 0) return error.WindowedRetryReadWal;
+    std.debug.print("mode=live_windowed receipts={d} retained_voter_bytes={d} retry_wal_reads={d}\n", .{ count, retained_bytes, reads });
 }
 
 fn measure(a: std.mem.Allocator, record_fingerprints: bool) !void {

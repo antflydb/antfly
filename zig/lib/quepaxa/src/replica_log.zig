@@ -243,8 +243,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         sparse_decisions: std.AutoHashMapUnmanaged(u64, u256) = .{},
         // An ordered log can recover the full key from the first decided
         // slot. The index stores only that slot and hash-table metadata.
-        ordered_requests: std.HashMapUnmanaged(u64, void, OrderedRequestContext, 80) = .{},
-        windowed_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
+        ordered_requests: OrderedRequestIndex = .{},
+        windowed_requests: OrderedRequestIndex = .{},
         sparse_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         committed: u64 = 0,
         // An ordered voter cannot record the next unresolved slot before
@@ -1309,7 +1309,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const issued_at: u64 = @intCast(id >> 64);
             if (issued_at >= index) return error.RequestFromFuture;
             if (index - issued_at > retry_window_slots) return error.RequestExpired;
-            if (self.windowed_requests.get(id)) |first| {
+            if (self.firstWindowedRequest(id)) |first| {
                 if (first < index) return error.RequestAlreadyCommitted;
             }
         }
@@ -1642,6 +1642,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
         };
 
+        const OrderedRequestIndex = std.HashMapUnmanaged(u64, void, OrderedRequestContext, 80);
+
         const OrderedRequestContext = struct {
             log: *const Self,
 
@@ -1658,6 +1660,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         fn firstRequest(self: *const Self, request: u128) ?u64 {
             if (!self.config.ordered_membership) return self.sparse_requests.get(request);
             return self.ordered_requests.getKeyAdapted(request, RequestLookup{ .log = self });
+        }
+
+        fn firstWindowedRequest(self: *const Self, request: u128) ?u64 {
+            return self.windowed_requests.getKeyAdapted(request, RequestLookup{ .log = self });
         }
 
         fn reserveDecision(self: *Self, payload: Payload) !void {
@@ -1677,7 +1683,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.prefix_anchors.ensureTotalCapacity(a, next_count / hash_stride);
                 try self.sparse_decisions.ensureUnusedCapacity(a, 1);
             }
-            if (payload.identity == .windowed) return self.windowed_requests.ensureUnusedCapacity(a, 1);
+            if (payload.identity == .windowed) return self.windowed_requests.ensureUnusedCapacityContext(a, 1, .{ .log = self });
             if (payload.identity != .command) return;
             if (self.config.ordered_membership) {
                 try self.ordered_requests.ensureUnusedCapacityContext(a, 1, .{ .log = self });
@@ -1701,7 +1707,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const offset: usize = @intCast(index - self.baseIndex() - 1);
                 self.decision_pages.items[offset / decision_page_slots][offset % decision_page_slots] = value;
                 self.advanceCommitted(epoch, value);
-                if (payload.identity == .windowed) self.windowed_requests.putAssumeCapacity(request, index);
+                if (payload.identity == .windowed) self.windowed_requests.putAssumeCapacityNoClobberContext(index, {}, .{ .log = self });
                 if (indexed) {
                     const entry = self.ordered_requests.getOrPutAssumeCapacityAdapted(request, RequestLookup{ .log = self });
                     if (!entry.found_existing) entry.key_ptr.* = index;
@@ -1729,7 +1735,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (self.windowed_requests.count() != 0 and self.committed - self.baseIndex() > retry_window_slots) {
                 const old_slot = self.committed - retry_window_slots;
                 const old = self.payloads.get(self.decisionValue(old_slot).?).?.identity;
-                if (old == .windowed) _ = self.windowed_requests.remove(old.windowed);
+                if (old == .windowed) _ = self.windowed_requests.removeContext(old_slot, .{ .log = self });
             }
         }
 
@@ -1781,7 +1787,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const issued_at: u64 = @intCast(request >> 64);
             if (issued_at > self.committed) return error.RequestFromFuture;
             if (windowExpired(request, self.committed)) return error.RequestExpired;
-            const first = self.windowed_requests.get(request) orelse return null;
+            const first = self.firstWindowedRequest(request) orelse return null;
             return .{ .index = first, .value = self.decisionValue(first).? };
         }
 

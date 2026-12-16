@@ -1602,6 +1602,10 @@ fingerprinted case fell from 18,526,312 to 16,429,160 bytes and the
 exact-only case fell from 16,002,024 to 13,904,872 bytes. Both cases checked all
 archived requests with zero WAL reads during lookup.
 
+The same slot index reduces heap for 65,536 live windowed receipts from
+16,002,032 to 13,904,872 bytes on stripped ReleaseFast macOS arm64. Both
+builds recover every original receipt with zero WAL reads during lookup.
+
 Two exploratory loopback pairs used the previous data build (`6daa176939`)
 and the slot-index build (`5295d720ae`) with the same metadata executable.
 Both builds used stripped Debug artifacts. The public mixed workload used

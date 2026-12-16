@@ -1507,6 +1507,32 @@ test "command backup preserves opaque, slot-bound and windowed decisions" {
     try std.testing.expectError(error.InvalidBackupCommand, qp.BackupCommand.next(&invalid));
 }
 
+test "windowed receipt index preserves keys across growth and cold replay" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 7, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true, .incarnation = @splat(19) };
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    const count = 97;
+    {
+        var source = try Log.create(a, &wal, config);
+        defer source.deinit();
+        for (1..count + 1) |nonce| {
+            const request = Log.windowedRequest(0, nonce);
+            const value = Log.windowedDigest(request, "same command");
+            try source.catchUp(2, try source.slot(nonce), value, request, "same command");
+        }
+    }
+    var recovered = try Log.recover(a, &wal, config);
+    defer recovered.deinit();
+    for (1..count + 1) |index| {
+        const request = Log.windowedRequest(0, index);
+        const expected: Log.RequestReceipt = .{ .index = index, .value = Log.windowedDigest(request, "same command") };
+        try std.testing.expectEqual(expected, (try recovered.committedWindowedRequest(request)).?);
+        try std.testing.expectEqual(null, try recovered.committedRequest(request));
+    }
+}
+
 test "windowed commands recheck the ordered slot and survive cold compaction" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, TestWal);
