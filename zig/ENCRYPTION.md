@@ -69,7 +69,11 @@ inventory.
   Index options and direct text index opens inspect every direct child LSM
   configuration before selecting scratch. A child directory key or WAL
   protection requires protected staging even when the parent sets no flag.
-  Test encrypted staging and retained generations for each new backend.
+  [Primary resolution](pkg/antfly-embedded/src/storage/db/config.zig)
+  preserves child options and native sinks. Each new LSM child must name
+  its storage provider in `storage_fields`. Only the opened primary supplies
+  the borrowed directory owner. Test encrypted staging and retained
+  generations for each new backend.
 - **Dependencies.** Use [KeyDependency](pkg/antfly-embedded/src/common/secret_record.zig)
   for both standalone and nested inspection reports. Register the format
   in the [recovery reader](../scripts/recovery/key_dependency.py). Test
