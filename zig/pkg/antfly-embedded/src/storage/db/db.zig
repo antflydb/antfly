@@ -60583,6 +60583,13 @@ pub const DB = struct {
         fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
             return from(ctx).snapshot.lookupScopedVectorId(document);
         }
+        // Snapshot admission proved all documents visible at this generation.
+        // Do not reopen the live identity store after releasing apply-shared.
+        fn hitOrdinals(ctx: ?*anyopaque, alloc: Allocator, ids: []const []const u8, generation: ?u64) anyerror![]?doc_set.DocOrdinal {
+            const self = from(ctx);
+            if (generation != self.identity_generation) return error.DenseSnapshotNeedsPrimary;
+            return doc_identity.lookupOrdinalsTxnAlloc(alloc, try self.snapshot.documentReadTxn(), ids);
+        }
         fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
             return from(ctx).snapshot.lookupOrdinalMembers(alloc, ordinals);
         }
@@ -60635,7 +60642,7 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
         }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
+            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .lookup_doc_ordinals = hitOrdinals, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
 
@@ -91314,11 +91321,11 @@ test "db index catalog barrier disables published dense fast path" {
     try std.testing.expect(db.beginPublishedDenseSearch());
     db.endPublishedDenseSearch();
 
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // A competing writer must not acquire ownership or clear the first
     // writer's closed bit.
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     try std.testing.expect(!db.beginPublishedDenseSearch());
     // Native snapshot pinning holds this barrier too. Completion-only
     // publication must defer instead of retiring files under the capture.
@@ -91338,7 +91345,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
     defer db.close();
 
     try std.testing.expect(db.beginPublishedDenseSearch());
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_ms));
     try std.testing.expect(!db.indexCatalogBarrierActive());
     try std.testing.expectEqual(@as(u32, 1), db.publishedDenseSearchCount());
     try std.testing.expect(db.beginPublishedDenseSearch());
@@ -91347,7 +91354,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
 
     db.core.lockApplyExclusive();
     defer db.core.unlockApplyExclusive();
-    try std.testing.expect(!db.lockApplyUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.lockApplyUntil(db.repairPacingNowNs() + std.time.ns_per_ms));
 }
 
 test "db index catalog barrier canceled acquisition preserves reader pins and releases structural ownership" {
@@ -139578,7 +139585,7 @@ test "db online vector publication leaves foreground and posting mutation admiss
     try db.runUntilIdle();
     try std.testing.expect(!db.nativeVectorProjectionMaintenanceNeeded());
     try std.testing.expectEqual(@as(u32, 0), db.publishedDenseSearchCount());
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // Structural retirement owns the catalog now. Optional publication must
     // yield before touching an index, rather than waiting under another fence.
@@ -165111,7 +165118,8 @@ test "source vector migration converts legacy ANN generations in both modes" {
                 try std.testing.expectError(error.VectorStoreLifecycleUnsupported, source.startVectorMigration(request));
                 gate.permitted = true;
                 try source.startVectorMigration(request);
-                for (0..256) |_| {
+                const deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s;
+                while (platform_time.monotonicNs() < deadline) {
                     var state = (try vector_migration.load(alloc, source.core.store)).?;
                     defer state.deinit();
                     var result = try source.search(alloc, .{ .index_name = "model", .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 1 }, .limit = 1 });

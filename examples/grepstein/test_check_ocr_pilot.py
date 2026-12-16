@@ -16,7 +16,7 @@
 import hashlib
 import unittest
 
-from check_ocr_pilot import ALIAS, ROLES, audit, check, compare
+from check_ocr_pilot import ALIAS, ROLES, audit, check, compare, score_grid
 
 
 class PilotEvidence(unittest.TestCase):
@@ -57,6 +57,33 @@ class PilotEvidence(unittest.TestCase):
 
     def verify(self):
         return check(b"image", self.result, ["footer"], 1, 1)
+
+    def test_reviewed_grid_checks_positions_blanks_and_image_identity(self):
+        ref = {
+            "image_sha256": hashlib.sha256(b"image").hexdigest(),
+            "cells": [["A", "B"], ["", "42"]],
+        }
+        for text in (
+            "<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>42</td></tr></table>",
+            "|A|B|\n|---|---|\n| |42|",
+        ):
+            self.result["data"][0]["text"] = text
+            self.assertTrue(score_grid(b"image", self.result, ref)["exact"])
+            with self.assertRaises(ValueError):
+                score_grid(b"other", self.result, ref)
+        self.result["data"][0]["text"] = "|A|B|\n|---|---|\n|42| |"
+        self.assertEqual(score_grid(b"image", self.result, ref)["mismatches"], 2)
+        self.result["data"][0]["text"] = "|A|\n|---|\n|42|"
+        with self.assertRaises(ValueError):
+            score_grid(b"image", self.result, ref)
+
+    def test_partial_or_unbound_grid_never_qualifies(self):
+        ref = {"image_sha256": hashlib.sha256(b"image").hexdigest(), "cells": [["42"]]}
+        del self.result["document"]
+        self.assertFalse(score_grid(b"image", self.result, ref)["exact"])
+        ref["cells"] = [[None]]
+        with self.assertRaises(ValueError):
+            score_grid(b"image", self.result, ref)
 
     def test_two_reader_retry(self):
         self.result["document"]["models"] = self.result["document"]["models"][:2]

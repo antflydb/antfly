@@ -24214,7 +24214,41 @@ pub const ReservedWorkingSetAllocator = struct {
 /// Stable, document-scoped PDF state. The object is heap allocated because the
 /// Reader retains allocator and cancellation-probe pointers into this object;
 /// moving it after initialization would invalidate those pointers.
+// One recovery allowance per document, shared across generated-text batches.
+// Charge elapsed render work only, excluding provider waits between windows.
+// The render lane owns this state until its future has joined.
+const PdfRenderRecovery = struct {
+    remaining_ns: ?u64 = null,
+
+    fn start(self: *@This(), timeout_ms: u64) void {
+        if (self.remaining_ns == null) self.remaining_ns = timeout_ms *| std.time.ns_per_ms;
+    }
+
+    fn cap(self: @This(), now: u64, deadline: u64) u64 {
+        return @min(deadline, now +| (self.remaining_ns orelse return deadline));
+    }
+
+    fn charge(self: *@This(), elapsed: u64) void {
+        if (self.remaining_ns) |*remaining| remaining.* -|= elapsed;
+    }
+};
+
+test "OCR timeout isolation cannot renew a document recovery allowance" {
+    var budget = PdfRenderRecovery{};
+    budget.charge(123);
+    try std.testing.expectEqual(@as(u64, 999), budget.cap(1, 999));
+    budget.start(1);
+    budget.charge(std.time.ns_per_ms - 17);
+    budget.start(10);
+    try std.testing.expectEqual(@as(u64, 117), budget.cap(100, 999));
+    try std.testing.expectEqual(@as(u64, 103), budget.cap(100, 103));
+    budget.charge(18);
+    budget.start(10);
+    try std.testing.expectEqual(@as(u64, 100), budget.cap(100, 999));
+}
+
 const RuntimePdfOcrCoordinator = struct {
+    recovery: PdfRenderRecovery = .{},
     owner_alloc: Allocator,
     budgeted: ?resource_manager_mod.BudgetedAllocator = null,
     reservation: ReservedWorkingSetAllocator,
@@ -27837,8 +27871,7 @@ fn pdfWindowCancellationProbe(preparer: anytype) document_extraction_mod.PdfCanc
 }
 
 // Once an ordinary (non-speculative) window expires, isolate pages for
-// the rest of this batch. At most one additional operation deadline is
-// spent on the first affected page. All attempts retain the owner guard.
+// the rest of this document. All attempts retain the owner guard.
 const RuntimePdfRenderWindowPreparer = struct {
     isolated: bool = false,
     runtime: *EnrichmentRuntime,
@@ -27872,11 +27905,18 @@ const RuntimePdfRenderWindowPreparer = struct {
     }
 
     fn prepareIsolated(self: *@This(), idx: usize) !RuntimePdfRenderWindow {
+        if (self.coordinator.recovery.remaining_ns != null) {
+            self.isolated = true;
+            self.batch_policy.render_items = 1;
+        }
         return self.prepare(idx) catch |err| {
-            if (err != error.PdfRenderTimeout or self.batch_policy.collectionItems() <= 1 or idx + 1 >= self.units.len) return err;
+            if (err != error.PdfRenderTimeout) return err;
             try self.guard.check();
+            self.coordinator.recovery.start(self.runtime.syncWaitTimeoutMs());
+            const retry = self.batch_policy.collectionItems() > 1 and idx + 1 < self.units.len;
             self.batch_policy.render_items = 1;
             self.isolated = true;
+            if (!retry) return err;
             return self.prepare(idx);
         };
     }
@@ -27888,7 +27928,12 @@ const RuntimePdfRenderWindowPreparer = struct {
     fn prepareMode(self: *const @This(), start_index: usize, speculative: bool) !RuntimePdfRenderWindow {
         try self.guard.check();
         if (self.lifecycle.isCancelled() or self.cancel_requested.load(.acquire)) return error.Canceled;
+        const started = platform_time.monotonicNs();
+        const recovery = &self.coordinator.recovery;
+        if (recovery.remaining_ns == 0) return error.PdfRenderTimeout;
+        defer recovery.charge(platform_time.monotonicNs() -| started);
         self.coordinator.beginOperation(self.runtime.syncWaitTimeoutMs());
+        self.coordinator.deadline.deadline_ns = recovery.cap(started, self.coordinator.deadline.deadline_ns);
         self.coordinator.session.setCancellationProbe(self.cancellationProbe());
         if (!speculative and !self.isolated) if (self.runtime.document_prefetch) |pipeline| {
             if (pipeline.takeWindow(self.source_fingerprint, self.producer_config_json, self.batch_policy, self.config, self.source_bytes, self.units, start_index, self.use_borrowed_rasters)) |window| return window;
@@ -28283,7 +28328,23 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                         };
                     }
                     if (pdf_render_window.?.deferred_render != null) preparer.coordinator.beginOperation(runtime.syncWaitTimeoutMs());
-                    try PdfDeferredRenderRetry.retryAfterRelease(&pdf_render_window.?.deferred_render, runtime, &preparer.coordinator.session, pdf_render_window.?.lease, &pdf_render_window.?.batch, preparer.cancellationProbe());
+                    PdfDeferredRenderRetry.retryAfterRelease(&pdf_render_window.?.deferred_render, runtime, &preparer.coordinator.session, pdf_render_window.?.lease, &pdf_render_window.?.batch, preparer.cancellationProbe()) catch |err| {
+                        if (err != error.PdfRenderTimeout) return err;
+                        try preparer.guard.check();
+                        if (preparer.lifecycle.isCancelled() or preparer.cancel_requested.load(.acquire)) return error.EnrichmentWaitCanceled;
+                        preparer.coordinator.recovery.start(runtime.syncWaitTimeoutMs());
+                        preparer.isolated = true;
+                        // A deferred retry touches only scratch failures. Keep
+                        // the successful siblings and their original leases.
+                        switch (pdf_render_window.?.batch) {
+                            inline else => |batch| for (batch.results) |*result| {
+                                if (result.failure) |failure| if (needsScratchRetry(result.*, failure)) {
+                                    result.failure = err;
+                                    result.denial = null;
+                                };
+                            },
+                        }
+                    };
                     logRuntimePdfRenderWindowProfile(runtime, source_fingerprint, units, pdf_render_window.?.unit_indices, &pdf_render_window.?, null, window_started_ns);
                     pdf_render_cursor = 0;
 

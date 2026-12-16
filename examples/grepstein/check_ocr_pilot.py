@@ -67,6 +67,7 @@ class FlatTable(HTMLParser):
         self.columns = columns
         self.stack = []
         self.layout = []
+        self.grid = []
         self.words = []
         self.rows = self.cells = self.tables = 0
 
@@ -82,6 +83,7 @@ class FlatTable(HTMLParser):
                 parent in ("thead", "tbody", "tfoot", "table"), "unexpected table row"
             )
             self.cells = 0
+            self.grid.append([])
         elif tag in ("th", "td"):
             require(parent == "tr", "unexpected table cell")
             require(
@@ -89,8 +91,11 @@ class FlatTable(HTMLParser):
                 "merged table cell",
             )
             self.cells += 1
+            self.grid[-1].append("")
         else:
             require(tag == "br", "unsupported HTML markup")
+            if parent in ("td", "th"):
+                self.grid[-1][-1] += " "
             return
         self.stack.append(tag)
         self.layout.append(tag)
@@ -100,6 +105,8 @@ class FlatTable(HTMLParser):
         if words and self.stack:
             require(self.stack[-1] in ("td", "th"), "text outside table cell")
             self.layout.append(tuple(words))
+        if self.stack and self.stack[-1] in ("td", "th"):
+            self.grid[-1][-1] += data
         self.words.extend(words)
 
     def handle_endtag(self, tag):
@@ -201,6 +208,56 @@ def flat_grid(text, columns=None):
             raise InvalidEvidence("invalid HTML table") from None
         require(not grid.stack and grid.rows, "unexpected table structure")
     return grid
+
+
+def score_grid(image, response, reference):
+    """Compare a single flat table by position. Never emit cell content."""
+    digest = hashlib.sha256(image).hexdigest()
+    require(
+        isinstance(reference, dict) and reference.get("image_sha256") == digest,
+        "reference image mismatch",
+    )
+    expected = reference.get("cells")
+    require(
+        isinstance(expected, list)
+        and expected
+        and all(
+            isinstance(row, list)
+            and row
+            and len(row) == len(expected[0])
+            and all(cell is None or isinstance(cell, str) for cell in row)
+            for row in expected
+        ),
+        "invalid reference grid",
+    )
+    text = page(response)["text"]
+    bound = source_hash(response)
+    require(bound is None or bound == digest, "response image mismatch")
+    tables = markdown_tables(text)
+    html = flat_grid(text)
+    require(len(tables) + html.tables == 1, "expected a single table")
+    actual = html.grid if html.tables else tables[0]
+    require(
+        len(actual) == len(expected) and len(actual[0]) == len(expected[0]),
+        "table dimensions differ",
+    )
+    checked = mismatches = 0
+    for row, values in zip(expected, actual, strict=True):
+        for label, value in zip(row, values, strict=True):
+            if label is None:
+                continue
+            checked += 1
+            mismatches += label.split() != value.split()
+    require(checked > 0, "reference has no checked cells")
+    total = len(expected) * len(expected[0])
+    return dict(
+        image_sha256=digest,
+        response_bound=bound is not None,
+        checked=checked,
+        unchecked=total - checked,
+        mismatches=mismatches,
+        exact=bound is not None and checked == total and mismatches == 0,
+    )
 
 
 def comparison_view(text):
@@ -419,6 +476,7 @@ def main():
     parser.add_argument("image", type=Path, nargs="?")
     parser.add_argument("response", type=Path, nargs="?")
     parser.add_argument("--require", action="append")
+    parser.add_argument("--reference-grid", type=Path)
     parser.add_argument("--rows", type=int)
     parser.add_argument("--columns", type=int)
     parser.add_argument(
@@ -430,6 +488,27 @@ def main():
         help="Compare paired single-image responses for the same input",
     )
     args = parser.parse_args()
+    if args.reference_grid:
+        if (
+            not args.image
+            or not args.response
+            or args.compare
+            or args.audit
+            or args.require
+            or args.rows is not None
+            or args.columns is not None
+        ):
+            parser.error("--reference-grid takes only an image and response")
+        try:
+            report = score_grid(
+                args.image.read_bytes(),
+                load_response(args.response),
+                load_response(args.reference_grid),
+            )
+        except InvalidEvidence as exc:
+            parser.error(str(exc))
+        print(json.dumps(report))
+        raise SystemExit(int(not report["exact"]))
     if (args.rows is not None or args.columns is not None) and min(
         args.rows or 0, args.columns or 0
     ) <= 0:

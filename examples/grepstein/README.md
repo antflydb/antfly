@@ -300,6 +300,24 @@ cells explicitly and escape literal pipes. A short or surplus row is unresolved
 even if generation stopped normally. The offline audit checks flat Markdown
 tables as well as HTML.
 
+For cell-level qualification, prepare a private JSON reference from the original
+image. Include its SHA-256 and a rectangular grid including headers. Use an
+empty string for a blank cell and JSON null for an unchecked cell.
+
+```json
+{"image_sha256":"<lowercase SHA-256>","cells":[["Name","Value"],["","42"]]}
+```
+
+```sh
+python3 check_ocr_pilot.py page.png response.json --reference-grid reviewed.json
+```
+
+The command compares one flat HTML or Markdown table by cell position and
+normalizes whitespace. It prints counts without cell content. It exits
+successfully only for complete coverage, an exact match and a response bound
+to the source digest. Raw leaf responses without a digest are diagnostic only.
+Run the coordinator evidence checks separately to verify reader provenance.
+
 For an offline comparison, save the fast and accurate reader
 responses for the **same image or crop**. Run the following offline, repeating
 `--compare` for each matched pair.
