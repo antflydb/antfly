@@ -2,7 +2,17 @@
 
 ## Living requirements checklist
 
-For a low-memory run, serialize targets and branches. Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` from each branch’s `zig` directory for the two-owner regression.
+For a low-memory run, use one build process across all worktrees.
+Run these in order from the first checkout’s `zig` directory, then repeat
+in the second checkout. Each invocation has its own job limit.
+
+```sh
+zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all
+zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all
+```
+
+The first target covers Lite and LSM. The second exercises one and two
+resident owners and validates scalar and per-shard metadata.
 
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
 
@@ -90,9 +100,11 @@ Cross-process acquisition and Lake background readers remain open.
 - [x] Exercise dense generation file accounting, shared pins and reclamation on both branches. The expanded 34-test suite includes two-tenant physical publication, a third simultaneous generation, a smaller replacement at its exact byte limit and rejection under a zero overlap budget.
 - [ ] Measure page and obsolete file retention, allocator overhead and sustained compaction under pressure.
 - [ ] Close missed publication windows during ingestion and index replacement. Coalesce replay work, preserve the last compatible view and account for retained pages, segments and obsolete files without per-commit pins or database copies.
+- [x] Stop implicit full-text fallback at admission. Check late errors from text and vector reductions after satisfying a minimum revision. See statement admission and execution below.
 - [ ] Verify bounded minimum waits, optional retained snapshots, and separate consistency and freshness diagnostics across supported routes.
 - [x] Validate retained range partitions before fanout. Bind the Lake WAL overlay to the selected immutable publication and exercise pinned text reductions.
 - [ ] Coordinate ordinary distributed reads across shards. Prove rank, reduction and hydration share a compatible frontier, including partial acquisition cleanup and replacement.
+- [x] Exercise catalog revocation during a valid two-shard result through the shared grepaf client. Main `94599f91f2` suppressed hits and shard diagnostics in both output modes. Three runs also passed the inference tests for revocation before and during generation.
 - [ ] Recheck current authorization before delivery, including revocations during a slow read.
 
 ### Qualification and consumers
@@ -130,7 +142,23 @@ The native interface now has a matching entry and descriptor version
 88 on main and 46 on v0.3.x. Rebuild the storage archive with its consumer.
 Both branches passed the four focused ranked API tests, including an
 unsupported offset, a late reduction failure and a normal two-owner query.
-These tests exercise the embedded path, not a separately linked archive.
+These tests exercise the embedded path. The separate archive also compiled
+on both branches with `zig build runtime-unit-storage-engine -Dstrip=true -j1`
+(24/24 steps each, compiler MaxRSS 5G on main and 3G on v0.3.x).
+The archive check does not run a linked server.
+
+The separate standalone vector wait loop also retried a reduction
+after ranking. On main `7bb0748197` and v0.3.x `2525251026`, inject
+`IndexRebuilding` once into a vector sum after revision 2 is searchable.
+Both engines incorrectly returned success on a second attempt. Each
+branch reported 33 passes and two `TestUnexpectedVectorRetry` failures.
+The same fixture checks a real minimum-revision timeout while replay
+is paused and successful admission after convergence.
+
+With vector waits restricted to admission, the stripped suite passed
+35/35 on each branch without skips or leaks. This check covers ordinary
+replay lag and late reduction failures. Dense generation repair and
+primary mapping fallback remain separate paths to qualify.
 
 ### Distributed publication evidence
 
