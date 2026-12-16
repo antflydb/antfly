@@ -5733,7 +5733,7 @@ pub const DB = struct {
         if (!manager.catalog_mutex.tryLockShared()) return;
         defer manager.catalog_mutex.unlockShared();
         const entry = manager.textIndexEntry(name) orelse return;
-        defer if (entry.text_requested.load(.acquire) >= revision) manager.refreshTextCohort(revision);
+        defer if (entry.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision, entry.text_group.load(.acquire));
         const pin = entry.takePendingThrough(revision) orelse {
             seedPrimaryCut(ctx, entry, revision) catch {};
             return;
@@ -5790,9 +5790,20 @@ pub const DB = struct {
         entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
     }
 
+    // A shared payload rebuild can finish after every posting worker
+    // has reported its watermark. Revisit pending readers once per
+    // changed generation, outside the build, admission and apply locks.
+    fn refreshPublishedVectors(ctx: *AsyncContext, previous: u64) void {
+        const manager = ctx.index_manager;
+        if (previous == manager.vector_block_publication_revision.load(.acquire)) return;
+        const revision = manager.publishedVectorSequence() orelse return;
+        if (refreshHybridCut(ctx, null, revision) == .busy)
+            _ = refreshHybridCut(ctx, null, revision);
+    }
+
     // Either component may finish last. Pair the default primary text
     // reader only with exact native vector generations at this watermark.
-    fn refreshHybridCut(ctx: *AsyncContext, name: []const u8, revision: u64) enum { done, busy } {
+    fn refreshHybridCut(ctx: *AsyncContext, name: ?[]const u8, revision: u64) enum { done, busy } {
         if (ctx.publication_root_generation == null or ctx.projection_only or revision == 0) return .done;
         const manager = ctx.index_manager;
         if (!manager.tryAcquireCatalogRead()) return .busy;
@@ -5800,26 +5811,36 @@ pub const DB = struct {
         if (!manager.catalog_mutex.tryLockShared()) return .busy;
         defer manager.catalog_mutex.unlockShared();
         if ((!ctx.lite_publication and !manager.table_owns_embedding_artifacts) or manager.dense_indexes.items.len == 0) return .done;
-        // A named cohort may have no default index. Use the requested
-        // text owner for this revision when any coupled worker completes.
-        const joint_owner = joint: {
-            for (manager.dense_indexes.items) |*entry| {
-                if (entry.text_cohort_revision.load(.acquire) != revision) continue;
-                for (manager.text_indexes.items) |*candidate| {
-                    if (candidate.text_requested.load(.acquire) == revision) break :joint candidate;
-                }
+        // The default text index can be unrelated or stalled. Select a
+        // retained primary from the vector's own requested set.
+        if (manager.textCutPressure()) return .done;
+        for (manager.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) != revision) continue;
+            const group = entry.text_group.load(.acquire);
+            if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or
+                (!ctx.lite_publication and !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name))) continue;
+            for (manager.text_indexes.items) |*candidate| {
+                if (candidate.text_requested.load(.acquire) != revision or candidate.text_group.load(.acquire) != group or !candidate.coversPrimaryDocuments()) continue;
+                const cut = candidate.acquireCut() orelse break;
+                defer cut.release();
+                if (cut.revision != revision or cut.binding.instance != candidate.instance_id) break;
+                var pin = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch break else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch break) orelse break;
+                defer pin.deinit();
+                entry.publishHybrid(cut, &pin);
+                manager.refreshTextCohort(revision, group);
                 break;
             }
-            break :joint null;
-        };
-        const text = manager.textIndexEntry(null) orelse joint_owner orelse {
+        }
+        const text = manager.textIndexEntry(null) orelse {
             const registry = manager.schema_registry orelse return .done;
             if (manager.textCutPressure()) return .done;
             var busy = false;
             for (manager.dense_indexes.items) |*entry| {
-                // A peer may have finished before demand was registered.
-                // Revisit only requested peers on a later completion edge.
-                if (!std.mem.eql(u8, entry.config.name, name) and entry.cohort_until.load(.acquire) < revision) continue;
+                if (entry.text_cohort_revision.load(.acquire) == revision) continue;
+                // A peer can finish before the shared payload generation.
+                // Revisit cold indexes on the final edge. Once seeded, only
+                // named demand or that index's own worker needs a refresh.
+                if (name != null and !std.mem.eql(u8, entry.config.name, name.?) and entry.cohort_until.load(.acquire) < revision and entry.hasStatement(null)) continue;
                 if (entry.memberBacked() or entry.embedding_names.len != 0 or
                     (!ctx.lite_publication and !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name))) continue;
                 if (entry.acquireStatement(null)) |held| {
@@ -5831,7 +5852,7 @@ pub const DB = struct {
                 }
                 if (builtin.is_test and entry.test_miss_capture.swap(false, .acq_rel)) return .busy;
                 var pin = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch continue else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch continue) orelse {
-                    if (std.mem.eql(u8, entry.config.name, name)) busy = true;
+                    if (name != null and std.mem.eql(u8, entry.config.name, name.?)) busy = true;
                     continue;
                 };
                 defer pin.deinit();
@@ -5847,20 +5868,26 @@ pub const DB = struct {
         const cut = text.acquireCut() orelse return .done;
         defer cut.release();
         if (cut.revision != revision or cut.binding.instance != text.instance_id or manager.textCutPressure()) return .done;
-        const text_finished = std.mem.eql(u8, text.config.name, name);
+        const text_finished = name == null or std.mem.eql(u8, text.config.name, name.?);
+        var ready: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer ready.deinit(manager.alloc);
         for (manager.dense_indexes.items) |*entry| {
             // Another worker can finish after this index's notification
             // but before the text cut exists. Revisit requested peers on
             // that final completion edge, without pinning every commit.
-            if (!text_finished and !std.mem.eql(u8, entry.config.name, name) and entry.cohort_until.load(.acquire) < revision and entry.text_cohort_revision.load(.acquire) != revision) continue;
+            if (entry.text_cohort_revision.load(.acquire) == revision) continue;
+            if (!text_finished and name != null and !std.mem.eql(u8, entry.config.name, name.?) and entry.cohort_until.load(.acquire) < revision and entry.hasStatement(text.instance_id)) continue;
             if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or
                 (!ctx.lite_publication and !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name))) continue;
             var dense = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch continue else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch continue) orelse continue;
             defer dense.deinit();
             entry.publishHybrid(cut, &dense);
+            const group = entry.vector_group.load(.acquire);
+            if (group != 0 and entry.cohort_until.load(.acquire) >= revision)
+                ready.put(manager.alloc, group, {}) catch return .busy;
         }
-        manager.refreshHybridCohort(cut);
-        if (text.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision);
+        var groups = ready.keyIterator();
+        while (groups.next()) |group| manager.refreshHybridCohort(cut, group.*);
         return .done;
     }
 
@@ -37755,6 +37782,8 @@ pub const DB = struct {
 
     pub fn publishVectorBlockBasesOnlineReported(self: *DB, options: index_manager_mod.IndexManager.OnlineVectorBlockPublicationOptions) !NativePublicationResult {
         if (comptime storage_engine.enabled) return storage_engine.call("publishVectorBlockBasesOnlineReported", .{ self, options });
+        const prior_generation = self.async_context.index_manager.vector_block_publication_revision.load(.acquire);
+        defer DB.refreshPublishedVectors(self.async_context, prior_generation);
         var catalog_lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .busy = true };
         defer catalog_lease.release();
         if (self.core.index_manager.vector_block_storage == null) return .{};
@@ -37815,6 +37844,8 @@ pub const DB = struct {
 
     pub fn publishVectorBlockBasesAtStableTip(self: *DB) !usize {
         if (comptime storage_engine.enabled) return storage_engine.call("publishVectorBlockBasesAtStableTip", .{self});
+        const prior_generation = self.async_context.index_manager.vector_block_publication_revision.load(.acquire);
+        defer DB.refreshPublishedVectors(self.async_context, prior_generation);
         // The explicit idle drain and the background owner share one vector
         // store. Acquire the same publication claim before taking apply; a
         // writer lock alone cannot exclude a worker staging outside that lock.
@@ -51243,10 +51274,10 @@ pub const DB = struct {
         const pins = try scratch.alloc(VectorPin, n);
         var opened: usize = 0;
         errdefer for (pins[0..opened]) |*pin| pin.deinit();
-        if (n > 1) {
-            // Stop revisiting dormant peers after the normal retention window.
-            const until = frontier.target +| index_manager_mod.IndexManager.max_text_cut_lag;
-            for (entries[0..n]) |entry| _ = entry.cohort_until.fetchMax(until, .release);
+        if (n > 1 and (reader == null or reader.?.peers.len == 0)) {
+            try lockStatementCohort(&manager.cohort_mutex, req);
+            defer manager.cohort_mutex.unlock();
+            manager.registerVectorGroupLocked(frontier.target, entries[0..n]);
         }
 
         // Capture all current components first. Never publish a partial set
@@ -51276,7 +51307,7 @@ pub const DB = struct {
                         defer cut.release();
                         if (cut.snapshot == reader.?.source.snapshot and cut.identity == frontier.generation) {
                             for (pins) |*pin| pin.entry.publishHybrid(cut, pin);
-                            if (reader.?.peers.len != 0) manager.refreshTextCohort(cut.revision) else if (n > 1) manager.refreshHybridCohort(cut);
+                            if (reader.?.peers.len != 0) manager.refreshTextCohort(cut.revision, text.?.text_group.load(.acquire)) else if (n > 1) manager.refreshHybridCohort(cut, entries[0].vector_group.load(.acquire));
                         }
                     }
                 }
@@ -51354,11 +51385,15 @@ pub const DB = struct {
             if (!owner.coversPrimaryDocuments() and
                 (req.dense_queries.len != 0 or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
                     try self.core.textIndexIsChunkBacked(a, list.index_name))) return error.UnsupportedQueryRequest;
-            _ = entry.*.text_requested.fetchMax(target, .release);
         }
-        for (req.dense_queries) |list| {
-            const entry = (try denseIndexCallback(self, list.index_name)) orelse return error.IndexNotFound;
-            _ = entry.text_cohort_revision.fetchMax(target, .release);
+        const dense = try scratch.alloc(*VectorEntry, req.dense_queries.len);
+        for (req.dense_queries, dense) |list, *entry| {
+            entry.* = (try denseIndexCallback(self, list.index_name)) orelse return error.IndexNotFound;
+        }
+        {
+            try lockStatementCohort(&manager.cohort_mutex, req);
+            defer manager.cohort_mutex.unlock();
+            manager.registerTextGroupLocked(target, entries, dense);
         }
         for ([_]bool{ false, true }) |common| {
             if (!common and retained_only) continue;
@@ -51391,7 +51426,7 @@ pub const DB = struct {
             } else {
                 const reader = first.?;
                 first = null;
-                if (!common) manager.refreshTextCohort(reader.revision);
+                if (!common) manager.refreshTextCohort(reader.revision, entries[0].text_group.load(.acquire));
                 return reader;
             }
         }
@@ -69826,6 +69861,8 @@ fn nativeProjectionRound(ptr: *anyopaque) !bool {
 const stopNativeProjectionMaintenance = execution_resources.stopNativeProjectionMaintenance;
 
 fn nativeProjectionMaintenanceRound(ctx: *AsyncContext) !bool {
+    const prior_generation = ctx.index_manager.vector_block_publication_revision.load(.acquire);
+    defer DB.refreshPublishedVectors(ctx, prior_generation);
     const manager = ctx.index_manager;
     if (!manager.tryAcquireCatalogRead()) return true;
     defer manager.releaseCatalogRead();
@@ -125019,7 +125056,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     try db.setSchemaJson(a,
         \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
     );
-    for ([_][]const u8{ "left", "right" }) |name| try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    for ([_][]const u8{ "left", "right", "other-a", "other-b" }) |name| try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
     if (vector) try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
     try db.batch(.{ .writes = &.{
         .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2}" },
@@ -125060,6 +125097,12 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     highlighted.read_mode = .published;
     var pinned = try db.captureRankedStatement(a, highlighted, null);
     defer pinned.deinit();
+    var independent = req;
+    independent.dense_queries = &.{};
+    independent.full_text_queries = &.{
+        .{ .name = "first", .index_name = "other-a", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
+        .{ .name = "next", .index_name = "other-b", .query = .{ .match = .{ .field = "body", .text = "manual" } } },
+    };
     var held = try db.captureRankedStatement(a, req, null);
     defer held.deinit();
     {
@@ -125107,6 +125150,18 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             defer selected.deinit();
             try check.run(selected, 1, 2, 9);
             try std.testing.expectEqual(2, selected.total_hits);
+        }
+        // Another request at the same target has no dependency on
+        // the paused right index or on the vector used above.
+        try db.executor.waitForIndexes(2, &.{ "other-a", "other-b" });
+        var latest = try db.search(a, independent);
+        defer latest.deinit();
+        try check.run(latest, 2, 2, 15);
+        for (independent.full_text_queries) |list| {
+            const owner = db.core.textIndexEntry(list.index_name).?;
+            const cut = owner.acquireTextCut(true) orelse return error.UnrelatedIndexBlockedPublication;
+            defer cut.release();
+            try std.testing.expectEqual(2, cut.revision);
         }
         significant.primary_text_index_name = "missing";
         try std.testing.expectError(error.UnsupportedQueryRequest, db.captureRankedStatement(a, significant, null));
@@ -125158,6 +125213,23 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     var only = try db.search(a, scoped);
     defer only.deinit();
     try check.run(only, 2, 2, 3);
+    if (!vector) {
+        // Advance just one leg of the independently published pair. The
+        // previous common pair must still answer while its peer lags.
+        {
+            try std.testing.expect(try db.executor.pauseWorker("other-b"));
+            defer db.executor.resumeWorker("other-b");
+            try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":25}" }}, .sync_level = .write });
+            try db.executor.waitForIndexes(3, &.{"other-a"});
+            var lagging = try db.search(a, independent);
+            defer lagging.deinit();
+            try check.run(lagging, 2, 3, 15);
+        }
+        try db.executor.waitForIndexes(3, &.{"other-b"});
+        var caught_up = try db.search(a, independent);
+        defer caught_up.deinit();
+        try check.run(caught_up, 3, 3, 28);
+    }
     if (vector) {
         // Reverse the order. Both full-text indexes advance before the
         // vector worker, and the only changed row is a vector-only match.
@@ -125222,11 +125294,11 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
         \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
     );
     if (with_text) try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
-    for ([_][]const u8{ "left", "right" }) |name| try db.addIndex(.{ .name = name, .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    for ([_][]const u8{ "left", "right", "north", "south" }) |name| try db.addIndex(.{ .name = name, .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
     try db.batch(.{ .writes = &.{
-        .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2,\"_embeddings\":{\"left\":[1,0],\"right\":[1,0]}}" },
-        .{ .key = "b", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"left\":[0,1],\"right\":[1,0.5]}}" },
-        .{ .key = "c", .value = "{\"body\":\"other\",\"n\":7,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1]}}" },
+        .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2,\"_embeddings\":{\"left\":[1,0],\"right\":[1,0],\"north\":[1,0],\"south\":[1,0]}}" },
+        .{ .key = "b", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"left\":[0,1],\"right\":[1,0.5],\"north\":[0,1],\"south\":[1,0.5]}}" },
+        .{ .key = "c", .value = "{\"body\":\"other\",\"n\":7,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1],\"north\":[1,0.5],\"south\":[0,1]}}" },
     }, .sync_level = .full_index });
     const fixture = struct {
         fn request() types.SearchRequest {
@@ -125254,13 +125326,46 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
             try std.testing.expectEqual(sum, try std.fmt.parseFloat(f64, response.statement_aggregations[0].value_json.?));
         }
     };
+    var separate = fixture.request();
+    separate.dense_queries = &.{
+        .{ .name = "first", .index_name = "north", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } },
+        .{ .name = "second", .index_name = "south", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } },
+    };
+    // These two indexes have never been queried. Even when they
+    // finish before the shared payload store, the last completion
+    // must publish an initial reader for each of them.
+    const seeded_by = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+    for (separate.dense_queries) |list| {
+        const owner = db.core.index_manager.denseIndex(list.index_name).?;
+        while (!owner.hasStatement(if (with_text) db.core.textIndexEntry("text").?.instance_id else null)) {
+            if (platform_time.monotonicNs() >= seeded_by) return error.MissedInitialVectorPublication;
+            sleepNs(std.time.ns_per_ms);
+        }
+    }
     try fixture.run(&db, 1, 1, 12);
     {
         try std.testing.expect(try db.executor.pauseWorker("right"));
         defer db.executor.resumeWorker("right");
-        try db.batch(.{ .writes = &.{.{ .key = "c", .value = "{\"body\":\"other\",\"n\":17,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1]}}" }}, .sync_level = .write });
+        try db.batch(.{ .writes = &.{.{ .key = "c", .value = "{\"body\":\"other\",\"n\":17,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1],\"north\":[1,0.5],\"south\":[0,1]}}" }}, .sync_level = .write });
         try db.executor.waitForIndexes(2, if (with_text) &.{"text"} else &.{"left"});
         try fixture.run(&db, 1, 2, 12);
+        try db.executor.waitForIndexes(2, &.{ "north", "south" });
+        var independent = try db.search(a, separate);
+        defer independent.deinit();
+        // LSM shares the exact vector payload store across ANN indexes.
+        // Its coverage boundary can lag until the paused worker resumes.
+        const current = lite or db.core.index_manager.vectorBlockReadyForDenseIndexAtSequence("north", 2, 3);
+        const expected_revision: u64 = if (current) 2 else 1;
+        try std.testing.expectEqual(@as(?u64, expected_revision), independent.read_revision);
+        try std.testing.expectEqual(@as(?u64, 2), independent.target_revision);
+        const sum: f64 = if (current) 20 else 10;
+        try std.testing.expectEqual(sum + @as(f64, if (with_text) 2 else 0), try std.fmt.parseFloat(f64, independent.statement_aggregations[0].value_json.?));
+        for (separate.dense_queries) |list| {
+            const owner = db.core.index_manager.denseIndex(list.index_name).?;
+            var pair = owner.acquirePair(null, current) orelse return error.UnrelatedVectorBlockedPublication;
+            defer pair.release(owner);
+            try std.testing.expectEqual(expected_revision, pair.text.revision);
+        }
         if (!with_text) {
             var page = fixture.request();
             page.read_mode = null;
@@ -125307,7 +125412,7 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
     // Replay must advance the common set before the next query arrives.
     const until = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
     const instance: ?u64 = if (with_text) db.core.textIndexEntry("text").?.instance_id else null;
-    for ([_][]const u8{ "left", "right" }) |name| {
+    for ([_][]const u8{ "left", "right", "north", "south" }) |name| {
         const entry = db.core.index_manager.denseIndex(name).?;
         while (true) {
             if (entry.acquirePair(instance, true)) |value| {

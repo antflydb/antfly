@@ -1569,6 +1569,7 @@ pub const IndexManager = struct {
     test_resolver_reservation_visits: usize = 0,
     catalog_mutex: apply_rw_lock_mod.ApplyRwLock = .{},
     cohort_mutex: std.atomic.Mutex = .unlocked,
+    next_vector_group: u64 = 1,
     text_cut_sweep: @import("antfly_platform").atomic.Value(u64) = .init(0),
     artifact_semantic_cache: @import("../artifact_inventory.zig").SemanticDigestCache = .{},
     /// Serialize local receipt counter preparation through its physical commit.
@@ -1929,6 +1930,7 @@ pub const IndexManager = struct {
         cut: ?*TextCut = null,
         pending_cut: ?*PendingCut = null,
         text_requested: std.atomic.Value(u64) = .init(0),
+        text_group: std.atomic.Value(u64) = .init(0),
         cohort_cut: ?*TextCut = null,
         // Protected by cut_mutex. A replay reader can select a newer
         // primary while a candidate transaction is being opened.
@@ -2743,7 +2745,9 @@ pub const IndexManager = struct {
         // the current cuts forward. These references own no new snapshots.
         cohort_cut: ?HybridCut = null,
         cohort_until: std.atomic.Value(u64) = .init(0),
+        vector_group: std.atomic.Value(u64) = .init(0),
         text_cohort_revision: std.atomic.Value(u64) = .init(0),
+        text_group: std.atomic.Value(u64) = .init(0),
 
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -2822,6 +2826,20 @@ pub const IndexManager = struct {
                 verified.published_count == certified_count;
         }
 
+        pub fn hasStatement(self: *DenseIndex, instance: ?u64) bool {
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.hybrid_mutex.unlock();
+            return self.pairLocked(instance, false) != null;
+        }
+
+        fn pairLocked(self: *DenseIndex, instance: ?u64, common: bool) ?*const HybridCut {
+            const slot = if (common) &self.cohort_cut else &self.hybrid_cut;
+            const pair = if (slot.*) |*value| value else return null;
+            if (instance) |id| if (pair.text.snapshot == null or pair.text.binding.instance != id) return null;
+            if (pair.incarnation != self.capture_incarnation or pair.ann.owner() != self.index) return null;
+            return pair;
+        }
+
         pub fn acquireHybrid(self: *DenseIndex, instance: u64) ?HybridCut {
             return self.acquireStatement(instance);
         }
@@ -2832,9 +2850,7 @@ pub const IndexManager = struct {
         pub fn acquirePair(self: *DenseIndex, instance: ?u64, common: bool) ?HybridCut {
             while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.hybrid_mutex.unlock();
-            const pair = (if (common) self.cohort_cut else self.hybrid_cut) orelse return null;
-            if (instance) |id| if (pair.text.snapshot == null or pair.text.binding.instance != id) return null;
-            if (pair.incarnation != self.capture_incarnation or pair.ann.owner() != self.index) return null;
+            const pair = self.pairLocked(instance, common) orelse return null;
             return HybridCut.retain(self, pair.text, pair.blocks, pair.ann);
         }
 
@@ -5001,6 +5017,12 @@ pub const IndexManager = struct {
         return incarnation;
     }
 
+    pub fn publishedVectorSequence(self: *IndexManager) ?u64 {
+        const generation = self.acquireVectorBlockGeneration() orelse return null;
+        defer generation.release();
+        return generation.opened.store.covered_source_sequence;
+    }
+
     fn vectorBlockReadyAtSequence(self: *IndexManager, source_sequence: u64) bool {
         // Environment flags are process bootstrap inputs, not mutable runtime
         // truth. Once storage is attached, every mutation/readiness decision
@@ -6583,10 +6605,52 @@ pub const IndexManager = struct {
         return pin.primary.forkStatementRead();
     }
 
+    // Caller holds cohort_mutex. Each index belongs to one connected set
+    // of requested readers at a revision. Merge overlapping sets without
+    // retaining per-request metadata or creating any new snapshots.
+    pub fn registerTextGroupLocked(self: *IndexManager, revision: u64, texts: []const *TextIndex, vectors: []const *DenseIndex) void {
+        if (revision == 0) return;
+        var group = texts[0].instance_id;
+        for (texts) |entry| {
+            const previous = entry.text_requested.load(.acquire);
+            if (previous > revision) return;
+            if (previous == revision) group = @min(group, entry.text_group.load(.acquire));
+        }
+        for (vectors) |entry| {
+            const previous = entry.text_cohort_revision.load(.acquire);
+            if (previous > revision) return;
+            if (previous == revision) group = @min(group, entry.text_group.load(.acquire));
+        }
+        for (texts) |entry| {
+            if (entry.text_requested.load(.acquire) == revision)
+                self.joinTextGroupLocked(revision, entry.text_group.load(.acquire), group);
+            entry.text_group.store(group, .release);
+            entry.text_requested.store(revision, .release);
+        }
+        for (vectors) |entry| {
+            if (entry.text_cohort_revision.load(.acquire) == revision)
+                self.joinTextGroupLocked(revision, entry.text_group.load(.acquire), group);
+            entry.text_group.store(group, .release);
+            entry.text_cohort_revision.store(revision, .release);
+        }
+    }
+
+    fn joinTextGroupLocked(self: *IndexManager, revision: u64, previous: u64, group: u64) void {
+        if (previous == group) return;
+        for (self.text_indexes.items) |*entry| {
+            if (entry.text_requested.load(.acquire) == revision and entry.text_group.load(.acquire) == previous)
+                entry.text_group.store(group, .release);
+        }
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) == revision and entry.text_group.load(.acquire) == previous)
+                entry.text_group.store(group, .release);
+        }
+    }
+
     // Keep only the last jointly readable cut on active text indexes.
     // Physical projection IDs can differ. Document, identity and schema
     // revisions must agree before exchanging the references.
-    pub fn refreshTextCohort(self: *IndexManager, revision: u64) void {
+    pub fn refreshTextCohort(self: *IndexManager, revision: u64, group: u64) void {
         if (self.text_indexes.items.len < 2 or revision == 0 or self.textCutPressure()) return;
         const Slot = struct { entry: *TextIndex, cut: ?*TextCut };
         var slots: std.ArrayListUnmanaged(Slot) = .empty;
@@ -6595,7 +6659,7 @@ pub const IndexManager = struct {
             slots.deinit(self.alloc);
         }
         for (self.text_indexes.items) |*entry| {
-            if (entry.text_requested.load(.acquire) != revision) continue;
+            if (entry.text_requested.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
             slots.ensureUnusedCapacity(self.alloc, 1) catch return;
             const cut = entry.acquireCut() orelse return;
             slots.appendAssumeCapacity(.{ .entry = entry, .cut = cut });
@@ -6614,7 +6678,7 @@ pub const IndexManager = struct {
         }
         const primary = slots.items[0].cut.?;
         for (self.dense_indexes.items) |*entry| {
-            if (entry.text_cohort_revision.load(.acquire) != revision) continue;
+            if (entry.text_cohort_revision.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
             vectors.ensureUnusedCapacity(self.alloc, 1) catch return;
             const pair = entry.acquireStatement(null) orelse return;
             vectors.appendAssumeCapacity(.{ .entry = entry, .pair = pair });
@@ -6624,6 +6688,22 @@ pub const IndexManager = struct {
         while (!self.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.cohort_mutex.unlock();
         if (self.textCutPressure()) return;
+        // Demand can change during capture. Revalidate only this set so a
+        // disjoint admission cannot cause a missed publication.
+        var seen: usize = 0;
+        for (self.text_indexes.items) |*entry| {
+            if (entry.text_requested.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
+            if (seen == slots.items.len or slots.items[seen].entry != entry) return;
+            seen += 1;
+        }
+        if (seen != slots.items.len) return;
+        seen = 0;
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
+            if (seen == vectors.items.len or vectors.items[seen].entry != entry) return;
+            seen += 1;
+        }
+        if (seen != vectors.items.len) return;
         for (slots.items) |slot| {
             const entry = slot.entry;
             while (!entry.cut_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -6650,18 +6730,52 @@ pub const IndexManager = struct {
         }
     }
 
+    // Standalone vector and single-text hybrid demand can survive
+    // multiple replay steps. Keep unrelated windows independent.
+    pub fn registerVectorGroupLocked(self: *IndexManager, revision: u64, entries: []const *DenseIndex) void {
+        const until = revision +| max_text_cut_lag;
+        var group: u64 = 0;
+        for (entries) |entry| {
+            if (entry.cohort_until.load(.acquire) < revision) continue;
+            const previous = entry.vector_group.load(.acquire);
+            if (previous != 0 and (group == 0 or previous < group)) group = previous;
+        }
+        if (group == 0) {
+            // An expired member may still have former peers in an active
+            // group. Never reuse its old group identifier.
+            group = self.next_vector_group;
+            self.next_vector_group += 1;
+        }
+        for (entries) |entry| {
+            const previous = entry.vector_group.load(.acquire);
+            if (previous != 0 and previous != group and entry.cohort_until.load(.acquire) >= revision) {
+                for (self.dense_indexes.items) |*peer| {
+                    if (peer.vector_group.load(.acquire) == previous and peer.cohort_until.load(.acquire) >= revision)
+                        peer.vector_group.store(group, .release);
+                }
+            }
+            entry.vector_group.store(group, .release);
+            _ = entry.cohort_until.fetchMax(until, .release);
+        }
+    }
+
+    fn participatesInVectorGroup(entry: *DenseIndex, revision: u64, group: u64) bool {
+        return entry.text_cohort_revision.load(.acquire) != revision and
+            entry.cohort_until.load(.acquire) >= revision and entry.vector_group.load(.acquire) == group;
+    }
+
     pub fn refreshVectorCohort(self: *IndexManager, entry: *DenseIndex) void {
         if (entry.cohort_until.load(.acquire) == 0) return;
         var pair = entry.acquireStatement(null) orelse return;
         defer pair.release(entry);
-        self.refreshHybridCohort(pair.text);
+        self.refreshHybridCohort(pair.text, entry.vector_group.load(.acquire));
     }
 
     // Callers hold catalog admission. Only active multi-index readers
     // request a common cut. Exchange references under a short lock and
     // release displaced readers after unlocking.
-    pub fn refreshHybridCohort(self: *IndexManager, text: *const TextCut) void {
-        if (self.dense_indexes.items.len < 2 or self.textCutPressure()) return;
+    pub fn refreshHybridCohort(self: *IndexManager, text: *const TextCut, group: u64) void {
+        if (group == 0 or self.dense_indexes.items.len < 2 or self.textCutPressure()) return;
         const Slot = struct { entry: *DenseIndex, pair: ?HybridCut };
         var slots: std.ArrayListUnmanaged(Slot) = .empty;
         defer {
@@ -6669,9 +6783,7 @@ pub const IndexManager = struct {
             slots.deinit(self.alloc);
         }
         for (self.dense_indexes.items) |*entry| {
-            if (entry.text_cohort_revision.load(.acquire) == text.revision) continue;
-            const until = entry.cohort_until.load(.acquire);
-            if (until == 0 or until < text.revision) continue;
+            if (!participatesInVectorGroup(entry, text.revision, group)) continue;
             slots.ensureUnusedCapacity(self.alloc, 1) catch return;
             const pair = entry.acquireStatement(if (text.snapshot != null) text.binding.instance else null) orelse return;
             slots.appendAssumeCapacity(.{ .entry = entry, .pair = pair });
@@ -6682,6 +6794,13 @@ pub const IndexManager = struct {
         while (!self.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.cohort_mutex.unlock();
         if (self.textCutPressure()) return;
+        var seen: usize = 0;
+        for (self.dense_indexes.items) |*entry| {
+            if (!participatesInVectorGroup(entry, text.revision, group)) continue;
+            if (seen == slots.items.len or slots.items[seen].entry != entry) return;
+            seen += 1;
+        }
+        if (seen != slots.items.len) return;
         for (slots.items) |*slot| {
             const entry = slot.entry;
             while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
