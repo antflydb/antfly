@@ -123,6 +123,26 @@ pub const Client = struct {
         defer response.deinit(alloc);
     }
 
+    /// Adapt a retained transport capture to a coordinator barrier. Keep
+    /// storage stable until release. This only proves overlap, and does
+    /// not authorize an unfenced remote search as a ranked pin.
+    pub fn captureSearchFence(storage: *reads.StatementReadFence, alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?@import("search_cohort.zig").Fence {
+        storage.* = (try capture(alloc, executor, base_uri, table, route, schema_version, deadline_ns)) orelse return null;
+        const Adapter = struct {
+            fn check(raw: *anyopaque) !void {
+                const fence: *reads.StatementReadFence = @ptrCast(@alignCast(raw));
+                try fence.validate();
+            }
+
+            fn release(raw: *anyopaque) void {
+                const fence: *reads.StatementReadFence = @ptrCast(@alignCast(raw));
+                fence.deinit();
+                fence.* = undefined;
+            }
+        };
+        return .{ .ptr = storage, .validate_fn = Adapter.check, .release_fn = Adapter.release };
+    }
+
     pub fn capture(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         errdefer self.destroy();
@@ -832,10 +852,11 @@ fn consumerTests() type {
             defer lifetime.deinit();
             var fixture: Fixture = .{ .registry_owner = &lifetime };
             const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } };
-            const fence = (try Client.capture(alloc, executor, "http://peer", "rows", Fixture.route, 5, null)).?;
+            var fence: reads.StatementReadFence = undefined;
+            const barrier = (try Client.captureSearchFence(&fence, alloc, executor, "http://peer", "rows", Fixture.route, 5, null)).?;
             const view = try fence.open(alloc, "", "", .{ .relational_query = .{ .fields = &.{ "n", "j" } }, .sql_document_preimage = true, .include_content_hashes = true, .include_range_proofs = true });
-            try fence.validate();
-            fence.deinit();
+            try barrier.validate_fn(barrier.ptr);
+            barrier.release_fn(barrier.ptr);
             try std.testing.expectEqual(@as(usize, 1), fixture.capture_closed);
             const proofs = try view.rangeProofs(alloc);
             defer alloc.free(proofs);

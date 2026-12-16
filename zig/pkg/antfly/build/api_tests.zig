@@ -1956,6 +1956,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     );
     const run_api_transactions_docid_tests = addFilteredTestRunArtifact(b, api_transactions_docid_tests);
     b.step("antfly-api-transaction-commit-test", "Run routed transaction commit and entity promotion contracts").dependOn(&run_api_transactions_docid_tests.step);
+    // Keep the two-owner regression runnable without compiling every
+    // distributed writer and all storage test implementations.
+    const ranked_cohort_filters = &.{"aggregation completeness preserves global ranked"};
+    const ranked_cohort_tests = b.addTest(.{
+        .name = "api-ranked-cohort-tests",
+        .root_module = write_implementation_module,
+        .filters = ranked_cohort_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-api-ranked-cohort-test", "Verify pinned statistics, aggregation and paging across resident owners")
+        .dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, ranked_cohort_tests, ranked_cohort_filters).step);
+
     const write_implementation_tests = b.addTest(.{
         .name = "api-table-write-implementation-tests",
         .root_module = write_implementation_module,

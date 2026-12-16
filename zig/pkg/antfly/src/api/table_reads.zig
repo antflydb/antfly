@@ -3558,7 +3558,93 @@ pub const ProvisionedTableReadSource = struct {
         }
     };
 
+    const LocalRankedCohort = if (control_only_storage_sources) void else struct {
+        alloc: std.mem.Allocator,
+        owners: []ResidentDbLease,
+        pins: @import("search_cohort.zig").Cohort(db_mod.DB.RankedStatement),
+
+        pub fn reader(self: *@This(), group_id: u64) !*db_mod.DB.RankedStatement {
+            return self.pins.reader(group_id);
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.pins.deinit();
+            for (self.owners) |*owner| owner.release(self.alloc);
+            self.alloc.free(self.owners);
+            self.* = undefined;
+        }
+    };
+
+    /// prepareRoutedSpanRead completed the requested read-index barrier.
+    /// Open all owners before fencing any of them. Keep DB addresses stable
+    /// for the lifetime of the readers, including when this result moves.
+    fn acquireLocalRankedCohort(
+        self: *ProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        prepared: *const PreparedSpanRead,
+        req: db_mod.types.SearchRequest,
+    ) !LocalRankedCohort {
+        if (comptime control_only_storage_sources) return error.UnsupportedQueryRequest;
+        if (self.local_read_source != null or self.distributed_router != null or
+            req.native_query_cut != null or !prepared.full_ranked_span) return error.UnsupportedQueryRequest;
+        const sc = @import("search_cohort.zig");
+        const Group = @import("local_search_cohort.zig").Group(db_mod.DB, db_mod.types.SearchRequest);
+        const count = prepared.routes.len;
+        if (count == 0 or count != prepared.group_ids.len) return error.CatalogGenerationChanged;
+        const resident = self.resident_db orelse return error.UnsupportedQueryRequest;
+        const owners = try alloc.alloc(ResidentDbLease, count);
+        errdefer alloc.free(owners);
+        var opened: usize = 0;
+        errdefer for (owners[0..opened]) |*owner| owner.release(alloc);
+        const groups = try alloc.alloc(Group, count);
+        defer alloc.free(groups);
+        const participants = try alloc.alloc(sc.Participant(db_mod.DB.RankedStatement), count);
+        defer alloc.free(participants);
+        const generations = try alloc.alloc(u64, count);
+        defer alloc.free(generations);
+
+        for (prepared.routes, prepared.group_ids, 0..) |route, group_id, i| {
+            try checkQueryDeadline(req);
+            const namespace = docIdentityNamespaceForRoute(route);
+            if (route.group_id != group_id or namespace.table_id != prepared.table_id or
+                namespace.range_id != route.range_id) return error.CatalogGenerationChanged;
+            generations[i] = self.visibleRootGeneration(group_id);
+            owners[i] = (try resident.leaseGroup(alloc, table_name, group_id, generations[i], .{
+                .read_activity_held = prepared.activity != null,
+            })) orelse return error.UnsupportedQueryRequest;
+            opened += 1;
+            try validateOpenedProvisionedDbIdentityNamespace(owners[i].db, namespace);
+            var reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
+            try reads.reads.prepareSearchWithConsistency(group_id, req, .stale);
+            groups[i] = .{ .db = owners[i].db, .request = &req, .group_id = group_id, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch };
+            participants[i] = groups[i].participant();
+        }
+        var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
+            .table_id = prepared.table_id,
+            .topology_epoch = prepared.topology_epoch,
+            .deadline_ns = req.execution_deadline_ns,
+            .cancellation = req.cancellation,
+        });
+        errdefer pins.deinit();
+        // Never call the catalog or wait for a generation while holding a
+        // primary or replay fence. Activity protects structural admission.
+        if (prepared.activity == null) try table_catalog.validatePinnedTopologyEpochUntil(
+            alloc,
+            self.catalog,
+            table_name,
+            prepared.topology_epoch,
+            prepared.routing_deadline_ns,
+        );
+        for (prepared.group_ids, generations) |group_id, generation| {
+            if (self.visibleRootGeneration(group_id) != generation) return error.CatalogGenerationChanged;
+        }
+        try checkQueryDeadline(req);
+        return .{ .alloc = alloc, .owners = owners, .pins = pins };
+    }
+
     const PreparedSpanRead = struct {
+        full_ranked_span: bool = false,
         relation_owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
         alloc: std.mem.Allocator,
         routes: []table_catalog.CatalogGroupRoute,
@@ -5080,7 +5166,7 @@ pub const ProvisionedTableReadSource = struct {
                 return .{ .relation_owner_minter = switch (request) {
                     .scan => |span_scan| span_scan.opts.relation_owner_minter,
                     else => null,
-                }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity };
+                }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
             }
 
             const route = try requestRoutedDomainSnapshot(alloc, routing_catalog, table_name, from_key, to_key, request, deadline_ns, keys);
@@ -5108,7 +5194,7 @@ pub const ProvisionedTableReadSource = struct {
             return .{ .relation_owner_minter = switch (request) {
                 .scan => |span_scan| span_scan.opts.relation_owner_minter,
                 else => null,
-            }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity };
+            }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
         }
         unreachable;
     }
@@ -5576,6 +5662,25 @@ pub const ProvisionedTableReadSource = struct {
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         try rejectPreRerankHitGraph(req);
+        if (comptime !control_only_storage_sources) {
+            if (group_ids.len > 1 and routed.local_read_source == null and routed.resident_db != null and prepared.full_ranked_span) {
+                if (try rankedShardRequest(alloc, req)) |shard| capture: {
+                    var ranked = routed.acquireLocalRankedCohort(alloc, table_name, &prepared, shard) catch |err| switch (err) {
+                        error.UnsupportedQueryRequest => break :capture,
+                        else => return err,
+                    };
+                    defer ranked.deinit();
+                    var meta: query_api.QueryResponseMeta = .{ .shard_count = logical_shard_count, .merged = true };
+                    defer meta.deinit(alloc);
+                    var merged = try executeRankedCohort(alloc, group_ids, req, &ranked.pins, &meta);
+                    defer merged.deinit();
+                    try applyQueryPostProcessing(alloc, req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
+                    try checkQueryDeadline(req);
+                    meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
+                    return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, merged, delivery);
+                }
+            }
+        }
         if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req)) {
             if ((control_only_storage_sources or routed.local_read_source != null) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
@@ -10430,6 +10535,84 @@ fn validateRequiredIdentityGenerations(
             if (generation == null) return error.UnsupportedQueryRequest;
         }
     }
+}
+
+fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+    if (!queryNeedsDistributedTextStats(req) or req.native_query_cut != null or req.minimum_revision != null or
+        req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
+        req.document_authority_mode != .none or req.count_only or req.limit == 0 or
+        req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
+        req.hierarchy_grouped_matches or req.hierarchy_children != null or req.fusion_union or
+        req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
+        req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense_queries.len != 0 or req.dense != null)
+        return null;
+    var shard = req;
+    shard.offset = 0;
+    shard.limit = try std.math.add(u32, req.limit, req.offset);
+    shard.defer_stored_projection = false;
+    if (req.aggregations_json.len != 0) {
+        if (!req.include_stored or !req.include_all_fields or req.fields.len != 0) return null;
+        const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
+        defer query_api.freeAggregationRequests(alloc, requests);
+        if (!db_mod.aggregations.supportsStatementRows(requests)) return null;
+        shard.limit = aggregationFullResultBudget();
+        shard.aggregations_json = "";
+    }
+    return shard;
+}
+
+/// The caller owns the physical leases through encoding. No table lookup or
+/// new search session may occur between collecting statistics and reduction.
+pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, meta: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
+    const fields = try alloc.alloc([]const distributed_stats_mod.TextFieldStats, group_ids.len);
+    defer alloc.free(fields);
+    var collected: usize = 0;
+    defer for (fields[0..collected]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
+    for (group_ids, 0..) |id, i| {
+        try checkQueryDeadline(req);
+        fields[i] = try (try ranked.reader(id)).textStats(alloc);
+        collected += 1;
+    }
+    const terms = try mergeDistributedTextStats(alloc, fields);
+    defer distributed_stats_mod.deinitTextFieldStats(alloc, terms);
+    const results = try alloc.alloc(db_mod.types.SearchResult, group_ids.len);
+    defer alloc.free(results);
+    const identities = try alloc.alloc(?u64, group_ids.len);
+    defer alloc.free(identities);
+    var used: usize = 0;
+    defer for (results[0..used]) |*result| result.deinit();
+    const aggregate = req.aggregations_json.len != 0;
+    var total: usize = 0;
+    for (group_ids, 0..) |id, i| {
+        try checkQueryDeadline(req);
+        const pin = try ranked.reader(id);
+        identities[i] = pin.identity();
+        const page = try pin.search(alloc, terms);
+        results[i] = page.result;
+        used += 1;
+        if (results[i].read_revision != pin.revision() or results[i].target_revision != pin.revision()) return error.CatalogGenerationChanged;
+        if (aggregate) {
+            try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
+            total +|= results[i].hits.len;
+            if (total > aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
+        }
+    }
+    try checkQueryDeadline(req);
+    var merged = try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (aggregate) 0 else req.offset, if (aggregate) @intCast(total) else req.limit, null);
+    errdefer merged.deinit();
+    if (aggregate) {
+        if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
+        try applyAggregationResults(alloc, req, merged, .{}, meta);
+        try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, req.limit);
+    }
+    try attachDistributedIdentityGenerations(alloc, &merged, group_ids, identities);
+    const reads = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, group_ids.len);
+    for (reads, group_ids, results) |*observation, id, result| {
+        observation.* = .{ .group_id = id, .read_revision = result.read_revision.?, .target_revision = result.target_revision.? };
+    }
+    meta.shard_count = @intCast(reads.len);
+    meta.shard_reads = reads;
+    return merged;
 }
 
 fn attachDistributedIdentityGenerations(
@@ -33002,6 +33185,10 @@ fn implementationTests() type {
             var parsed_background = try parseTextStatsRequest(alloc, "docs", background_body);
             defer parsed_background.deinit(alloc);
             try std.testing.expectError(error.IdentityReadGenerationChanged, collectBackgroundTextStatsFromDbForRequest(alloc, &db, parsed_background));
+        }
+
+        test "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" {
+            try @import("local_search_cohort_test.zig").rankedAggregation();
         }
 
         test "aggregation completeness over pinned ranked rows reaches the bound response" {

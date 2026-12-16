@@ -1,0 +1,303 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One statement over an ordered table partition. All owners admit before
+//! any fence is held. Capture must never wait for writes, replay, or 2PC.
+//! Once every owner is fenced, the cuts overlap at a single instant. Numeric
+//! local sequence numbers are deliberately never compared across owners.
+const std = @import("std");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
+const time = @import("antfly_platform").time;
+
+pub const Options = struct {
+    table_id: u64,
+    topology_epoch: u64,
+    schema_version: ?u32 = null,
+    deadline_ns: ?u64 = null,
+    cancellation: ?CancellationToken = null,
+
+    fn check(self: Options) !void {
+        if (self.cancellation) |cancel| if (cancel.isCancelled()) return error.Cancelled;
+        if (self.deadline_ns) |deadline| if (time.monotonicNs() >= deadline) return error.Timeout;
+    }
+};
+
+pub const Proof = struct {
+    table_id: u64,
+    group_id: u64,
+    topology_epoch: u64,
+    schema_version: ?u32 = null,
+    read_revision: u64,
+    target_revision: u64,
+    identity_generation: u64,
+
+    fn check(self: Proof, opts: Options, group_id: u64) !void {
+        if (self.table_id != opts.table_id or self.group_id != group_id or
+            self.topology_epoch != opts.topology_epoch or (opts.schema_version != null and self.schema_version != opts.schema_version) or
+            self.read_revision > self.target_revision) return error.CatalogGenerationChanged;
+        // A lagging reader is safe on one shard, but individual older cuts
+        // need a shared transaction frontier before they can be combined.
+        if (self.read_revision < self.target_revision) return error.IndexRebuilding;
+    }
+};
+
+/// Backing state belongs to the participant and must remain address-stable.
+/// Validation must reject expired, rerouted, or replaced owners.
+pub const Fence = struct {
+    ptr: *anyopaque,
+    validate_fn: *const fn (*anyopaque) anyerror!void,
+    release_fn: *const fn (*anyopaque) void,
+};
+
+pub fn Reader(comptime Pin: type) type {
+    return struct {
+        proof: Proof,
+        value: Pin,
+    };
+}
+
+pub fn Participant(comptime Pin: type) type {
+    return struct {
+        group_id: u64,
+        start_key: []const u8 = "",
+        end_key: ?[]const u8 = null,
+        ctx: *anyopaque,
+        admit: *const fn (*anyopaque) anyerror!void,
+        capture: *const fn (*anyopaque, std.mem.Allocator) anyerror!?Fence,
+        pin: *const fn (*anyopaque, std.mem.Allocator, Fence) anyerror!Reader(Pin),
+    };
+}
+
+pub fn Cohort(comptime Pin: type) type {
+    return struct {
+        alloc: std.mem.Allocator,
+        readers: []Reader(Pin),
+
+        pub fn reader(self: *@This(), group_id: u64) !*Pin {
+            for (self.readers) |*entry| if (entry.proof.group_id == group_id) return &entry.value;
+            return error.CatalogGenerationChanged;
+        }
+
+        pub fn deinit(self: *@This()) void {
+            releaseReaders(Pin, self.readers);
+            self.alloc.free(self.readers);
+            self.* = undefined;
+        }
+    };
+}
+
+fn releaseReaders(comptime Pin: type, readers: []Reader(Pin)) void {
+    var i = readers.len;
+    while (i > 0) {
+        i -= 1;
+        readers[i].value.deinit();
+    }
+}
+
+fn checkCover(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin)) !void {
+    if (participants.len == 0) return error.CatalogGenerationChanged;
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(alloc);
+    var expected: ?[]const u8 = "";
+    for (participants) |part| {
+        if (part.group_id == 0 or !std.mem.eql(u8, part.start_key, expected orelse return error.CatalogGenerationChanged))
+            return error.CatalogGenerationChanged;
+        if (part.end_key) |end| if (std.mem.order(u8, part.start_key, end) != .lt) return error.CatalogGenerationChanged;
+        if ((try seen.getOrPut(alloc, part.group_id)).found_existing) return error.CatalogGenerationChanged;
+        expected = part.end_key;
+    }
+    if (expected != null) return error.CatalogGenerationChanged;
+}
+
+/// Every successful pin is independently usable after the fences drop.
+/// On all exits drop the fences before retiring any pinned readers.
+pub fn acquire(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
+    try opts.check();
+    try checkCover(Pin, alloc, participants);
+    return acquireChecked(Pin, alloc, participants, opts);
+}
+
+/// A prepared all-ranges route is already a catalog proof of coverage.
+/// Compact catalog routes omit key boundaries. Require the exact ordered
+/// owner set from that route instead of synthesizing key intervals.
+pub fn acquireRouted(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), groups: []const u64, opts: Options) !Cohort(Pin) {
+    try opts.check();
+    if (groups.len == 0 or groups.len != participants.len) return error.CatalogGenerationChanged;
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(alloc);
+    for (groups, participants) |group, participant| {
+        if (group == 0 or group != participant.group_id or (try seen.getOrPut(alloc, group)).found_existing) return error.CatalogGenerationChanged;
+    }
+    return acquireChecked(Pin, alloc, participants, opts);
+}
+
+fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
+    const readers = try alloc.alloc(Reader(Pin), participants.len);
+    errdefer alloc.free(readers);
+    var pinned: usize = 0;
+    errdefer releaseReaders(Pin, readers[0..pinned]);
+    const fences = try alloc.alloc(Fence, participants.len);
+    defer alloc.free(fences);
+    var held: usize = 0;
+    defer while (held > 0) {
+        held -= 1;
+        const fence = fences[held];
+        fence.release_fn(fence.ptr);
+    };
+    for (participants) |part| {
+        try opts.check();
+        try part.admit(part.ctx);
+    }
+    for (participants, fences) |part, *fence| {
+        try opts.check();
+        fence.* = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
+        held += 1;
+    }
+    for (participants, fences, readers) |part, fence, *entry| {
+        try opts.check();
+        entry.* = try part.pin(part.ctx, alloc, fence);
+        pinned += 1;
+        try entry.proof.check(opts, part.group_id);
+        if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
+    }
+    for (fences) |fence| {
+        try opts.check();
+        try fence.validate_fn(fence.ptr);
+    }
+    try opts.check();
+    return .{ .alloc = alloc, .readers = readers };
+}
+
+const Fixture = struct {
+    admitted: usize = 0,
+    held: usize = 0,
+    pinned: usize = 0,
+    validated: usize = 0,
+    signal: std.atomic.Value(bool) = .init(false),
+    fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
+
+    const options: Options = .{ .table_id = 7, .topology_epoch = 8, .schema_version = 9 };
+    const Pin = struct {
+        state: *Fixture,
+        revision: u64,
+
+        pub fn deinit(self: *@This()) void {
+            std.debug.assert(self.state.held == 0);
+            self.state.pinned -= 1;
+        }
+    };
+
+    const Owner = struct {
+        state: *Fixture,
+        id: u64,
+
+        fn get(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn admit(ptr: *anyopaque) !void {
+            const state = get(ptr).state;
+            try std.testing.expectEqual(0, state.held);
+            state.admitted += 1;
+        }
+        fn capture(ptr: *anyopaque, _: std.mem.Allocator) !?Fence {
+            const state = get(ptr).state;
+            try std.testing.expectEqual(2, state.admitted);
+            if (state.fault == .busy and state.held == 1) return null;
+            state.held += 1;
+            return .{ .ptr = ptr, .release_fn = release, .validate_fn = validate };
+        }
+        fn validate(ptr: *anyopaque) !void {
+            const state = get(ptr).state;
+            try std.testing.expectEqual(2, state.held);
+            try std.testing.expectEqual(2, state.pinned);
+            state.validated += 1;
+            if (state.fault == .lost and state.validated == 2) return error.ReadUnavailable;
+        }
+        fn release(ptr: *anyopaque) void {
+            get(ptr).state.held -= 1;
+        }
+        fn pin(ptr: *anyopaque, _: std.mem.Allocator, fence: Fence) !Reader(Pin) {
+            const owner = get(ptr);
+            const state = owner.state;
+            try std.testing.expectEqual(ptr, fence.ptr);
+            try std.testing.expectEqual(2, state.held);
+            const revision = owner.id * 123;
+            var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
+            if (state.pinned == 1) switch (state.fault) {
+                .stale => proof.target_revision += 1,
+                .ahead => proof.read_revision += 1,
+                .split => proof.topology_epoch += 1,
+                .fail_pin => return error.OutOfMemory,
+                .cancel => state.signal.store(true, .release),
+                else => {},
+            };
+            state.pinned += 1;
+            return .{ .value = .{ .state = state, .revision = revision }, .proof = proof };
+        }
+        fn participant(self: *@This(), from: []const u8, to: ?[]const u8) Participant(Pin) {
+            return .{ .ctx = self, .group_id = self.id, .start_key = from, .end_key = to, .admit = admit, .capture = capture, .pin = pin };
+        }
+    };
+
+    fn run(state: *Fixture, alloc: std.mem.Allocator) !void {
+        var left: Owner = .{ .state = state, .id = 10 };
+        var right: Owner = .{ .state = state, .id = 4 };
+        var opts = options;
+        opts.cancellation = .fromAtomic(&state.signal);
+        var cohort = try acquire(Pin, alloc, &.{ left.participant("", "m"), right.participant("m", null) }, opts);
+        defer cohort.deinit();
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(2, state.validated);
+        try std.testing.expectEqual(1230, (try cohort.reader(10)).revision);
+        try std.testing.expectEqual(492, (try cohort.reader(4)).revision);
+        try std.testing.expectError(error.CatalogGenerationChanged, cohort.reader(999));
+    }
+};
+
+test "retained read client search cohort releases every fence before executing on distinct owner sequences" {
+    const Case = struct { fault: @FieldType(Fixture, "fault"), expected: ?anyerror };
+    for ([_]Case{
+        .{ .fault = .none, .expected = null },
+        .{ .fault = .busy, .expected = error.Backpressured },
+        .{ .fault = .split, .expected = error.CatalogGenerationChanged },
+        .{ .fault = .stale, .expected = error.IndexRebuilding },
+        .{ .fault = .ahead, .expected = error.CatalogGenerationChanged },
+        .{ .fault = .lost, .expected = error.ReadUnavailable },
+        .{ .fault = .cancel, .expected = error.Cancelled },
+        .{ .fault = .fail_pin, .expected = error.OutOfMemory },
+    }) |case| {
+        var state: Fixture = .{ .fault = case.fault };
+        const result = state.run(std.testing.allocator);
+        if (case.expected) |err| try std.testing.expectError(err, result) else try result;
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(0, state.pinned);
+    }
+}
+
+test "retained read client search cohort rejects incomplete and duplicate routes before admission" {
+    var state: Fixture = .{};
+    var left: Fixture.Owner = .{ .state = &state, .id = 1 };
+    var right: Fixture.Owner = .{ .state = &state, .id = 2 };
+    for ([_][2]Participant(Fixture.Pin){
+        .{ left.participant("", "m"), right.participant("n", null) },
+        .{ left.participant("", "m"), right.participant("l", null) },
+        .{ left.participant("", "m"), left.participant("m", null) },
+        .{ left.participant("", "m"), right.participant("m", "z") },
+    }) |parts| try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, std.testing.allocator, &parts, Fixture.options));
+    var opts = Fixture.options;
+    opts.deadline_ns = 0;
+    try std.testing.expectError(error.Timeout, acquire(Fixture.Pin, std.testing.allocator, &.{left.participant("", null)}, opts));
+    try std.testing.expectEqual(0, state.admitted);
+}
