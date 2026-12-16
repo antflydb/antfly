@@ -1250,6 +1250,7 @@ class ThreeByThreeBackupCluster:
         data_voters: int = 3,
         document_artifacts=None,
     ):
+        self.binary = binary
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
         )

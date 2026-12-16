@@ -276,10 +276,13 @@ pub fn Server(comptime voters: usize) type {
             var last_notification_error: ?anyerror = null;
             var last_temporary_error: ?anyerror = null;
             var last_scope_error: ?anyerror = null;
+            var last_source_error: ?anyerror = null;
             var expiry_after: ?@import("changefeed_control.zig").Id = null;
             var notification_cursor: @import("../api/sql/notifications/maintenance.zig").Cursor = .{};
             var temporary_after: u64 = 0;
             var scope_after: u64 = 0;
+            var source_after: u96 = 0;
+            var next_source_ns: u64 = 0;
             while (true) {
                 const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                     last_error = null;
@@ -308,10 +311,28 @@ pub fn Server(comptime voters: usize) type {
                         notification_cursor = .{};
                         temporary_after = 0;
                         scope_after = 0;
+                        source_after = 0;
+                        next_source_ns = 0;
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
                     generation = token.generation;
                     const now_ns = time.monotonicNs();
+                    if (now_ns >= next_source_ns) {
+                        next_source_ns = now_ns +| 2 * std.time.ns_per_s;
+                        if (catalog_http.reconcilePreparedReplicationSource(&self.host.voter.catalog, token, self.service_auth.primary, &source_after, .{
+                            .deadline_ns = now_ns +| std.time.ns_per_s,
+                        })) {
+                            last_source_error = null;
+                        } else |err| switch (err) {
+                            error.Canceled, error.Cancelled => return,
+                            error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable => {},
+                            else => {
+                                if (last_source_error == null or last_source_error.? != err)
+                                    std.log.warn("QuePaxa replication source activation deferred err={s}", .{@errorName(err)});
+                                last_source_error = err;
+                            },
+                        }
+                    }
                     if (now_ns >= next_fk_activation_ns) {
                         next_fk_activation_ns = now_ns +| 5 * std.time.ns_per_s;
                         if (catalog_http.activateSchemaPublicationDecoders(&self.host.voter.catalog, token, .{

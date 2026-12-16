@@ -2158,6 +2158,64 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
     return .{ .session = session };
 }
 
+/// Finish installing the actor for a snapshot whose last page and cleanup
+/// have already been published. The scan is a wakeup hint. Both the current
+/// source state and destination root are qualified before any publication.
+pub fn reconcilePreparedReplicationSource(
+    group: anytype,
+    owner: WorkToken,
+    credentials: @import("../api/internal_service_auth.zig").Config,
+    after: *u96,
+    request: operation.RequestContext,
+) !void {
+    const control = @import("source_control.zig");
+    const native = @import("native_source_delivery.zig");
+    const a = group.peer.alloc;
+    const statuses = try group.store.listReplicationSourceStatuses(a, owner.group);
+    defer group.store.freeReplicationSourceStatuses(a, statuses);
+    var candidate: ?manager.ReplicationSourceStatusRecord = null;
+    var selected: u96 = std.math.maxInt(u96);
+    for (statuses) |status| {
+        const ordinal = (@as(u96, status.table_id) << 32) | status.source_ordinal;
+        if (ordinal <= after.* or (candidate != null and ordinal >= selected) or status.pending_snapshot_page != null or
+            status.snapshot_cleanup_job.len != 0 or !std.mem.eql(u8, status.phase, control.native_bootstrap_prepared_phase)) continue;
+        candidate = status;
+        selected = ordinal;
+    }
+    const status = candidate orelse {
+        after.* = 0;
+        return;
+    };
+    after.* = selected;
+
+    var worker = catalogWorkerSource(group, owner, request);
+    const session = &worker.session;
+    try session.ensureLinearizableReadWithContext(request);
+    const current = (try group.store.getTable(a, owner.group, status.table_id)) orelse return error.ReplicationSourceConfigChanged;
+    defer manager.freeTable(a, current);
+    try native.requireBootstrapStatus(a, group.store, owner.group, current, status);
+
+    const catalog = catalogSource(group);
+    var router = @import("../api/table_router.zig").CatalogBackedGroupRouter.init(catalog, 0);
+    var hosted: @import("../api/hosted_completion.zig").Hosted = .{
+        .catalog = catalog,
+        .router = router.router(),
+        .executor = group.peer.transport,
+        .secret = credentials.secret,
+        .issuer = credentials.issuer,
+    };
+    const write = (try native.prepareActorWrite(session, a, current, status, null, &hosted, request)) orelse return;
+    const guard = struct {
+        table: manager.TableRecord,
+        status: manager.ReplicationSourceStatusRecord,
+
+        pub fn check(self: @This(), alloc: std.mem.Allocator, store: anytype, group_id: u64) !void {
+            try native.requireBootstrapStatus(alloc, store, group_id, self.table, self.status);
+        }
+    }{ .table = current, .status = status };
+    try control.mutateOnServiceGuarded(session, a, write, request, guard);
+}
+
 /// Establish the FK decoder floor while the whole catalog membership can
 /// attest it. A later first FK ALTER can use that durable activation with
 /// only a serving quorum.

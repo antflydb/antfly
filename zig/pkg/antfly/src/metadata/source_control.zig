@@ -1314,6 +1314,30 @@ test "source control bounds accepted backlog without weakening original pending 
     try std.testing.expect(state.pending != null);
 }
 
+pub fn cutoverAuthorityMatches(
+    record: anytype,
+    expected: @TypeOf(record),
+) bool {
+    return record.table_id == expected.table_id and
+        record.source_ordinal == expected.source_ordinal and
+        record.cutover_intent_id == expected.cutover_intent_id and
+        record.cutover_authority_id == expected.cutover_authority_id and
+        std.mem.eql(
+            u8,
+            &record.cutover_config_fingerprint,
+            &expected.cutover_config_fingerprint,
+        ) and
+        std.mem.eql(
+            u8,
+            &record.cutover_provider_identity,
+            &expected.cutover_provider_identity,
+        ) and
+        std.mem.eql(u8, record.source_kind, expected.source_kind) and
+        std.mem.eql(u8, record.external_table, expected.external_table) and
+        std.mem.eql(u8, record.slot_name, expected.slot_name) and
+        std.mem.eql(u8, record.publication_name, expected.publication_name);
+}
+
 /// Bind scoped admission to the exact managed slot incarnation as well as
 /// the PostgreSQL instance. A new cutover on the same instance needs a handoff.
 pub fn nativeSourceProviderBinding(status: anytype) ![32]u8 {
@@ -1538,11 +1562,20 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, request: anytype) !void
 }
 
 pub fn mutateOnServiceConfirmed(svc: anytype, a: A, write: Write, request: anytype, comptime return_state: bool) !?std.json.Parsed(State) {
+    return mutateObservedOnService(svc, a, write, request, return_state, {});
+}
+
+pub fn mutateOnServiceGuarded(svc: anytype, a: A, write: Write, request: anytype, guard: anytype) !void {
+    _ = try mutateObservedOnService(svc, a, write, request, false, guard);
+}
+
+fn mutateObservedOnService(svc: anytype, a: A, write: Write, request: anytype, comptime return_state: bool, guard: anytype) !?std.json.Parsed(State) {
     try write.validate();
     try request.ensureActive();
     _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, requiredProtocol(write.mutation));
     try svc.ensureLinearizableReadWithContext(request);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    if (comptime @TypeOf(guard) != void) try guard.check(a, store, svc.metadata_group_id);
     const bytes = try store.getSourceControl(a, svc.metadata_group_id, write.table_id, write.source_id);
     defer a.free(bytes);
     var before = try parse(a, bytes);
