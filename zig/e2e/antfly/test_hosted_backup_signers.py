@@ -565,15 +565,39 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert accounted["copies"][1]["status"] == "requires_key"
                 orphan.unlink()
 
+            def write_and_confirm(target, value):
+                changed = requests.post(
+                    target + "/batch",
+                    auth=auth,
+                    json={"inserts": {"row": {"value": value}}},
+                    timeout=15,
+                )
+                if changed.status_code == 409:
+                    # Reconcile an ambiguous commit by reading, never replaying.
+                    assert changed.json()["error"] == (
+                        "native batch outcome unknown; reconcile before replay"
+                    )
+                else:
+                    assert changed.status_code == 201, (
+                        changed.text,
+                        cluster.debug_logs(),
+                    )
+                assert wait_until(
+                    lambda: read(target) == {"value": value}, timeout_s=30
+                ), cluster.debug_logs()
+
             cutover_started = None
             if coordinator == "metadata":
+                # The two archives must contain different source revisions.
+                write_and_confirm(table, 8)
+
                 enrolled = json.loads(required_policy.read_text())
                 enrolled.update(version=2, write_cipher="aes256-gcm")
                 cutover_started = time.monotonic()
                 required_policy.write_text(json.dumps(enrolled))
                 # An earlier process environment can be restored independently
                 # of the deployment-owned publication policy.
-                monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "xchacha20-poly1305")
+                cluster.process_env["ANTFLY_BACKUP_WRITE_CIPHER"] = "xchacha20-poly1305"
                 cluster.cold_restart_metadata_voters()
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path
@@ -585,7 +609,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert "encrypted backup unavailable" in stale_launch.text
                 assert not (repository / "refs" / "withdrawn-launch-cipher").exists()
 
-                monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER")
+                del cluster.process_env["ANTFLY_BACKUP_WRITE_CIPHER"]
                 cluster.cold_restart_metadata_voters()
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path
@@ -600,7 +624,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 )
                 assert not (repository / "refs" / "withdrawn-shard-cipher").exists()
                 cluster.cold_restart_data_voters()
-                assert wait_until(read, timeout_s=45) == {"value": 7}, (
+                assert wait_until(read, timeout_s=45) == {"value": 8}, (
                     cluster.debug_logs()
                 )
                 leader = cluster.current_metadata_leader()
@@ -722,7 +746,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         "connection": BACKUP_CONNECTION,
                         "destination_primary_key_policy_id": key,
                     },
-                    headers={"Idempotency-Key": f"restore-{backup_id}-signatures"},
+                    headers={"Idempotency-Key": f"restore-{backup_id}-{key}"},
                     timeout=18,
                 )
                 last_restore_response = (response.status_code, response.text)
@@ -730,7 +754,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     return None
                 return response.status_code, response.json()
 
-            def recover(backup_id, name, key):
+            def recover(backup_id, name, key, expected=7):
                 admitted = wait_until(
                     lambda: request_restore(backup_id, name, key), timeout_s=65
                 )
@@ -769,13 +793,13 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 }
                 destination = cluster.data_api_urls[0] + name
                 assert wait_until(lambda: read(destination), timeout_s=30) == {
-                    "value": 7
+                    "value": expected
                 }, cluster.debug_logs()
 
             if cutover_started is not None:
                 aes_key = secrets.token_hex(16)
                 _write_keyring(cluster.primary_keyrings / f"{aes_key}.json")
-                recover("signed-aes", destination_name + "-aes", aes_key)
+                recover("signed-aes", destination_name + "-aes", aes_key, expected=8)
                 record_property(
                     "cipher_cutover_to_verified_restore_seconds",
                     round(time.monotonic() - cutover_started, 3),
@@ -831,16 +855,15 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     cluster.data_procs[0].kill()
                     cluster.data_procs[0].wait(timeout=10)
                     cluster.restart_crashed_node(metadata=False, index=0)
-                assert wait_until(read, timeout_s=30) == {"value": 7}, (
-                    cluster.debug_logs()
-                )
+                assert wait_until(read, timeout_s=30) == {
+                    "value": 8 if coordinator == "metadata" else 7
+                }, cluster.debug_logs()
 
             # Lose the signer configuration while retaining the trusted
             # launch requirement. Reads and completed backups remain usable.
-            monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
+            del cluster.process_env["ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG"]
             if coordinator == "metadata":
-                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY")
-                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY")
+                cluster.configure_manifest_verifier(None, None)
             restart_coordinator()
             if coordinator == "metadata":
                 denied_destination = destination_name + "-without-verifier"
@@ -893,10 +916,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             newer = json.loads(required_policy.read_text())
             newer["generation"] += 1
             required_policy.write_text(json.dumps(newer))
-            monkeypatch.setenv(
-                "ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config)
+            cluster.process_env["ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG"] = str(
+                config
             )
-            monkeypatch.delenv("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING")
+            del cluster.process_env["ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING"]
             restart_coordinator()
             denied = publish("stale-signer-config")
             assert denied.status_code == 503, (denied.text, cluster.debug_logs())
@@ -905,6 +928,70 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 in denied.text
             )
             assert not (repository / "refs" / "stale-signer-config").exists()
+
+            if coordinator == "metadata":
+                # The new publication floor must not silently replace the
+                # independently pinned verifier for a retained generation.
+                current_policy = tmp_path / "current-verifier.json"
+                current_policy.write_text(
+                    json.dumps(
+                        {
+                            **json.loads(policy.read_text()),
+                            "generation": newer["generation"],
+                        }
+                    )
+                )
+                cluster.configure_manifest_verifier(current_policy, library)
+                cluster.cold_restart_metadata_voters()
+                historical = destination_name + "-historical"
+                historical_key = secrets.token_hex(16)
+                _write_keyring(cluster.primary_keyrings / f"{historical_key}.json")
+                refused = wait_until(
+                    lambda: request_restore("signed", historical, historical_key),
+                    timeout_s=65,
+                )
+                assert refused is not None, (
+                    last_restore_response,
+                    cluster.debug_logs(),
+                )
+                status, body = refused
+                assert status == 400, body
+                assert body["error"] == "backup generation failed verification"
+                assert "job_id" not in body
+                cluster.configure_manifest_verifier(policy, library)
+                cluster.cold_restart_metadata_voters()
+                recover("signed", historical, historical_key)
+
+                # Prove the committed tables survive loss of repository access
+                # and process-local state, including both archive ciphers.
+                detached = repository.with_name("detached-backups")
+                repository.rename(detached)
+                try:
+                    cluster.cold_restart_metadata_voters()
+                    cluster.cold_restart_data_voters()
+                    assert wait_until(lambda: read() == {"value": 8}, timeout_s=45)
+                    for name, expected in (
+                        (historical, 7),
+                        (destination_name, 7),
+                        (destination_name + "-aes", 8),
+                    ):
+                        for api in cluster.data_api_urls:
+                            assert wait_until(
+                                lambda url=api + name: read(url), timeout_s=45
+                            ) == {"value": expected}, cluster.debug_logs()
+                    # The restored primary must be independently writable.
+                    recovered = cluster.data_api_urls[0] + historical
+                    write_and_confirm(recovered, 9)
+                    cluster.cold_restart_data_voters()
+                    assert wait_until(
+                        lambda: read(recovered) == {"value": 9}, timeout_s=45
+                    )
+                    assert wait_until(lambda: read() == {"value": 8}, timeout_s=45)
+                    assert wait_until(
+                        lambda: read(destination) == {"value": 7}, timeout_s=45
+                    )
+                finally:
+                    detached.rename(repository)
             failed = False
         finally:
             cluster.stop(test_failed=failed)

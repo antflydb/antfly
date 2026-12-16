@@ -379,6 +379,22 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self.previous_data_package = None
         self.restart_crashed_node(metadata=False, index=index)
 
+    def configure_manifest_verifier(
+        self, policy: Path | None, library: str | None, *, retained: Path | None = None
+    ) -> None:
+        """Replace the complete verifier configuration for subsequent node starts."""
+        assert (policy is None) == (library is None)
+        assert retained is None or policy is not None
+        for setting, value in (
+            ("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", policy),
+            ("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library),
+            ("ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES", retained),
+        ):
+            if value is None:
+                self.process_env.pop(setting, None)
+            else:
+                self.process_env[setting] = str(value)
+
     def cold_restart_metadata_voters(self):
         for process in self.metadata_procs:
             process.kill()
@@ -1623,7 +1639,7 @@ def _install_native_archive_signatures(
     ],
 )
 def test_native_encrypted_document_lifecycle(
-    managed_enrollment_cluster, signed_manifest, monkeypatch
+    managed_enrollment_cluster, signed_manifest
 ):
     cluster = managed_enrollment_cluster
     cluster._enroll_store_roots(prepare_pq=True)
@@ -2225,12 +2241,7 @@ def test_native_encrypted_document_lifecycle(
             manifest_policy = _install_native_archive_signatures(
                 cluster, repository, "metadata", library
             )
-            monkeypatch.setenv(
-                "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(manifest_policy)
-            )
-            monkeypatch.setenv(
-                "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library
-            )
+            cluster.configure_manifest_verifier(manifest_policy, library)
             cluster.cold_restart_metadata_voters()
 
             signatures = repository / "attestations" / "v1" / "1" / source_digest
@@ -2323,8 +2334,7 @@ def test_native_encrypted_document_lifecycle(
                     lambda: request_restore_job(accepted_job["job_id"]), timeout_s=20
                 )
                 assert before_restart is not None, cluster.debug_logs()
-                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY")
-                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY")
+                cluster.configure_manifest_verifier(None, None)
                 cluster.cold_restart_metadata_voters()
             staged_keyring.rename(public_keyring)
             if manifest_policy is not None:
@@ -2377,12 +2387,7 @@ def test_native_encrypted_document_lifecycle(
                 assert "job_id" not in refused
                 assert set((repository / "leases").glob("restore-*")) == retained_leases
                 assert rotated_policy is not None
-                monkeypatch.setenv(
-                    "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(rotated_policy)
-                )
-                monkeypatch.setenv(
-                    "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library
-                )
+                cluster.configure_manifest_verifier(rotated_policy, library)
                 cluster.cold_restart_metadata_voters()
                 assert_blocked_after_restart(missing_policy_attempt)
 
@@ -2390,9 +2395,8 @@ def test_native_encrypted_document_lifecycle(
                 retained_policies.write_text(
                     json.dumps({"version": 1, "policy_files": [str(manifest_policy)]})
                 )
-                monkeypatch.setenv(
-                    "ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES",
-                    str(retained_policies),
+                cluster.configure_manifest_verifier(
+                    rotated_policy, library, retained=retained_policies
                 )
                 cluster.cold_restart_metadata_voters()
             completed_job = wait_until(observe_public_restore, timeout_s=100)

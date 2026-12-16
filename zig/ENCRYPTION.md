@@ -1768,6 +1768,34 @@ Both coordinator cases passed in 97.28 seconds on the macOS arm64 package
 with SHA-256 prefix `20d6d198278e`, using OpenSSL 3.5.9.
 [Hosted signer test](e2e/antfly/test_hosted_backup_signers.py)
 
+The stripped macOS arm64 Debug CLI `fe7d33b1ec79` passed the hosted
+metadata drill with distinct row values before and after the switch to
+AES-256-GCM. With both signers offline and the writer pinned to generation
+2, the generation 2 verifier rejected the generation 1 archive before
+job creation. The test explicitly configured the original generation 1
+verifier for recovery and repeated the same request. It did not lower the
+writer generation. After the repository was moved out of reach and all
+metadata and data voters restarted, each of the three data API endpoints
+returned the expected revision for each of three destinations. A new write
+to the historical restore survived another cold data-voter restart while
+the repository remained detached. The source and the first restore kept
+their distinct values. These checks exercise routed API reads. They do not prove a local read on each
+replica. The separate signed cold-worker case passed with a retained
+verifier for an already admitted job under a newer active policy.
+
+Run these checks from `zig/` with the packaged CLI, OpenSSL 3.5 or later
+and its matching shared library. Set `ANTFLY_PQ_OPENSSL` to the executable
+and `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute libcrypto path. Require
+all five cases to pass without skips.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
+  pytest -q -rs \
+  e2e/antfly/test_backup_inspection.py::test_offline_repository_manifest_signatures \
+  e2e/antfly/test_hosted_backup_signers.py::test_hosted_native_backup_round_trips_with_two_signatures \
+  e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle
+```
+
 Qualify routine rotation and signer compromise separately. Before
 re-signing a retained archive after compromise, verify its exact
 manifest and artifact digests against evidence independent of the
