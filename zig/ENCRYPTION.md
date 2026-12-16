@@ -10608,8 +10608,12 @@ inventory audit. Pinned S3 reports replace generic observations for those
 versions. Local tests used simulated AWS responses and real encrypted
 Lite and managed archives. Hosted AWS recovery remains unqualified.
 
-Version 6 joins every EBS snapshot and AWS Backup recovery point to a
-separate local retirement audit of the restored directory stores. Each
+Versions 6 and 7 join every global and regional Compute Engine snapshot,
+EBS snapshot and AWS Backup recovery point to a separate local retirement
+audit of the restored directory stores. The dependency manifest links each
+restored scope to the exact provider resource and recovery report digest.
+Compute Engine receipts pin the project, resource path, immutable ID and
+audited Cloud KMS name. Each
 restore must occur after the provider audit. The local audit precedes
 cold reopen and data verification. Independent restores of the same
 snapshot must report identical envelope digests and copy counts across

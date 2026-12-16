@@ -1595,6 +1595,7 @@ instant snapshots that lack independent key evidence. Keep the keys if any
 check fails. Pin the JSON and inventory digests in the
 [fleet plan](s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
 alongside GCS evidence. The check
-covers Compute Engine storage metadata only. Verify application keys, machine
-images, backup vaults, other projects and actual restore access independently
-before retirement.
+covers Compute Engine storage metadata only. For a version 6 or 7 fleet plan,
+restore every global and regional snapshot and supply an independent local
+directory audit and cold-read receipt in the fleet snapshot report. Verify
+machine images, backup vaults and other projects separately before retirement.

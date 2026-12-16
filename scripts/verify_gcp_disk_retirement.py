@@ -25,6 +25,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlencode
 
+from recovery.snapshots import GCP_DISK as AUDIT
 from recovery.retirement_targets import KMS_KEY, NUMBER, RetirementTargets
 from verify_gcs_retirement import gcs_access_token
 from verify_retained_backup_keys import (
@@ -34,7 +35,6 @@ from verify_retained_backup_keys import (
     unique_fields,
 )
 
-AUDIT = "gcp-disk-retirement"
 NAME = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
 RESOURCE = re.compile(
     rf"(?:(?:zones|regions)/{NAME}/(?:disks|instantSnapshots)|(?:global|regions/{NAME})/snapshots)/{NAME}"

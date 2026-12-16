@@ -592,8 +592,8 @@ IDs. It compares each reported key with all Cloud KMS retirement targets,
 including keys selected only in other projects or GCS scopes. A possible
 project ID versus project number alias blocks clearance. An instant snapshot
 or a missing snapshot scope also blocks clearance. This scope only verifies
-metadata. Run a separate restoration drill for Compute Engine snapshots.
-The AWS snapshot recovery report cannot attest to those restores.
+metadata. Versions 6 and 7 also require a separate restore receipt and
+mounted directory audit for every listed global and regional snapshot.
 
 For a version 3 through 7 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
@@ -891,8 +891,9 @@ EBS, AWS Backup, Raft generations and individual
 directory artifacts remain in the dependency audit and require separate recovery drills. Version 5
 does not require individual restore receipts for those resources.
 
-Use **version 6** to include EBS snapshots and AWS Backup recovery
-points that contain Antfly directory stores. Keep the version 5 fields
+Use **version 6** for Compute Engine snapshots, EBS snapshots or AWS
+Backup recovery points containing Antfly directory stores. A fleet may
+use either provider or both. Keep the version 5 fields
 and add a separate top-level pin for the snapshot report.
 
 ```json
@@ -938,6 +939,29 @@ local audit. Include each copy once, even if two copies share a digest.
   ]
 }
 ```
+
+For Compute Engine, use the project audit's scope ID and inventory
+digest. Replace the AWS `source`, `kms_key_arn` and
+`associated_kms_key_arns` fields in each receipt with the following
+fields. Keep the restore timestamps, local scope, inventory digest
+and all three checks.
+
+```json
+{
+  "source": {
+    "project": "tenant-a",
+    "resource": "regions/us-west1/snapshots/replica-1",
+    "id": "1234567890123456789"
+  },
+  "kms_key_name": "projects/123/locations/us/keyRings/r/cryptoKeys/data/cryptoKeyVersions/2"
+}
+```
+
+For a global snapshot use `global/snapshots/NAME`. Preserve the immutable
+ID as a string and copy the exact audited Cloud KMS name, including any
+version. Use JSON null only when the audited resource uses Google-managed
+encryption and the plan permits it. Live disks remain in the provider
+inventory. Instant snapshots still block verification.
 
 For EBS copy the complete audited list of associated KMS key ARNs.
 For AWS Backup use the owning vault scope and inventory digest, set
@@ -1001,8 +1025,11 @@ blocks retirement even when its inventory is complete.
   `key_dependency_version` to 1 on eligible scopes to require descriptors.
 - `provider_only` marks scopes without an application audit. For GCS,
   include generation restore receipts to collect application keys. For
-  volume snapshots, consult the corresponding restored directory audits.
-  Temporary restore destinations do not count as retained copies.
+  volume snapshots, each verified restored directory scope includes
+  `restored_from`. Match its `scope_id` and `resource` to the provider
+  scope and resource. Check `snapshot_recovery_sha256` against the
+  pinned report. The local components identify database keys inside
+  that snapshot.
 - A null `cipher_scope_complete` means the audit selected keys only.
   `directory_ciphers` lists aggregate suites without assigning them to
   individual keys. Component `recovery_checks` describe required backup
@@ -1016,7 +1043,7 @@ unlisted copy cannot be ruled out from the manifest alone.
 Use **version 7** when the fleet also retains encrypted filesystem
 artifact roots or logical replication spools. Keep the version 6 fields
 and add the following pin. Plans using versions 3 through 6 can add the
-same pin independently, including deployments without AWS snapshots.
+same pin independently, including deployments without volume snapshots.
 
 ```json
 {

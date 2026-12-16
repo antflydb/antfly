@@ -3533,10 +3533,62 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
 
 
+def restored_snapshot(plan, reports, tmp_path, i, name, scope, source, **keys):
+    template = next(s for s in plan["scopes"] if s["id"] == "local")
+    local = "restored-" + name
+    root = str(tmp_path / local)
+    entry = deepcopy(template)
+    entry.update(id=local, report=local + ".json", inventory=local + ".inventory.json")
+    entry["scope"]["directory_envelope_roots"] = [root]
+    digest = f"{100 + i:02x}" * 32
+    item = {
+        "ref": "primary",
+        "format": "directory_key",
+        "owner": "voter",
+        "path": local + "/directory.key",
+        "sha256": digest,
+    }
+    inventory = tmp_path / entry["inventory"]
+    inventory.write_text(json.dumps({"version": 1, "copies": [item]}))
+    entry["inventory_sha256"] = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    plan["scopes"].append(entry)
+    plan["voter_recovery"]["retained_directories"][local] = ["primary"]
+    audit = deepcopy(reports["local"])
+    audit.update(
+        inventory_sha256=entry["inventory_sha256"],
+        directory_envelope_coverage=[
+            {"path": root, "status": "verified", "envelope_count": 1}
+        ],
+        copies=[
+            {
+                "ref": "primary",
+                "format": "directory_key",
+                "expected_sha256": digest,
+                "object_id": digest[:32],
+                "wrapping_key_id": "new",
+                "status": "verified_other_key",
+            }
+        ],
+    )
+    reports[local] = audit
+    return {
+        "scope_id": scope,
+        "inventory_sha256": reports[scope]["inventory_sha256"],
+        "source": source,
+        **keys,
+        "local_scope_id": local,
+        "local_inventory_sha256": entry["inventory_sha256"],
+        "restored_at": reports[scope]["completed_at"],
+        "recovered_at": audit["completed_at"],
+        "cold_reopen": True,
+        "restored": True,
+        "data_verified": True,
+    }
+
+
 @pytest.fixture
 def snapshot_plan(backup_plan, tmp_path):
     plan, reports, _, _, _, publish, now = backup_plan
-    template = next(s for s in plan["scopes"] if s["id"] == "local")
     snapshot = reports["ebs"]["snapshots"][0]
     vault = reports["vaults"]["vaults"][0]
     point = vault["recovery_points"][0]
@@ -3554,59 +3606,18 @@ def snapshot_plan(backup_plan, tmp_path):
             ),
         )
     ):
-        local = "restored-" + scope
-        root = str(tmp_path / local)
-        entry = deepcopy(template)
-        entry.update(
-            id=local, report=local + ".json", inventory=local + ".inventory.json"
-        )
-        entry["scope"]["directory_envelope_roots"] = [root]
-        digest = f"{100 + i:02x}" * 32
-        item = {
-            "ref": "primary",
-            "format": "directory_key",
-            "owner": "voter",
-            "path": local + "/directory.key",
-            "sha256": digest,
-        }
-        inventory = tmp_path / entry["inventory"]
-        inventory.write_text(json.dumps({"version": 1, "copies": [item]}))
-        entry["inventory_sha256"] = hashlib.sha256(inventory.read_bytes()).hexdigest()
-        plan["scopes"].append(entry)
-        plan["voter_recovery"]["retained_directories"][local] = ["primary"]
-        audit = deepcopy(reports["local"])
-        audit.update(
-            inventory_sha256=entry["inventory_sha256"],
-            directory_envelope_coverage=[
-                {"path": root, "status": "verified", "envelope_count": 1}
-            ],
-            copies=[
-                {
-                    "ref": "primary",
-                    "format": "directory_key",
-                    "expected_sha256": digest,
-                    "object_id": digest[:32],
-                    "wrapping_key_id": "new",
-                    "status": "verified_other_key",
-                }
-            ],
-        )
-        reports[local] = audit
         rows.append(
-            {
-                "scope_id": scope,
-                "inventory_sha256": reports[scope]["inventory_sha256"],
-                "source": source,
-                "kms_key_arn": key,
-                "associated_kms_key_arns": [],
-                "local_scope_id": local,
-                "local_inventory_sha256": entry["inventory_sha256"],
-                "restored_at": reports[scope]["completed_at"],
-                "recovered_at": audit["completed_at"],
-                "cold_reopen": True,
-                "restored": True,
-                "data_verified": True,
-            }
+            restored_snapshot(
+                plan,
+                reports,
+                tmp_path,
+                i,
+                scope,
+                scope,
+                source,
+                kms_key_arn=key,
+                associated_kms_key_arns=[],
+            )
         )
     path = tmp_path / "snapshot-drills.json"
     report = {"version": 1, "recovery_identity": "recovery-role", "copies": rows}
@@ -5719,3 +5730,165 @@ def test_resume_rechecks_checkpoint_file_at_completion(
     monkeypatch.setattr(evidence, "match_voter_recovery", replace)
     with pytest.raises(ValueError, match="evidence changed"):
         reconcile(rotation_progress=True, resume_from=checkpoint)
+
+
+@pytest.fixture
+def mixed_snapshots(snapshot_plan, compute_plan, tmp_path):
+    plan, reports, receipts, write, now = snapshot_plan
+    _, _, _, _, publish, _ = compute_plan
+    publish()
+    compute = reports["compute"]
+    for i, copy in enumerate(compute["copies"][2:], 2):
+        receipts["copies"].append(
+            restored_snapshot(
+                plan,
+                reports,
+                tmp_path,
+                i,
+                "compute-" + copy["id"],
+                "compute",
+                dict(
+                    project=compute["project"], resource=copy["resource"], id=copy["id"]
+                ),
+                kms_key_name=copy["kms_key_name"],
+            )
+        )
+
+    def reconcile():
+        publish()
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    return plan, reports, receipts["copies"], reconcile
+
+
+def test_compute_and_aws_snapshot_recovery_preserves_inner_keys(mixed_snapshots):
+    _, reports, rows, reconcile = mixed_snapshots
+    rows.reverse()
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    recovery = result["fleet"]["snapshot_recovery"]
+    assert recovery["copy_count"] == recovery["envelope_count"] == 4
+    scopes = manifest_scopes(result)
+    for row in rows:
+        provider = scopes[row["scope_id"]]
+        assert row["source"] in [r["resource"] for r in provider["resources"]]
+        assert scopes[row["local_scope_id"]]["restored_from"] == {
+            "scope_id": row["scope_id"],
+            "resource": row["source"],
+            "snapshot_recovery_sha256": recovery["sha256"],
+        }
+    assert "restored_from" not in scopes["local"]
+    restored = reports["restored-compute-4"]
+    restored["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    restored["status"] = evidence.DEPENDENCY
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"]["snapshot_recovery"]["status"] == "verified"
+    resources = manifest_scopes(result)["restored-compute-4"]["resources"]
+    assert resources[0]["components"][0]["matched_retiring_keys"] == ["old"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "project",
+        "resource",
+        "id",
+        "disk",
+        "key",
+        "provider",
+        "shared_mount",
+        "cold_reopen",
+        "unverified_inventory",
+        "digest",
+        "old_restore",
+    ],
+)
+def test_compute_snapshot_requires_independent_restored_copy(mixed_snapshots, fault):
+    _, reports, rows, reconcile = mixed_snapshots
+    row = rows[-1]
+    if fault == "missing":
+        rows.pop()
+    elif fault == "duplicate":
+        rows[-1] = rows[-2]
+    elif fault in {"project", "resource", "id"}:
+        row["source"][fault] += "1"
+    elif fault == "disk":
+        row["source"].update(resource="zones/us-west1-a/disks/data", id="1")
+    elif fault == "key":
+        row["kms_key_name"] = row["kms_key_name"].rsplit("/", 1)[0] + "/3"
+    elif fault == "provider":
+        row["kms_key_arn"] = row.pop("kms_key_name")
+    elif fault == "shared_mount":
+        for name in ("local_scope_id", "local_inventory_sha256"):
+            row[name] = rows[0][name]
+    elif fault == "cold_reopen":
+        row["cold_reopen"] = False
+    elif fault == "unverified_inventory":
+        reports["compute"]["incomplete_reasons"] = ["missing snapshot region"]
+    elif fault == "digest":
+        row["inventory_sha256"] = "ab" * 32
+    elif fault == "old_restore":
+        row["restored_at"] = "2001-01-01T00:00:00Z"
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+
+
+def test_compute_snapshot_recovery_without_aws(mixed_snapshots, backup_plan):
+    plan, reports, rows, reconcile = mixed_snapshots
+    archive = backup_plan[3]
+    archive["copies"] = [c for c in archive["copies"] if c["scope_id"] != "s3"]
+    rows[:] = [r for r in rows if r["scope_id"] == "compute"]
+    for name in ("restored-ebs", "restored-vaults"):
+        del plan["voter_recovery"]["retained_directories"][name]
+    plan["scopes"] = [
+        s
+        for s in plan["scopes"]
+        if s["id"]
+        in {"local", "gcs", "compute", "restored-compute-3", "restored-compute-4"}
+    ]
+    plan["fleet_retiring_keys"] = sorted(
+        {k for s in plan["scopes"] for k in s["retiring_keys"]}
+    )
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    assert result["fleet"]["snapshot_recovery"]["copy_count"] == 2
+    # A current local envelope cannot clear a retiring version of the provider key.
+    compute = reports["compute"]
+    target = compute["retiring_keys"][0]
+    compute["copies"][-1].update(kms_key_name=target, required_retiring_keys=[target])
+    compute["status"] = evidence.DEPENDENCY
+    rows[-1]["kms_key_name"] = target
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"]["snapshot_recovery"]["status"] == "verified"
+
+
+def test_compute_snapshot_without_cmek_still_requires_a_restore(mixed_snapshots):
+    plan, reports, rows, reconcile = mixed_snapshots
+    entry = next(s for s in plan["scopes"] if s["id"] == "compute")
+    entry["scope"]["require_cmek"] = reports["compute"]["require_cmek"] = False
+    reports["compute"]["copies"][-1]["kms_key_name"] = None
+    rows[-1]["kms_key_name"] = None
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR
+    assert result["fleet"]["snapshot_recovery"]["copy_count"] == 4
+    del rows[-1]["kms_key_name"]
+    assert reconcile()["status"] == evidence.UNVERIFIED
+
+
+def test_artifact_plan_cannot_omit_compute_snapshots(mixed_snapshots, artifact_plan):
+    _, _, rows, reconcile = mixed_snapshots
+    plan, _, write, _ = artifact_plan
+    write()
+    assert plan["version"] == 7
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"]["artifact_recovery"]["copy_count"] == 3
+    assert result["fleet"]["snapshot_recovery"]["copy_count"] == 4
+    rows.pop()
+    assert reconcile()["status"] == evidence.UNVERIFIED

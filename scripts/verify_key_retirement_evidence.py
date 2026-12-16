@@ -31,8 +31,9 @@ quorum checks, successor-only restarts and a final cluster-wide check.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Use stable, unique key identifiers
-across the fleet for versions 2 through 7. Version 6 adds EBS snapshot and
-AWS Backup recovery point drills with independent restored directory audits.
+across the fleet for versions 2 through 7. Version 6 adds Compute Engine
+snapshot, EBS snapshot and AWS Backup recovery point drills with independent
+restored directory audits.
 Version 7 requires artifact_recovery for every retained filesystem artifact
 and replication spool root. Versions 3 through 6 can opt into this check.
 """
@@ -47,6 +48,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from recovery.evidence import string_set, timestamp
+from recovery.snapshots import (
+    EBS,
+    VAULTS,
+    GCP_DISK,
+    snapshot_identities,
+    snapshot_inventory,
+    snapshot_observation,
+)
 from recovery.rolling import (
     check_rolling_recovery,
     digest as checkpoint_digest,
@@ -75,7 +84,6 @@ from verify_aws_storage_encryption import (
     S3_KMS_ALGORITHMS,
 )
 from verify_gcp_disk_retirement import (
-    AUDIT as GCP_DISK,
     NAME as COMPUTE_NAME,
     inventory_copies as compute_inventory,
 )
@@ -130,8 +138,6 @@ from verify_retained_backup_keys import (
 )
 
 LOCAL = "retained-backup-keys"
-EBS = "ebs-retirement"
-VAULTS = "backup-vault-retirement"
 S3 = "s3-retirement"
 ACCOUNT_SCOPE = ("account_id", "region", "audit_principal")
 SCOPE_FIELDS = {
@@ -456,6 +462,7 @@ class FleetEvidence:
         self.unresolved = []
         self.envelope_bindings = []
         self.directory_paths = {}
+        self.restored_from = None
 
     def components(self, dependencies, *, digest, **resource):
         self._observe(
@@ -530,25 +537,6 @@ def raft_binding(copy):
             identity["phase"] = copy["phase"]
         wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
     return fmt, identity, wrappers
-
-
-def snapshot_identities(report, source):
-    """Join a provider snapshot across independent EBS and vault audits."""
-    if report["audit"] == EBS:
-        yield EBS, report["region"], report["account_id"], source["snapshot_id"]
-        return
-    arn = source["recovery_point_arn"]
-    yield VAULTS, arn
-    # EC2 snapshot ARNs can omit the account. In an owning vault the
-    # audit account identifies that snapshot owner.
-    _, _, service, region, account, resource = arn.split(":", 5)
-    if service == "ec2" and resource.startswith("snapshot/"):
-        yield (
-            EBS,
-            region,
-            account or report["account_id"],
-            resource.removeprefix("snapshot/"),
-        )
 
 
 def retained_bindings(entry, report, scan):
@@ -2084,25 +2072,11 @@ def recovery_rows(recovery, raw):
 
 
 def match_snapshot_recovery(recovery, raw, reports, retained, now):
-    """Join each AWS restore to the independent envelope audit of its mounted copy."""
+    """Join each snapshot restore to the independent envelope audit of its mounted copy."""
     rows = recovery_rows(recovery, raw)
     if not isinstance(retained, dict):
         raise TypeError("invalid retained directories")
-    required = {}
-    for scope, (entry, audit, _) in reports.items():
-        if entry["audit"] == EBS:
-            for snapshot in audit["snapshots"]:
-                required[scope, snapshot["snapshot_id"]] = (
-                    snapshot["kms_key_arn"],
-                    sorted(snapshot["associated_kms_key_arns"]),
-                )
-        elif entry["audit"] == VAULTS:
-            for vault in audit["vaults"]:
-                for point in vault["recovery_points"]:
-                    required[scope, vault["vault_arn"], point["recovery_point_arn"]] = (
-                        point["kms_key_arn"],
-                        [],
-                    )
+    required = snapshot_inventory(reports)
     if not required or len(required) != len(rows):
         raise ValueError("snapshot recovery coverage differs from audited inventory")
 
@@ -2111,8 +2085,6 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         "scope_id",
         "inventory_sha256",
         "source",
-        "kms_key_arn",
-        "associated_kms_key_arns",
         "restored_at",
         "recovered_at",
         "local_scope_id",
@@ -2122,23 +2094,10 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
     restored_envelopes = {}
     envelope_count = 0
     for row in rows:
-        if row.keys() != fields or not isinstance(row["source"], dict):
-            raise ValueError("invalid snapshot recovery observation")
-        scope = row["scope_id"]
-        entry, audit, _ = reports[scope]
-        source = row["source"]
-        if entry["audit"] == EBS and source.keys() == {"snapshot_id"}:
-            identity = scope, source["snapshot_id"]
-        elif entry["audit"] == VAULTS and source.keys() == {
-            "vault_arn",
-            "recovery_point_arn",
-        }:
-            identity = scope, source["vault_arn"], source["recovery_point_arn"]
-        else:
-            raise ValueError("invalid snapshot source")
+        entry, audit, _ = reports[row["scope_id"]]
+        identity, keys = snapshot_observation(entry["audit"], row, fields)
         if (
-            required.pop(identity, None)
-            != (row["kms_key_arn"], sorted(string_set(row["associated_kms_key_arns"])))
+            required.pop(identity, None) != keys
             or row["inventory_sha256"] != entry["inventory_sha256"]
             or any(row[check] is not True for check in checks)
         ):
@@ -2178,9 +2137,17 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
             if copy["format"] == "raft_snapshot"
             and copy["status"] != "destruction_confirmed"
         )
-        for provider_id in snapshot_identities(audit, source):
+        for provider_id in snapshot_identities(audit, row["source"]):
             if restored_envelopes.setdefault(provider_id, envelopes) != envelopes:
                 raise ValueError("conflicting envelope coverage for one snapshot")
+        if scan.resources is not None:
+            # The provider manifest resource and the local audit share this
+            # identity. Publish the link only after all recovery checks pass.
+            scan.restored_from = {
+                "scope_id": row["scope_id"],
+                "resource": row["source"],
+                "snapshot_recovery_sha256": recovery["sha256"],
+            }
         used.add(local)
         envelope_count += len(stores)
 
@@ -2511,7 +2478,7 @@ def reconcile(
                     )
             elif name == "snapshot_recovery":
                 if any(
-                    entry["audit"] in (LOCAL, EBS, VAULTS)
+                    entry["audit"] in (LOCAL, EBS, VAULTS, GCP_DISK)
                     and results[entry["id"]]["status"] == UNVERIFIED
                     for entry in entries
                 ):
@@ -2578,6 +2545,11 @@ def reconcile(
                     "inventory_sha256": results[identity]["inventory_sha256"],
                     "report_sha256": results[identity]["report_sha256"],
                     "resources": scan.resources,
+                    **(
+                        {"restored_from": scan.restored_from}
+                        if scan.restored_from
+                        else {}
+                    ),
                     "provider_only": entry["audit"] in (EBS, VAULTS, GCP_DISK)
                     or (entry["audit"] == GCS and "archive_recoveries" not in entry),
                 }
