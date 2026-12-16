@@ -6158,7 +6158,8 @@ def assert_initial_placement(
 
     def assert_mounted_compaction(stores, group, read_path, *, mode):
         competing = mode == "concurrent-compaction"
-        scheduled = mode == "scheduled-compaction"
+        windowed = mode == "windowed-compaction"
+        scheduled = mode == "scheduled-compaction" or windowed
         threshold = 8
         local, witness, stopped = 100, 101, 102
         candidates = (local, stopped) if competing else (local,)
@@ -6196,6 +6197,47 @@ def assert_initial_placement(
                     break
                 time.sleep(0.1)
             raise AssertionError(f"Data voter {voter} did not report {message}")
+
+        windowed_counter = "compaction-windowed-counter"
+        if windowed:
+            writer = stores[local]["api_url"] + batch_path
+            status, body = json_request(
+                writer,
+                "POST",
+                {"inserts": {windowed_counter: {"count": 0}}, "sync_level": "write"},
+            )
+            assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
+            windowed_command = increment_cutover_counter(windowed_counter)
+            status, body = json_request(
+                writer,
+                "POST",
+                windowed_command,
+                headers={
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": f"issue:{group}",
+                },
+            )
+            assert status == 200, (status, body)
+            key = json.loads(body)["idempotency_key"]
+            assert key.startswith("windowed-v1."), key
+            windowed_identity = {
+                "Content-Type": "application/json",
+                "Idempotency-Key": key,
+            }
+            status, body = json_request(
+                writer, "POST", windowed_command, headers=windowed_identity
+            )
+            assert status == 201 and json.loads(body)["transformed"] == 1, (
+                status,
+                body,
+            )
+            windowed_receipt = json.loads(body)
+            # Leave a later durable effect so replay can detect a second apply.
+            status, body = json_request(writer, "POST", windowed_command)
+            assert status == 201 and json.loads(body)["transformed"] == 1, (
+                status,
+                body,
+            )
 
         # A scheduled run must have more than 256 receipt frames from seed
         # commands alone so snapshot streaming crosses a 64 KiB boundary.
@@ -6385,6 +6427,37 @@ def assert_initial_placement(
                 assert_mixed_document(
                     recovered[voter]["api_url"], unkeyed_counter, 2, False, cold=True
                 )
+        if windowed:
+            for voter in (local, cold_peer):
+                api = recovered[voter]["api_url"]
+                status, body = json_request(
+                    api + batch_path,
+                    "POST",
+                    windowed_command,
+                    headers=windowed_identity,
+                )
+                assert status == 201 and json.loads(body) == windowed_receipt, (
+                    status,
+                    body,
+                    windowed_receipt,
+                )
+                changed = increment_cutover_counter(windowed_counter)
+                changed["transforms"][0]["operations"][0]["value"] = 2
+                status, body = json_request(
+                    api + batch_path, "POST", changed, headers=windowed_identity
+                )
+                assert status == 409, (status, body)
+                assert_mixed_document(api, windowed_counter, 2, False, cold=True)
+            with archive.open("rb") as file:
+                magic = file.read(4)
+            assert magic == b"QRA4", (archive, magic)
+            legacy_archive_bytes = (
+                100 + archive_cut * 36 + ((archive_cut + 15) // 16) * 74
+            )
+            assert archive_bytes < legacy_archive_bytes, (
+                archive_bytes,
+                legacy_archive_bytes,
+            )
         for key, count in counts.items():
             for sequence in range(1, count + 1):
                 status, body = json_request(
@@ -9372,6 +9445,7 @@ def assert_initial_placement(
                                 "mounted-compaction",
                                 "concurrent-compaction",
                                 "scheduled-compaction",
+                                "windowed-compaction",
                             ):
                                 assert_mounted_compaction(
                                     stores,
@@ -11321,6 +11395,13 @@ if __name__ == "__main__":
         help="Run two automatic WAL compactions and verify receipts on a cold quorum",
     )
     qualification.add_argument(
+        "--windowed-receipt-compaction",
+        dest="voter_replacement",
+        action="store_const",
+        const="windowed-compaction",
+        help="Verify a windowed receipt in the sparse archive after automatic compaction and cold recovery",
+    )
+    qualification.add_argument(
         "--compacted-voter-replacement",
         dest="voter_replacement",
         action="store_const",
@@ -11987,6 +12068,10 @@ if __name__ == "__main__":
             elif args.voter_replacement == "concurrent-compaction":
                 print(
                     "Both compacted voters formed a cold quorum and verified all acknowledged writes."
+                )
+            elif args.voter_replacement == "windowed-compaction":
+                print(
+                    "Both cold voters replayed the original windowed receipt and rejected a changed payload after sparse archive compaction."
                 )
             elif args.voter_replacement == "scheduled-compaction":
                 print(

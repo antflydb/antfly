@@ -1466,6 +1466,12 @@ selected snapshot's packed receipts against the equivalent full-frame
 prefix and verifies final counters, exact retry outcomes, and seeded
 documents.
 
+Use `--windowed-receipt-compaction` on the sparse archive build. This
+runs the same compactions and confirms that both cold voters return the
+original windowed result, reject a changed command, and preserve a later
+increment. The selected archive must use QRA4 and occupy fewer bytes
+than the equivalent QRA3 archive for this workload.
+
 The packed identified-record build published fingerprint-bearing records
 in the automatically compacted WAL and preserved exact outcomes through two
 compactions. The same build drained a compacted voter and recovered its
