@@ -8837,6 +8837,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, validated.username, credential_principal, validated.permissions, validated.row_filter, validated.metadata_json, validated.roles);
             identity.live_user_manager = manager;
+            identity.user_instance_id = validated.user_instance_id;
             return identity;
         }
 
@@ -16521,6 +16522,41 @@ pub const ApiHttpServer = struct {
         return self.executePlainPublicTableQueryWithDelivery(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, query_embedding_security_scope, cancellation, response_label, catalog_resolver, null);
     }
 
+    const PublicReadHandoff = struct {
+        const Validation = @import("antfly_local_sources").api_query_response.DeliveryValidation;
+        identity: ?AuthenticatedIdentity,
+        table: []const u8,
+        request: api_operation.RequestContext,
+        parent: ?Validation = null,
+
+        fn check(raw: *anyopaque) !void {
+            const guard: *@This() = @ptrCast(@alignCast(raw));
+            if (guard.parent) |parent| try parent.validate();
+            if (guard.identity) |identity| {
+                if (!permissionsAllow(identity.permissions, .table, guard.table, .read)) return error.Forbidden;
+                if (identity.live_user_manager) |manager| {
+                    if (!try manager.readPolicyCurrent(identity.username, identity.credential_principal, identity.user_instance_id, .{
+                        .table = identity.logicalTableName(guard.table),
+                        .filters = identity.row_filter,
+                        .roles = identity.roles,
+                        .metadata = identity.metadata_json,
+                    })) return error.Forbidden;
+                }
+            }
+            try guard.request.ensureActive();
+        }
+
+        fn finish(guard: *@This(), alloc: std.mem.Allocator, result: query_api.QueryResponse) !query_api.QueryResponse {
+            // Synchronous consumers already crossed the handoff in the encoder.
+            if (result.delivered_bytes == null) {
+                var owned = result;
+                errdefer owned.deinit(alloc);
+                try check(guard);
+            }
+            return result;
+        }
+    };
+
     fn executePlainPublicTableQueryWithDelivery(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
@@ -16632,16 +16668,22 @@ pub const ApiHttpServer = struct {
             attachGraphTableReadAuthorizer(&query_req.req, identity);
         }
         const lake_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
+        var guard = PublicReadHandoff{ .identity = authenticated_identity, .table = table_name, .request = lake_request };
+        var guarded_delivery = delivery;
+        if (guarded_delivery) |*sink| {
+            guard.parent = sink.authorization;
+            sink.authorization = .{ .ptr = &guard, .check = PublicReadHandoff.check };
+        }
         if (try self.queryTableDefinition(resolver.arena, resolver, table_name, lake_request)) |table| {
-            if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, delivery, resolver.lake_scope)) |result| return result;
+            if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, guarded_delivery, resolver.lake_scope)) |result| return guard.finish(alloc, result);
         }
         if (query_req.req.remote_snapshot != null and query_req.req.native_query_cut == null) return error.InvalidQueryRequest;
         // Source-program preparation is a physical delivery choice, not a
         // change to every ordinary public query. Wire consumers keep the native
         // reader's owned-response shortcut; lake delivery was handled above.
-        const native_delivery = if (delivery) |sink| (if (sink.typed_result != null) sink else null) else null;
+        const native_delivery = if (guarded_delivery) |sink| (if (sink.typed_result != null) sink else null) else null;
         if (native_delivery != null) try query_req.prepareEncodedDelivery(alloc);
-        return (queryWithTransientReadRetryAndDelivery(
+        const result = (queryWithTransientReadRetryAndDelivery(
             alloc,
             self.sharedApiIo(),
             source,
@@ -16662,6 +16704,7 @@ pub const ApiHttpServer = struct {
             error.InvalidArgument => return error.InvalidQueryRequest,
             else => return err,
         }) orelse return error.TableNotFound;
+        return guard.finish(alloc, result);
     }
 
     const CatalogGraphReadContext = struct {
@@ -24503,6 +24546,7 @@ pub const ApiHttpServer = struct {
             error.LibpqUnavailable => try contextualForeignSourceFailureResponse(self.alloc, table_name, .driver),
             error.ObjectTableJoinUnsupported => try contextual_operations.textAlloc(self.alloc, 400, "object table joins are not supported"),
             error.Forbidden => try contextual_operations.jsonErrorAlloc(self.alloc, 403, "forbidden"),
+            error.RowPolicyCatalogChanged => try contextual_operations.jsonErrorAlloc(self.alloc, 409, "row policy publication changed"),
             error.RetainedQuerySnapshotUnavailable => contextual_operations.jsonWithStatus(409, try self.alloc.dupe(u8, public_table_http.retained_snapshot_unavailable_body), false),
             error.PreparedGenerationChanged, error.CatalogGenerationChanged, error.TableGenerationChanged, error.LakeSourceOwnerRequired => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .storage_read_temporarily_unavailable),
             error.InvalidCatalogName => try contextual_operations.jsonErrorAlloc(self.alloc, 400, "invalid table target"),
@@ -31629,6 +31673,7 @@ pub fn normalizeQueryEmbeddingOperationalError(err: anyerror) ?anyerror {
 }
 
 pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
+    if (err == error.Forbidden or err == error.RowPolicyCatalogChanged) return err;
     if (err == error.RetainedQuerySnapshotUnavailable) return err;
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
     if (err == error.ValueSearchRequiresScan or err == error.ValueSearchLimitExceeded or err == error.MetricNotReady or err == error.MetricStale or err == error.DecisionLimitExceeded) return err;
@@ -46823,6 +46868,8 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.UnknownGroup, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.ReadIndexTimeout, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.ReadRequiresPrimary, .status = 503, .body = "", .json = true, .unavailable_code = "read_requires_primary", .unavailable_message = "read requires primary" },
+        .{ .query_error = error.Forbidden, .status = 403, .body = "{\"error\":\"forbidden\"}", .json = true },
+        .{ .query_error = error.RowPolicyCatalogChanged, .status = 409, .body = "{\"error\":\"row policy publication changed\"}", .json = true },
         .{ .query_error = error.RetainedQuerySnapshotUnavailable, .status = 409, .body = "{\"error\":\"retained_query_snapshot_unavailable\"}", .json = true },
         .{ .query_error = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.StorageKernelOwnerStaleDescriptor, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
@@ -60538,6 +60585,7 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
     owned.is_internal_service = value.is_internal_service;
     owned.mcp_creation_discovery = value.mcp_creation_discovery;
     owned.live_user_manager = value.live_user_manager;
+    owned.user_instance_id = value.user_instance_id;
     owned.bound_policy_roles = value.bound_policy_roles;
     for (value.catalog_aliases) |alias| try appendCatalogAlias(alloc, &owned, alias.logical, alias.physical);
     return owned;
@@ -60733,9 +60781,40 @@ test "system catalog physical aliases retain live permission revocation after cl
     var cloned = (try cloneCatalogIdentity(alloc, identity)).?;
     defer cloned.deinit(alloc);
     try std.testing.expect(try tablePermissionCurrentlyAllowed(cloned, "table:stable", .read));
+    var guard = ApiHttpServer.PublicReadHandoff{ .identity = cloned, .table = "table:stable", .request = .{} };
+    try ApiHttpServer.PublicReadHandoff.check(&guard);
+    const table = "unrelated";
+    try auth.manager.setRowFilter("reader", table, "{\"term\":{\"team\":\"other\"}}");
+    try ApiHttpServer.PublicReadHandoff.check(&guard);
+    try auth.manager.setRowFilter("reader", "*", "{\"term\":{\"team\":\"engineering\"}}");
+    try std.testing.expect(try tablePermissionCurrentlyAllowed(cloned, "table:stable", .read));
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.PublicReadHandoff.check(&guard));
+    const narrower = usermgr.RowFilterEntry{ .table = @constCast("*"), .filter = @constCast("{\"term\":{\"region\":\"west\"}}") };
+    var key = try auth.manager.createApiKey("reader", "dashboard", &.{}, &.{narrower}, null);
+    defer key.deinit(alloc);
+    var admitted = try auth.manager.validateApiKey(key.key.key_id, key.key_secret);
+    defer admitted.deinit(alloc);
+    const principal = try std.fmt.allocPrint(alloc, "api-key:{s}", .{key.key.key_id});
+    defer alloc.free(principal);
+    const policy: usermgr.UserManager.ReadPolicy = .{
+        .table = cloned.logicalTableName("table:stable"),
+        .filters = admitted.row_filter,
+        .metadata = admitted.metadata_json,
+        .roles = admitted.roles,
+    };
+    try std.testing.expectEqualSlices(u8, &user.instance_id, &admitted.user_instance_id);
+    try std.testing.expect(try auth.manager.readPolicyCurrent("reader", principal, admitted.user_instance_id, policy));
+    try std.testing.expect(!try auth.manager.readPolicyCurrent("reader", principal, @as([16]u8, @splat(0)), policy));
+    try auth.manager.removeRowFilter("reader", "*");
+    try std.testing.expect(!try auth.manager.readPolicyCurrent("reader", principal, admitted.user_instance_id, policy));
+    try ApiHttpServer.PublicReadHandoff.check(&guard);
     try std.testing.expect(!try tablePermissionCurrentlyAllowed(cloned, "table:stable", .write));
     try auth.manager.removePermissionFromUser("reader", "\x00catalog:9:analytics6:public*", .table);
     try std.testing.expect(!try tablePermissionCurrentlyAllowed(cloned, "table:stable", .read));
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.PublicReadHandoff.check(&guard));
+    try std.testing.expect(normalizeQueryOperationalError(error.Forbidden).? == error.Forbidden);
+    try std.testing.expect(normalizeQueryOperationalError(error.RowPolicyCatalogChanged).? == error.RowPolicyCatalogChanged);
+    try std.testing.expectError(error.Forbidden, guard.finish(alloc, .{ .json = try alloc.dupe(u8, "{}") }));
 }
 
 test "system catalog restore listing shares one projection and honors legacy renames" {

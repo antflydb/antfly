@@ -32549,6 +32549,23 @@ fn implementationTests() type {
                         try std.testing.expectError(error.CatalogGenerationChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                         try std.testing.expect(!started);
                         second.start_key = "m";
+                        const Authorization = struct {
+                            fn check(raw: *anyopaque) !void {
+                                const revoked: *bool = @ptrCast(raw);
+                                if (revoked.*) return error.Forbidden;
+                            }
+                        };
+                        var denied = false;
+                        try std.testing.expectError(error.Forbidden, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), .{
+                            .ptr = &started,
+                            .start_fn = Sink.start,
+                            .write_fn = Sink.write,
+                            .authorization = .{ .ptr = &denied, .check = Authorization.check },
+                            .spill_io = std.testing.io,
+                            .consume_columns = true,
+                            .hydrator = .{ .ptr = &denied, .load = Sink.hydrate, .release = Sink.release },
+                        }));
+                        try std.testing.expect(denied and !started);
                         // The first validation can still succeed. Change
                         // authority while preparing the response on disk.
                         try std.testing.expect(!revoke.*);

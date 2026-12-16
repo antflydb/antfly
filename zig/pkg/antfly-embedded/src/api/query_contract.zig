@@ -4715,7 +4715,7 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         const empty = try alloc.alloc(u8, 0);
         errdefer alloc.free(empty);
         if (req.cancellation) |token| try token.check();
-        if (validation) |guard| try guard.validate();
+        try validateHandoff(validation, delivery);
         try sink.start_fn(sink.ptr, plan.length);
         var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
         output.init(sink);
@@ -4807,17 +4807,13 @@ pub fn encodeQueryResponsesWithDelivery(
     return encodeValidatedQueryResponses(alloc, table_name, req, execution_meta, result, delivery, null);
 }
 
-/// Run exactly once at the handoff to the consumer, after potentially
-/// slow hydration, serialization or spill preparation. The producer owns
-/// this callback and keeps the read leases alive through the handoff.
-pub const DeliveryValidation = struct {
-    ptr: *anyopaque,
-    check: *const fn (*anyopaque) anyerror!void,
+pub const DeliveryValidation = @import("query_response.zig").DeliveryValidation;
 
-    fn validate(self: @This()) !void {
-        try self.check(self.ptr);
-    }
-};
+fn validateHandoff(validation: ?DeliveryValidation, delivery: ?@import("query_response.zig").Delivery) !void {
+    // Remote owner validation may block. Recheck the local principal last.
+    if (validation) |owner| try owner.validate();
+    if (delivery) |sink| if (sink.authorization) |auth| try auth.validate();
+}
 
 pub fn encodeValidatedQueryResponses(
     alloc: std.mem.Allocator,
@@ -4904,7 +4900,7 @@ pub fn encodeValidatedQueryResponses(
             if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
                 if (sink.hydrator != null) return error.InvalidArgument;
                 if (req.cancellation) |token| try token.check();
-                if (validation) |guard| try guard.validate();
+                try validateHandoff(validation, delivery);
                 target.consume(target.ptr, .{ .result = query_results[0], .encoded_sources = encoded_sources }) catch return error.QueryDeliveryFailed;
                 delivered = 0;
                 break :blk try alloc.alloc(u8, 0);
@@ -4955,7 +4951,9 @@ pub fn encodeValidatedQueryResponses(
     };
 
     errdefer alloc.free(response_json);
-    if (delivered == null) if (validation) |guard| try guard.validate();
+    // Buffered replies still belong to the caller. Its public handoff
+    // checks the principal after this function and the read source return.
+    if (delivered == null) try validateHandoff(validation, null);
     return .{
         .delivered_bytes = delivered,
         .identity_read_generation = result.identity_read_generation orelse req.identity_read_generation,
