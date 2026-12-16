@@ -210,11 +210,27 @@ def checkpoint_summary(path):
     }
     timings = {key: [] for keys in stages.values() for key in keys}
     kinds = {}
+    # Older logs identify a build only by (generation, sequence, kind).
+    # Two tables can reuse the same values. Exclude ambiguous pairs.
+    starts = {}
+    outputs = {}
+    build_marker = "dense posting checkpoint build started "
+    handoff_marker = "dense checkpoint handoff "
     with path.open(errors="replace") as lines:
         for line in lines:
+            if build_marker in line or handoff_marker in line:
+                record = dict(re.findall(r"(\w+)=(\w+)", line))
+                key = tuple(record.get(k) for k in ("generation", "sequence", "kind"))
+                if None not in key:
+                    if build_marker in line:
+                        starts.setdefault(key, []).append(
+                            int(record["wal_prefix_bytes"])
+                        )
+                    else:
+                        outputs.setdefault(key, []).append(int(record["written_bytes"]))
             if "dense checkpoint " not in line:
                 continue
-            if "dense checkpoint handoff " not in line:
+            if handoff_marker not in line:
                 for marker, keys in stages.items():
                     if marker in line:
                         for key in keys:
@@ -223,7 +239,7 @@ def checkpoint_summary(path):
                                 timings[key].append(int(match[1]) / 1e6)
                         break
                 continue
-            kind = re.search(r"\bkind=(full|delta)\b", line)
+            kind = re.search(r"\bkind=(\w+)\b", line)
             bucket = kinds.setdefault(
                 kind[1] if kind else "unknown", {"count": 0, "written_bytes": 0}
             )
@@ -233,7 +249,21 @@ def checkpoint_summary(path):
             written += int(fields["written_bytes"])
             bucket["count"] += 1
             bucket["written_bytes"] += int(fields["written_bytes"])
+    pairs = [
+        (starts[key][0], values[0])
+        for key, values in outputs.items()
+        if len(values) == 1 and len(starts.get(key, ())) == 1 and starts[key][0] > 0
+    ]
+    wal = sum(x for x, _ in pairs)
+    published = sum(y for _, y in pairs)
     return {
+        "wal_comparison": {
+            "pairs": len(pairs),
+            "excluded_handoffs": len(waits) - len(pairs),
+            "prefix_bytes": wal,
+            "written_bytes": published,
+            "segment_per_wal_byte": published / wal if wal else None,
+        },
         "count": len(waits),
         "by_kind": kinds,
         "stages_ms": {

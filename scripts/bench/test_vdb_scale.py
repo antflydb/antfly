@@ -147,6 +147,29 @@ class ScaleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 serving_counts(bad)
 
+    def test_checkpoint_ratio_excludes_ambiguous_empty_and_abandoned_builds(self):
+        start = "dense posting checkpoint build started generation={} sequence=9 kind=delta wal_prefix_bytes={}\n"
+        end = "dense checkpoint handoff generation={} sequence=9 kind=delta completed_wait_ns=0 install_ns=0 written_bytes={}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_text(
+                start.format(1, 20)
+                + start.format(2, 1)
+                + start.format(2, 2)
+                + end.format(1, 80)
+                + end.format(2, 900)
+                + start.format(3, 0)
+                + end.format(3, 7)
+                + start.format(4, 1000)
+                + end.format(5, 8)
+            )
+            rec = checkpoint_summary(path)
+            self.assertEqual(rec["written_bytes"], 995)
+            ratio = rec["wal_comparison"]
+            self.assertEqual(ratio["pairs"], 1)
+            self.assertEqual(ratio["excluded_handoffs"], 3)
+            self.assertEqual(ratio["segment_per_wal_byte"], 4)
+
     def test_mixed_document(self):
         r = row(987, "abc")
         self.assertEqual(r["_embeddings"], {"vec": "abc"})
