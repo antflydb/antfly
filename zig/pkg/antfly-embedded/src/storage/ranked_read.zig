@@ -1,0 +1,103 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Sequential local operations on a single ranked statement. Only the
+//! physical owner sees the DB and its transaction. The caller holds the
+//! database lease and the prepared request until release.
+const std = @import("std");
+const types = @import("db/types.zig");
+const callbacks = @import("../runtime_callback_abi.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Read = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+    boundary_dispatch: Abi.Dispatch = Abi.local_dispatch,
+    read_revision: u64,
+    target_revision: u64,
+    schema_version: ?u32,
+    identity_generation: u64,
+
+    pub const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
+    pub const VTable = struct {
+        field: *const fn (*anyopaque, usize) anyerror!?[]const u8,
+        stats: *const fn (*anyopaque, Allocator, usize) anyerror!Stats,
+        search: *const fn (*anyopaque, Allocator, []const Stats) anyerror!types.SearchResult,
+        release: *const fn (*anyopaque) void,
+    };
+    const Abi = callbacks.Boundary(VTable);
+
+    pub fn componentField(self: Read, i: usize) !?[]const u8 {
+        return Abi.call("field", self.boundary_dispatch, self.vtable.field, .{ self.ptr, i });
+    }
+    pub fn componentStats(self: Read, a: Allocator, i: usize) !Stats {
+        return Abi.call("stats", self.boundary_dispatch, self.vtable.stats, .{ self.ptr, a, i });
+    }
+    pub fn search(self: Read, a: Allocator, lists: []const Stats) !types.SearchResult {
+        var result = try Abi.call("search", self.boundary_dispatch, self.vtable.search, .{ self.ptr, a, lists });
+        errdefer result.deinit();
+        if (result.read_revision != self.read_revision or result.target_revision != self.target_revision)
+            return error.CatalogGenerationChanged;
+        return result;
+    }
+    pub fn deinit(self: Read) void {
+        Abi.call("release", self.boundary_dispatch, self.vtable.release, .{self.ptr}) catch unreachable;
+    }
+
+    pub fn capture(a: Allocator, db: anytype, fence: anytype, input: @import("statement_read_fence.zig").RankedInput) !Read {
+        const DB = @TypeOf(db.*);
+        const Owner = struct {
+            alloc: Allocator,
+            pin: DB.RankedStatement,
+            fn from(raw: *anyopaque) *@This() {
+                return @ptrCast(@alignCast(raw));
+            }
+            fn field(raw: *anyopaque, i: usize) !?[]const u8 {
+                return from(raw).pin.componentField(i);
+            }
+            fn stats(raw: *anyopaque, alloc: Allocator, i: usize) !Stats {
+                return from(raw).pin.componentStats(alloc, i);
+            }
+            fn rank(raw: *anyopaque, alloc: Allocator, lists: []const Stats) !types.SearchResult {
+                const page = try from(raw).pin.searchShard(alloc, lists);
+                return page.result;
+            }
+            fn release(raw: *anyopaque) void {
+                const self = from(raw);
+                self.pin.deinit();
+                self.alloc.destroy(self);
+            }
+        };
+        const target = try db.statementFenceSequence(fence);
+        const owner = try a.create(Owner);
+        errdefer a.destroy(owner);
+        owner.* = .{ .alloc = a, .pin = try db.captureRankedStatementAtFence(a, input.request, fence) };
+        errdefer owner.pin.deinit();
+        const schema = owner.pin.schemaVersion();
+        if (input.schema_version != null and input.schema_version != schema) return error.SchemaVersionChanged;
+        // An earlier local view needs a shared frontier certificate to
+        // participate in a distributed cut. Never silently combine it.
+        if (owner.pin.revision() < target) return error.IndexRebuilding;
+        if (owner.pin.revision() != target or try db.statementFenceSequence(fence) != target) return error.CatalogGenerationChanged;
+        return .{
+            .ptr = owner,
+            .vtable = &.{ .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .release = Owner.release },
+            .read_revision = owner.pin.revision(),
+            .target_revision = target,
+            .schema_version = schema,
+            .identity_generation = owner.pin.identity(),
+        };
+    }
+};

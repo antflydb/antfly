@@ -25,6 +25,18 @@ pub const GraphRead = @import("cypher_read.zig").Read;
 pub const GraphStatement = @import("cypher_read.zig").Statement;
 pub const GraphTable = @import("cypher_read.zig").Table;
 
+/// A coordinator prepares the request before taking any fence. Its
+/// immutable inputs and cancellation signal belong to the ranked lease,
+/// independently of the shorter-lived capture and transport buffers.
+pub const RankedInput = struct {
+    table: []const u8,
+    table_id: u64,
+    schema_version: ?u32,
+    request: types.SearchRequest,
+};
+
+pub const RankedRead = @import("ranked_read.zig").Read;
+
 pub const Fence = struct {
     /// Opt in only when a deferred graph cut's validate operation finalizes
     /// this fence's admission proof. Custom fences retain explicit validation.
@@ -41,6 +53,7 @@ pub const Fence = struct {
         capture_snapshot_with_graphs: ?*const fn (*anyopaque, std.mem.Allocator, []const []const u8) anyerror!Snapshot = null,
         capture_graph: ?*const fn (*anyopaque, std.mem.Allocator, @import("cypher_read.zig").Input) anyerror!@import("cypher_read.zig").Read = null,
         release: *const fn (*anyopaque) void,
+        capture_ranked: ?*const fn (*anyopaque, std.mem.Allocator, RankedInput) anyerror!RankedRead = null,
     };
     const Abi = callbacks.Boundary(VTable);
 
@@ -65,6 +78,11 @@ pub const Fence = struct {
         const capture = self.vtable.capture_snapshot orelse return error.SqlStatementSnapshotRequired;
         return Abi.call("capture_snapshot", self.boundary_dispatch, capture, .{ self.ptr, alloc });
     }
+    pub fn captureRanked(self: Fence, alloc: std.mem.Allocator, input: RankedInput) !RankedRead {
+        const capture = self.vtable.capture_ranked orelse return error.UnsupportedQueryRequest;
+        return Abi.call("capture_ranked", self.boundary_dispatch, capture, .{ self.ptr, alloc, input });
+    }
+
     pub fn captureGraph(self: Fence, alloc: std.mem.Allocator, input: @import("cypher_read.zig").Input) !@import("cypher_read.zig").Read {
         const capture = self.vtable.capture_graph orelse return error.CypherSnapshotRequired;
         return Abi.call("capture_graph", self.boundary_dispatch, capture, .{ self.ptr, alloc, input });

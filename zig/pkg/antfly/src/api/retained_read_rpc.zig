@@ -140,7 +140,11 @@ pub fn errorStatus(err: anyerror) u16 {
 }
 
 pub const Request = struct {
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open },
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search },
+    ranked_body: ?[]const u8 = null,
+    ranked_capture: ?registry.Token = null,
+    ranked_component: ?usize = null,
+    ranked_lists: ?[]const @FieldType(types.SearchRequest, "distributed_text_stats") = null,
     schema_version: u32,
     frozen: ?reads.FrozenBinding = null,
     graph_indexes: []const []const u8 = &.{},
@@ -194,7 +198,7 @@ pub const Request = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            const omit = ((comptime std.mem.eql(u8, field, "frozen")) and self.frozen == null) or (comptime std.mem.eql(u8, field, "graph_indexes")) and self.graph_indexes.len == 0 or
+            const omit = (comptime std.mem.startsWith(u8, field, "ranked_")) and @field(self, field) == null or ((comptime std.mem.eql(u8, field, "frozen")) and self.frozen == null) or (comptime std.mem.eql(u8, field, "graph_indexes")) and self.graph_indexes.len == 0 or
                 (comptime std.mem.eql(u8, field, "graph")) and self.graph == null or
                 (comptime std.mem.eql(u8, field, "graph_page_request")) and self.graph_page_request == null or
                 (comptime std.mem.eql(u8, field, "required_sql_indexes")) and self.required_sql_indexes.len == 0;
@@ -212,6 +216,7 @@ pub const Request = struct {
 const native_page = @import("retained_read_page.zig");
 
 pub const Response = struct {
+    ranked_revision: ?owner_mod.Owner.RankedRevision = null,
     graph_page: ?GraphRead.Page = null,
     text_filter_digest: ?[32]u8 = null,
     required_indexes_digest: ?[32]u8 = null,
@@ -227,7 +232,7 @@ pub const Response = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            const omit = (comptime std.mem.eql(u8, field, "graph_page")) and self.graph_page == null or
+            const omit = (comptime std.mem.eql(u8, field, "ranked_revision")) and self.ranked_revision == null or (comptime std.mem.eql(u8, field, "graph_page")) and self.graph_page == null or
                 (comptime std.mem.eql(u8, field, "text_filter_digest")) and self.text_filter_digest == null or
                 (comptime std.mem.eql(u8, field, "required_indexes_digest")) and self.required_indexes_digest == null;
             if (!omit) {
@@ -245,6 +250,10 @@ pub const Response = struct {
 pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request) ![]u8 {
     if ((input.operation == .open_frozen) != (input.frozen != null)) return error.InvalidRetainedReadQuery;
     if (input.operation != .open and input.required_sql_indexes.len != 0) return error.InvalidRetainedReadQuery;
+    if ((input.operation == .ranked_prepare) != (input.ranked_body != null) or
+        (input.operation == .ranked_pin) != (input.ranked_capture != null) or
+        (input.operation == .ranked_stats) != (input.ranked_component != null) or
+        (input.operation == .ranked_search) != (input.ranked_lists != null)) return error.InvalidRetainedReadQuery;
     if (input.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
     if (input.lease_ms == 0 or input.lease_ms > max_lease_ms) return error.InvalidRetainedReadLease;
     const deadline = time.monotonicNs() +| @as(u64, input.lease_ms) * std.time.ns_per_ms;
@@ -309,6 +318,23 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             errdefer alloc.free(response);
             try owner.registry.renewSnapshot(input.token orelse return error.InvalidRetainedReadToken, scope, input.connection, time.monotonicNs(), deadline);
             return response;
+        },
+        .ranked_prepare => {
+            const token = try owner.prepareRanked(scope, input.connection, table, input.ranked_body.?, deadline);
+            errdefer owner.registry.close(token, scope) catch {};
+            return encode(alloc, .{ .token = token });
+        },
+        .ranked_pin => {
+            const revision = try owner.pinRanked(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_capture.?);
+            return encode(alloc, .{ .ranked_revision = revision });
+        },
+        .ranked_stats, .ranked_search => {
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = max_response_bytes };
+            return (if (input.ranked_component) |i| owner.rankedStats(scope, token, budget.allocator(), i) else owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?)) catch |err| {
+                if (budget.exhausted) return error.RetainedReadPageTooLarge;
+                return err;
+            };
         },
         .graph_snapshot => {
             const graph = input.graph orelse return error.InvalidRetainedReadQuery;

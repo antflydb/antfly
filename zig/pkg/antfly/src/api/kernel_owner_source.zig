@@ -11770,6 +11770,34 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .ptr = retained, .vtable = &.{ .invoke = RoutedGraphRead.invoke, .invoke_typed = RoutedGraphRead.invokeTyped, .release = RoutedGraphRead.close, .open_sql = RoutedGraphRead.openSql } };
         }
 
+        fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.RankedInput) !RoutedRankedRead.Read {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (input.table_id != self.route.table_id or !std.mem.eql(u8, input.table, self.table)) return error.CatalogGenerationChanged;
+            const authority = try self.snapshotAuthority();
+            try validateLocal(self);
+            const native = try self.native.captureRanked(alloc, input);
+            errdefer native.deinit();
+            try validateLocal(self);
+            var owner = self.owner.cloneRead();
+            errdefer owner.deinit();
+            const name = try alloc.dupe(u8, self.table);
+            errdefer alloc.free(name);
+            var route = self.route;
+            route.admission_cancellation = .none;
+            route.admission_deadline_ns = null;
+            route.admission_deadline_io = null;
+            const retained = try alloc.create(RoutedRankedRead);
+            retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
+            return .{
+                .ptr = retained,
+                .vtable = &.{ .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .release = RoutedRankedRead.close },
+                .read_revision = native.read_revision,
+                .target_revision = native.target_revision,
+                .identity_generation = native.identity_generation,
+                .schema_version = native.schema_version,
+            };
+        }
+
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
             if (self.frozen_proof) |proof| return .{ .certified = proof };
             if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local)
@@ -11887,6 +11915,52 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
+    const RoutedRankedRead = struct {
+        const Read = @import("antfly_local_sources").storage_statement_read_fence.RankedRead;
+        alloc: std.mem.Allocator,
+        source: *ProvisionedKernelOwnerSource,
+        owner: Lease,
+        native: Read,
+        route: metadata_api.CatalogRouteFence,
+        group: u64,
+        table: []u8,
+        cancellation: ?db_types.CancellationToken,
+        deadline_ns: ?u64,
+        authority: RoutedStatementSnapshot.Authority,
+
+        fn check(self: *@This()) !void {
+            try RoutedStatementSnapshot.checkAuthority(self, .{ .execution_deadline_ns = self.deadline_ns, .cancellation = self.cancellation });
+        }
+        fn field(raw: *anyopaque, i: usize) !?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            return self.native.componentField(i);
+        }
+        fn stats(raw: *anyopaque, a: std.mem.Allocator, i: usize) !Read.Stats {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            const values = try self.native.componentStats(a, i);
+            errdefer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, values);
+            try self.check();
+            return values;
+        }
+        fn search(raw: *anyopaque, a: std.mem.Allocator, lists: []const Read.Stats) !db_types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            var result = try self.native.search(a, lists);
+            errdefer result.deinit();
+            try self.check();
+            return result;
+        }
+        fn close(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.native.deinit();
+            self.owner.deinit();
+            self.alloc.free(self.table);
+            self.alloc.destroy(self);
+        }
+    };
+
     const RoutedStatementSnapshot = struct {
         alloc: std.mem.Allocator,
         source: *ProvisionedKernelOwnerSource,
@@ -11902,6 +11976,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         const Authority = union(enum) { standalone, certified: read_gate.ReadSafetyBarrier.FrozenProof };
 
         fn check(self: *@This(), request: db_types.ScanOptions) !void {
+            return checkAuthority(self, request);
+        }
+        fn checkAuthority(self: anytype, request: db_types.ScanOptions) !void {
             if (self.cancellation) |token| try token.check();
             const now = platform_time.monotonicNs();
             if (self.deadline_ns) |deadline| if (now >= deadline) return error.DeadlineExceeded;
@@ -12041,7 +12118,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         } else if (self.read_safety_barrier.vtable.capture_frozen) |capture_proof|
             retained.frozen_proof = try capture_proof(self.read_safety_barrier.ptr, group);
         try RetainedStatementFence.validateLocal(retained);
-        return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .native_sequence = RetainedStatementFence.nativeSequence, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_snapshot_with_graphs = RetainedStatementFence.captureSnapshotWithGraphs, .capture_graph = RetainedStatementFence.captureGraph, .release = RetainedStatementFence.release } };
+        return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .native_sequence = RetainedStatementFence.nativeSequence, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_snapshot_with_graphs = RetainedStatementFence.captureSnapshotWithGraphs, .capture_graph = RetainedStatementFence.captureGraph, .capture_ranked = RetainedStatementFence.captureRanked, .release = RetainedStatementFence.release } };
     }
 
     fn prepareRetainedScanRead(self: *ProvisionedKernelOwnerSource, group: u64, from: []const u8, to: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !void {

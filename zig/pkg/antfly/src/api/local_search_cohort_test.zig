@@ -75,7 +75,7 @@ fn statsAllocationFailure(a: std.mem.Allocator) !void {
     return error.MissingStats;
 }
 
-pub fn rankedAggregation() !void {
+pub fn rankedAggregation(comptime Pin: type) !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
@@ -91,11 +91,85 @@ pub fn rankedAggregation() !void {
     try groupedParents(true, .unit_numeric);
     try groupedParents(true, .unit_rows);
     try groupedParents(true, .unit_keys);
-    try checkOwnerPair(false);
-    try checkOwnerPair(true);
+    try checkOwnerPair(Pin, false);
+    try checkOwnerPair(Pin, true);
 }
 
-fn checkOwnerPair(reopen: bool) !void {
+const WirePeer = struct {
+    const http = @import("antfly_local_sources").common_http_http_common;
+    const registry = @import("../storage/retained_read_registry.zig");
+    const types = db_mod.types;
+    const metadata = @import("../metadata/api.zig");
+    const native = @import("antfly_local_sources").storage_statement_read_fence;
+    const reads = @import("antfly_local_sources").api_table_read_source;
+    const rpc = @import("retained_read_rpc.zig");
+    const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 5, .route = .{ .group_id = 34, .range_id = 34, .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
+    db: *db_mod.DB,
+    lifetime: *registry.Registry,
+    held: ?db_mod.DB.StatementReadFence = null,
+
+    fn capture(ptr: *anyopaque, _: std.mem.Allocator, _: metadata.CatalogRouteFence, _: u64, _: []const u8, _: types.ScanOptions, _: @import("../raft/read_gate.zig").ReadConsistency) !?reads.StatementReadFence {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.held = (try self.db.tryStatementReadFence()) orelse return null;
+        return .{ .ptr = ptr, .vtable = &.{ .validate = validate, .capture_ranked = pin, .open = open, .release = release } };
+    }
+    fn validate(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        _ = try self.db.statementFenceSequence(&self.held.?);
+    }
+    fn open(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: types.ScanOptions) !reads.RelationalReadView {
+        return error.UnsupportedQueryRequest;
+    }
+    fn pin(ptr: *anyopaque, a: std.mem.Allocator, input: native.RankedInput) !native.RankedRead {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        return native.RankedRead.capture(a, self.db, &self.held.?, input);
+    }
+    fn release(ptr: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.held.?.release();
+        self.held = null;
+    }
+    fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var packet = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
+        defer packet.deinit();
+        const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = 1, .table_id = 7, .group_id = 34, .topology_revision = 5, .schema_version = 0 };
+        const bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
+        errdefer a.free(bytes);
+        const headers = try a.alloc(http.Header, 1);
+        errdefer a.free(headers);
+        const name = try a.dupe(u8, metadata.catalog_route_fence_ack_header);
+        errdefer a.free(name);
+        headers[0] = .{ .name = name, .value = try a.dupe(u8, metadata.catalog_route_fence_ack_value) };
+        return .{ .status = 200, .body = bytes, .headers = headers };
+    }
+
+    fn acquire(self: *@This(), comptime Pin: type, left: *db_mod.DB, a: std.mem.Allocator, shard: types.SearchRequest) !sc.Cohort(Pin) {
+        const Client = @import("retained_read_client.zig").Client;
+        const transport = http.RequestExecutor{ .ptr = self, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = execute } };
+        const contract = @import("antfly_local_sources").api_local_query_contract;
+        const body = try contract.encodeQueryRequestWithOptions(a, shard, true, true);
+        defer a.free(body);
+        var remote = try Client.Ranked.prepare(a, transport, "http://peer", "docs", route, 0, body, null, null);
+        errdefer remote.deinit();
+        const entries = try a.alloc(sc.Reader(Pin), 2);
+        errdefer a.free(entries);
+        var first = (try left.tryStatementReadFence()) orelse return error.Backpressured;
+        defer first.release();
+        const second = (try Client.capture(a, transport, "http://peer", "docs", route, 0, null)).?;
+        defer second.deinit();
+        const local = try native.RankedRead.capture(a, left, &first, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = shard });
+        errdefer local.deinit();
+        try remote.pin(second);
+        try second.validate();
+        try std.testing.expectEqual(local.schema_version, remote.proof.schema_version);
+        entries[0] = .{ .proof = .{ .table_id = 7, .group_id = 21, .topology_epoch = 5, .read_revision = local.read_revision, .target_revision = local.target_revision, .identity_generation = local.identity_generation, .schema_version = local.schema_version }, .value = .{ .request = shard, .owner = .{ .local = local } } };
+        entries[1] = .{ .proof = remote.proof, .value = .{ .request = shard, .owner = .{ .remote = remote } } };
+        return .{ .alloc = a, .readers = entries };
+    }
+};
+
+fn checkOwnerPair(comptime Pin: type, reopen: bool) !void {
     const alloc = std.testing.allocator;
     var left_path = try TestDirectory.init("ranked-cohort-left");
     defer left_path.cleanup();
@@ -149,6 +223,25 @@ fn checkOwnerPair(reopen: bool) !void {
         .exclude_doc_ids = &.{"y"},
         .aggregations_json = "",
     };
+    const Native = @import("antfly_local_sources").storage_statement_read_fence;
+    var signal = std.atomic.Value(bool).init(false);
+    var owned_req = shard;
+    owned_req.cancellation = db_mod.types.CancellationToken.fromAtomic(&signal);
+    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 4, 4, 30 * std.time.ns_per_s);
+    defer registry.deinit();
+    var peer = WirePeer{ .lifetime = &registry, .db = &right };
+    var mixed = try peer.acquire(Pin, &left, alloc, shard);
+    defer mixed.deinit();
+    try std.testing.expect(peer.held == null);
+    const retained = blk: {
+        var fence = (try right.tryStatementReadFence()) orelse return error.Backpressured;
+        defer fence.release();
+        var input = Native.RankedInput{ .table = "docs", .table_id = 7, .schema_version = 999, .request = owned_req };
+        try std.testing.expectError(error.SchemaVersionChanged, Native.RankedRead.capture(alloc, &right, &fence, input));
+        input.schema_version = null;
+        break :blk try Native.RankedRead.capture(alloc, &right, &fence, input);
+    };
+    defer retained.deinit();
     const ids = [_]u64{ 21, 34 };
     var first: Group = .{ .db = &left, .request = &shard, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
     var second: Group = .{ .db = &right, .request = &shard, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
@@ -171,6 +264,32 @@ fn checkOwnerPair(reopen: bool) !void {
     try std.testing.expectEqual(3, right_stats[0].global_doc_count);
     try std.testing.expectEqual(1, right_stats[0].term_doc_freqs.len);
     try std.testing.expectEqual(1, right_stats[0].term_doc_freqs[0].doc_freq);
+    var observed = query_api.QueryResponseMeta{};
+    defer observed.deinit(alloc);
+    var wire_page = try @import("table_reads.zig").executeRankedCohort(alloc, &ids, shard, &mixed, &observed);
+    defer wire_page.deinit();
+    try std.testing.expectEqual(2, wire_page.hits.len);
+    try std.testing.expectEqual(2, observed.shard_reads.len);
+    try std.testing.expectApproxEqAbs(wire_page.hits[0].score.?, wire_page.hits[1].score.?, 0.00001);
+    for (wire_page.hits) |hit| {
+        try std.testing.expect(std.mem.eql(u8, hit.id, "a") or std.mem.eql(u8, hit.id, "x"));
+        if (std.mem.eql(u8, hit.id, "x")) {
+            var doc = try std.json.parseFromSlice(std.json.Value, alloc, hit.stored_data.?, .{});
+            defer doc.deinit();
+            try std.testing.expectEqual(3, doc.value.object.get("n").?.integer);
+        }
+    }
+    const held_stats = try retained.componentStats(alloc, 0);
+    defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(alloc, held_stats);
+    try std.testing.expectEqual(1, held_stats.len);
+    try std.testing.expectEqual(3, held_stats[0].global_doc_count);
+    try std.testing.expectEqual(1, held_stats[0].term_doc_freqs[0].doc_freq);
+    var held_page = try retained.search(alloc, &.{held_stats});
+    defer held_page.deinit();
+    try std.testing.expectEqual(1, held_page.hits.len);
+    try std.testing.expectEqualStrings("x", held_page.hits[0].id);
+    signal.store(true, .release);
+    try std.testing.expectError(error.Cancelled, retained.search(alloc, &.{held_stats}));
     var req = shard;
     req.aggregations_json =
         \\{"total":{"type":"sum","field":"n"}}

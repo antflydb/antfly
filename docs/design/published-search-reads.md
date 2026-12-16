@@ -2,17 +2,28 @@
 
 ## Living requirements checklist
 
-For a low-memory run, use one build process across all worktrees.
+Only the main conversation runs Zig builds. Wait for each process to exit, including after a compiler error. Use one build process across all worktrees.
 Run these in order from the first checkout’s `zig` directory, then repeat
 in the second checkout. Each invocation has its own job limit.
 
 ```sh
 zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all
 zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all
+zig build antfly-api-retained-snapshot-test -Dstrip=true -j1 --summary all
 ```
 
 The first target covers Lite and LSM. The second exercises one and two
-resident owners and validates scalar and per-shard metadata.
+resident owners and validates scalar and per-shard metadata. The third
+exercises the owner registry, transport and cancellation lifetime.
+
+### Ranked owner handoff
+
+- [x] Capture a ranked reader at a short physical fence, reject incompatible schema, release the fence and finish a write before scoring. Both branches passed the five ranked cohort cases, including cancellation after a successful page.
+- [x] Verify retained owner admission, expiry, authorization revision changes, transport cleanup and independent cancellation controls using the owner fixture on both branches.
+- [x] Combine physical local and loopback remote full-text readers after writes on both owners. Verify scope filtering, global scores, projection, original document value, distinct revisions and release.
+- [ ] Verify policy publication during a pinned query and final delivery validation on both branches.
+- [ ] Integrate remote readers into routed ranking. Enforce compatible projections, document ownership, per-shard identity and candidate budgets before returning results.
+- [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
 
@@ -1405,3 +1416,35 @@ Lite query at p99 spent 2,560 µs in capture, while independent capture
 p99 across that round was 109 µs. The separate stage distributions help
 identify follow-up experiments. They cannot establish the cause of
 an individual tail event or be summed to estimate end-to-end p99.
+
+
+### Retained ranked reads across storage owners
+
+The coordinator resolves an ordered group cover, releases operation admission
+and prepares the immutable query inputs before entering the capture phase.
+Remote owners parse the query once in the existing retained-read registry.
+Each prepared query has a distinct connection identifier, cancellation flag,
+lease deadline and 16 MiB allocation budget for request ownership. The
+short capture owns separate controls and can be released as soon as every
+participant has pinned its local statement and validated its route. An
+abandoned response consumes registry capacity only until cleanup or expiry.
+
+A zero requested schema version asks the ranked owner to report the actual
+pinned schema, including an absent schema. The coordinator requires agreement
+across participants. A shard sequence is local to that shard. An individually
+lagging revision cannot join this exact cut until the coordinator can certify
+a common earlier frontier. Per-component field and term statistics come from
+the same pins used to score, filter and hydrate. The ordinary query response
+decoder verifies ranked observations before merging. Score replies must
+include the published revision, its matching target and the caught-up flag.
+The physical owner also checks that the result matches its native pin.
+
+The mixed regression in `local_search_cohort_test.zig` uses a real database
+on each side and runs an in-process request executor for the second one.
+It includes a row excluded from scoring and compares scores across owners
+after one row is deleted and another updated. It repeats on read-only
+roots. The fixture supplies the authenticated scope directly. Network
+ingress, service authentication and employee permission renewal require
+separate checks. The registry authorization revision must come from the
+current authority on every operation. An internal service identity alone
+does not establish an employee's access to a source.

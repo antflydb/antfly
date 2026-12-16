@@ -5342,15 +5342,21 @@ pub fn parseRemoteSearchResultWithScratch(alloc: std.mem.Allocator, scratch: std
 }
 
 fn parseRemoteSearchResultInnerWithScratch(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8) !db_mod.types.SearchResult {
-    return parseRemoteSearchResultOwned(alloc, scratch, body, null, null);
+    return parseRemoteSearchResultOwned(alloc, scratch, body, null, null, null);
 }
 
 /// Private authenticated transport: decode the proof from wire and copy only
 /// the document range into its final owner, never an intermediate envelope.
 pub fn parseRemoteSearchResultWithAuthority(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, group: u64, document_allocator: ?std.mem.Allocator) !db_mod.types.SearchResult {
-    return parseRemoteSearchResultOwned(alloc, scratch, body, group, document_allocator) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
+    return parseRemoteSearchResultOwned(alloc, scratch, body, group, document_allocator, null) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
 }
-fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, authority_group: ?u64, document_allocator: ?std.mem.Allocator) !db_mod.types.SearchResult {
+/// A retained shard must prove its pinned cut in the scored response.
+/// Keep the ordinary remote decoder permissive for older peers.
+pub fn parsePinnedSearchResult(a: std.mem.Allocator, body: []const u8, revision: u64) !db_mod.types.SearchResult {
+    return parseRemoteSearchResultOwned(a, a, body, null, null, revision) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
+}
+
+fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, authority_group: ?u64, document_allocator: ?std.mem.Allocator, pinned: ?u64) !db_mod.types.SearchResult {
     var parser: RemoteSearchParser = .{
         .authority_group = authority_group,
         .source_workspace = .init(@import("antfly_platform").allocator.reclaimingScratch(scratch)),
@@ -5379,6 +5385,16 @@ fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Alloc
     errdefer {
         result.hits = &.{};
         result.deinit();
+    }
+    if (pinned) |revision| {
+        const observed = response.consistency orelse return error.InvalidRemoteResponse;
+        const freshness = response.freshness orelse return error.InvalidRemoteResponse;
+        if (response.status != 200 or response.@"error" != null or response.shard_reads != null or
+            !std.mem.eql(u8, observed.mode, "published") or observed.read_revision != revision or
+            freshness.target_revision != revision or !freshness.caught_up) return error.InvalidRemoteResponse;
+        result.read_revision = observed.read_revision;
+        result.target_revision = freshness.target_revision;
+        if (observed.config) |config| result.read_projection = try std.json.Stringify.valueAlloc(alloc, config, .{});
     }
     if (authority_group) |group| {
         if (result.document_authority_version != 1) return result;
