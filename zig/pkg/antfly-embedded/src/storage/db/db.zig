@@ -51982,7 +51982,16 @@ pub const DB = struct {
             if (defer_matches) request.include_stored = true;
         } else if (collect_parents or metrics_only or reduce_page) {
             const plan = @import("../../api/aggregation_plan.zig");
-            selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
+            // A single immutable text reader cannot contribute more matches
+            // than its live rows. Leave room to distinguish exhaustion from
+            // a full page, without sizing top-k for the entire policy budget.
+            // Composed domains need the union, not one component's count.
+            const budget = plan.aggregationFullResultBudget();
+            const limit = if (!hybrid and !multi_text and reader.asset == null)
+                @min(budget, reader.source.snapshot.liveDocCount() +| 1)
+            else
+                budget;
+            selection = plan.aggregationCollectionRequest(selection, limit, reader.generation);
             selection.dense_queries = &.{};
             selection.merge_config = null;
             selection.include_stored = !aggregations_mod.NumericMetric.supports(statement.aggregates);
@@ -51993,6 +52002,7 @@ pub const DB = struct {
             selection.fields = &.{};
             selection.defer_stored_projection = false;
         }
+        if (builtin.is_test and test_statement_text_passes != null) test_statement_text_limit = selection.limit;
         var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
         const window = if (hybrid and aggregates.len != 0) &neighbors else null;
         var result = if (multi_text and !hybrid) blk: {
@@ -52448,6 +52458,7 @@ pub const DB = struct {
     threadlocal var test_before_aggregation: @TypeOf(test_snapshot_before_scoring) = null;
     threadlocal var test_numeric_batches: ?usize = null;
     threadlocal var test_statement_text_passes: ?usize = null;
+    threadlocal var test_statement_text_limit: u32 = 0;
     threadlocal var test_before_highlight: @TypeOf(test_snapshot_before_scoring) = null;
     pub threadlocal var test_snapshot_before_scoring: ?struct { ctx: *anyopaque, pause: *const fn (*anyopaque) void } = null;
 
@@ -126359,6 +126370,8 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             var prefix = try db.search(a, page);
             defer prefix.deinit();
             try std.testing.expectEqual(@as(?usize, 1), DB.test_statement_text_passes);
+            // Two permitted matches, three indexed rows, one exhaustion slot.
+            try std.testing.expectEqual(@as(u32, 4), DB.test_statement_text_limit);
             try std.testing.expectEqual(@as(usize, 2), prefix.hits.len);
             try std.testing.expect(!std.mem.eql(u8, prefix.hits[0].id, prefix.hits[1].id));
             page.limit = 1;

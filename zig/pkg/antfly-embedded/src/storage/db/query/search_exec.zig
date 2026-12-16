@@ -131,7 +131,7 @@ pub const PinnedTextSource = struct {
     /// Immutable provider metadata retained by release_owner's lease.
     provider_metadata: ?*const anyopaque = null,
     logical_tie_rank: ?@import("../../../search/scorer.zig").TieRank = null,
-    shared_owner: ?*Shared = null,
+    ownership: union(enum) { exclusive, snapshot, lease: *Shared } = .exclusive,
     const Shared = struct {
         allocator: Allocator,
         source: PinnedTextSource,
@@ -150,27 +150,41 @@ pub const PinnedTextSource = struct {
     /// delivery keep the same native document-number space and authority;
     /// only the final owner quiesces the source and releases provider metadata.
     pub fn share(self: PinnedTextSource, allocator: Allocator) !PinnedTextSource {
-        if (self.shared_owner != null) return self;
+        if (self.ownership != .exclusive) return self;
+        // A native statement snapshot already owns immutable visibility and
+        // an atomic lifetime. Only lease-backed pins need a separate last
+        // release to quiesce capabilities or retire provider state.
+        if (self.snapshot.private_visibility and self.snapshot.read_context == null and
+            self.read_context == null and self.owner == null and self.release_owner == null and self.provider_metadata == null)
+        {
+            var native = self;
+            native.ownership = .snapshot;
+            return native;
+        }
         const owner = try allocator.create(Shared);
         owner.* = .{ .allocator = allocator, .source = self };
         var result = self;
-        result.shared_owner = owner;
+        result.ownership = .{ .lease = owner };
         return result;
     }
     pub fn clone(self: PinnedTextSource) !PinnedTextSource {
-        const owner = self.shared_owner orelse return error.InvalidArgument;
-        _ = owner.references.fetchAdd(1, .monotonic);
+        switch (self.ownership) {
+            .exclusive => return error.InvalidArgument,
+            .snapshot => _ = self.snapshot.retain(),
+            .lease => |owner| _ = owner.references.fetchAdd(1, .monotonic),
+        }
         return self;
     }
     pub fn deinit(self: *PinnedTextSource) void {
-        if (self.shared_owner) |owner| {
-            owner.release();
-            self.* = undefined;
-            return;
+        switch (self.ownership) {
+            .lease => |owner| owner.release(),
+            .snapshot => self.snapshot.release(),
+            .exclusive => {
+                self.snapshot.quiesceReadContext();
+                self.snapshot.release();
+                if (self.release_owner) |release| release(self.owner.?);
+            },
         }
-        self.snapshot.quiesceReadContext();
-        self.snapshot.release();
-        if (self.release_owner) |release| release(self.owner.?);
         self.* = undefined;
     }
     fn releaseLocal(raw: *anyopaque) void {
@@ -234,7 +248,7 @@ pub const PublishedText = struct {
     pub const Pool = @import("published_view.zig").PublishedViews(PublishedText, 16);
 
     pub fn compatible(self: *const PublishedText, rev: u64) bool {
-        return self.source.shared_owner != null and self.source.snapshot.private_visibility and self.text_revision == rev and self.primary_revision == rev;
+        return self.source.ownership != .exclusive and self.source.snapshot.private_visibility and self.text_revision == rev and self.primary_revision == rev;
     }
     pub fn deinit(self: *PublishedText) void {
         self.primary.abort();
@@ -41416,6 +41430,53 @@ test "primary match_all stream retains ownership on consumer error (#1095)" {
     try std.testing.expectError(error.ConsumerFailure, testStreamPrimaryMatchAllCandidatesCallback(&source, std.testing.allocator, .{}, .{}, null, Consumer.fail));
     var alloc = std.testing.allocator;
     try std.testing.expectError(error.ConsumerFailure, testStreamPrimaryMatchAllCandidatesCallback(&source, alloc, .{}, .{}, &alloc, Consumer.takeAndFail));
+}
+
+test "published text query pins share native visibility without allocating an owner" {
+    var writer = try index_mod.IndexWriter.init(std.testing.allocator);
+    defer writer.deinit();
+    var deny: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    var pin = PinnedTextSource{ .snapshot = try writer.acquireStatementSnapshot(), .name = "text", .text_analysis = .{}, .runtime_schema = null };
+    var delivery = blk: {
+        defer pin.deinit();
+        try std.testing.expectError(error.InvalidArgument, pin.clone());
+        pin = try pin.share(deny.allocator());
+        var ranking = try pin.clone();
+        defer ranking.deinit();
+        break :blk try ranking.clone();
+    };
+    defer delivery.deinit();
+    try std.testing.expect(delivery.snapshot.private_visibility);
+    try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &delivery.snapshot.ref_count, .acquire));
+
+    // Private visibility by itself cannot waive the provider lease.
+    const Provider = struct {
+        releases: usize = 0,
+        fn release(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.releases += 1;
+        }
+    };
+    var provider: Provider = .{};
+    {
+        var scoped = PinnedTextSource{
+            .snapshot = delivery.snapshot.retain(),
+            .name = "scoped",
+            .text_analysis = .{},
+            .runtime_schema = null,
+            .owner = &provider,
+            .release_owner = Provider.release,
+        };
+        var last = blk: {
+            defer scoped.deinit();
+            try std.testing.expectError(error.OutOfMemory, scoped.share(deny.allocator()));
+            scoped = try scoped.share(std.testing.allocator);
+            break :blk try scoped.clone();
+        };
+        defer last.deinit();
+        try std.testing.expectEqual(@as(usize, 0), provider.releases);
+    }
+    try std.testing.expectEqual(@as(usize, 1), provider.releases);
 }
 
 test "external lake ranked delivery shares exact snapshot authority until its final owner closes" {

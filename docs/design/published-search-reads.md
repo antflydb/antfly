@@ -1,5 +1,29 @@
 # Published search reads
 
+## Release acceptance checklist (both main and v0.3.x)
+
+These gates supersede the historical experiment notes below. A check
+requires both branches and recorded evidence.
+
+- [ ] **Native execution.** All ranked shapes use a single compatible
+  primary, schema and index cut through scoring, reduction, highlighting
+  and hydration. No apply lease survives acquisition. Include scoped,
+  hybrid, replacement, Lite, LSM and Lake.
+- [ ] **Distributed frontier.** Exact fenced primary vectors survive
+  query-shape changes and lag. No mixed transfers, stale owner reuse,
+  partial pins or query-count eviction. Exercise remote transport.
+- [ ] **Delivery.** Cancellation, deadline, revocation and user isolation
+  hold through final delivery. Minimum revision and retained snapshots
+  expose accurate independent freshness.
+- [ ] **Sustained qualification.** Concurrent writes, deletes, replacement
+  and slow reads converge with zero mixed results or spurious 503s.
+  Measure retention, reclamation, compaction, throughput and p99.
+- [ ] **Product integration.** One public search request per modern
+  Sources query. Verify Colony policy, JobsAF recovery, grepaf and
+  Nectar across Engineering, private Drive, Calendar, Gmail and Slack
+  with positive and negative controls.
+
+
 ## Living requirements checklist
 
 Only the main conversation runs Zig builds. Wait for each process to exit, including after a compiler error. Use one build process across all worktrees.
@@ -1865,7 +1889,7 @@ changing the resource lifetime contract.
   before reporting independent percentiles.
 - [x] Compare both allocators on both release builds. Keep the normal
   leak-checking suite independent of process-allocator measurements.
-- [ ] Verify that cloning a plain native statement needs no additional
+- [x] Verify that cloning a plain native statement needs no additional
   lifetime allocation. Preserve final-owner capability revocation on Lake.
 
 From each branch's Zig directory, use the test executable from the build
@@ -1910,7 +1934,8 @@ The short runs and concurrent machine load make tail comparisons noisy.
 - [x] Add independent samples of unlinked regular files held by the
   benchmark child. Exercise retirement, duplicate descriptors and final
   close with `python3 -B scripts/bench/test_statement_reads.py` on macOS.
-- [ ] Repeat that regression on Linux and qualify extended compaction
+- [x] Repeat the descriptor regression on Linux (Python 3.12 Alpine).
+- [ ] Qualify extended compaction
   with slowly retiring readers. Mappings that outlive all file
   descriptors need separate engine or mapping accounting.
 
@@ -1920,3 +1945,14 @@ distinct inodes and allocated bytes at their respective high water
 marks across the process. The directory traversal reports linked files.
 Samples are sequential and can race with unlink, so do not add the
 peaks. A zero sample cannot rule out retention between samples.
+
+Both branches passed 48 stripped ReleaseSafe storage cases. A native
+snapshot with private visibility shares its intrinsic count. Capability
+leases retain final-owner cleanup. A single text aggregation uses at
+most live rows plus one exhaustion slot, still subject to its budget.
+Two alternating rounds with `--allocator runtime --baseline "$before"`
+against 0103ca8217 and 3b938d985b had zero native mismatches or leftover
+fixture blocks. Main mixed LSM and Lite went from 52,524 and 43,917
+queries/s to 51,675 and 41,880. On v0.3.x they went from 28,549 and
+19,010 to 27,464 and 25,958. Shared machine load varied substantially.
+This establishes the allocation and correctness properties only.
