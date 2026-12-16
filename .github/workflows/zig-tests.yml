@@ -414,6 +414,7 @@ jobs:
             scripts/test_kind_recovery.py \
             scripts/verify_artifact_recovery.py \
             scripts/test_verify_artifact_recovery.py \
+            scripts/stage_native_recovery.py \
             scripts/verify_local_backup_recovery.py \
             scripts/test_verify_local_backup_recovery.py \
             scripts/test_storage_callback_abi.py \

@@ -4735,3 +4735,164 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(retention, "native_report", replace_marker)
     assert retention.verify(copy, args, {})["reason"] == "source_changed"
     assert not retention.current_generations(sources["reader"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "published",
+        "retained_ref",
+        "stale_inventory",
+        "missing_seal",
+        "wrong_seal",
+        "changed_ref",
+        "existing",
+        "bad_signature",
+        "changed_blob",
+        "source_rotated",
+        "wrong_digest",
+        "staged_seal_changed",
+        "input_limit",
+        "profile",
+    ],
+)
+def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys, case):
+    import stage_native_recovery as staging
+
+    inventory, reports, _, _ = native_inventory
+    doc = json.loads(inventory.read_bytes())
+    copy = doc["copies"][0]
+    digest = copy["sha256"]
+    root = tmp_path / "repo"
+    dest = tmp_path / "staged"
+    (root / "seals").mkdir()
+    (root / "refs").mkdir()
+    seal = root / "seals" / digest
+    seal.write_bytes(
+        staging.canonical(
+            dict(
+                schema_version=1,
+                manifest_sha256=digest,
+                blob_count=len(reports),
+                representation="portable",
+            )
+        )
+    )
+    ref = root / "refs/daily"
+    original = staging.canonical(
+        dict(
+            schema_version=1,
+            backup_id="daily",
+            manifest_sha256=digest,
+            generation=2,
+            updated_at_unix_ns=123,
+        )
+    )
+    ref.write_bytes(original)
+    (root / "refs/unrelated").write_text("unrelated")
+    extra = []
+    if case == "profile":
+        profile = tmp_path / "profiles.json"
+        profile.write_text(
+            json.dumps(
+                {
+                    "archived": dict(
+                        policy=copy.pop("policy"),
+                        catalog_keyring="catalog",
+                        shard_keyring="shards",
+                    )
+                }
+            )
+        )
+        copy["recovery_profile"] = "archived"
+        inventory.write_text(json.dumps(doc))
+        extra = ["--native-recovery-profiles", str(profile)]
+    if case == "input_limit":
+        extra = ["--max-input-bytes", "1"]
+    if case == "missing_seal":
+        seal.unlink()
+    if case == "wrong_seal":
+        seal.write_bytes(
+            seal.read_bytes().replace(b'"blob_count":2', b'"blob_count":1')
+        )
+    if case in ("changed_ref", "retained_ref"):
+        ref.write_bytes(original.replace(digest.encode(), b"0" * 64))
+        if case == "retained_ref":
+            retained = tmp_path / "retained"
+            retained.write_bytes(original)
+            extra = ["--reference-file", str(retained)]
+    if case == "existing":
+        dest.mkdir()
+        (dest / "preserve").write_text("keep")
+    if case == "changed_blob":
+        path = next(iter(reports))
+        path.write_bytes(b"x" * path.stat().st_size)
+
+    def verify(command, timeout):
+        assert timeout > 0
+        assert not (dest / "refs/daily").exists()
+        if command[3] == "verify-manifest":
+            assert (
+                command[command.index("--manifest") + 1] == dest / "manifests" / digest
+            )
+            assert (
+                command[command.index("--signature-set") + 1].read_bytes() == b"signed"
+            )
+            if case == "bad_signature":
+                raise subprocess.CalledProcessError(1, command)
+            return dict(manifest_sha256=digest, backup_id="daily", policy_generation=3)
+        blob = command[command.index("--input") + 1]
+        assert blob.parent == dest / "blobs/sha256"
+        if case == "staged_seal_changed":
+            (dest / "seals" / digest).write_bytes(b"{}")
+        if case == "source_rotated":
+            ref.write_bytes(original)
+        return {
+            **reports[root / "blobs/sha256" / blob.name],
+            "sha256": hashlib.sha256(blob.read_bytes()).hexdigest(),
+        }
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    pin = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    if case == "wrong_digest":
+        (root / "manifests" / digest).write_bytes(b"{}")
+    if case == "stale_inventory":
+        inventory.write_bytes(inventory.read_bytes() + b" ")
+    status = staging.main(
+        [
+            str(inventory),
+            "--inventory-sha256",
+            pin,
+            "--ref",
+            "daily:1",
+            "--destination",
+            str(dest),
+            "--antfly",
+            "antfly",
+            "--manifest-openssl-library",
+            "libcrypto",
+            "--native-catalog-keyring",
+            str(tmp_path / "catalog"),
+            "--archive-keyring",
+            str(tmp_path / "shards"),
+            *extra,
+        ]
+    )
+    console = capsys.readouterr()
+    if case in ("published", "retained_ref", "profile"):
+        assert status == 0, console.err
+        report = json.loads(console.out)
+        assert report["verified_object_count"] == 2
+        assert report["status"] == "staged"
+        assert (dest / "refs/daily").read_bytes() == original
+        assert (dest / "attestations/v1/3" / digest).read_bytes() == b"signed"
+        assert not (dest / "refs/unrelated").exists()
+        assert (dest / "seals" / digest).read_bytes() == seal.read_bytes()
+    else:
+        assert status == 2
+        assert not console.out
+        assert str(tmp_path) not in console.err
+        if case == "existing":
+            assert (dest / "preserve").read_text() == "keep"
+        else:
+            assert not dest.exists()

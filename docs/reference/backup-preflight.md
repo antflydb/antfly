@@ -487,6 +487,46 @@ audit can reuse its verification under the same unchanged keyring. This
 checks archive wrappers. Use an actual restore to qualify the table data
 and any field keys inside the archive.
 
+#### Stage a signed native restore
+
+Use [stage_native_recovery.py](../../scripts/stage_native_recovery.py)
+to prepare one full native generation on a private encrypted scratch
+volume. Start from a read-only repository snapshot and an independently
+approved inventory digest. The destination must be a new directory under
+a trusted parent. Run the command with the recovery identity.
+
+```sh
+python3 scripts/stage_native_recovery.py inventory.json \
+  --inventory-sha256 "$APPROVED_INVENTORY_SHA256" --ref "$INVENTORY_REF" \
+  --destination "$RECOVERY_SCRATCH/repository" --antfly "$ANTFLY_BIN" \
+  --manifest-openssl-library "$LIBCRYPTO" \
+  --native-catalog-keyring "$CATALOG_KEYRING" --archive-keyring "$SHARD_KEYRING"
+```
+
+Select the inventory entry by its `ref`. The signed manifest supplies the
+repository backup ID. For entries with a named recovery profile, pass
+`--native-recovery-profiles` with the same profiles file as the retention
+audit. If the live ref has advanced, pass the original retained ref with
+`--reference-file`. Keep that file and the matching completion seal when
+archiving a generation. A manifest and its blobs alone cannot be restored.
+
+The command checks the ref and seal against the pinned manifest, streams
+the selected objects into the new directory, and verifies both signatures
+and every encrypted object there. Use `--max-input-bytes` and
+`--max-expanded-bytes` to bound individual archive objects. It installs
+the ref last. Only exit 0
+and a JSON status of `staged` qualify this scratch copy for a restore
+attempt. Discard an interrupted staging directory and start with a new
+one. The command leaves keyrings and verifier policy outside the repository.
+
+For the drill, configure a fresh cluster with the historical verifier,
+the archive recovery keys and a fresh destination primary policy. Restore
+the reported backup ID through the staged filesystem connection. After
+the job commits, detach the repository and archive keys, restart the
+voters and check known source values. Verify that a new write survives
+another cold restart. Record those results separately for fleet recovery.
+Staging alone provides no cold-recovery receipt or key retirement approval.
+
 For a full local repository retirement check, stage an immutable copy of the
 repository and pass `--require-complete-native-repositories`. Include every
 retained manifest under `manifests/` as a `native_repository` entry. Every
@@ -498,6 +538,8 @@ entries. The `repository_coverage` report records coverage separately
 from matching keys and ciphers. Empty repository publication locks
 are permitted. An omitted member, unexpected file type, or change to
 the repository inventory during verification returns exit 2.
+
+#### Directory-backed replica storage
 
 For directory-backed replica storage, use a stopped replica or an
 immutable volume snapshot. Pass its physical path with

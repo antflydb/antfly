@@ -1796,6 +1796,25 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
   e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle
 ```
 
+The stripped macOS arm64 Debug CLI `6a465ad1fa81` passed both coordinator
+cases with [single-generation staging](../docs/reference/backup-preflight.md#stage-a-signed-native-restore)
+and fresh clusters of three metadata and three data voters. In the data
+case the source elected a new data leader before publication. The
+metadata case selected the AES-256-GCM generation with distinct catalog
+and shard wrapping keys. Each drill stopped the source cluster and both
+signers before the new cluster started. Recovery used the public verifier,
+the selected repository generation, its archive keys and a new destination
+primary key. Removing the completion seal returned HTTP 404 without
+creating a job. Reinstating it allowed the same request to commit.
+
+After detaching the repository and replacing the mounted recovery
+keyring with an unrelated one, each destination recovered the expected
+revision through cold metadata and data restarts. A subsequent write
+survived another cold data restart. These local drills used test keyrings.
+They do not attest cloud identities or the recoverability of other
+generations. Staging reports only the verified copy. A fleet receipt
+requires a restore, cold reopen and data verification.
+
 Qualify routine rotation and signer compromise separately. Before
 re-signing a retained archive after compromise, verify its exact
 manifest and artifact digests against evidence independent of the

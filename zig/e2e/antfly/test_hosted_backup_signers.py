@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import select
+import shutil
 import socket
 import ssl
 import subprocess
@@ -463,31 +464,63 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert json.loads(reply.stdout)["backup_id"] == backup_id
                 return ref, json.loads(encoded)
 
-            ref, signed = publish_signed("signed")
             if coordinator == "data":
-                digest = ref["manifest_sha256"]
-                copies = [
-                    dict(
-                        ref="signed",
-                        path=str(repository),
-                        format="native_repository",
-                        sha256=digest,
-                        policy=str(policy),
-                        signature_set=str(
-                            repository / "attestations" / "v1" / "1" / digest
-                        ),
-                    )
-                ]
+                # Force a new data leader while retaining the old catalog hint.
+                route = wait_until(
+                    lambda: cluster.catalog_read(
+                        {
+                            "native_primary_point_route": {
+                                "table": "signed",
+                                "key_hex": b"row".hex(),
+                            }
+                        }
+                    ),
+                    timeout_s=30,
+                )
+                assert route is not None, cluster.debug_logs()
+                index = int(route["mounted"]["leader_id"]) - 4
+                assert 0 <= index < len(cluster.data_procs)
+                survivor = (
+                    cluster.data_api_urls[(index + 1) % len(cluster.data_procs)]
+                    + table_path
+                )
+                cluster.data_procs[index].kill()
+                cluster.data_procs[index].wait(timeout=10)
+                try:
+                    assert wait_until(lambda: read(survivor), timeout_s=45) == {
+                        "value": 7
+                    }
+                finally:
+                    cluster.restart_crashed_node(metadata=False, index=index)
+                assert wait_until(read, timeout_s=45) == {"value": 7}
+
+            ref, signed = publish_signed("signed")
+            script = (
+                Path(__file__).resolve().parents[3]
+                / "scripts/verify_retained_backup_keys.py"
+            )
+            inventory = tmp_path / "retention.json"
+
+            def retained_copy(backup_id, published):
+                digest = published["manifest_sha256"]
+                return dict(
+                    ref=backup_id,
+                    path=str(repository),
+                    format="native_repository",
+                    sha256=digest,
+                    policy=str(policy),
+                    signature_set=str(
+                        repository / "attestations" / "v1" / "1" / digest
+                    ),
+                )
+
+            if coordinator == "data":
+                copies = [retained_copy("signed", ref)]
                 orphan_keys = tmp_path / "orphan-keys.json"
                 _write_keyring(orphan_keys, "orphan-only")
                 profiles = tmp_path / "retention-profiles.json"
                 profiles.write_text(
                     json.dumps({"orphan": {"keyring": orphan_keys.name}})
-                )
-                inventory = tmp_path / "retention.json"
-                script = (
-                    Path(__file__).resolve().parents[3]
-                    / "scripts/verify_retained_backup_keys.py"
                 )
 
                 def audit_repository(exit_code):
@@ -633,7 +666,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 slhdsa.close()
                 mldsa.start(ports)
                 slhdsa.start(ports)
-                _, upgraded = publish_signed("signed-aes")
+                aes_ref, upgraded = publish_signed("signed-aes")
                 record_property(
                     "cipher_cutover_to_publication_seconds",
                     round(time.monotonic() - cutover_started, 3),
@@ -994,6 +1027,114 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     )
                 finally:
                     detached.rename(repository)
+
+            # After the source shuts down, recovery may use only the selected
+            # generation and its wrapping keys. The metadata coordinator has a
+            # separate catalog wrapper. The data coordinator uses its shard key.
+            if coordinator == "metadata":
+                backup_id, publication, selected, expected_value = (
+                    "signed-aes",
+                    aes_ref,
+                    upgraded,
+                    8,
+                )
+                catalog_ring = cluster.backup_catalog_keyring
+                recovery_ring = cluster.backup_restore_keyring
+            else:
+                backup_id, publication, selected, expected_value = (
+                    "signed",
+                    ref,
+                    signed,
+                    7,
+                )
+                catalog_ring = recovery_ring = cluster.backup_shard_keyring
+            digest = publication["manifest_sha256"]
+            inventory.write_text(
+                json.dumps(
+                    {"version": 1, "copies": [retained_copy(backup_id, publication)]}
+                )
+            )
+            retained = tmp_path / "retained"
+            staged = subprocess.run(
+                [
+                    sys.executable,
+                    script.with_name("stage_native_recovery.py"),
+                    inventory,
+                    "--inventory-sha256",
+                    hashlib.sha256(inventory.read_bytes()).hexdigest(),
+                    "--ref",
+                    backup_id,
+                    "--destination",
+                    retained,
+                    "--antfly",
+                    binary,
+                    "--manifest-openssl-library",
+                    library,
+                    "--native-catalog-keyring",
+                    catalog_ring,
+                    "--archive-keyring",
+                    cluster.backup_shard_keyring,
+                ],
+                capture_output=True,
+                timeout=45,
+            )
+            assert staged.returncode == 0, staged.stderr
+            staged_report = json.loads(staged.stdout)
+            assert staged_report["status"] == "staged"
+            assert staged_report["manifest_sha256"] == digest
+            assert staged_report["verified_object_count"] == len(selected["objects"])
+            archive_keys = tmp_path / "recovery-archive.json"
+            archive_keys.touch(mode=0o600)
+            shutil.copyfile(recovery_ring, archive_keys)
+            failed = False
+        finally:
+            cluster.stop(test_failed=failed)
+
+        # Start a new catalog with independently generated store roots.
+        class RecoveryCluster(ManagedEnrollmentCluster):
+            def _write_config(self):
+                super()._write_config()
+                shutil.copyfile(archive_keys, self.backup_restore_keyring)
+
+        monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
+        repository = retained
+        cluster = RecoveryCluster(binary, root_parent=tmp_path, native_backup=True)
+        failed = True
+        try:
+            cluster._enroll_store_roots(prepare_pq=True)
+            assert not (cluster.primary_keyrings / f"{primary_key}.json").exists()
+            new_key = secrets.token_hex(16)
+            _write_keyring(cluster.primary_keyrings / f"{new_key}.json")
+            seal = repository / "seals" / digest
+            offline_seal = tmp_path / "missing-seal"
+            seal.rename(offline_seal)
+            try:
+                missing = wait_until(
+                    lambda: request_restore(backup_id, destination_name, new_key),
+                    timeout_s=45,
+                )
+                assert missing is not None, (
+                    last_restore_response,
+                    cluster.debug_logs(),
+                )
+                status, body = missing
+                assert status == 404, body
+                assert body["error"] == "published backup generation not found"
+                assert "job_id" not in body
+            finally:
+                offline_seal.rename(seal)
+            recover(backup_id, destination_name, new_key, expected=expected_value)
+            repository.rename(tmp_path / "offline")
+            _write_keyring(cluster.backup_restore_keyring, "unrelated")
+            cluster.cold_restart_metadata_voters()
+            cluster.cold_restart_data_voters()
+            target = cluster.data_api_urls[0] + destination_name
+            assert wait_until(lambda: read(target), timeout_s=45) == {
+                "value": expected_value
+            }
+            write_and_confirm(target, 11)
+            cluster.cold_restart_data_voters()
+            assert wait_until(lambda: read(target), timeout_s=45) == {"value": 11}
             failed = False
         finally:
             cluster.stop(test_failed=failed)
