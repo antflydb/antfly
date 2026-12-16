@@ -1937,6 +1937,76 @@ def test_distributed_sql_login_defaults_survive_cold_catalog(
 
 
 @_replication_backends(auth_enabled=True)
+def test_distributed_sql_security_labels_survive_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    name = f"label_scope_{uuid.uuid4().hex[:12]}"
+    renamed = f"{name}_renamed"
+    survivors = (1, 2)
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        origin = cluster.data_api_urls[0]
+
+        def sql(statement, tag):
+            result = _execute_distributed_sql(cluster, session, origin, statement)
+            assert result["command_tag"] == tag, result
+            return result
+
+        def schema_record(voters, schema):
+            body = b'{"snapshot":{}}'
+            headers = {
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            }
+            for voter in voters:
+                try:
+                    response = session.post(
+                        cluster.metadata_admin_urls[voter]
+                        + "/internal/v1/system-catalog",
+                        data=body,
+                        headers=headers,
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if response.status_code in (409, 503, 504):
+                    continue
+                assert response.ok, response.text
+                for resource in response.json()["resources"]:
+                    if resource["kind"] == "namespace" and resource["name"] == schema:
+                        return resource
+            return None
+
+        sql(f"CREATE SCHEMA {name}", "CREATE SCHEMA")
+        applied = sql(
+            f"SECURITY LABEL FOR antfly ON SCHEMA {name} IS 'internal'",
+            "SECURITY LABEL",
+        )["catalog_receipt"]
+        assert applied["state"] == "committed"
+        sql(f"ALTER SCHEMA {name} RENAME TO {renamed}", "ALTER SCHEMA")
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        origin = cluster.data_api_urls[survivors[0]]
+        recovered = _committed_sql_catalog_receipt(
+            cluster, session, origin, applied["recovery_token"]
+        )
+        assert recovered["object_id"] == applied["object_id"]
+        record = wait_until(lambda: schema_record(survivors, renamed), timeout_s=45)
+        assert record, cluster.debug_logs()
+        (label,) = record["sql_security_labels"]
+        assert (label["provider"], label["label"]) == ("antfly", "internal")
+        assert str(record["id"]) == str(recovered["object_id"])
+
+        sql(f"SECURITY LABEL FOR antfly ON SCHEMA {renamed} IS NULL", "SECURITY LABEL")
+        cleared = schema_record(survivors, renamed)
+        assert cleared and not cleared.get("sql_security_labels"), cleared
+
+
+@_replication_backends(auth_enabled=True)
 def test_distributed_sql_collation_catalog_survives_cold_majority(
     three_by_three_backup_cluster,
 ):

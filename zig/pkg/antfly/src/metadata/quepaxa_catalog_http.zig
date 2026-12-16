@@ -522,6 +522,8 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.native_initial_fk_image_replacement_version and
                     required_version != topology_protocol.store_root_replacement_version and
                     required_version != topology_protocol.sql_collation_catalog_version and
+                    required_version != topology_protocol.sql_security_labels_version and
+                    required_version != topology_protocol.sql_selinux_approval_version and
                     required_version != topology_protocol.sql_replication_catalog_version and
                     required_version != topology_protocol.sql_publication_capture_version and
                     required_version != topology_protocol.sql_publication_terminal_version and
@@ -1442,11 +1444,12 @@ fn AdapterFor(comptime Group: type) type {
                 .constraint_name_prepare, .constraint_name_check => return operations.readConstraintNames(&session, a, request, input),
                 .relation_schema_mutate, .relation_description_mutate, .relation_replace => return retryUnapplied(&session, request, operations.callRelationMutation, .{ a, request, input }),
                 .sql_catalog_prepare => |prepare| {
-                    if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
+                    if (prepare.security_label == null and
+                        !supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, operations.prepareSqlCatalog, .{ a, request, prepare });
                 },
                 .sql_catalog_mutate => |command| {
-                    if (command.sql_publication_ddl == null and
+                    if (command.sql_publication_ddl == null and command.sql_security_label == null and
                         !supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, submitPreparedSqlCatalog, .{ a, request, command });
                 },

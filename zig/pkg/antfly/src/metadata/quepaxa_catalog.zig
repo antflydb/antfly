@@ -57,11 +57,16 @@ pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
         .apply_transaction_sessions => topology_protocol.transaction_sessions_version,
         .reserve_sql_catalog_restore => topology_protocol.sql_catalog_reservation_version,
         .accept_sql_catalog_progress => topology_protocol.sql_catalog_progress_version,
+        .update_sql_selinux_authority => topology_protocol.sql_selinux_approval_version,
         .apply_system_catalog => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;
             if (wire.requiresSqlCollationDdl(bytes)) break :blk topology_protocol.sql_collation_catalog_version;
             const markers = wire.catalogMarkers(bytes) orelse break :blk null;
+            if (markers.contains(.sql_security_label) and markers.contains(.selinux_approval))
+                break :blk topology_protocol.sql_selinux_approval_version;
+            if (markers.contains(.sql_security_label) or markers.contains(.sql_security_labels))
+                break :blk topology_protocol.sql_security_labels_version;
             break :blk @import("service.zig").sqlReplicationCatalogDecoder(markers);
         },
         .apply_sql_prepared_transaction => |bytes| blk: {
