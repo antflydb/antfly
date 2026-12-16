@@ -28688,6 +28688,12 @@ pub const IndexManager = struct {
         const snap = entry.persistent.acquireSnapshot();
         defer snap.release();
         if (snap.segments.len < 2) return null;
+        const pressure = producer_waiting or (segment_cap != 0 and snap.segments.len >= mergePressureSegments(segment_cap));
+        // Recheck before touching deletion maps or reserving buffers.
+        // Preserve the pending bit and let a producer at its cap run.
+        if (!pressure) if (self.resource_manager) |manager| {
+            if (manager.storage_io.readPressure()) return error.ResourceBudgetExceeded;
+        };
         const now_ns = platform_time.monotonicNs();
 
         var infos = std.ArrayListUnmanaged(merger_mod.SegmentInfo).empty;
@@ -28707,7 +28713,6 @@ pub const IndexManager = struct {
         if (infos.items.len < 2) return null;
 
         const policy = activeTextMergePolicy();
-        const pressure = producer_waiting or (segment_cap != 0 and snap.segments.len >= mergePressureSegments(segment_cap));
         // Inline writes publish one small level-0 record each. Fold them
         // wide and first: a tier-sized merge of ten cannot keep up with
         // them, and producer admission counts every one.
@@ -55010,6 +55015,14 @@ test "text merge resource pressure defers background merges" {
     const pending_stats = manager.textMergeStats();
     try std.testing.expect(pending_stats.pending_bytes > 1);
 
+    resource_manager.storage_io.enabled = true;
+    resource_manager.storage_io.waiting_reads.store(1, .monotonic);
+    const entry = &manager.text_indexes.items[0];
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.beginTextMergeTaskForEntry(entry));
+    var urgent = (try manager.beginTextMergeTaskForEntryWithPressure(entry, 0, true)) orelse return error.TestUnexpectedResult;
+    manager.cancelTextMergeTask(&urgent);
+    urgent.deinit(alloc);
+    resource_manager.storage_io.waiting_reads.store(0, .monotonic);
     var maybe_task = try manager.beginTextMergeTask();
     if (maybe_task) |*task| {
         manager.cancelTextMergeTask(task);
