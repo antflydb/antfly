@@ -15,6 +15,9 @@
 
 const std = @import("std");
 const t5_arch = @import("../architectures/t5.zig");
+const gpt_arch = @import("../architectures/gpt.zig");
+const plan_mod = @import("../plan/root.zig");
+const ops = @import("../ops/ops.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 
 pub const max_caches = 16;
@@ -24,7 +27,26 @@ pub const GpuKvCache = wasm_compute.GpuKvCache;
 pub const GpuKvKeyFormat = wasm_compute.GpuKvKeyFormat;
 pub const GpuKvValueFormat = wasm_compute.GpuKvValueFormat;
 
+/// Planned steps over a GPU KV cache (`gpt_cache_set_planned`): plain cache
+/// views of its F32 layers and the plan the steps run through.
+pub const Planned = struct {
+    allocator: std.mem.Allocator,
+    /// The model's backend, which made the cache views.
+    backend: ops.ComputeBackend,
+    cache: gpt_arch.PlainKvCache,
+    plan: *plan_mod.PlanCompute,
+
+    pub fn deinit(self: *Planned) void {
+        self.plan.destroy();
+        self.cache.deinit(&self.backend);
+        self.allocator.destroy(self);
+    }
+};
+
 pub const CacheState = struct {
+    /// Caches whose steps run planned once their model is known.
+    planned_requested: [max_caches]bool = @splat(false),
+    planned: [max_caches]?*Planned = @splat(null),
     kv_caches: [max_caches]?WasmKvCache = @as([max_caches]?WasmKvCache, @splat(null)),
     gpu_kv_caches: [max_caches]?GpuKvCache = @as([max_caches]?GpuKvCache, @splat(null)),
     t5_cross_caches: [max_caches]?t5_arch.T5CrossCache = @as([max_caches]?t5_arch.T5CrossCache, @splat(null)),
@@ -118,6 +140,10 @@ pub const CacheState = struct {
 
     pub fn freeGpt(self: *CacheState, handle: u32) void {
         if (handle == 0 or handle > max_caches) return;
+        self.planned_requested[handle - 1] = false;
+        // The views borrow the GPU cache's buffers.
+        if (self.planned[handle - 1]) |planned| planned.deinit();
+        self.planned[handle - 1] = null;
         if (self.gpu_kv_caches[handle - 1]) |*gpu_cache| {
             gpu_cache.deinit();
             self.gpu_kv_caches[handle - 1] = null;

@@ -926,7 +926,13 @@ pub fn reviewOperation(db: anytype, alloc: std.mem.Allocator, body: []const u8) 
                 break;
             }
             const id = try encodeToken(a, ReviewToken{ .doc_key = parsed_key.doc_key, .local_id = entity.local_id, .hash = &hash });
-            try output.append(try json(a, .{ .id = id, .source_key = parsed_key.doc_key, .local_id = entity.local_id, .label = entity.label, .surface_form = entity.surface_form, .key = entity.doc_ref.key, .table = entity.doc_ref.table, .confidence = entity.confidence, .adjudication = entity.adjudication, .resolver = cfg.name, .config_generation = parsed.config_generation }));
+            var review = try json(a, .{ .id = id, .source_key = parsed_key.doc_key, .local_id = entity.local_id, .label = entity.label, .surface_form = entity.surface_form, .key = entity.doc_ref.key, .table = entity.doc_ref.table, .confidence = entity.confidence, .adjudication = entity.adjudication, .resolver = cfg.name, .config_generation = parsed.config_generation });
+            if (entity.alternatives.len != 0) {
+                var alternatives = std.json.Array.init(a);
+                for (entity.alternatives) |ref| try alternatives.append(try json(a, .{ .table = ref.table, .key = ref.key }));
+                try review.object.put(a, "alternatives", .{ .array = alternatives });
+            }
+            try output.append(review);
         }
         if (next != null) break;
         previous = row.key;
@@ -1005,7 +1011,7 @@ test "resolver curation reviews bind decisions to artifact revisions and paginat
     const artifact = try keys.resolutionArtifactKeyAlloc(a, "source", "resolved");
     defer a.free(artifact);
     const resolution =
-        \\{"config_generation":1,"entities":[{"local_id":"a","doc_ref":{"table":"entities","key":"concept/alpha"},"confidence":0.7,"decision":"review","label":"concept","canonical_name":"Alpha","surface_form":"Alpha"},{"local_id":"b","doc_ref":{"table":"entities","key":"concept/beta"},"confidence":0.7,"decision":"review","label":"concept","canonical_name":"Beta","surface_form":"Beta"}]}
+        \\{"config_generation":1,"entities":[{"local_id":"a","doc_ref":{"table":"entities","key":"concept/alpha"},"confidence":0.7,"decision":"review","alternatives":[{"table":"entities","key":"concept/z"},{"table":"entities","key":"concept/a"}],"label":"concept","canonical_name":"Alpha","surface_form":"Alpha"},{"local_id":"b","doc_ref":{"table":"entities","key":"concept/beta"},"confidence":0.7,"decision":"review","label":"concept","canonical_name":"Beta","surface_form":"Beta"}]}
     ;
     try db.core.store.put(artifact, resolution);
     const page = try reviewOperation(&db, a, "{\"operation\":\"reviews\",\"resolver\":\"concepts\",\"limit\":1}");
@@ -1013,6 +1019,9 @@ test "resolver curation reviews bind decisions to artifact revisions and paginat
     const parsed = try std.json.parseFromSlice(std.json.Value, a, page, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("reviews").?.array.items.len);
+    const alternatives = parsed.value.object.get("reviews").?.array.items[0].object.get("alternatives").?.array.items;
+    try std.testing.expectEqual(2, alternatives.len);
+    try std.testing.expectEqualStrings("concept/z", alternatives[0].object.get("key").?.string);
     const id = parsed.value.object.get("reviews").?.array.items[0].object.get("id").?.string;
     const second_request = try std.json.Stringify.valueAlloc(a, ReviewRequest{ .operation = .reviews, .resolver = "concepts", .limit = 1, .cursor = parsed.value.object.get("next_cursor").?.string }, .{});
     defer a.free(second_request);

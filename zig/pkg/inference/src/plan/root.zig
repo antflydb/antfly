@@ -30,6 +30,7 @@ pub const traits = @import("traits.zig");
 pub const PlanCompute = compute.PlanCompute;
 pub const Guides = compute.Guides;
 pub const Options = compute.Options;
+pub const RegionPolicy = compute.RegionPolicy;
 pub const Executor = compute.Executor;
 pub const Stats = compute.Stats;
 
@@ -96,7 +97,7 @@ pub const Session = struct {
     /// wrapped backend instead of waiting.
     lock: std.atomic.Mutex = .unlocked,
     /// Forwards that found the plan busy and ran on the wrapped backend.
-    concurrent_eager: std.atomic.Value(u64) = .init(0),
+    concurrent_eager: std.atomic.Value(usize) = .init(0),
 
     /// `host_arena` is the arena `backend` allocates from, when it was
     /// built on one.
@@ -192,11 +193,14 @@ pub const Session = struct {
 /// calls recorded in `guides`. For a backend made per request, where a
 /// long-lived `Session` cannot hold the plan. Reruns follow `Session.run`.
 /// Null when the forward needs an entry plans cannot represent: nothing of
-/// it is kept, and the caller runs it eagerly.
-pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+/// it is kept, and the caller runs it eagerly. `regions` is what the forward
+/// sees of the backend's regions: `hidden` for an architecture converted to
+/// plans, `fallback` for one that may rely on a region's fast path.
+pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     var options = optionsFor(&backend);
     options.guides = guides;
-    options.regions = .fallback;
+    options.regions = regions;
+    if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
     const plan = try PlanCompute.create(allocator, backend, options);
     defer plan.destroy();
     var forward = plan.backend();
@@ -236,10 +240,11 @@ pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides
 /// as `backend`'s own tensor, detached from the plan, for the caller to free
 /// on `backend`. Null when the forward needs an entry plans cannot
 /// represent.
-pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?ops.CT {
+pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?ops.CT {
     var options = optionsFor(&backend);
     options.guides = guides;
-    options.regions = .fallback;
+    options.regions = regions;
+    if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
     const plan = try PlanCompute.create(allocator, backend, options);
     defer plan.destroy();
     var forward = plan.backend();
@@ -1357,7 +1362,7 @@ test "plan compute runs a forward that finds the plan busy on the wrapped backen
     try std.testing.expect(outer_planned);
     try std.testing.expectEqualSlices(f32, expected, outer);
     try std.testing.expectEqualSlices(f32, expected, inner.?);
-    try std.testing.expectEqual(@as(u64, 1), session.concurrent_eager.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), session.concurrent_eager.load(.monotonic));
     // Released: the next forward runs through the plan again.
     var next_planned = false;
     const next = try session.run(1, Forward, Forward{ .session = &session, .input = &input, .planned = &next_planned });
@@ -1500,6 +1505,50 @@ test "plan compute runs backend rewrites of chains and branching subgraphs" {
     }
 }
 
+test "plan compute defers resident stages in order after a single-node rewrite" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const Probe = struct {
+        var next: u32 = 0;
+
+        fn rewrite(match: *const compute.Match) anyerror!?ops.CT {
+            const args = try match.args(.relu, 0);
+            return try match.backend().relu(args[1]);
+        }
+
+        fn stage(_: *anyopaque, model: u64, index: u32, _: ops.CT) anyerror!void {
+            try std.testing.expectEqual(@as(u64, 17), model);
+            try std.testing.expectEqual(next, index);
+            next += 1;
+        }
+    };
+    var table = native.cb.vtable.*;
+    table.residentStage = Probe.stage;
+    const plan = try PlanCompute.create(a, .{ .ptr = native.cb.ptr, .vtable = &table }, .{
+        .fuse = true,
+        .rewrites = &.{.{ .name = "single-relu", .apply = Probe.rewrite, .pattern = &.{.{ .op = .relu }} }},
+    });
+    defer plan.destroy();
+    const cb = plan.backend();
+    // The writes are the only consumers. Keep both on recording and replay.
+    for (0..2) |_| {
+        Probe.next = 0;
+        plan.begin(9);
+        const x = try cb.fromFloat32Shape(&.{ -1, 2 }, &.{ 1, 2 });
+        defer cb.free(x);
+        const state = try cb.relu(x);
+        try cb.residentStage(17, 0, state);
+        try cb.residentStage(17, 1, state);
+        cb.free(state);
+        try std.testing.expectEqual(@as(u32, 0), Probe.next);
+        try plan.end();
+        try std.testing.expectEqual(@as(u32, 2), Probe.next);
+    }
+    try std.testing.expectEqual(@as(u64, 2), plan.stats.rewritten_nodes);
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
+}
+
 /// One decode step: write this step's key and value rows into the caches,
 /// then attend over every cached row. Nothing reads the writes' results:
 /// only their order relative to the attention keeps them.
@@ -1587,7 +1636,7 @@ test "plan compute shares recorded plans across plans made per call" {
         }
     };
     for (0..3) |_| {
-        const out = (try runOnce(a, native.cb, &guides, 4, Forward, Forward{ .input = &input })).?;
+        const out = (try runOnce(a, native.cb, &guides, 4, .fallback, Forward, Forward{ .input = &input })).?;
         defer a.free(out);
         try std.testing.expectEqualSlices(f32, expected, out);
         try std.testing.expectEqual(@as(usize, 1), guides.count());
@@ -2041,14 +2090,19 @@ test "plan compute falls back to eager when a forward relies on a region" {
     };
     var saw = false;
     // A forward that never touches a region runs through the plan.
-    const planned = (try runOnce(a, capable, &guides, 11, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
+    const planned = (try runOnce(a, capable, &guides, 11, .fallback, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
     defer a.free(planned);
     try std.testing.expectEqualSlices(f32, expected, planned);
     // One that relies on a region the backend has comes back for eager.
-    try std.testing.expect((try runOnce(a, capable, &guides, 12, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })) == null);
+    try std.testing.expect((try runOnce(a, capable, &guides, 12, .fallback, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })) == null);
     try std.testing.expect(saw);
-    // Hidden regions (converted models): the same forward sees none.
+    // Hidden regions (converted models): the same forward sees none and
+    // runs through the plan.
     saw = false;
+    const converted = (try runOnce(a, capable, &guides, 14, .hidden, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })).?;
+    defer a.free(converted);
+    try std.testing.expectEqualSlices(f32, expected, converted);
+    try std.testing.expect(!saw);
     const plan = try PlanCompute.create(a, capable, .{});
     defer plan.destroy();
     const cb = plan.backend();

@@ -826,32 +826,60 @@ pub fn Graph(comptime Gpu: type) type {
         }
 
         pub fn forward(d: *Decode, rows: u32) !void {
+            try d.embedStage(rows);
+            for (0..40) |l| if (!try d.layerStage(@intCast(l), rows)) return;
+            try d.headStage(rows);
+        }
+
+        /// The stages of one forward, in order: the embedding (0), each
+        /// layer (1 to 40), then the head and token selection (41). A
+        /// single-row step through `stage` launches what `forward(1)` does.
+        pub const stages: u32 = 42;
+
+        pub fn stage(d: *Decode, index: u32) !void {
+            if (index == 0) return d.embedStage(1);
+            if (index <= 40) {
+                if (!try d.layerStage(index - 1, 1)) return error.InvalidStage;
+                return;
+            }
+            if (index == stages - 1) return d.headStage(1);
+            return error.InvalidStage;
+        }
+
+        fn embedStage(d: *Decode, rows: u32) !void {
             d.r = rows;
             try d.kernel(if (d.model.* == .modelopt) .embed_bf16 else .embed, 8, rows, 256, &.{ try d.weight(null, "token_embd.weight"), d.tokens, d.pos, d.buf(.res) });
-            for (0..40) |l| {
-                if (l == 1) try d.ple(l);
-                try d.mix(l, "hc_attn", d.buf(.res), rows);
-                if (l == 39 and d.prefill_continues) {
-                    // Only retained FP8 prompts span multiple graphs. Later chunks
-                    // read this layer's KV and pooled index, never its activations.
-                    std.debug.assert(d.fp8);
-                    try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
-                    try d.retainedAttention(l, true);
-                    try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
-                    return;
-                }
-                try d.projectAttentionInputs(l);
-                if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
-                try d.projectAttentionOutput(l);
-                const last_only = l == 39 and rows > 1;
-                const skip: DevicePtr = if (last_only) rows - 1 else 0;
-                const res = d.buf(.res) + skip * 8192 * 4;
-                d.r = if (last_only) 1 else rows;
-                try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
-                try d.mix(l, "hc_ffn", res, d.r);
-                try d.moe(l);
-                try d.add(res, d.moeOutput(), d.buf(.low), d.r);
+        }
+
+        /// False where a prefill chunk that continues stops early.
+        fn layerStage(d: *Decode, l: u32, rows: u32) !bool {
+            d.r = rows;
+            if (l == 1) try d.ple(l);
+            try d.mix(l, "hc_attn", d.buf(.res), rows);
+            if (l == 39 and d.prefill_continues) {
+                // Only retained FP8 prompts span multiple graphs. Later chunks
+                // read this layer's KV and pooled index, never its activations.
+                std.debug.assert(d.fp8);
+                try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
+                try d.retainedAttention(l, true);
+                try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
+                return false;
             }
+            try d.projectAttentionInputs(l);
+            if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
+            try d.projectAttentionOutput(l);
+            const last_only = l == 39 and rows > 1;
+            const skip: DevicePtr = if (last_only) rows - 1 else 0;
+            const res = d.buf(.res) + skip * 8192 * 4;
+            d.r = if (last_only) 1 else rows;
+            try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
+            try d.mix(l, "hc_ffn", res, d.r);
+            try d.moe(l);
+            try d.add(res, d.moeOutput(), d.buf(.low), d.r);
+            return true;
+        }
+
+        fn headStage(d: *Decode, rows: u32) !void {
             try d.mix(null, "output_hc", d.buf(.res) + @as(DevicePtr, rows - 1) * 8192 * 4, 1);
             try d.proj(try d.mat(null, "output.weight"), d.headInput(), d.buf(.logits), 2048, 1);
             try d.selectLogits(d.gpu, d.buf(.logits), rows);

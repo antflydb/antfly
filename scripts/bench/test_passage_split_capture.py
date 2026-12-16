@@ -24,6 +24,17 @@ import passage_split_capture as oracle
 
 
 class SplitCaptureTest(unittest.TestCase):
+    def test_large_capture_requires_both_independent_totals(self):
+        lines = [
+            f"antfly_bench_split_member index=vec load={n} row={i} count={width} key_sha256={'a' * 64}"
+            for n, width in enumerate([154] * 75 + [167], 1)
+            for i in range(width)
+        ]
+        self.assertEqual(len(oracle.capture(lines, "vec", 76, 11717)), 11717)
+        for loads, members in ((75, 11717), (76, 11716), (76, 11718), (0, 0)):
+            with self.assertRaises(ValueError):
+                oracle.capture(lines, "vec", loads, members)
+
     def test_complete_and_faulted_traces(self):
         lines = [
             f"info: antfly_bench_split_member index=vec load={load} row={row} count={size} key_sha256={'a' * 64}"
@@ -42,6 +53,30 @@ class SplitCaptureTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 oracle.capture(bad, "vec")
+
+    def test_page_counts_distinguish_shared_pages_and_wal(self):
+        key = b"k"
+        digest = hashlib.sha256(key).hexdigest()
+        plan = [(1, digest), (1, digest), (2, digest)]
+        refs = [(key, (1, 1, 1), b"location", "refs", 0)]
+        for path, expected in (
+            (
+                "block.afvb",
+                "touches=6 within_load_distinct=4 distinct=2 wal_vectors_excluded=0",
+            ),
+            (
+                "wal.afvw",
+                "touches=0 within_load_distinct=0 distinct=0 wal_vectors_excluded=3",
+            ),
+        ):
+            payload = [(b"location", (1, 1, 1), bytes(3072), path, 4095)]
+            with (
+                patch.object(oracle, "muts", side_effect=[refs, payload]),
+                patch("builtins.print") as report,
+            ):
+                rows = oracle.resolve(None, plan, report_pages=True)
+            self.assertEqual(len(rows), 3)
+            self.assertIn(expected, " ".join(report.call_args.args))
 
     def test_repeated_payload_and_newer_deletion(self):
         keys = [b"a", b"b"]

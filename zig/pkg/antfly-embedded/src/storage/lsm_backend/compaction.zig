@@ -4836,6 +4836,9 @@ fn buildCompactedRunsFromSnapshots(
         storage: @TypeOf(backend.storage),
         root_dir: @TypeOf(backend.root_dir),
         options: @TypeOf(backend.options),
+        // Unlocked builders borrow the live owner signal until they rejoin
+        // the backend. Copying the flag here would miss a concurrent close.
+        owner_stop: ?*const std.atomic.Value(bool),
         next_run_id: u64,
     };
     var build_backend = BuildBackend{
@@ -4843,6 +4846,7 @@ fn buildCompactedRunsFromSnapshots(
         .storage = backend.storage,
         .root_dir = backend.root_dir,
         .options = backend.options,
+        .owner_stop = optionalMergeStop(backend),
         .next_run_id = reserved_run_id_start,
     };
     if (comptime @hasField(@TypeOf(build_backend.options), "max_run_file_entries")) {
@@ -6613,7 +6617,16 @@ fn persistedMergeIdReservation(entries: u64, inputs: usize) !u64 {
     return std.math.mul(u64, @max(@as(u64, 1), entries), passes) catch error.CompactionRunIdReservationExhausted;
 }
 
+fn optionalMergeStop(backend: anytype) ?*const std.atomic.Value(bool) {
+    if (@hasField(@TypeOf(backend.*), "owner_stop")) return backend.owner_stop;
+    if (@hasField(@TypeOf(backend.*), "optional_merge_stopping")) return &backend.optional_merge_stopping;
+    return null;
+}
+
 fn checkPersistedMergeActive(backend: anytype, optional: bool) !void {
+    if (optional) if (optionalMergeStop(backend)) |stop| {
+        if (stop.load(.acquire)) return error.Canceled;
+    };
     if (optional) if (backend.options.resource_manager) |manager| {
         if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
     };
@@ -8547,6 +8560,7 @@ test "compaction publication OOM leaves the active run version intact" {
 }
 
 const PersistedBoundsTestBackend = struct {
+    optional_merge_stopping: std.atomic.Value(bool) = .init(false),
     allocator: std.mem.Allocator,
     storage: ?@import("storage_io.zig").Storage,
     root_dir: ?[]const u8 = "/persisted-bounds",
@@ -8599,12 +8613,17 @@ test "persisted merge bounds fan-in across split streams and retains tombstone p
     };
     const StopDuringMerge = struct {
         manager: *resource_manager_mod.ResourceManager,
+        owner: ?*PersistedBoundsTestBackend = null,
         calls: usize = 0,
 
         fn check(raw: *const anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
             self.calls += 1;
-            if (self.calls == 8) self.manager.physical_maintenance_stopping.store(true, .release);
+            if (self.calls != 8) return;
+            if (self.owner) |owner|
+                owner.optional_merge_stopping.store(true, .release)
+            else
+                self.manager.physical_maintenance_stopping.store(true, .release);
         }
     };
     for ([_]bool{ false, true }) |drop_tombstones| {
@@ -8673,6 +8692,14 @@ test "persisted merge bounds fan-in across split streams and retains tombstone p
         try std.testing.expect(stop.calls >= 8);
         try std.testing.expectEqual(before_files, memory.files.count());
         // Foreground and durability-required merges still honor their own token.
+        try checkPersistedMergeActive(&backend, false);
+        // Closing a single DB must not stop peers on the same manager.
+        manager.physical_maintenance_stopping.store(false, .release);
+        stop = .{ .manager = &manager, .owner = &backend };
+        try std.testing.expectError(error.Canceled, makePersistedRunsFromSelectedRunsWithForegroundPolicy(PersistedBoundsTestBackend, &backend, pointers, 1, drop_tombstones, true));
+        try std.testing.expect(stop.calls >= 8);
+        try std.testing.expectEqual(before_files, memory.files.count());
+        try std.testing.expect(!manager.physical_maintenance_stopping.load(.acquire));
         try checkPersistedMergeActive(&backend, false);
         var cancel: Cancel = .{};
         backend.options.bulk_cancellation = .{ .ptr = &cancel, .check_fn = Cancel.check };

@@ -716,6 +716,13 @@ pub const PlainKvCache = struct {
         return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
     }
 
+    /// The cache over key and value tensors the caller made (one per layer,
+    /// `capacity` rows of `kv_width`); the cache owns the slices and frees
+    /// the tensors with itself.
+    pub fn initBorrowed(allocator: std.mem.Allocator, k: []CT, v: []CT, capacity: usize, kv_width: usize) PlainKvCache {
+        return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
+    }
+
     /// A sequence's ring policy for sliding layers, as its prefill set it.
     pub const Ring = struct { max_inflight_tokens: usize = 0, allow_swa_ring: bool = false };
 
@@ -940,6 +947,11 @@ fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
 test "GPT plain KV caches step several sequences as one batch" {
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
+}
+
+test "GPT plain KV caches step several sequences as one batch on Metal" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
 }
 
 fn checkPlainKvBatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
@@ -1455,6 +1467,39 @@ pub fn forwardGreedyLastTokenFromTokenTensor(
     defer if (ple_vectors) |pv| cb.free(pv);
 
     return try forwardGreedyLastTokenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors);
+}
+
+/// The previous token of a greedy decode step: a host id, or the device
+/// token tensor the previous step chose.
+pub const StepInput = union(enum) { id: i64, tensor: CT };
+
+/// One greedy decode step (batch 1, one query row) that leaves its token on
+/// the device, where the next step's embedding reads it, so no host read
+/// sits between steps. Null when the backend has no device argmax.
+pub fn forwardGreedyTokenTensor(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input: StepInput,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+) !?CT {
+    const logits = switch (input) {
+        .id => |id| try forwardLogitsTensor(cb, allocator, config, &[_]i64{id}, 1, seq_len, decode_context),
+        .tensor => |token| logits: {
+            const embed_w = try getEmbeddingWeight(cb, config);
+            defer cb.free(embed_w);
+            const hidden = (try lookupScaledTokenEmbeddingsTensor(cb, allocator, config, embed_w, token, 1, config.hidden_size)) orelse return null;
+            const ple_vectors = computePleVectorsFromTokenTensor(cb, allocator, config, token, hidden, 1) catch |err| {
+                cb.free(hidden);
+                return err;
+            };
+            defer if (ple_vectors) |pv| cb.free(pv);
+            break :logits (try forwardLogitsTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, decode_context, ple_vectors)).logits;
+        },
+    };
+    defer cb.free(logits);
+    return cb.argmaxTokenTensor(logits, config.vocab_size, config.suppressTokenIds());
 }
 
 pub fn forwardGreedyLastTokenTensorOnlyFromTokenTensor(

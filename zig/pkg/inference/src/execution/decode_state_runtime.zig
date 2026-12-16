@@ -556,12 +556,15 @@ pub const NativeDecodeState = struct {
     fn reserveCapacityTokens(self: *const NativeDecodeState, total: usize) usize {
         const replay = self.cudaPagedKvReplayCapacityTokens() orelse 0;
         const chunk = self.kv_reserve_ahead_tokens;
-        // A windowed pool keeps a bounded view: there is no growth to get
-        // ahead of, and its steps are not planned.
-        if (chunk == 0 or self.kvSlidingWindowTokens() != null) return replay;
+        if (chunk == 0) return replay;
         // Past `total`, so the step that writes the next token finds its
         // page already there.
-        return @max(replay, std.mem.alignForward(usize, total + 1, chunk));
+        const ahead = std.mem.alignForward(usize, total + 1, chunk);
+        // A pool's window is the model's context bound where it slides
+        // nothing; a view that reaches it trims, and holds no growth to get
+        // ahead of.
+        if (self.kvSlidingWindowTokens()) |window| if (ahead > window) return replay;
+        return @max(replay, ahead);
     }
 
     fn reservePagedKvReplayCapacity(self: *NativeDecodeState) !void {
@@ -1504,10 +1507,12 @@ test "decode state runtime paged prefill and decode step" {
 
 test "decode state reserves KV ahead in whole chunks for planned steps" {
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |paired| {
+    // A pool without a sliding window still carries the model's context
+    // bound as its window.
+    for ([_]bool{ false, true }) |paired| for ([_]?u32{ null, 40960 }) |window| {
         var manager = runtime.kv.manager.KvManager.init(a);
         defer manager.deinit();
-        const config = runtime.kv.pool.KvPoolConfig{ .backend = .native, .dtype = .f32, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 2 };
+        const config = runtime.kv.pool.KvPoolConfig{ .backend = .native, .dtype = .f32, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 2, .sliding_window_size = window };
         const pool = try manager.addPool(config);
         var storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, config);
         defer storage.deinit();
@@ -1526,7 +1531,7 @@ test "decode state reserves KV ahead in whole chunks for planned steps" {
         }
         try std.testing.expectEqual(@as(usize, 8), try manager.logicalBlocksWithReservationsCount(sequence));
         if (paired) try std.testing.expectEqual(@as(usize, 8), (try storage.logicalBlocksWithReservations(sequence)).len);
-    }
+    };
 }
 
 test "decode state runtime preserves Qwen3-VL text-only M-RoPE contract" {

@@ -86,6 +86,9 @@ pub const Runtime = struct {
     active_decodes: std.atomic.Value(u32),
     active_greedy: std.atomic.Value(u32),
     batch_steps: [max_active_requests - 1]std.atomic.Value(u64),
+    /// Replayed steps through the plan executor
+    /// (`ANTFLY_INKLING2_PLANNED_DECODE=1`).
+    planner: ?*@import("resident_plan.zig").Planner = null,
 
     pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
         if (manifest.inkling2_adapter_config_path != null) return error.UnsupportedInkling2AdapterBackend;
@@ -129,6 +132,11 @@ pub const Runtime = struct {
             draft_config.?,
             self.model.sharedDraftWeights(),
         );
+        self.planner = null;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_PLANNED_DECODE")) self.planner = @import("resident_plan.zig").Planner.create(allocator, self.ctx.stream) catch |err| blk: {
+            std.log.warn("Inkling planned decode unavailable: {s}", .{@errorName(err)});
+            break :blk null;
+        };
         self.resident_bytes = self.ctx.device_allocations.snapshot().physical_live;
         return .{
             .ptr = self,
@@ -285,6 +293,7 @@ pub const Runtime = struct {
     fn close(ptr: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         self.ctx.makeCurrent() catch {};
+        if (self.planner) |planner| planner.destroy(self.allocator);
         if (self.draft) |*draft| draft.deinit();
         self.encoder.deinit();
         self.model.deinit();
@@ -438,6 +447,7 @@ pub const Pipeline = struct {
         try request.initWithPlan(self.allocator, plan);
         errdefer request.deinit() catch @panic("unable to drain the Inkling CUDA stream");
         request.use_dense = self.model.fast_matvec;
+        request.planner = self.model.planner;
         request.use_native_prefill = request.append_capacity >= decoder.native_prefill_min_rows;
         if (draft) |active| {
             try active.beginRequest(self.context_tokens, request.append_capacity);

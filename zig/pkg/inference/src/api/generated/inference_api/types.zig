@@ -619,6 +619,8 @@ pub const ChunkObject = struct {
     object: []const u8,
     /// Position of this chunk object in the response data array.
     index: i64,
+    /// Zero-based separator section containing the start of a text chunk, including empty sections.
+    section_index: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -634,6 +636,7 @@ pub const ChunkObject = struct {
         .{ "mime_type", "mime_type", true },
         .{ "object", "object", false },
         .{ "index", "index", false },
+        .{ "section_index", "section_index", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -690,6 +693,10 @@ pub const ChunkObject = struct {
         try jw.write(self.object);
         try jw.objectField("index");
         try jw.write(self.index);
+        if (self.section_index) |value| {
+            try jw.objectField("section_index");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -4681,6 +4688,8 @@ pub const ReadObject = struct {
 
 /// Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
 pub const ReadRequest = struct {
+    /// Return document source fingerprints and page counts without processing pages.
+    metadata_only: ?bool = null,
     /// Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
     model: []const u8,
     audio_options: ?AudioReadOptions = null,
@@ -4701,6 +4710,7 @@ pub const ReadRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "metadata_only", "metadata_only", true },
         .{ "model", "model", false },
         .{ "audio_options", "audio_options", false },
         .{ "audio", "audio", true },
@@ -4722,6 +4732,10 @@ pub const ReadRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.metadata_only) |value| {
+            try jw.objectField("metadata_only");
+            try jw.write(value);
+        }
         try jw.objectField("model");
         try jw.write(self.model);
         if (self.audio_options) |value| {
@@ -5180,16 +5194,19 @@ pub const SparseVector = struct {
 pub const TextChunkOptions = struct {
     /// Target number of tokens per chunk.
     target_tokens: ?i64 = null,
-    /// Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers.
+    /// Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less.
     overlap_tokens: ?i64 = null,
-    /// Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers.
+    /// Preferred split point. Short sections may share a chunk by default.
     separator: ?[]const u8 = null,
+    /// Prevent packing and overlap across the separator in fixed text chunk requests.
+    hard_separator: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "target_tokens", "target_tokens", true },
         .{ "overlap_tokens", "overlap_tokens", true },
         .{ "separator", "separator", true },
+        .{ "hard_separator", "hard_separator", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5212,6 +5229,10 @@ pub const TextChunkOptions = struct {
         }
         if (self.separator) |value| {
             try jw.objectField("separator");
+            try jw.write(value);
+        }
+        if (self.hard_separator) |value| {
+            try jw.objectField("hard_separator");
             try jw.write(value);
         }
         try jw.endObject();

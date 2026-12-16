@@ -190,6 +190,15 @@ export fn gpt_create_kv_cache_ex(model_handle: u32, max_len: u32, key_format_raw
     return web_gpt.createKvCache(ctx.allocator, &ctx.caches, model, max_len, key_format, value_format) catch |err| return diagnostics.fail(err);
 }
 
+/// Run a cache's steps through a plan (`on` nonzero) on a WebGPU model with
+/// F32 cache layers; other caches and models keep their path.
+export fn gpt_cache_set_planned(cache_handle: u32, on: u32) u32 {
+    diagnostics.clear();
+    if (cache_handle == 0 or cache_handle > ctx.caches.planned_requested.len) return diagnostics.fail(error.InvalidHandle);
+    ctx.caches.planned_requested[cache_handle - 1] = on != 0;
+    return 1;
+}
+
 export fn gpt_forward_cached(
     model_handle: u32,
     cache_handle: u32,

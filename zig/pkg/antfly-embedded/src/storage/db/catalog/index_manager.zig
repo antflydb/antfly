@@ -2763,12 +2763,15 @@ pub const IndexManager = struct {
         context: *DenseVectorLoadContext,
         read_txn: ?docstore_mod.DocStore.Txn = null,
         read_txn_kind: ReadTxnKind = .probe,
+        // Valid only for the lifetime of the primary snapshot in read_txn.
+        scoring_primary_sequence: ?u64 = null,
         /// The DB snapshot owns this reference independently of per-wave
         /// location reuse. Clearing a wave must not switch source generations.
         snapshot_generation: ?*SharedVectorBlockGeneration = null,
         // Never open a current primary transaction after the apply fence was
         // released. A native miss restarts the complete DB query instead.
         snapshot_native_only: bool = false,
+        scoring: bool = false,
         txn_override: ?docstore_mod.DocStore.Batch.BatchTxn = null,
         raw_cache: std.StringHashMapUnmanaged([]const u8) = .empty,
         vector_cache: std.AutoHashMapUnmanaged(u64, []f32) = .empty,
@@ -2801,9 +2804,12 @@ pub const IndexManager = struct {
         raw_scalar_reads: u64 = 0,
         source_batch_reads: source_payload_mod.DenseReadStats = .{},
         matrix_location_ns: u64 = 0,
+        split_reference_advice: vector_block_store_mod.SplitReferenceAdvice = .{},
         matrix_payload_ns: u64 = 0,
         matrix_advised_windows: usize = 0,
         matrix_redirects: usize = 0,
+        matrix_proof_attempts: usize = 0,
+        matrix_proof_hits: usize = 0,
         matrix_generation_attempts: u64 = 0,
         matrix_generation_rejections: u64 = 0,
         matrix_generation_vectors: u64 = 0,
@@ -2832,6 +2838,12 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             if (benchMetricsEnabled() and (self.matrix_generation_attempts != 0 or self.matrix_captured_vectors != 0)) {
                 const batch = self.source_batch_reads;
+                if (self.matrix_proof_attempts != 0) logDenseBenchmark("antfly_bench_split_proof attempts={d} hits={d}", .{ self.matrix_proof_attempts, self.matrix_proof_hits });
+                if (self.split_reference_advice.issued != 0) {
+                    logDenseBenchmark("antfly_bench_split_reference_advice cold_rows={d} advised_bytes={d}", .{
+                        self.split_reference_advice.cold_rows, self.split_reference_advice.issued,
+                    });
+                }
                 logDenseBenchmark("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d} native_location_ns={d} native_payload_ns={d} native_advised_windows={d} native_redirects={d}", .{
                     self.context.index_name,        self.matrix_generation_attempts, self.matrix_generation_rejections,
                     self.matrix_generation_vectors, self.matrix_fallback_vectors,    batch.batches,
@@ -3058,6 +3070,7 @@ pub const IndexManager = struct {
         }
 
         fn recycleRawReadState(self: *@This()) void {
+            self.scoring_primary_sequence = null;
             self.clearRawCacheKeys();
             // Residency fallback cannot replace a query/repair visibility cut
             // with a current-tip read. Keep its real retained-byte accounting.
@@ -3084,11 +3097,13 @@ pub const IndexManager = struct {
         const ScoringPolicy = enum { best_effort, exact_candidates, complete_snapshot };
         const ScoringScope = struct {
             session: *DenseVectorLoadSession,
+            was_scoring: bool,
             cache_vectors: bool,
             cache_decoded_vectors: bool,
 
             fn deinit(scope: *@This()) void {
                 scope.session.clearNativeVectorLocations();
+                scope.session.scoring = scope.was_scoring;
                 scope.session.cache_vectors = scope.cache_vectors;
                 scope.session.cache_decoded_vectors = scope.cache_decoded_vectors;
             }
@@ -3098,7 +3113,8 @@ pub const IndexManager = struct {
         /// Keep existing snapshots, retire probes at the query boundary, and
         /// acquire a primary snapshot lazily only if scoring needs fallback.
         fn beginScoring(self: *@This(), policy: ScoringPolicy) ScoringScope {
-            const scope = ScoringScope{ .session = self, .cache_vectors = self.cache_vectors, .cache_decoded_vectors = self.cache_decoded_vectors };
+            const scope = ScoringScope{ .session = self, .was_scoring = self.scoring, .cache_vectors = self.cache_vectors, .cache_decoded_vectors = self.cache_decoded_vectors };
+            self.scoring = true;
             self.clearNativeVectorLocations();
             if (policy != .best_effort) {
                 if (self.txn_override == null) {
@@ -25606,6 +25622,7 @@ pub const IndexManager = struct {
                     .wal_no_sync = self.relaxed_split_durability,
                     .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
                 };
+                var restart_trace = @import("../../benchmark_device_io.zig").RestartTrace.begin();
                 var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
                     std.log.warn("full_text open failed step=persistent_open name={s} err={s}", .{
                         cfg.name,
@@ -25614,6 +25631,7 @@ pub const IndexManager = struct {
                     return err;
                 };
                 if (self.resource_manager) |manager| persistent.attachResourceManager(manager);
+                if (restart_trace) |*trace| trace.mark("text_persistent");
                 var persistent_moved = false;
                 errdefer if (!persistent_moved) persistent.close();
                 const runtime_schema = loadRuntimeSchemaForPersistentTextIndex(self.alloc, store, cfg, &persistent) catch |err| {
@@ -25692,6 +25710,7 @@ pub const IndexManager = struct {
                     self.freeTextIndexEntry(&entry);
                 }
 
+                if (restart_trace) |*trace| trace.mark("text_schema");
                 const persisted_ranges = entry.persistent.activeSegmentRanges(self.alloc) catch |err| {
                     std.log.warn("full_text open failed step=active_segment_ranges name={s} err={s}", .{
                         cfg.name,
@@ -25704,6 +25723,7 @@ pub const IndexManager = struct {
                     self.alloc.free(persisted_ranges);
                 }
 
+                if (restart_trace) |*trace| trace.mark("text_ranges");
                 const rebuild_state = self.rebuildState(.full_text, entry.rebuild_root_path, entry.config);
                 var resume_from = rebuild_state.checkWithIo(self.alloc, self.checkpointIo()) catch |err| {
                     std.log.warn("full_text open failed step=rebuild_state_check name={s} err={s}", .{
@@ -25750,6 +25770,7 @@ pub const IndexManager = struct {
                         .backfill_ns = backfill_ns,
                     });
                 }
+                if (restart_trace) |*trace| trace.mark("text_merge_check");
                 return .{ .full_text = entry };
             },
             .dense_vector => {
@@ -33983,7 +34004,7 @@ pub const IndexManager = struct {
             },
         );
         logDenseBenchmark(
-            "antfly_bench_hbc_write_timing phase={s} index={s} transform_ms={d} find_leaf_ms={d} store_vector_ms={d} mutate_leaf_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_leaf_vector_load_ms={d} quantized_internal_child_load_ms={d} matrix_metadata_lookup_ms={d} matrix_external_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} bulk_leaf_metadata_lookup_ms={d} bulk_leaf_subtree_build_ms={d} split_internal_ms={d} commit_ms={d} flush_metadata_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
+            "antfly_bench_hbc_write_timing phase={s} index={s} transform_ms={d} find_leaf_ms={d} store_vector_ms={d} mutate_leaf_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_leaf_vector_load_ms={d} quantized_internal_child_load_ms={d} matrix_metadata_lookup_ms={d} matrix_external_load_ms={d} quantized_append_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} bulk_leaf_metadata_lookup_ms={d} bulk_leaf_subtree_build_ms={d} split_internal_ms={d} commit_ms={d} flush_metadata_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
             .{
                 phase,
                 entry.config.name,
@@ -33997,6 +34018,7 @@ pub const IndexManager = struct {
                 nsToMs(deltaU64(after_profile.quantized_internal_child_load_ns, before_profile.quantized_internal_child_load_ns)),
                 nsToMs(deltaU64(after_profile.matrix_metadata_lookup_ns, before_profile.matrix_metadata_lookup_ns)),
                 nsToMs(deltaU64(after_profile.matrix_external_load_ns, before_profile.matrix_external_load_ns)),
+                nsToMs(deltaU64(after_profile.quantized_append_load_ns, before_profile.quantized_append_load_ns)),
                 nsToMs(deltaU64(after_profile.quantized_compute_ns, before_profile.quantized_compute_ns)),
                 nsToMs(deltaU64(after_profile.quantized_store_ns, before_profile.quantized_store_ns)),
                 nsToMs(deltaU64(after_profile.quantized_encode_ns, before_profile.quantized_encode_ns)),
@@ -34756,9 +34778,20 @@ pub const IndexManager = struct {
             const shard_count = generation.opened.store.manifest.?.shard_count;
             std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
-            const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
+            const LocatedRead = struct {
+                artifact: DenseArtifactReadKey,
+                located: vector_block_store_mod.LocatedValue,
+                digest: ?source_payload_mod.Digest,
+            };
             var wave: [64]LocatedRead = undefined;
+            // Borrow only validated, raw immutable bytes within this generation
+            // lease. The CRC selects a hint, never a document or a proof.
+            const Hint = struct { checksum: u32, bytes: []const u8 };
+            var hints: [256]Hint = undefined;
+            var occupied: [256]bool = @splat(false);
+            const reuse = entry.external and key_count >= 8 and !(builtin.is_test and getenv("ANTFLY_BENCH_DISABLE_SPLIT_PROOF") != null);
             const timed = load_session != null and benchMetricsEnabled();
+            const advise_refs = load_session != null and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE");
             // Offline diagnostic only. Hash the sorted keys before consuming
             // them so the private oracle can recover each 64-row wave.
             if (timed and getenv("ANTFLY_BENCH_SPLIT_CAPTURE") != null) {
@@ -34774,53 +34807,108 @@ pub const IndexManager = struct {
             var offset: usize = 0;
             while (offset < key_count) {
                 const end = @min(key_count, offset + wave.len);
-                const location_start = if (timed) platform_time.monotonicNs() else 0;
+                const location_start = if (timed or advise_refs) platform_time.monotonicNs() else 0;
+                if (advise_refs) load_session.?.split_reference_advice.submit(&generation.opened);
                 var wave_count: usize = 0;
+                var deferred = wave.len;
+                var seen: [256]bool = @splat(false);
+                var checksums: [256]u32 = undefined;
                 for (artifact_reads[offset..end]) |artifact_read| {
-                    const found = generation.opened.locateMatrixPayload(artifact_read.key, artifact_read.block_hash, if (timed) &load_session.?.matrix_redirects else null) catch null;
+                    var digest: ?source_payload_mod.Digest = null;
+                    const found = generation.opened.locateMatrixWithDigest(artifact_read.key, artifact_read.block_hash, if (timed) &load_session.?.matrix_redirects else null, &digest) catch null;
                     if (found == null or found.? != .vector) {
                         artifact_reads[remaining_count] = artifact_read;
                         remaining_count += 1;
                         continue;
                     }
-                    wave[wave_count] = .{ .artifact = artifact_read, .located = found.?.vector };
+                    const read: LocatedRead = .{ .artifact = artifact_read, .located = found.?.vector, .digest = if (reuse) digest else null };
+                    if (read.digest != null and read.located.block.location.dims == dims) {
+                        const crc = read.located.block.location.vector_checksum;
+                        const bucket: u8 = @truncate(crc);
+                        // Defer likely duplicates before submitting read-ahead.
+                        // The two ends together never exceed the input wave.
+                        if ((seen[bucket] and checksums[bucket] == crc) or (occupied[bucket] and hints[bucket].checksum == crc)) {
+                            deferred -= 1;
+                            wave[deferred] = read;
+                            continue;
+                        }
+                        seen[bucket] = true;
+                        checksums[bucket] = crc;
+                    }
+                    wave[wave_count] = read;
                     wave_count += 1;
                 }
                 // The reference shard and the physical payload can be in
                 // different files. Resolve a bounded wave before paging in
                 // exact vectors, retaining the original matrix destination.
-                const payload_start = if (timed) platform_time.monotonicNs() else 0;
+                const payload_start = if (timed or advise_refs) platform_time.monotonicNs() else 0;
+                if (advise_refs) load_session.?.split_reference_advice.observe(end - offset, payload_start -| location_start);
                 if (timed) load_session.?.matrix_location_ns += payload_start -| location_start;
-                generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
                 var payload_window: vector_block_store_mod.MappedPayloadWindow = .{};
-                var start_read: usize = 0;
-                while (start_read < wave_count) {
-                    const end_read = payload_window.end(&generation.opened, wave[0..wave_count], start_read);
-                    for (wave[start_read..end_read]) |read| {
-                        const artifact_read = read.artifact;
-                        const value = generation.opened.viewExact(read.located) catch {
-                            artifact_reads[remaining_count] = artifact_read;
-                            remaining_count += 1;
-                            continue;
-                        };
-                        if (value.dims != dims) {
-                            artifact_reads[remaining_count] = artifact_read;
-                            remaining_count += 1;
-                            continue;
+                while (true) {
+                    generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
+                    var start_read: usize = 0;
+                    while (start_read < wave_count) {
+                        const end_read = payload_window.end(&generation.opened, wave[0..wave_count], start_read);
+                        for (wave[start_read..end_read]) |read| {
+                            const artifact_read = read.artifact;
+                            const value = generation.opened.viewExact(read.located) catch {
+                                artifact_reads[remaining_count] = artifact_read;
+                                remaining_count += 1;
+                                continue;
+                            };
+                            if (value.dims != dims) {
+                                artifact_reads[remaining_count] = artifact_read;
+                                remaining_count += 1;
+                                continue;
+                            }
+                            const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
+                                artifact_reads[remaining_count] = artifact_read;
+                                remaining_count += 1;
+                                continue;
+                            };
+                            if (read.digest != null and value.bytes.len == dims * @sizeOf(f32)) {
+                                const crc = read.located.block.location.vector_checksum;
+                                const bucket: u8 = @truncate(crc);
+                                hints[bucket] = .{ .checksum = crc, .bytes = value.bytes };
+                                occupied[bucket] = true;
+                            }
+                            const slot = artifact_read.position;
+                            const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
+                            _ = transform(index, vector, matrix[matrix_start..][0..dims]);
+                            // Only successful reads leave the fallback prefix. This loop
+                            // has no error exits while the ownership wave_count is being rebuilt.
+                            manager.alloc.free(artifact_read.key);
                         }
-                        const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
-                            artifact_reads[remaining_count] = artifact_read;
-                            remaining_count += 1;
-                            continue;
-                        };
-                        const slot = artifact_read.position;
-                        const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
-                        _ = transform(index, vector, matrix[matrix_start..][0..dims]);
-                        // Only successful reads leave the fallback prefix. This loop
-                        // has no error exits while the ownership wave_count is being rebuilt.
-                        manager.alloc.free(artifact_read.key);
+                        start_read = end_read;
                     }
-                    start_read = end_read;
+                    if (deferred == wave.len) break;
+                    wave_count = 0;
+                    for (wave[deferred..]) |read| {
+                        const crc = read.located.block.location.vector_checksum;
+                        const bucket: u8 = @truncate(crc);
+                        if (occupied[bucket] and hints[bucket].checksum == crc) {
+                            // Copy before hashing so even unaligned mapped bytes can
+                            // be used. Transform precisely the bytes we verified.
+                            const candidate = scratch[0..dims];
+                            @memcpy(std.mem.sliceAsBytes(candidate), hints[bucket].bytes);
+                            if (@import("builtin").cpu.arch.endian() != .little) {
+                                for (candidate) |*x| x.* = @bitCast(@byteSwap(@as(u32, @bitCast(x.*))));
+                            }
+                            if (load_session) |session| session.matrix_proof_attempts += 1;
+                            if (source_payload_mod.Reference.matchesUnsourced(read.artifact.key, read.digest.?, candidate)) {
+                                if (load_session) |session| session.matrix_proof_hits += 1;
+                                const matrix_start = matrix_positions[read.artifact.position] * dims;
+                                _ = transform(index, candidate, matrix[matrix_start..][0..dims]);
+                                manager.alloc.free(read.artifact.key);
+                                continue;
+                            }
+                        }
+                        // Failed proofs and bucket collisions use ordinary reads.
+                        wave[wave_count] = read;
+                        wave_count += 1;
+                    }
+                    deferred = wave.len;
                 }
                 if (timed) {
                     load_session.?.matrix_payload_ns += platform_time.monotonicNs() -| payload_start;
@@ -35702,6 +35790,29 @@ pub const IndexManager = struct {
             return if (pooled) |slot| slot.allocationError(err) else err;
     }
 
+    // Only the locked, best-effort query path may borrow newer source
+    // blocks. A separately captured snapshot has its own generation bundle.
+    fn canProbeNewerSource(
+        store: *docstore_mod.DocStore,
+        session: *DenseVectorLoadSession,
+        posting_sequence: u64,
+        block_sequence: u64,
+    ) bool {
+        if (posting_sequence == 0 or block_sequence <= posting_sequence or
+            session.working_slice != .dense_search_working_set or session.txn_override != null or
+            session.snapshot_generation != null or session.snapshot_native_only or
+            session.native_vector_generation != null or !session.cache_vectors or
+            !session.scoring or session.recycle_raw_reads) return false;
+        // A point probe does not pin a visibility cut. Never replace one
+        // mid-query or reuse its cached values under a different snapshot.
+        if (session.read_txn == null) session.read_txn_kind = .snapshot;
+        const txn = session.getTxn(store) catch return false;
+        if (txn.probe != null) return false;
+        if (session.scoring_primary_sequence == null)
+            session.scoring_primary_sequence = store.lastReplaySequenceFromTxn(txn, 0) catch return false;
+        return session.scoring_primary_sequence.? == block_sequence;
+    }
+
     fn scoreDenseVectorsForHbcBatchImpl(
         ctx: *anyopaque,
         vector_ids: []const u64,
@@ -35756,6 +35867,7 @@ pub const IndexManager = struct {
         // metadata, or artifact work so HBC retains its progressive exact
         // batching and early-stop behavior.
         var release_vector_block_generation = false;
+        var sequence_mismatch = false;
         const vector_block_generation = if (scratch.source_sequence) |source_sequence| blk: {
             const session_generation = if (load_session) |session|
                 if (session.native_vector_source_sequence == source_sequence)
@@ -35769,7 +35881,15 @@ pub const IndexManager = struct {
                 break :blk null;
             };
             release_vector_block_generation = session_generation == null;
-            if (generation.opened.store.covered_source_sequence != source_sequence or
+            sequence_mismatch = generation.opened.store.covered_source_sequence != source_sequence;
+            const probe_newer = sequence_mismatch and error_bounds == null and
+                load_session != null and generation.opened.scorePrecision() == .authoritative_float32 and
+                !(builtin.is_test and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_DISABLE_UNCHANGED_VECTORS")) and
+                canProbeNewerSource(store, load_session.?, source_sequence, generation.opened.store.covered_source_sequence);
+            if (builtin.is_test and sequence_mismatch and profile != null and profile.?.rerank_artifact_vectors_loaded == 0 and
+                @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_UNCHANGED_VECTORS"))
+                std.debug.print("passage_vector_cut posting={} source={} primary={?} probe={} bounded={} session={}\n", .{ source_sequence, generation.opened.store.covered_source_sequence, if (load_session) |s| s.scoring_primary_sequence else null, probe_newer, error_bounds != null, load_session != null });
+            if ((sequence_mismatch and !probe_newer) or
                 (if (error_bounds != null)
                     generation.opened.scorePrecision() != .bounded_float16 and
                         generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16
@@ -35782,11 +35902,14 @@ pub const IndexManager = struct {
                 if (error_bounds != null) return error.Unsupported;
                 break :blk null;
             }
-            // Transfer the acquired generation lease to the query session on
-            // the bounded pass. Exact completion then reuses both the same
-            // immutable authority and the locations cached below, even if a
-            // newer CURRENT is published concurrently.
-            if (error_bounds != null and load_session != null and session_generation == null) {
+            // Exact fallback scoring visits many leaves. Hold the matching
+            // source until ScoringScope.deinit so publication between batches
+            // cannot switch subsequent loads to unrelated primary lookups.
+            // Never promote a per-key proof into a whole-generation lease.
+            const pin_exact = !sequence_mismatch and load_session != null and load_session.?.scoring and
+                load_session.?.working_slice == .dense_search_working_set and load_session.?.txn_override == null and
+                load_session.?.native_vector_generation == null and generation.opened.scorePrecision() == .authoritative_float32;
+            if ((error_bounds != null or pin_exact) and load_session != null and session_generation == null) {
                 load_session.?.pinNativeVectorGeneration(generation, source_sequence);
                 release_vector_block_generation = false;
             }
@@ -35950,11 +36073,8 @@ pub const IndexManager = struct {
         if (profile) |p| p.rerank_artifact_vectors_loaded +|= @intCast(key_count);
         if (profile) |p| p.rerank_artifact_key_ns += platform_time.monotonicNs() - key_start;
 
-        // The table-level block projection is useful only when it is pinned to
-        // exactly the same source boundary as this HBC search generation. A
-        // newer replacement base may have discarded an overwritten revision;
-        // an older base may be missing a committed mutation. Either mismatch
-        // falls through to the authoritative primary artifact store.
+        // Ordinary scoring uses matching boundaries. The test-only lag
+        // experiment requires a second, per-key proof below.
         if (vector_block_generation == null) {
             if (profile) |p| p.rerank_vector_block_fallbacks +|= @intCast(key_count);
         }
@@ -35988,13 +36108,9 @@ pub const IndexManager = struct {
             // allowing the shared runtime to overlap positional I/O latency.
             for (artifact_reads[0..key_count], 0..) |artifact_read, artifact_pos| {
                 const source_sequence = scratch.source_sequence.?;
-                const found = generation.opened.locateHashed(
-                    artifact_read.key,
-                    artifact_read.block_hash,
-                    source_sequence,
-                    null,
-                ) catch continue;
-                const location = switch (found) {
+                const location = if (sequence_mismatch)
+                    (generation.opened.locateUnchanged(artifact_read.key, artifact_read.block_hash, source_sequence, generation.opened.store.covered_source_sequence) catch continue) orelse continue
+                else switch (generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch continue) {
                     .vector => |vector| vector,
                     .missing, .tombstone => continue,
                 };
@@ -36112,10 +36228,10 @@ pub const IndexManager = struct {
                     continue;
                 }
                 const slot = artifact_read.position;
-                if (generation.member_bindings) |bindings| {
+                if (!sequence_mismatch) if (generation.member_bindings) |bindings| {
                     if (generation.opened.sourceRow(location)) |row|
                         bindings.put(entry.capture_incarnation, vector_ids[slot], row);
-                }
+                };
                 const vector_start = std.math.mul(usize, slot, dims) catch return error.BufferTooSmall;
                 const vector_scratch = batch_scratch[vector_start .. vector_start + dims];
                 const distance_start = platform_time.monotonicNs();
@@ -36146,8 +36262,13 @@ pub const IndexManager = struct {
             // Do not copy mmap vectors into the HBC heap cache. The native
             // generation is already immutable residency and remains leased for
             // the duration of this scoring call.
+            if (profile) |p| {
+                const elapsed = platform_time.monotonicNs() - block_read_start;
+                p.rerank_native_attempts +|= key_count;
+                p.rerank_native_ns +|= elapsed;
+                p.rerank_artifact_read_ns += elapsed;
+            }
             key_count = remaining_count;
-            if (profile) |p| p.rerank_artifact_read_ns += platform_time.monotonicNs() - block_read_start;
             if (key_count == 0) return;
         }
 
@@ -36162,6 +36283,11 @@ pub const IndexManager = struct {
         const raw_values = scratch.raw_values[0..key_count];
         const cache_positions = try key_alloc.alloc(usize, key_count);
         const cache_vectors = scratch.vector_views[0..key_count];
+        if (profile) |p| {
+            p.rerank_primary_keys +|= key_count;
+            if (sequence_mismatch) p.rerank_primary_sequence_mismatch +|= key_count;
+            if (scratch.source_sequence == null) p.rerank_primary_no_sequence +|= key_count;
+        }
         const cache_before = if (manager.lsm_cache) |cache| cache.snapshotStats() else null;
         const read_start = platform_time.monotonicNs();
         if (load_session) |session| {
@@ -36177,7 +36303,9 @@ pub const IndexManager = struct {
             defer txn.abort();
             try txn.getManySorted(artifact_keys, raw_values);
             if (profile) |p| {
-                p.rerank_artifact_read_ns += platform_time.monotonicNs() - read_start;
+                const elapsed = platform_time.monotonicNs() - read_start;
+                p.rerank_primary_ns +|= elapsed;
+                p.rerank_artifact_read_ns += elapsed;
                 if (manager.lsm_cache) |cache| {
                     if (cache_before) |before| {
                         const after = cache.snapshotStats();
@@ -36248,7 +36376,9 @@ pub const IndexManager = struct {
             return;
         }
         if (profile) |p| {
-            p.rerank_artifact_read_ns += platform_time.monotonicNs() - read_start;
+            const elapsed = platform_time.monotonicNs() - read_start;
+            p.rerank_primary_ns +|= elapsed;
+            p.rerank_artifact_read_ns += elapsed;
             if (manager.lsm_cache) |cache| {
                 if (cache_before) |before| {
                     const after = cache.snapshotStats();
@@ -51117,6 +51247,9 @@ test "production external scorers use bounded cache-first artifact batches" {
         try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_artifact_cache_hits);
         try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_metadata_vectors_loaded);
         try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_artifact_vectors_loaded);
+        try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_primary_keys);
+        try std.testing.expectEqual(@as(u64, 0), rerank_profile.rerank_native_attempts);
+        try std.testing.expectEqual(rerank_profile.rerank_artifact_read_ns, rerank_profile.rerank_primary_ns);
     }
     // Rerank metadata is a transaction-owned one-shot view. Retaining a copy
     // cannot serve this path and only adds allocation/cache-lock churn.
@@ -56207,6 +56340,33 @@ test "dense repair primary matrix projects bounded source-only waves without der
 }
 
 test "replay matrix reads exact native base across five qualification-sized leaf splits" {
+    try exerciseSplitMatrix(false);
+}
+
+test "split matrix payload proof requires the correct document and exact float bytes" {
+    const alloc = std.testing.allocator;
+    const vec = [_]f32{ 1, -0.0 };
+    const Proof = source_payload_mod.Reference;
+    for (0..3) |origin| {
+        const artifact = switch (origin) {
+            0 => try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(alloc, &vec),
+            1 => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &vec),
+            else => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 42, &vec),
+        };
+        defer alloc.free(artifact);
+        const ref = try Proof.forArtifact("key", artifact);
+        try std.testing.expectEqual(origin != 2, Proof.matchesUnsourced("key", ref.digest, &vec));
+        try std.testing.expect(!Proof.matchesUnsourced("other", ref.digest, &vec));
+        try std.testing.expect(!Proof.matchesUnsourced("key", ref.digest, &.{ 1, 0 }));
+        try std.testing.expect(!Proof.matchesUnsourced("key", ref.digest, &.{1}));
+    }
+}
+
+test "split matrix payload proof handles mixed origins and failed proofs in native waves" {
+    try exerciseSplitMatrix(true);
+}
+
+fn exerciseSplitMatrix(duplicates: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -56250,7 +56410,7 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         ids[i] = member + 1;
         positions[i] = count - 1 - i;
         vectors[i] = @splat(0);
-        vectors[i][0] = @floatFromInt(member);
+        vectors[i][0] = @floatFromInt(if (duplicates) member % 9 else member);
         vectors[i][767] = 1;
         records[i] = .{
             .kind = .upsert,
@@ -56261,6 +56421,15 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         };
         initialized += 1;
         std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(vectors[i][0..]), &digests[i], .{});
+        if (duplicates) {
+            const artifact = switch (i % 3) {
+                0 => try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(alloc, &vectors[i]),
+                1 => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &vectors[i]),
+                else => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, i, &vectors[i]),
+            };
+            defer alloc.free(artifact);
+            digests[i] = (try source_payload_mod.Reference.forArtifact(records[i].key, artifact)).digest;
+        }
         source_records[i] = records[i];
         source_records[i].key = &digests[i];
         if (!direct) {
@@ -56394,12 +56563,16 @@ test "replay matrix reads exact native base across five qualification-sized leaf
             // both physical order and the loader. Compare all coordinates
             // in the index's space (four-bit HBC rotates before scoring).
             var source: [768]f32 = @splat(0);
-            source[0] = @floatFromInt(id - 1);
+            source[0] = @floatFromInt(if (duplicates) (id - 1) % 9 else id - 1);
             source[767] = 1;
             var expected: [768]f32 = undefined;
             _ = entry.index.transformVector(&source, &expected);
             try std.testing.expectEqualSlices(f32, &expected, row);
         }
+        if (duplicates and !direct and getenv("ANTFLY_BENCH_DISABLE_SPLIT_PROOF") == null) {
+            try std.testing.expect(session.matrix_proof_hits > count / 2);
+            try std.testing.expect(session.matrix_proof_attempts > session.matrix_proof_hits);
+        } else try std.testing.expectEqual(0, session.matrix_proof_hits);
         try std.testing.expectEqual(@as(u64, 5), session.matrix_generation_attempts);
         try std.testing.expectEqual(@as(u64, 0), session.matrix_generation_rejections);
         try std.testing.expectEqual(@as(u64, count), session.matrix_generation_vectors);
@@ -56775,6 +56948,8 @@ test "native member bindings preserve updates deletes old readers and restart" {
     defer alloc.free(key_a);
     const key_b = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:b", "model");
     defer alloc.free(key_b);
+    const stable_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:stable", "model");
+    defer alloc.free(stable_key);
     const digests = [_][32]u8{ @splat(1), @splat(2), @splat(3) };
     var source_store = try vector_block_store_mod.Store.open(alloc, memory.storage(), "/member-source");
     defer source_store.deinit();
@@ -56799,6 +56974,7 @@ test "native member bindings preserve updates deletes old readers and restart" {
     try ann.appendBatch(1, &.{
         .{ .kind = .upsert, .key = key_a, .source_sequence = 1, .revision = 11, .reference = .{ .digest = digests[0], .dims = 2 } },
         .{ .kind = .upsert, .key = key_b, .source_sequence = 1, .revision = 12, .reference = .{ .digest = digests[1], .dims = 2 } },
+        .{ .kind = .upsert, .key = stable_key, .source_sequence = 1, .revision = 13, .reference = .{ .digest = digests[0], .dims = 2 } },
     }, 1, .{});
     const Helpers = struct {
         fn install(m: *IndexManager, storage: lsm_backend_mod.Storage) !void {
@@ -56866,11 +57042,49 @@ test "native member bindings preserve updates deletes old readers and restart" {
     resources.dense_exact_mapped = true;
     try std.testing.expectEqualSlices(f32, &.{ 25, 5 }, &(try Helpers.unified(context, 1, &.{ 23, 17 }, 0)));
 
+    // Ordinary exact batches need the same pin even when neither the
+    // unified scorer nor a projection pass established it first.
+    var exact_session: IndexManager.DenseVectorLoadSession = .{ .context = context, .working_slice = .dense_search_working_set };
+    defer exact_session.deinit();
+    IndexManager.active_dense_vector_load_session = &exact_session;
+    var scope = exact_session.beginScoring(.best_effort);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.populate(context, 1)));
+    try std.testing.expectEqual(@as(?u64, 1), exact_session.native_vector_source_sequence);
+
     try ann.appendBatch(2, &.{
         .{ .kind = .upsert, .key = key_a, .source_sequence = 2, .revision = 21, .reference = .{ .digest = digests[2], .dims = 2 } },
         .{ .kind = .tombstone, .key = key_b, .source_sequence = 2, .revision = 22 },
     }, 2, .{});
     try Helpers.install(&manager, memory.storage());
+    try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.populate(context, 1)));
+    scope.deinit();
+    try std.testing.expect(exact_session.native_vector_generation == null);
+    // Lagging postings under a current primary snapshot. The stable key
+    // must use its native payload. Both other keys must reach primary,
+    // including the overwrite with a newer native vector.
+    {
+        try primary.ensureReplayNextSequenceAtLeast(3);
+        var lagging: IndexManager.DenseVectorLoadSession = .{ .context = context, .working_slice = .dense_search_working_set, .recycle_raw_reads = false };
+        defer lagging.deinit();
+        IndexManager.active_dense_vector_load_session = &lagging;
+        defer IndexManager.active_dense_vector_load_session = &old_session;
+        var lag_scope = lagging.beginScoring(.best_effort);
+        defer lag_scope.deinit();
+        var distances: [3]f32 = undefined;
+        var scratch: [6]f32 = undefined;
+        var keys: [3][]const u8 = undefined;
+        var raw: [3]?[]const u8 = undefined;
+        var views: [3][]const f32 = undefined;
+        var lag_profile: hbc_mod.SearchProfile = .{};
+        try IndexManager.scoreDenseVectorsForHbcBatch(context, &.{ 17, 21, 19 }, &.{ "doc:a", "doc:stable", "doc:b" }, &.{ 0, 0 }, 0, .l2_squared, &distances, &scratch, 2, .{ .artifact_keys = &keys, .raw_values = &raw, .vector_views = &views, .source_sequence = 1 }, &lag_profile);
+        try std.testing.expectEqualSlices(f32, &.{ std.math.inf(f32), 5, std.math.inf(f32) }, &distances);
+        try std.testing.expectEqual(@as(u64, 2), lag_profile.rerank_primary_keys);
+        try std.testing.expect(lagging.native_vector_generation == null);
+        try std.testing.expect(!IndexManager.canProbeNewerSource(&primary, &lagging, 1, 3));
+        lagging.recycleRawReadState();
+        try std.testing.expect(lagging.scoring_primary_sequence == null);
+    }
+    IndexManager.active_dense_vector_load_session = &old_session;
     try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.located(context, 1, &profile)));
     try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.unified(context, 1, &.{ 17, 23 }, 0)));
     var next_session: IndexManager.DenseVectorLoadSession = .{ .context = context, .cache_vectors = false };

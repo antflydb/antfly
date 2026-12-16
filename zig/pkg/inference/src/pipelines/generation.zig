@@ -2560,6 +2560,42 @@ const PlainKvDecode = struct {
     plan: *plan_mod.PlanCompute,
     /// The paged sequence the views stand for.
     sequence_id: runtime.kv.manager.SequenceId,
+    /// A greedy step submitted ahead of its caller (`plainKvPipelinedStep`).
+    pending: ?Pending = null,
+    /// The token slot the next pipelined step stages into.
+    next_slot: usize = 0,
+    /// A pipelined step declined; this sequence takes ordinary steps.
+    pipeline_declined: bool = false,
+
+    const Pending = struct {
+        /// The token after the first `length` ids, on the device.
+        token: ops.CT,
+        /// The mapped slot its frame copies the token into.
+        slot: usize,
+        length: usize,
+        /// The id the step was fed, `ids[length - 1]`.
+        input: i64,
+    };
+
+    /// Pipelined greedy steps: the backend submits frames without waiting
+    /// and stages a chosen token into mapped memory. `ANTFLY_GPT_PLAIN_KV_PIPELINE=0`
+    /// turns them off.
+    fn pipelines(cb: *const ComputeBackend) bool {
+        if (!platform.env.getenvBoolDefault("ANTFLY_GPT_PLAIN_KV_PIPELINE", true)) return false;
+        const commands = cb.vtable.regions.commands;
+        const decoder = cb.vtable.regions.decoder;
+        return commands.submitFrame != null and commands.waitSubmittedFrame != null and
+            decoder.stageToken != null and decoder.stagedToken != null and cb.vtable.argmaxTokenTensor != null;
+    }
+
+    /// Wait for a step in flight and drop its token. Its cache row is
+    /// rewritten by whichever step next writes that position.
+    fn drain(self: *PlainKvDecode, cb: *const ComputeBackend) void {
+        const pending = self.pending orelse return;
+        self.pending = null;
+        self.plan.waitSubmitted() catch {};
+        cb.free(pending.token);
+    }
 
     /// Whether a model such a step serves (`gpt.plainKvServes`) decodes with
     /// planned steps. Unset, a sequence that has the backend to itself takes
@@ -2574,6 +2610,8 @@ const PlainKvDecode = struct {
     }
 
     fn deinit(self: *PlainKvDecode, cb: *const ComputeBackend) void {
+        self.drain(cb);
+        self.plan.setPipelined(false) catch {};
         if (plan_mod.stats_requested()) plan_mod.logStats(self.plan);
         self.plan.destroy();
         self.cache.deinit(cb);
@@ -3565,6 +3603,16 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_incomplete: pipeline={d}\n", .{@intFromPtr(self)});
         };
         if (native_checkpoint) try decoder_checkpoint.validateAppendCapacity(seq_len, max_tokens);
+        // Qwen3 text prompts take Metal's chunked flash prefill and its
+        // multi-row Q4_K/Q6_K matrix kernels: release runs at 3.6k and 14.4k
+        // tokens kept the tokens and prefilled several times faster.
+        if (comptime build_options.enable_metal) {
+            const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+            if (self.gpt_config.family == .qwen3 and Metal.owns(&self.cb)) {
+                _ = Metal.setPrefillSgAttention(&self.cb, true);
+                _ = Metal.setHighRowQuantMatmul(&self.cb, true);
+            }
+        }
         debugGenerationStage(
             "starting prefill prompt_token_count={d} seq_len={d} multimodal={}",
             .{ prompt_token_count, seq_len, prepared_multimodal_prompt != null or prepared_qwen3vl_prompt != null },
@@ -5337,8 +5385,9 @@ pub const NativeGenerationPipeline = struct {
         );
         // The plain KV decode replaces the device decode loops it is asked
         // to stand in for.
-        // Its views stand for the sequence's paged KV.
-        const plain_kv = self.plainKvEnabled() and decode_state.kv_manager != null and
+        // Its views stand for the sequence's paged KV, which a compiled
+        // whole-model prefill does not fill (that runtime keeps its own).
+        const plain_kv = self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
             decode_state.sequence_id != null and decode_state.pool_id != null;
         if (!plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
             if (try self.standardDecodeCudaPendingTokenReadback(
@@ -6251,8 +6300,21 @@ pub const NativeGenerationPipeline = struct {
             options.adopt_foreign = true;
             made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id };
             self.plain_kv = made;
+            if (plan_mod.stats_requested()) std.log.info("plain kv: sequence {d} at {d} tokens, reserving {d} ahead, {d} blocks with reservations", .{
+                sequence_id, decode_state.total_tokens, decode_state.kv_reserve_ahead_tokens, manager.logicalBlocksWithReservationsCount(sequence_id) catch 0,
+            });
             break :made made;
         };
+        if (greedy and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
+            if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| return .{ .token = token };
+            // A model whose steps cannot hand their token over on the device
+            // (a quantized embedding table the backend cannot gather from a
+            // device index) declines every step the same way.
+            plain.pipeline_declined = true;
+        }
+        // An unpipelined step waits for its frame; one in flight finishes first.
+        plain.drain(&self.cb);
+        try plain.plan.setPipelined(false);
         const start = ids.len - 1;
         plain.cache.positions = start;
         const ctx = gpt_arch.DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = 1, .kv_sequence_len = ids.len, .plain_kv = &plain.cache };
@@ -6281,6 +6343,121 @@ pub const NativeGenerationPipeline = struct {
         };
         plain.cache.positions = ids.len;
         return logits;
+    }
+
+    /// A greedy step whose frame is submitted before the token of the step
+    /// ahead of it is read: the host encodes step N+1 while the device runs
+    /// step N, and reads N's token from a mapped slot. Each call returns the
+    /// token after `ids` and leaves the next step in flight, fed with that
+    /// token on the device. Null declines to the ordinary step.
+    fn plainKvPipelinedStep(self: *NativeGenerationPipeline, plain: *PlainKvDecode, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) !?u32 {
+        const length = ids.len;
+        if (plain.pending) |pending| {
+            if (pending.length != length or pending.input != ids[length - 1]) {
+                debugGenerationStage("plain kv pipeline miss pending_length={d} length={d} pending_input={d} last={d}", .{ pending.length, length, pending.input, ids[length - 1] });
+                plain.drain(&self.cb);
+            }
+        }
+        if (plain.pending == null) {
+            const token = (try self.plainKvTokenStep(plain, allocator, .{ .id = ids[length - 1] }, length)) orelse return null;
+            plain.pending = token;
+        }
+        const pending = plain.pending.?;
+        // The step after this one writes cache row `length`, which must
+        // already be reserved for the sequence.
+        const manager = decode_state.kv_manager orelse return null;
+        const reserved = manager.reservedTokenCapacity(plain.sequence_id) catch 0;
+        var next: ?PlainKvDecode.Pending = null;
+        debugGenerationStage("plain kv pipeline length={d} reserved={d}", .{ length, reserved });
+        if (reserved > length) {
+            next = self.plainKvTokenStep(plain, allocator, .{ .tensor = pending.token }, length + 1) catch |err| blk: {
+                if (err == error.PlanDiverged) break :blk null;
+                return err;
+            };
+        }
+        // The step ahead has finished once its successor was handed over;
+        // without one, wait for it here.
+        if (next == null) try plain.plan.waitSubmitted();
+        plain.pending = null;
+        defer self.cb.free(pending.token);
+        const value = self.cb.decoderRuntimeStagedToken(pending.slot) orelse {
+            if (next) |step| {
+                plain.plan.waitSubmitted() catch {};
+                self.cb.free(step.token);
+            }
+            return error.InvalidModelOutput;
+        };
+        if (!(value >= 0) or value >= @as(f32, @floatFromInt(self.gpt_config.vocab_size))) return error.InvalidModelOutput;
+        const token: u32 = @intFromFloat(value);
+        if (next) |step| {
+            var ahead = step;
+            ahead.input = token;
+            plain.pending = ahead;
+        }
+        plain.cache.positions = length;
+        return token;
+    }
+
+    /// Record and submit one pipelined greedy step at cache row `length - 1`,
+    /// attending over `length` rows. The frame copies its token into the
+    /// next token slot; null when it could not (the step is dropped).
+    fn plainKvTokenStep(self: *NativeGenerationPipeline, plain: *PlainKvDecode, allocator: std.mem.Allocator, input: gpt_arch.StepInput, length: usize) !?PlainKvDecode.Pending {
+        const plan = plain.plan;
+        try plan.setPipelined(true);
+        plain.cache.positions = length - 1;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = length, .query_sequence_len = 1, .kv_sequence_len = length, .plain_kv = &plain.cache };
+        var forward = plan.backend();
+        const slot = plain.next_slot;
+        // A host id goes up as the same kind of token tensor a step chooses,
+        // so every step makes one call sequence and one recording guides all.
+        const uploaded: ?ops.CT = switch (input) {
+            .id => |id| uploaded: {
+                const value = std.math.cast(i32, id) orelse return null;
+                break :uploaded (try self.cb.fromConstantBytes(std.mem.asBytes(&value), .i32, &.{1})) orelse return null;
+            },
+            .tensor => null,
+        };
+        defer if (uploaded) |tensor| self.cb.free(tensor);
+        const source = uploaded orelse input.tensor;
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            plan.beginStep(plan_mod.key("gpt-plain-token-step", &.{}), length - 1, length);
+            const failure: anyerror = blk: {
+                const step_input: gpt_arch.StepInput = .{ .tensor = plan.adoptAs(source, 1) catch |err| break :blk err };
+                defer forward.free(step_input.tensor);
+                const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx) catch |err| break :blk err) orelse {
+                    plan.abandon();
+                    _ = plan.takeTokenStaged();
+                    return null;
+                };
+                plan.stageToken(chosen, slot) catch |err| {
+                    forward.free(chosen);
+                    break :blk err;
+                };
+                const token = plan.detach(chosen) catch |err| {
+                    forward.free(chosen);
+                    break :blk err;
+                };
+                plan.end() catch |err| {
+                    self.cb.free(token);
+                    break :blk err;
+                };
+                if (!plan.takeTokenStaged()) {
+                    // The token's frame did not carry the copy (the step ran
+                    // unframed); this step cannot be pipelined.
+                    plan.waitSubmitted() catch {};
+                    self.cb.free(token);
+                    return null;
+                }
+                plain.next_slot = (slot + 1) % 2;
+                return .{ .token = token, .slot = slot, .length = length, .input = if (input == .id) input.id else -1 };
+            };
+            plan.abandon();
+            _ = plan.takeTokenStaged();
+            if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+            if (failure == error.PlanDiverged and attempt == 0) continue;
+            return failure;
+        }
     }
 
     fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
@@ -7751,8 +7928,24 @@ pub const NativeGenerationPipeline = struct {
     /// Unset, a model whose step is its cache and nothing else takes planned
     /// steps while it has the backend to itself: a shared model's steps
     /// belong to the scheduler, which batches them across requests.
+    /// A compiled whole-model runtime keeps its own KV, so its sequences'
+    /// paged storage holds no rows for planned steps to read.
+    fn compiledWholeModel(self: *const NativeGenerationPipeline) bool {
+        return self.compiled_partition_backend != null and self.compiled_attachment_target == .whole_model and self.graph_cache != null;
+    }
+
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
-        return PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), self.execution_lock == null);
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.execution_lock == null);
+    }
+
+    /// Whether this model decodes through planned steps by default. Gemma 4's
+    /// step decodes at its gated decoder's speed and pays its first recording
+    /// in every new process (about 9 ms on E2B), so it runs only when asked
+    /// for (`ANTFLY_GPT_PLAIN_KV=1`).
+    fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
+        const gemma_requested = self.gpt_config.family != .gemma or
+            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+        return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
     }
 
     /// Paged views read cache row `r` as position `r`: a sequence whose
@@ -8074,7 +8267,7 @@ pub const NativeGenerationPipeline = struct {
     /// this does not ask for it alone.
     fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
         if (self.planned_batch) |batch| return batch;
-        if (!PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), true)) return null;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true)) return null;
         self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
         return self.planned_batch;
     }

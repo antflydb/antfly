@@ -357,6 +357,19 @@ Embedded inference suits a single machine and models that fit comfortably beside
 
 Query-over-backfill priority applies within one database process. Admission and memory limits apply within one inference process.
 
+## Reading native layout and naming decisions
+
+For born-digital PDFs, `antfly/native-document` groups compatible glyphs on
+the same line. Regions include a bounding box and, when available, `font_size`,
+`bold` and `italic`. Heading and list labels are heuristics. Paragraph labels
+can cover a single line. The reader also accepts UTF-8 `text/html` as one page.
+It extracts text from headings, paragraphs, lists and table cells without
+loading external content or evaluating CSS or JavaScript.
+
+With GLiNER2.5-Decide, the question name is part of the model input. Use
+a short descriptive name consistent with the instructions and keep it stable
+when comparing scores. See [Decisions](../reference/decisions.md).
+
 ## When Enrichment Falls Behind
 
 An embeddings index reports its own backlog. Inspect it while enrichment is pending:
@@ -401,3 +414,35 @@ Then prompt it with the outcome, for example "Set up local embeddings and rerank
 - [Inference API reference](/docs/ml-ai/api): the HTTP surface
 - [Typed Decisions](../reference/decisions.md): named choice, ordinal score, and Boolean questions
 - [Inference runtime reference](../reference/inference-runtime.md): configuration, admission, memory, and model instances
+
+### Plan a PDF read
+
+Send `metadata_only: true` with a `documents` request to `POST /ai/v1/read`
+to read the source metadata without processing pages. Each entry in
+`document.sources` includes `page_count` for the entire source, including
+when the request selects only some pages. Use one-based page numbers.
+
+A selection beyond the last page returns HTTP 400 with `page_count`.
+If the serialized output exceeds the budget, HTTP 413 reports
+`limit.name` (`max_output_bytes`), `limit.maximum` in bytes, and the
+current page and bytes written so far when available. Retry with a smaller
+page range. The standard native reader budget is 16 MiB.
+
+### Keep paragraphs separate
+
+For fixed text requests to `POST /ai/v1/chunk`, the separator marks a
+preferred split. By default the chunker can pack adjacent sections into
+one chunk. Use this configuration to keep chunks and their overlap within
+a paragraph. Long paragraphs can still produce several chunks.
+
+```json
+{
+  "input": "First paragraph.\n\nSecond paragraph.",
+  "config": {"text": {"separator": "\n\n", "hard_separator": true, "target_tokens": 30}}
+}
+```
+
+Each text chunk reports the zero-based `section_index` where it starts.
+Empty sections count toward the index. The default overlap is 50 tokens
+for targets above 50. Smaller targets, including 50, default to ten percent
+rounded down. An explicit overlap must be nonnegative and below the target.

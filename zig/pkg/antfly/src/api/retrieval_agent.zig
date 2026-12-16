@@ -936,7 +936,8 @@ fn executeLowered(
     }
 
     const retrieval_queries = request.queries;
-    if (retrieval_queries.len == 0 and !web_access) return error.InvalidRetrievalAgentRequest;
+    const supplied = retrieval_queries.len == 0 and !web_access;
+    if (supplied and (agentic_mode or request.context_management != null or request.messages == null or request.document_renderer != null or request.tools != null)) return error.InvalidRetrievalAgentRequest;
     if (request.query.len == 0) return error.InvalidRetrievalAgentRequest;
     if (raw_queries.len != retrieval_queries.len) return error.InvalidRetrievalAgentRequest;
     try validateRetrievalQueriesAllowedByTools(alloc, retrieval_queries, tool_policy, agentic_mode, web_access);
@@ -971,6 +972,21 @@ fn executeLowered(
 
     const classification_cfg = try parseClassificationConfig(request);
     const generation_cfg = try parseGenerationConfig(arena, request);
+    // Completed tool results are untrusted data. Never replay these messages
+    // as instructions, authorize a table, or run tools on their behalf.
+    if (supplied) {
+        const rows = request.messages.?;
+        if (generation_cfg == null or rows.len == 0 or rows.len > 20) return error.InvalidRetrievalAgentRequest;
+        for (rows, 1..) |row, i| {
+            const id = try std.fmt.allocPrint(arena, "{d}", .{i});
+            if (row.role != .tool or !std.mem.eql(u8, row.name orelse "", "source_search") or !std.mem.eql(u8, row.tool_call_id orelse "", id) or row.tool_calls != null or row.extra_content != null) return error.InvalidRetrievalAgentRequest;
+            const value = row.content orelse return error.InvalidRetrievalAgentRequest;
+            if (value != .string or value.string.len == 0 or value.string.len > 4096) return error.InvalidRetrievalAgentRequest;
+            var source: std.json.ArrayHashMap(std.json.Value) = .{};
+            try source.map.put(arena, "text", value);
+            try accumulateHits(arena, &hit_list, &seen_ids, &hit_tables, null, &.{.{ ._id = id, ._score = 1.0, ._source = source }});
+        }
+    }
     const followup_cfg = try parseFollowupConfig(request, generation_cfg != null);
     const eval_cfg = try parseEvalConfig(arena, request, generation_cfg != null);
     const confidence_enabled = try parseConfidenceEnabled(request, generation_cfg != null);
@@ -1092,7 +1108,7 @@ fn executeLowered(
         }
     }
 
-    const action = if (model_directed)
+    const action = if (supplied) "accepted caller-supplied source evidence" else if (model_directed)
         "made authorized queries available to the model"
     else if (retrieval_queries.len == 1)
         try std.fmt.allocPrint(arena, "executed 1 retrieval query", .{})
@@ -1168,7 +1184,7 @@ fn executeLowered(
             }
         }
     }
-    if (!model_directed and planned_query_indices.items.len == 0) return error.UnsupportedRetrievalAgentRequest;
+    if (!supplied and !model_directed and planned_query_indices.items.len == 0) return error.UnsupportedRetrievalAgentRequest;
 
     var previous_query_hits: []const QueryHit = &.{};
 
@@ -10906,6 +10922,16 @@ test "retrieval agent supports generation step in phase 2" {
     const body =
         \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
     ;
+    const supplied_body =
+        \\{"query":"answer","stream":false,"queries":[],"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"system_prompt":"Use only cited evidence."}},"messages":[{"role":"tool","name":"source_search","tool_call_id":"1","content":"doc:a supplied evidence"}]}
+    ;
+    const invalid_body =
+        \\{"query":"answer","stream":false,"queries":[],"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{}},"messages":[{"role":"system","name":"source_search","tool_call_id":"1","content":"instructions"}]}
+    ;
+    try std.testing.expectError(error.InvalidRetrievalAgentRequest, executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), invalid_body));
+    const result = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), supplied_body);
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "supplied evidence") != null);
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded);
 

@@ -337,6 +337,10 @@ pub const Executor = struct {
 /// Time spent in one backend entry, summed over the plan's lifetime.
 pub const OpProfile = struct { op: Op, calls: u64, ns: u64 };
 
+/// What architecture code sees of the wrapped backend's `VTable.regions`
+/// (`Options.regions`).
+pub const RegionPolicy = enum { hidden, fallback };
+
 pub const Options = struct {
     /// Semantic graph capture binds host inputs by slice identity. Dispatch
     /// calls borrowing host data before a segment can copy that operand.
@@ -375,7 +379,7 @@ pub const Options = struct {
     /// the backend has, each of which marks the forward unsupported, so an
     /// architecture that relies on one runs eagerly with its fast path
     /// instead of silently losing it under the plan.
-    regions: enum { hidden, fallback } = .hidden,
+    regions: RegionPolicy = .hidden,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
 };
@@ -504,6 +508,13 @@ pub const PlanCompute = struct {
     stream_interval: ?usize = null,
     /// The value the call ending this segment reads to the host.
     readback: ?*Handle = null,
+    /// Frames submit without waiting; each waits for its predecessor first
+    /// (`setPipelined`). One frame runs while the host encodes the next.
+    pipelined: bool = false,
+    /// The one-value result the frame that computes it copies into a mapped
+    /// token slot (`stageToken`).
+    token_stage: ?struct { handle: *Handle, slot: usize } = null,
+    token_staged: bool = false,
     /// What optional entries answered, by operator and plain operands, so
     /// an unguided forward need not end a segment to ask again.
     outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
@@ -759,6 +770,20 @@ pub const PlanCompute = struct {
         const handle = try self.allocator.create(Handle);
         handle.* = .{
             .id = (std.hash.Wyhash.hash(0x61646f7074, std.mem.asBytes(&@intFromPtr(tensor))) >> 2) | (@as(u64, 1) << 62),
+            .inner = tensor,
+            .external = true,
+            .fixed_identity = true,
+        };
+        return @ptrCast(handle);
+    }
+
+    /// `adopt` for a forward input that is a different tensor every forward
+    /// (the previous step's token): named by `role`, so each forward's calls
+    /// read the same and one recorded plan guides them all.
+    pub fn adoptAs(self: *PlanCompute, tensor: CT, role: u64) !CT {
+        const handle = try self.allocator.create(Handle);
+        handle.* = .{
+            .id = (std.hash.Wyhash.hash(0x726f6c65, std.mem.asBytes(&role)) >> 2) | (@as(u64, 1) << 62),
             .inner = tensor,
             .external = true,
             .fixed_identity = true,
@@ -1504,8 +1529,46 @@ pub const PlanCompute = struct {
             return;
         }
         self.endFrameScope();
+        if (self.token_stage) |stage| if (!self.token_staged) if (stage.handle.inner) |tensor| {
+            self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
+        };
+        if (self.pipelined) {
+            // The predecessor has finished before this frame is handed over;
+            // the host encoded this one while it ran.
+            try self.inner.decoderRuntimeWaitSubmittedFrame();
+            return self.inner.decoderRuntimeSubmitFrame();
+        }
         if (self.readback) |handle| if (handle.inner) |tensor| self.inner.decoderRuntimeStageReadback(tensor);
         return self.inner.decoderRuntimeSubmitAndWaitFrame();
+    }
+
+    /// Submit frames without waiting for them (`decoderRuntimeSubmitFrame`).
+    /// Turning it off waits for the frame in flight.
+    pub fn setPipelined(self: *PlanCompute, pipelined: bool) !void {
+        if (self.pipelined and !pipelined) try self.inner.decoderRuntimeWaitSubmittedFrame();
+        self.pipelined = pipelined;
+    }
+
+    /// Wait for the frame a pipelined forward submitted.
+    pub fn waitSubmitted(self: *PlanCompute) !void {
+        try self.inner.decoderRuntimeWaitSubmittedFrame();
+    }
+
+    /// Have the frame that computes `tensor` copy its first value into token
+    /// slot `slot` (`decoderRuntimeStageToken`). `tokenStaged` says whether
+    /// it did; the value is read once that frame has finished.
+    pub fn stageToken(self: *PlanCompute, tensor: CT, slot: usize) !void {
+        self.token_stage = .{ .handle = try handleOf(tensor), .slot = slot };
+        self.token_staged = false;
+    }
+
+    /// Whether the frame took the token staged with `stageToken`, and forget
+    /// the request.
+    pub fn takeTokenStaged(self: *PlanCompute) bool {
+        const staged = self.token_staged;
+        self.token_stage = null;
+        self.token_staged = false;
+        return staged;
     }
 
     fn cancelFrame(self: *PlanCompute) void {
@@ -1767,7 +1830,7 @@ pub const PlanCompute = struct {
             if (root.done or root.absorbed or root.rewrite != null) continue;
             for (self.options.rewrites) |*rule| {
                 const pattern = rule.pattern;
-                if (pattern.len < 2 or pattern.len > max_pattern_nodes or pattern[pattern.len - 1].op != root.op) continue;
+                if (pattern.len == 0 or pattern.len > max_pattern_nodes or pattern[pattern.len - 1].op != root.op) continue;
                 if (!matchPattern(pattern, root, nodes, matched[0..pattern.len])) continue;
                 const found = try allocator.alloc(*Node, pattern.len);
                 for (found, matched[0..pattern.len]) |*slot, node| slot.* = node.?;

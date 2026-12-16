@@ -15,13 +15,44 @@
 
 import unittest
 
-from passage_io_trace import reconcile
+from passage_io_trace import device_windows, reconcile
 
 LOG = """passage_io_interval counter_start_ns=1 release_ns=2 last_response_ns=3 counter_end_ns=4 warm=false
 passage_page_io reads=2 bytes=8192 warm=false
 passage_page_io reads=0 bytes=0 warm=true
 1 passed; 0 skipped; 0 failed; 0 leaked.
 """
+
+
+class DeviceWindows(unittest.TestCase):
+    def setUp(self):
+        self.log = LOG.replace(
+            "release_ns=2 last_response_ns=3 counter_end_ns=4",
+            "release_ns=50000000 last_response_ns=1120000000 counter_end_ns=1200000000",
+        )
+        self.rows = [
+            f"{i * 100000000} {i} 0 {8 * i} {i} 0 0 0 0 {i % 2} {i} {2 * i}"
+            for i in range(13)
+        ]
+
+    def test_bins_partition_device_counts(self):
+        result = device_windows(self.log, "\n".join(self.rows))
+        self.assertEqual([b["reads"] for b in result["bins"]], [11, 1])
+        self.assertEqual(result["whole_device"]["read_bytes"], 12 * 4096)
+        self.assertEqual((result["lead_ns"], result["lag_ns"]), (50000000, 80000000))
+
+    def test_reject_incomplete_or_reset_samples(self):
+        reset = self.rows.copy()
+        reset[6] = reset[6].replace(" 6 0", " 0 0", 1)
+        for rows in (
+            self.rows[1:],
+            self.rows[:-1],
+            self.rows[:3] + self.rows[4:],
+            self.rows[::-1],
+            reset,
+        ):
+            with self.assertRaises(ValueError):
+                device_windows(self.log, "\n".join(rows))
 
 
 class TraceAccounting(unittest.TestCase):

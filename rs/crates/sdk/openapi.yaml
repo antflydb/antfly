@@ -29802,6 +29802,33 @@ components:
           description: Human-readable last extraction or materialization error summary, when available.
         reprocess:
           $ref: '#/components/schemas/DocumentArtifactReprocessStatus'
+        resolution:
+          type: object
+          description: Document-scoped resolver output when fetched by the configured resolution_artifact
+            name. Reprocessing this alias refreshes its source artifact.
+          properties:
+            config_generation:
+              type: integer
+            skipped_mentions:
+              type: integer
+            entities:
+              type: array
+              items:
+                type: object
+                properties:
+                  local_id:
+                    type: string
+                  decision:
+                    type: string
+                  confidence:
+                    type: number
+                  doc_ref:
+                    type: object
+                    properties:
+                      table:
+                        type: string
+                      key:
+                        type: string
         manifest_json:
           type: string
           description: Opaque JSON manifest for the artifact units and provenance. Present only for raw
@@ -45171,8 +45198,8 @@ components:
           type: integer
           minimum: 0
           maximum: 1000000
-          description: Number of tokens to overlap between consecutive chunks. Helps maintain context
-            across chunk boundaries. Only used by fixed-size chunkers.
+          description: Fixed text requests default to 50 tokens, or ten percent rounded down for targets
+            of 50 or less.
         min_chars:
           type: integer
           minimum: 0
@@ -45183,8 +45210,10 @@ components:
             filtering (default). Does not filter model-aware media windows or image/audio chunks.
         separator:
           type: string
-          description: Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size
-            chunkers.
+          description: Preferred split point. Short sections may share a chunk by default.
+        hard_separator:
+          type: boolean
+          description: Prevent packing and overlap across the separator in fixed text chunk requests.
     AudioChunkOptions:
       type: object
       description: Options specific to audio chunking.
@@ -48092,6 +48121,9 @@ components:
         reject it.
     ChoiceDecisionQuestion:
       type: object
+      description: GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION],
+        [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions.
+        Input text is unrestricted.
       additionalProperties: false
       required:
         - type
@@ -59548,6 +59580,10 @@ components:
             index:
               type: integer
               description: Position of this chunk object in the response data array.
+            section_index:
+              type: integer
+              description: Zero-based separator section containing the start of a text chunk, including
+                empty sections.
     InferenceRerankRequest:
       type: object
       additionalProperties: false
@@ -59807,6 +59843,9 @@ components:
         - documents
         - audio
       properties:
+        metadata_only:
+          type: boolean
+          description: Return document source fingerprints and page counts without processing pages.
         model:
           type: string
           description: Explicit reader, ASR, audio-capable generator, named target, or composed document

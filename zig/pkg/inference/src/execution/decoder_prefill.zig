@@ -2180,11 +2180,25 @@ pub const Forward = struct {
             self.forward.context.gpt_config.*.num_hidden_layers,
         ) catch return null;
         if (!prepared.prepared) return null;
-        var rows = (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
+        const config = self.forward.context.gpt_config.*;
+        const shared_last = intent != .kv_only and
+            decoder_gated_runtime.metalSharedKvEmbeddingLastRowEligible(self.forward.context.cb, config, seq_len, decode_context);
+        const shared_rows = if (shared_last) try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
             self.forward.context.cb,
             self.forward.context.allocator,
-            self.forward.context.gpt_config.*,
-            self.forward.context.gpt_config.*.num_hidden_layers,
+            config,
+            config.num_hidden_layers,
+            input_embeddings,
+            ple_token_ids,
+            seq_len,
+            decode_context,
+            .shared_last,
+        ) else null;
+        var rows = shared_rows orelse (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
+            self.forward.context.cb,
+            self.forward.context.allocator,
+            config,
+            config.num_hidden_layers,
             input_embeddings,
             ple_token_ids,
             seq_len,

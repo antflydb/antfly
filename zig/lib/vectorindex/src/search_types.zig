@@ -230,6 +230,14 @@ pub const SearchProfile = struct {
     rerank_metadata_vectors_loaded: u64 = 0,
     rerank_artifact_key_ns: u64 = 0,
     rerank_artifact_read_ns: u64 = 0,
+    // Logical requests after cache probes. Native misses can also appear
+    // in the primary count. These are not physical device operations.
+    rerank_native_attempts: u64 = 0,
+    rerank_native_ns: u64 = 0,
+    rerank_primary_keys: u64 = 0,
+    rerank_primary_ns: u64 = 0,
+    rerank_primary_sequence_mismatch: u64 = 0,
+    rerank_primary_no_sequence: u64 = 0,
     rerank_artifact_decode_ns: u64 = 0,
     rerank_artifact_distance_ns: u64 = 0,
     rerank_lsm_cache_hits: u64 = 0,

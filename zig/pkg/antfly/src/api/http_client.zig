@@ -6335,6 +6335,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
 }
 
 fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
+    if (std.mem.eql(u8, body, "CapacityUnavailable")) return error.CapacityUnavailable;
     if (std.mem.eql(u8, body, "IndexRebuilding")) return error.IndexRebuilding;
     if (std.mem.eql(u8, body, "IncompletePublishedSnapshot")) return error.IncompletePublishedSnapshot;
     if (std.mem.eql(u8, body, "group leader unavailable")) return error.GroupLeaderUnavailable;
@@ -6839,7 +6840,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupGraphHydrate(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupGraphEdges(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupVectorWorker(base_uri, 7, "docs", "{}"));
-            for ([_]anyerror{ error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
                 executor.body = @errorName(failure);
                 try std.testing.expectError(failure, client.fetchGroupQuery(base_uri, 7, "docs", "{}"));
                 try std.testing.expectError(failure, client.fetchGroupQueryPreflight(base_uri, 7, "docs", "{}", 0));

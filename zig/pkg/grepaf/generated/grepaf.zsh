@@ -4,6 +4,8 @@ _arguments -s \
  '--after-context[after-context]:value:' \
  '--agent[agent]:value:(codex claude-code opencode)' \
  '--all-artifacts[all-artifacts]' \
+ '--allow-live[allow-live]' \
+ '--answer[answer]' \
  '--artifact[artifact]:value:' \
  '--ask[ask]:value:' \
  '--auto-hybrid-regex[auto-hybrid-regex]' \
@@ -33,6 +35,7 @@ _arguments -s \
  '--count-matches[count-matches]' \
  '--crlf[crlf]' \
  '--debug[debug]' \
+ '--decider[decider]:value:' \
  '--decision-batch-wait-ms[decision-batch-wait-ms]:value:' \
  '--decision-concurrency[decision-concurrency]:value:' \
  '--decision-context[decision-context]:value:(legacy shared-v1)' \
@@ -55,6 +58,7 @@ _arguments -s \
  '--fixed-strings[fixed-strings]' \
  '--follow[follow]' \
  '--generate[generate]:value:(man complete-bash complete-zsh complete-fish complete-powershell)' \
+ '--generator[generator]:value:' \
  '--glob[glob]:value:' \
  '--glob-case-insensitive[glob-case-insensitive]' \
  '--global[global]' \
@@ -166,6 +170,7 @@ _arguments -s \
  '--require-complete[require-complete]' \
  '--require-git[require-git]' \
  '--retries[retries]:value:' \
+ '--search[search]:value:' \
  '--search-zip[search-zip]' \
  '--smart-case[smart-case]' \
  '--sort[sort]:value:(none path modified accessed created)' \

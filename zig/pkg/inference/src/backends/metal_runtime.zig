@@ -1423,8 +1423,15 @@ fn printRuntimeFinite(comptime label: []const u8, layer_index: usize, data: []co
     );
 }
 
+var reference_quantized_runtime_linear_cache = std.atomic.Value(u8).init(0);
+
+/// Read once per process: every quantized linear dispatch asks.
 pub fn referenceQuantizedRuntimeLinearDebug() bool {
-    return getenvBool("ANTFLY_METAL_REFERENCE_RUNTIME_QUANT_LINEAR");
+    const cached = reference_quantized_runtime_linear_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = getenvBool("ANTFLY_METAL_REFERENCE_RUNTIME_QUANT_LINEAR");
+    reference_quantized_runtime_linear_cache.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
 }
 
 fn traceQuantizedGatedFfnPathRequested() bool {
@@ -3527,6 +3534,12 @@ pub const PrefillSplitHeads = extern struct {
 pub extern fn antfly_metal_prefill_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
 pub extern fn antfly_metal_append_prefill_split_heads(runtime: *RawMetalDecodeRuntime, slot: usize, keys: *anyopaque, key_offset: usize, values: *anyopaque, value_offset: usize, total: usize, rows: usize, kv_heads: usize, width: usize, position_offset: usize, table: [*]const u32, blocks: usize, page: usize, heads: *const PrefillSplitHeads) c_int;
 extern fn antfly_metal_qkv_heads_available(runtime: ?*RawMetalDecodeRuntime) bool;
+extern fn antfly_metal_qkv_heads_geometry_supported(heads: u32, kv_heads: u32, width: u32, rotary_width: u32) bool;
+
+pub fn qkvHeadsGeometrySupported(heads: usize, kv_heads: usize, width: usize, rotary_width: usize) bool {
+    if (heads > std.math.maxInt(u32) or kv_heads > std.math.maxInt(u32) or width > std.math.maxInt(u32) or rotary_width > std.math.maxInt(u32)) return false;
+    return antfly_metal_qkv_heads_geometry_supported(@intCast(heads), @intCast(kv_heads), @intCast(width), @intCast(rotary_width));
+}
 extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32) c_int;
 
 pub fn antflyQkvHeadsAvailable(self: anytype) bool {
@@ -13997,6 +14010,7 @@ pub const RawRuntimeMemoryStats = extern struct {
     decode_gqa_split_below_min_kv_calls: u64 = 0,
     generated_attention_decode_1x_calls: u64 = 0,
     attention_decode_wide_calls: u64 = 0,
+    shared_decode_attention_calls: u64 = 0,
     quant_row_gemv_calls: u64 = 0,
     generated_attention_flash_prefill_calls: u64 = 0,
     generated_attention_flash_prefill_hd512_calls: u64 = 0,
@@ -14662,9 +14676,9 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
         }
     }
 
-    // A4B shares E4B's measured 32-token floor; E2B retains its qualified 192
-    // floor. The production E4B 8Q/2KV shapes are covered by the matrix above.
-    for ([_]usize{ 31, 32, 33 }) |kv_tokens| {
+    // Sixteen-head A4B hands keys below 1024 to the shared decode attention;
+    // E4B keeps its measured 32-token floor and E2B its qualified 192.
+    for ([_]usize{ 1023, 1024, 1025 }) |kv_tokens| {
         var resolved: c_uint = 99;
         var split_count: c_uint = 99;
         var scratch_bytes: usize = 99;
@@ -14680,12 +14694,12 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
             &split_count,
             &scratch_bytes,
         );
-        if (kv_tokens < 32) {
+        if (kv_tokens < 1024) {
             try std.testing.expectEqual(@as(c_int, 0), rc);
             try std.testing.expectEqual(@as(c_uint, 0), split_count);
             try std.testing.expectEqual(@as(usize, 0), scratch_bytes);
         } else {
-            const expected_splits = (kv_tokens + 31) / 32;
+            const expected_splits: usize = @min((kv_tokens + 31) / 32, 32);
             try std.testing.expectEqual(@as(c_int, 1), rc);
             try std.testing.expectEqual(@as(c_uint, @backingInt(DecodeGqaSplitVariant.s32_k32_r256)), resolved);
             try std.testing.expectEqual(@as(c_uint, @intCast(expected_splits)), split_count);
@@ -15482,6 +15496,7 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 
 pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
+pub extern fn antfly_metal_set_a4b_resident_runtime(enabled: bool) void;
 /// Apple MPS picks its internal contraction per GPU. Callers that reproduce
 /// MPS arithmetic exactly use this; schedule selection must not.
 pub fn isM4Max() bool {
@@ -20151,6 +20166,19 @@ pub extern fn antfly_metal_decode_runtime_push_planned_compute_barrier_suppressi
 pub extern fn antfly_metal_decode_runtime_pop_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime: ?*RawMetalDecodeRuntime, requested: c_int) c_int;
 pub extern fn antfly_metal_configure_grouped_flash_prefill(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+pub extern fn antfly_metal_configure_prefill_sg(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+pub extern fn antfly_metal_configure_high_row_mm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_argmax_into(
+    runtime: ?*RawMetalDecodeRuntime,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
+    out_dim: usize,
+    suppress_token_ids: ?[*]const i32,
+    suppress_count: usize,
+    out_handle: ?*anyopaque,
+    out_offset: usize,
+) c_int;
+pub extern fn antfly_metal_configure_vision_row_norm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;

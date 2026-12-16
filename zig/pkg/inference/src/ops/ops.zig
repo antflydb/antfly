@@ -1542,6 +1542,7 @@ pub const NativeQuantTimingStats = struct {
     metal_runtime_decode_gqa_split_below_min_kv_calls: u64 = 0,
     metal_runtime_decode_gqa_split_fallback_calls: u64 = 0,
     metal_runtime_generated_attention_decode_1x_calls: u64 = 0,
+    metal_runtime_shared_decode_attention_calls: u64 = 0,
     metal_runtime_generated_attention_flash_prefill_calls: u64 = 0,
     metal_runtime_generated_attention_flash_prefill_hd512_calls: u64 = 0,
     metal_runtime_attention_prefill_direct_kv_calls: u64 = 0,
@@ -2931,6 +2932,11 @@ pub const ComputeBackend = struct {
         setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
         streamFrame: ?*const fn (ctx: *anyopaque) void = null,
         stageReadback: ?*const fn (ctx: *anyopaque, tensor: CT) void = null,
+        /// Copy the first value of `tensor` into mapped token slot `slot`
+        /// inside the open frame. False when the frame cannot carry it.
+        stageToken: ?*const fn (ctx: *anyopaque, tensor: CT, slot: usize) bool = null,
+        /// The value a finished frame staged into `slot`.
+        stagedToken: ?*const fn (ctx: *anyopaque, slot: usize) ?f32 = null,
         /// Apply an activation inside the backend-owned decoder runtime.
         applyActivation: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyActivationRequest) anyerror!?CT = null,
         /// Apply tanh-approx GELU backward inside the backend runtime:
@@ -3655,6 +3661,14 @@ pub const ComputeBackend = struct {
         /// The same without the write: row b of `q` attends over the first
         /// `lengths[b]` rows of its caches.
         cacheAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// Stage `stage` of the step a resident model registered with this
+        /// backend under `model` (a model with its own kernels and device
+        /// state, such as Qwen4). Its kernels take their positions and
+        /// tokens from the model's device state, so a step is the same
+        /// calls every time and a plan can relaunch it. `state` is the
+        /// device state the stage writes, which orders the stages under a
+        /// plan. Null where the backend keeps no resident models.
+        residentStage: ?*const fn (ctx: *anyopaque, model: u64, stage: u32, state: CT) anyerror!void = null,
 
         /// Concatenate two rank-2 tensors along rows:
         /// a:[rows_a, cols], b:[rows_b, cols] -> [rows_a + rows_b, cols]
@@ -4189,6 +4203,10 @@ pub const ComputeBackend = struct {
         /// list of suppressed token ids. Used by pure-greedy decode paths that
         /// must avoid full-logit host transfers.
         argmaxLastRowSuppressTensor: ?*const fn (ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) anyerror!?CT = null,
+        /// The greedy token of a one-row logits tensor as a device integer
+        /// tensor of one element, for `embeddingLookupTensor`, computed
+        /// without a host read.
+        argmaxTokenTensor: ?*const fn (ctx: *anyopaque, logits: CT, dim: usize, suppress_token_ids: []const i32) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -5269,6 +5287,11 @@ pub const ComputeBackend = struct {
 
     /// Rows of several sequences attending over caches another layer
     /// wrote (`VTable.cacheAttentionRows`; else `cacheRowsEach`).
+    pub fn residentStage(self: *const ComputeBackend, model: u64, stage: u32, state: CT) !void {
+        const run = self.vtable.residentStage orelse return error.UnsupportedOperation;
+        return run(self.ptr, model, stage, state);
+    }
+
     pub fn cacheAttentionRows(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
         if (self.vtable.cacheAttentionRows) |attend| {
             if (try attend(self.ptr, q, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window)) |out| return out;
@@ -7094,6 +7117,11 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    pub fn argmaxTokenTensor(self: *const ComputeBackend, logits: CT, dim: usize, suppress_token_ids: []const i32) !?CT {
+        const op = self.vtable.argmaxTokenTensor orelse return null;
+        return op(self.ptr, logits, dim, suppress_token_ids);
+    }
+
     pub fn argmaxLastRowSuppressTensor(self: *const ComputeBackend, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) !?CT {
         if (self.vtable.argmaxLastRowSuppressTensor) |argmax_last_row_suppress_tensor| {
             return argmax_last_row_suppress_tensor(self.ptr, tensor, rows, dim, suppress_token_ids);
@@ -7663,6 +7691,20 @@ pub const ComputeBackend = struct {
     /// second submission. A hint; `toFloat32` is correct without it.
     pub fn decoderRuntimeStageReadback(self: *const ComputeBackend, tensor: CT) void {
         if (self.vtable.regions.decoder.stageReadback) |op| op(self.ptr, tensor);
+    }
+
+    /// Let the open frame copy a one-value result (a chosen token) into
+    /// mapped slot `slot`, readable with `decoderRuntimeStagedToken` once
+    /// that frame finishes, even while a later frame runs. Callers alternate
+    /// slots between frames that can be in flight together.
+    pub fn decoderRuntimeStageToken(self: *const ComputeBackend, tensor: CT, slot: usize) bool {
+        const op = self.vtable.regions.decoder.stageToken orelse return false;
+        return op(self.ptr, tensor, slot);
+    }
+
+    pub fn decoderRuntimeStagedToken(self: *const ComputeBackend, slot: usize) ?f32 {
+        const op = self.vtable.regions.decoder.stagedToken orelse return null;
+        return op(self.ptr, slot);
     }
 
     pub fn decoderRuntimeApplyLinearQkv(self: *const ComputeBackend, request: *const DecoderRuntimeApplyLinearQkvRequest) !?LinearNoBiasTripleResult {

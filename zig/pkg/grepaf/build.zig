@@ -222,6 +222,10 @@ pub fn addConfigured(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     native_streams.addArtifactArg(cli_tests);
     b.step("grep-native-streams", "Test native textual artifact stream contracts").dependOn(&native_streams.step);
     test_step.dependOn(&native_streams.step);
+    const federation = b.addSystemCommand(&.{"python3"});
+    federation.addFileArg(b.path("pkg/grepaf/tests/test_federation.py"));
+    federation.addArtifactArg(cli_tests);
+    test_step.dependOn(&federation.step);
     const cloud_integration = b.addSystemCommand(&.{"python3"});
     cloud_integration.addFileArg(b.path("pkg/grepaf/tests/test_cloud.py"));
     cloud_integration.addArtifactArg(cli_tests);

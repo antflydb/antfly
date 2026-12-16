@@ -146,6 +146,7 @@ pub fn entry(comptime op: Op) Entry {
         .backendTraits => .{ .behavior = .query },
         .cacheWrite => .{ .behavior = .write },
         .kvCacheWrite => .{ .behavior = .write },
+        .residentStage => .{ .behavior = .write },
         .ensureDeviceResident => .{ .behavior = .stateful },
         .linearRelu => .{ .behavior = .pure },
         .linearGelu => .{ .behavior = .pure },

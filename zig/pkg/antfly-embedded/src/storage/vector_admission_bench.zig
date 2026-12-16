@@ -15,7 +15,7 @@
 
 //! Cold admission followed by lookups on the pinned reader set.
 const std = @import("std");
-const vb = @import("vector_block");
+const vb = @import("antfly_vectorindex").vector_block;
 const bench = @import("benchmark_device_io.zig");
 const recovery = @import("cold_recovery.zig");
 const io = std.testing.io;

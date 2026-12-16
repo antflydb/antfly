@@ -1347,6 +1347,7 @@ pub const RuntimeStats = struct {
     launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks: usize = 0,
     launch_attention_gqa_decode_fast: usize = 0,
     launch_attention_gqa_decode_wide: usize = 0,
+    launch_attention_gqa_decode_shared: usize = 0,
     launch_attention_gqa_decode_fast_fallbacks: usize = 0,
     launch_attention_gqa_prefill_fast: usize = 0,
     launch_attention_gqa_prefill_tiled: usize = 0,
@@ -5175,6 +5176,9 @@ pub const CudaCompute = struct {
     /// A plan segment is being recorded as a CUDA graph
     /// (`regions.plan_segment`, `plan_frame.zig`).
     plan_frame: @import("plan_frame.zig").State = .{},
+    /// Steps of resident models that run on this backend's stream
+    /// (`registerResidentStep`); an id is its index plus one.
+    resident_steps: std.ArrayListUnmanaged(?ResidentStep) = .empty,
     /// The device arena of plan forwards (`plan_arena.zig`).
     plan_arena: @import("plan_arena.zig").State = .{},
     debug_cuda_graph_capture_disabled: bool = false,
@@ -5185,6 +5189,11 @@ pub const CudaCompute = struct {
     debug_cuda_graph_prepared_output_kind: CudaGraphReplayOutputKind = .tensor,
     debug_cuda_graph_next_evict_slot: usize = 0,
     debug_cuda_decode_scalars: buffer_mod.DeviceBuffer = .{},
+    /// Chunk partials of the shared decode attention. It grows outside
+    /// capture only; a recorded graph may still name an outgrown buffer, so
+    /// those stay allocated until teardown.
+    shared_decode_scratch: buffer_mod.DeviceBuffer = .{},
+    shared_decode_outgrown: std.ArrayListUnmanaged(buffer_mod.DeviceBuffer) = .empty,
     debug_cuda_decode_scalars_host: [5]u32 = .{ 0, 0, 0, 0, 0 },
     debug_cuda_decode_scalars_host_valid: bool = false,
     debug_cuda_decode_scalars_device: [5]u32 = .{ 0, 0, 0, 0, 0 },
@@ -5524,6 +5533,40 @@ pub const CudaCompute = struct {
         const owned_shape = try self.allocator.dupe(i64, shape);
         errdefer self.allocator.free(owned_shape);
         return createTensorWithDType(self, device, owned_shape, count, dtype);
+    }
+
+    /// A resident model's step: `run(context, stage)` launches that stage's
+    /// kernels on this backend's stream.
+    pub const ResidentStep = struct {
+        context: *anyopaque,
+        run: *const fn (context: *anyopaque, stage: u32) anyerror!void,
+    };
+
+    pub fn registerResidentStep(self: *CudaCompute, step: ResidentStep) !u64 {
+        for (self.resident_steps.items, 0..) |*slot, index| if (slot.* == null) {
+            slot.* = step;
+            return index + 1;
+        };
+        try self.resident_steps.append(self.allocator, step);
+        return self.resident_steps.items.len;
+    }
+
+    pub fn unregisterResidentStep(self: *CudaCompute, id: u64) void {
+        if (id == 0 or id > self.resident_steps.items.len) return;
+        self.resident_steps.items[id - 1] = null;
+    }
+
+    /// A tensor over `bytes` of device memory this backend does not own,
+    /// such as a resident model's state; freeing it leaves the memory.
+    pub fn borrowDeviceBytes(self: *CudaCompute, ptr: u64, bytes: usize) !CT {
+        if (ptr == 0 or bytes < @sizeOf(f32)) return error.InvalidShape;
+        const count = bytes / @sizeOf(f32);
+        const shape = try self.allocator.alloc(i64, 1);
+        errdefer self.allocator.free(shape);
+        shape[0] = std.math.cast(i64, count) orelse return error.InvalidShape;
+        const tensor = try createTensorWithDType(self, .{ .ptr = ptr, .len = bytes, .borrowed = true }, shape, count, .f32);
+        tensorFromCt(tensor).owns_buffer = false;
+        return tensor;
     }
 
     pub fn borrowEmbeddingGemma2TrainingF32(self: *CudaCompute, device: buffer_mod.DeviceBuffer, element_count: usize) !CT {
@@ -7350,6 +7393,7 @@ pub const CudaCompute = struct {
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
         @import("plan_frame.zig").deinit(self);
+        self.resident_steps.deinit(self.allocator);
         @import("plan_arena.zig").deinit(self);
         var packed_weights = self.offloaded_nf4.iterator();
         while (packed_weights.next()) |entry| {
@@ -7586,6 +7630,9 @@ pub const CudaCompute = struct {
             self.gemma4.a4b_runtime = null;
         }
         self.debug_cuda_decode_scalars.free(&self.ctx);
+        self.shared_decode_scratch.free(&self.ctx);
+        for (self.shared_decode_outgrown.items) |*outgrown| outgrown.free(&self.ctx);
+        self.shared_decode_outgrown.deinit(self.allocator);
         self.pinned_scalar_upload_ring.host.free(&self.ctx);
         self.pinned_upload_arena.host.free(&self.ctx);
         self.pinned_scalar_download_buffer.host.free(&self.ctx);
@@ -16323,6 +16370,24 @@ pub fn allocDeviceBufferOrdinary(self: *CudaCompute, len: usize) !buffer_mod.Dev
 
 const TempAllocPolicy = enum { required, optional, scoped };
 
+/// The shared decode attention's partials for `tokens` keys, or an empty
+/// buffer (the launch takes another kernel) when it would have to grow
+/// during capture.
+/// The shortest cache the shared decode scratch is sized for, so a step
+/// recorded before the cache grows past it still has its partials.
+const shared_decode_min_tokens: usize = 8192;
+
+fn sharedDecodeScratch(self: *CudaCompute, heads: usize, head_dim: usize, tokens: usize) !buffer_mod.DeviceBuffer {
+    const bytes = kernels_mod.KernelModule.sharedDecodeScratchBytes(heads, head_dim, tokens);
+    if (self.shared_decode_scratch.len >= bytes) return self.shared_decode_scratch;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return .{};
+    try self.shared_decode_outgrown.ensureUnusedCapacity(self.allocator, 1);
+    const grown = try buffer_mod.DeviceBuffer.alloc(&self.ctx, @max(bytes, self.shared_decode_scratch.len * 2));
+    if (self.shared_decode_scratch.ptr != 0) self.shared_decode_outgrown.appendAssumeCapacity(self.shared_decode_scratch);
+    self.shared_decode_scratch = grown;
+    return grown;
+}
+
 fn allocDeviceBufferOrdinaryWithPolicy(self: *CudaCompute, len: usize, policy: TempAllocPolicy) !buffer_mod.DeviceBuffer {
     if (self.projector_audio_execution and self.execution_scope != null) return error.CudaGraphCaptureUnsafeTempAlloc;
     return allocDeviceBufferWithRole(self, len, policy, .tensor);
@@ -23324,6 +23389,14 @@ fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_c
 
 fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
     if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+}
+
+fn residentStageOp(ctx: *anyopaque, model: u64, stage: u32, state: CT) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    _ = state;
+    if (model == 0 or model > self.resident_steps.items.len) return error.InvalidExecutionPlan;
+    const step = self.resident_steps.items[model - 1] orelse return error.InvalidExecutionPlan;
+    try step.run(step.context, stage);
 }
 
 /// Several sequences' step rows as one entry, one sequence at a time over
@@ -31703,6 +31776,10 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         prefill_or_decode.total_sequence_len = 1;
         prefill_or_decode.decode_scalars = bank;
     }
+    // Prefill sizes the scratch too: it runs before any captured step,
+    // which could not allocate it.
+    const shared_scratch = try sharedDecodeScratch(self, num_heads, head_dim, @max(attention.kv_sequence_len, layer.capacity_tokens, shared_decode_min_tokens));
+    if (attention.query_sequence_len == 1) prefill_or_decode.shared_scratch = shared_scratch;
     var weight_scratch: buffer_mod.DeviceBuffer = .{};
     defer if (weight_scratch.ptr != 0) releaseDeviceBuffer(self, &weight_scratch);
     if (self.execution_scope == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active) {
@@ -31717,6 +31794,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     }
     const launch_result = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &prefill_or_decode);
     const launch_kind = launch_result.kind;
+    if (launch_result.shared) self.stats.launch_attention_gqa_decode_shared += 1;
     // Only the wide decode kernel is known to take every value from the words.
     if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStep(self);
     if (launch_result.splitk_online_fallback) |fallback| {
@@ -36261,6 +36339,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .cacheAttention = &cacheAttentionOp,
     .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
     .cacheAttentionRows = &cacheAttentionRowsOp,
+    .residentStage = &residentStageOp,
     .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
     .unmaskedAttentionF32 = &sdpaUnmaskedF32,
     .unmaskedAttentionReduced = &sdpaUnmaskedReduced,

@@ -1,0 +1,419 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Single-row quantized projection as one schedule for Metal and CUDA.
+//!
+//! One 32-lane group computes `rows` adjacent outputs of `y = W x` for one
+//! F32 activation row, with no workgroup barrier. A block format splits a
+//! block's values among `pieces` lanes: `stage` loads a lane's share of the
+//! input once and `dot` multiplies it into one weight block, so the staged
+//! input is reused across the group's rows (and across both matrices in the
+//! pair form, which serves gate and up projections). Lane `l` takes blocks
+//! `l / pieces, l / pieces + 32 / pieces, ...` in order; each output's lane
+//! partials then join in one 32-lane sum (Metal `simd_sum`, CUDA an xor
+//! butterfly).
+//!
+//! Each output's arithmetic is independent of `rows`: the row count changes
+//! how many outputs share a staged input, not any output's summation order,
+//! so it is a schedule parameter chosen by shape. Metal and CUDA agree to
+//! the rounding of their 32-lane sums; within one backend every row count
+//! gives the same bits.
+//!
+//! The row count is per device: on an M4 Max four rows beat two on every
+//! measured A4B shape (8192x2816: 43 vs 65 us), on a GB10 two beat four and
+//! eight. CUDA decode keeps its q8_1 integer-dot kernels, which beat this
+//! F32 schedule on all thirteen Gemma 4 shapes measured on the GB10 (3-13%;
+//! 8192x2816: 63 vs 71 us); the CUDA dialect is compiled and checked
+//! against an f64 projection, not dispatched.
+//!
+//! Launch contract:
+//!
+//! | kernel | buffers                                   | grid                   | threads |
+//! |--------|-------------------------------------------|------------------------|---------|
+//! | plain  | input, weight, output, params             | ceil(out_dim / rows)   | 32      |
+//! | pair   | input, weight_a, weight_b, out_a, out_b, params | ceil(out_dim / rows) | 32  |
+//!
+//! Metal takes `antfly_metal_linear_params` (`row_blocks`, `out_dim` read)
+//! as `constant&`; CUDA takes `row_blocks` and `out_dim` by value. Weight row
+//! `r` starts at `r * row_blocks * block_bytes`.
+
+const std = @import("std");
+const template = @import("source_template.zig");
+
+const fmt = std.fmt.comptimePrint;
+
+pub const Lang = enum { metal, cuda };
+
+pub const Format = enum {
+    q4_0,
+    q4_k,
+    q6_k,
+
+    pub fn blockBytes(f: Format) usize {
+        return switch (f) {
+            .q4_0 => 18,
+            .q4_k => 144,
+            .q6_k => 210,
+        };
+    }
+    pub fn blockValues(f: Format) usize {
+        return switch (f) {
+            .q4_0 => 32,
+            .q4_k, .q6_k => 256,
+        };
+    }
+    fn decoder(f: Format) []const u8 {
+        return switch (f) {
+            .q4_0 => "antfly_row_q4_0",
+            .q4_k => "antfly_row_q4_k",
+            .q6_k => "antfly_row_q6_k",
+        };
+    }
+};
+
+pub const RowGemv = struct {
+    name: []const u8,
+    format: Format,
+    /// Outputs per 32-lane group.
+    rows: u32 = 2,
+    /// Two weight matrices against one staged input.
+    pair: bool = false,
+};
+
+/// Dialect words the shared source is written in.
+fn dialect(comptime lang: Lang) type {
+    return struct {
+        const dev = if (lang == .metal) "device " else "";
+        const thr = if (lang == .metal) "thread " else "";
+        const uchar = if (lang == .metal) "uchar" else "unsigned char";
+        const ushort = if (lang == .metal) "ushort" else "unsigned short";
+        const uint = if (lang == .metal) "uint" else "unsigned int";
+        const schar = if (lang == .metal) "char" else "signed char";
+        const func = if (lang == .metal) "static inline" else "static __device__ __forceinline__";
+        const inl = if (lang == .metal) "__attribute__((always_inline)) inline" else "static __device__ __forceinline__";
+        const half_ptr = if (lang == .metal) "device const half" else "const __half";
+        fn h2f(comptime e: []const u8) []const u8 {
+            return if (lang == .metal) fmt("float({s})", .{e}) else fmt("__half2float({s})", .{e});
+        }
+        fn bitsToFloat(comptime e: []const u8) []const u8 {
+            return if (lang == .metal) fmt("float(as_type<half>({s}))", .{e}) else fmt("__half2float(__ushort_as_half({s}))", .{e});
+        }
+        fn sum(comptime e: []const u8) []const u8 {
+            return if (lang == .metal) fmt("simd_sum({s})", .{e}) else fmt("antfly_row_warp_sum({s})", .{e});
+        }
+    };
+}
+
+fn decoders(comptime lang: Lang) []const u8 {
+    const w = dialect(lang);
+    return template.render(
+        \\struct antfly_row_q4_k {
+        \\    enum : {{uint}} { block_bytes = 144u, block_values = 256u, pieces = 8u };
+        \\    struct staged { float yl[16]; float yh[16]; float sumy[4]; };
+        \\    {{func}} staged stage({{dev}}const float *x, {{uint}} piece) {
+        \\        const {{uint}} iq = piece / 4u; const {{uint}} ir = piece % 4u;
+        \\        {{dev}}const float *y4 = x + 64u * iq + 8u * ir;
+        \\        staged s; s.sumy[0] = 0.0f; s.sumy[1] = 0.0f; s.sumy[2] = 0.0f; s.sumy[3] = 0.0f;
+        \\        for ({{uint}} i = 0u; i < 8u; ++i) {
+        \\            s.yl[i] = y4[i]; s.sumy[0] += s.yl[i];
+        \\            s.yl[i + 8u] = y4[i + 32u]; s.sumy[1] += s.yl[i + 8u];
+        \\            s.yh[i] = y4[i + 128u]; s.sumy[2] += s.yh[i];
+        \\            s.yh[i + 8u] = y4[i + 160u]; s.sumy[3] += s.yh[i + 8u];
+        \\        }
+        \\        return s;
+        \\    }
+        \\    {{func}} float dot({{thr}}const staged &s, {{dev}}const {{uchar}} *block, {{uint}} piece) {
+        \\        const {{uint}} iq = piece / 4u; const {{uint}} ir = piece % 4u;
+        \\        {{dev}}const {{ushort}} *sc = reinterpret_cast<{{dev}}const {{ushort}} *>(block + 4u) + iq;
+        \\        {{dev}}const {{ushort}} *q1 = reinterpret_cast<{{dev}}const {{ushort}} *>(block + 16u) + 16u * iq + 4u * ir;
+        \\        {{dev}}const {{ushort}} *q2 = q1 + 32u;
+        \\        {{half_ptr}} *dh = reinterpret_cast<{{half_ptr}} *>(block);
+        \\        {{ushort}} sc16[4]; {{thr}}const {{uchar}} *sc8 = reinterpret_cast<{{thr}}const {{uchar}} *>(sc16);
+        \\        sc16[0] = sc[0] & 0x3f3f; sc16[1] = sc[2] & 0x3f3f;
+        \\        sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+        \\        sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+        \\        float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f}; float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        \\        for ({{uint}} i = 0u; i < 8u; i += 2u) {
+        \\            acc1[0] += s.yl[i] * float(q1[i / 2u] & 0x000F); acc1[1] += s.yl[i + 1u] * float(q1[i / 2u] & 0x0F00);
+        \\            acc1[2] += s.yl[i + 8u] * float(q1[i / 2u] & 0x00F0); acc1[3] += s.yl[i + 9u] * float(q1[i / 2u] & 0xF000);
+        \\            acc2[0] += s.yh[i] * float(q2[i / 2u] & 0x000F); acc2[1] += s.yh[i + 1u] * float(q2[i / 2u] & 0x0F00);
+        \\            acc2[2] += s.yh[i + 8u] * float(q2[i / 2u] & 0x00F0); acc2[3] += s.yh[i + 9u] * float(q2[i / 2u] & 0xF000);
+        \\        }
+        \\        return {{d0}} * ((acc1[0] + (1.0f / 256.0f) * acc1[1]) * float(sc8[0]) + (acc1[2] + (1.0f / 256.0f) * acc1[3]) * float(sc8[1]) * (1.0f / 16.0f) + (acc2[0] + (1.0f / 256.0f) * acc2[1]) * float(sc8[4]) + (acc2[2] + (1.0f / 256.0f) * acc2[3]) * float(sc8[5]) * (1.0f / 16.0f))
+        \\            - {{d1}} * (s.sumy[0] * float(sc8[2]) + s.sumy[1] * float(sc8[3]) + s.sumy[2] * float(sc8[6]) + s.sumy[3] * float(sc8[7]));
+        \\    }
+        \\};
+        \\struct antfly_row_q6_k {
+        \\    enum : {{uint}} { block_bytes = 210u, block_values = 256u, pieces = 16u };
+        \\    struct staged { float yl[16]; };
+        \\    {{func}} staged stage({{dev}}const float *x, {{uint}} piece) {
+        \\        {{dev}}const float *y = x + 128u * (piece / 8u) + 4u * (piece % 8u);
+        \\        staged s;
+        \\        for ({{uint}} l = 0u; l < 4u; ++l) { s.yl[4u * l] = y[l]; s.yl[4u * l + 1u] = y[l + 32u]; s.yl[4u * l + 2u] = y[l + 64u]; s.yl[4u * l + 3u] = y[l + 96u]; }
+        \\        return s;
+        \\    }
+        \\    {{func}} float dot({{thr}}const staged &s, {{dev}}const {{uchar}} *block, {{uint}} piece) {
+        \\        const {{uint}} ip = piece / 8u; const {{uint}} l0 = 4u * (piece % 8u);
+        \\        {{dev}}const {{uchar}} *q1 = block + 64u * ip + l0; {{dev}}const {{uchar}} *q2 = q1 + 32u;
+        \\        {{dev}}const {{uchar}} *qh = block + 128u + 32u * ip + l0;
+        \\        {{dev}}const {{schar}} *sc = reinterpret_cast<{{dev}}const {{schar}} *>(block + 192u) + 8u * ip + l0 / 16u;
+        \\        float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        \\        for ({{uint}} l = 0u; l < 4u; ++l) {
+        \\            sums[0] += s.yl[4u * l] * float(({{schar}})((q1[l] & 0x0Fu) | ((qh[l] & 0x03u) << 4)) - 32);
+        \\            sums[1] += s.yl[4u * l + 1u] * float(({{schar}})((q2[l] & 0x0Fu) | ((qh[l] & 0x0Cu) << 2)) - 32);
+        \\            sums[2] += s.yl[4u * l + 2u] * float(({{schar}})((q1[l] >> 4) | (qh[l] & 0x30u)) - 32);
+        \\            sums[3] += s.yl[4u * l + 3u] * float(({{schar}})((q2[l] >> 4) | ((qh[l] & 0xC0u) >> 2)) - 32);
+        \\        }
+        \\        const float d = {{d6}};
+        \\        return d * (sums[0] * float(sc[0]) + sums[1] * float(sc[2]) + sums[2] * float(sc[4]) + sums[3] * float(sc[6]));
+        \\    }
+        \\};
+        \\struct antfly_row_q4_0 {
+        \\    enum : {{uint}} { block_bytes = 18u, block_values = 32u, pieces = 2u };
+        \\    struct staged { float y[16]; float sumy; };
+        \\    {{func}} staged stage({{dev}}const float *x, {{uint}} piece) {
+        \\        staged s; s.sumy = 0.0f;
+        \\        for ({{uint}} i = 0u; i < 8u; ++i) { s.y[i] = x[8u * piece + i]; s.y[i + 8u] = x[16u + 8u * piece + i]; s.sumy += s.y[i] + s.y[i + 8u]; }
+        \\        return s;
+        \\    }
+        \\    {{func}} float dot({{thr}}const staged &s, {{dev}}const {{uchar}} *block, {{uint}} piece) {
+        \\        {{dev}}const {{ushort}} *q = reinterpret_cast<{{dev}}const {{ushort}} *>(block + 2u) + 4u * piece;
+        \\        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        \\        for ({{uint}} i = 0u; i < 8u; i += 2u) {
+        \\            acc[0] += s.y[i] * float(q[i / 2u] & 0x000F); acc[1] += s.y[i + 1u] * float(q[i / 2u] & 0x0F00);
+        \\            acc[2] += s.y[i + 8u] * float(q[i / 2u] & 0x00F0); acc[3] += s.y[i + 9u] * float(q[i / 2u] & 0xF000);
+        \\        }
+        \\        return {{d40}} * (acc[0] + (1.0f / 256.0f) * acc[1] + (1.0f / 16.0f) * acc[2] + (1.0f / 4096.0f) * acc[3] - 8.0f * s.sumy);
+        \\    }
+        \\};
+        \\
+    , .{
+        .uint = w.uint,
+        .uchar = w.uchar,
+        .ushort = w.ushort,
+        .schar = w.schar,
+        .func = w.func,
+        .dev = w.dev,
+        .thr = w.thr,
+        .half_ptr = w.half_ptr,
+        .d0 = w.h2f("dh[0]"),
+        .d1 = w.h2f("dh[1]"),
+        .d6 = w.bitsToFloat(fmt("({0s})((({0s})block[209] << 8) | ({0s})block[208])", .{w.ushort})),
+        .d40 = w.h2f(fmt("*reinterpret_cast<{s} *>(block)", .{w.half_ptr})),
+    });
+}
+
+fn schedules(comptime lang: Lang) []const u8 {
+    const w = dialect(lang);
+    const warp_sum = if (lang == .cuda)
+        \\static __device__ __forceinline__ float antfly_row_warp_sum(float v) {
+        \\    for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+        \\    return v;
+        \\}
+        \\
+    else
+        "";
+    return warp_sum ++ template.render(
+        \\template<typename D, {{uint}} Rows> {{inl}} void antfly_quant_row_gemv({{dev}}const float *x, {{dev}}const {{uchar}} *w, {{dev}}float *y, {{uint}} row_blocks, {{uint}} out_dim, {{uint}} group, {{uint}} lane) {
+        \\    const {{uint}} first = group * Rows; const {{uint}} piece = lane % D::pieces; const {{uint}} row_bytes = row_blocks * D::block_bytes;
+        \\    float acc[Rows];
+        \\    for ({{uint}} r = 0u; r < Rows; ++r) acc[r] = 0.0f;
+        \\    for ({{uint}} b = lane / D::pieces; b < row_blocks; b += 32u / D::pieces) {
+        \\        const typename D::staged s = D::stage(x + b * D::block_values, piece);
+        \\        for ({{uint}} r = 0u; r < Rows; ++r) {
+        \\            const {{uint}} row = min(first + r, out_dim - 1u);
+        \\            acc[r] += D::dot(s, w + row * row_bytes + b * D::block_bytes, piece);
+        \\        }
+        \\    }
+        \\    for ({{uint}} r = 0u; r < Rows; ++r) {
+        \\        const float total = {{sum_acc}};
+        \\        if (lane == 0u && first + r < out_dim) y[first + r] = total;
+        \\    }
+        \\}
+        \\template<typename D, {{uint}} Rows> {{inl}} void antfly_quant_row_gemv_pair({{dev}}const float *x, {{dev}}const {{uchar}} *wa, {{dev}}const {{uchar}} *wb, {{dev}}float *ya, {{dev}}float *yb, {{uint}} row_blocks, {{uint}} out_dim, {{uint}} group, {{uint}} lane) {
+        \\    const {{uint}} first = group * Rows; const {{uint}} piece = lane % D::pieces; const {{uint}} row_bytes = row_blocks * D::block_bytes;
+        \\    float acc_a[Rows]; float acc_b[Rows];
+        \\    for ({{uint}} r = 0u; r < Rows; ++r) { acc_a[r] = 0.0f; acc_b[r] = 0.0f; }
+        \\    for ({{uint}} b = lane / D::pieces; b < row_blocks; b += 32u / D::pieces) {
+        \\        const typename D::staged s = D::stage(x + b * D::block_values, piece);
+        \\        for ({{uint}} r = 0u; r < Rows; ++r) {
+        \\            const {{uint}} offset = min(first + r, out_dim - 1u) * row_bytes + b * D::block_bytes;
+        \\            acc_a[r] += D::dot(s, wa + offset, piece);
+        \\            acc_b[r] += D::dot(s, wb + offset, piece);
+        \\        }
+        \\    }
+        \\    for ({{uint}} r = 0u; r < Rows; ++r) {
+        \\        const float total_a = {{sum_a}}; const float total_b = {{sum_b}};
+        \\        if (lane == 0u && first + r < out_dim) { ya[first + r] = total_a; yb[first + r] = total_b; }
+        \\    }
+        \\}
+        \\
+    , .{
+        .uint = w.uint,
+        .uchar = w.uchar,
+        .inl = w.inl,
+        .dev = w.dev,
+        .sum_acc = w.sum("acc[r]"),
+        .sum_a = w.sum("acc_a[r]"),
+        .sum_b = w.sum("acc_b[r]"),
+    });
+}
+
+/// Block decoders and the shared schedule, once per source.
+pub fn renderHelpers(comptime lang: Lang) []const u8 {
+    return comptime decoders(lang) ++ schedules(lang);
+}
+
+/// The kernel entry of `desc`.
+pub fn renderEntry(comptime desc: RowGemv, comptime lang: Lang) []const u8 {
+    comptime {
+        const decoder = desc.format.decoder();
+        const rows = fmt("{d}u", .{desc.rows});
+        return switch (lang) {
+            .metal => if (desc.pair) fmt(
+                \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
+                \\    antfly_quant_row_gemv_pair<{1s}, {2s}>(input, weight_a, weight_b, output_a, output_b, p.row_blocks, p.out_dim, tg.x, uint(lane));
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows }) else fmt(
+                \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
+                \\    antfly_quant_row_gemv<{1s}, {2s}>(input, weight, output, p.row_blocks, p.out_dim, tg.x, uint(lane));
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows }),
+            .cuda => if (desc.pair) fmt(
+                \\extern "C" __global__ void {0s}(const float *input, const unsigned char *weight_a, const unsigned char *weight_b, float *output_a, float *output_b, unsigned int row_blocks, unsigned int out_dim) {{
+                \\    antfly_quant_row_gemv_pair<{1s}, {2s}>(input, weight_a, weight_b, output_a, output_b, row_blocks, out_dim, blockIdx.x, threadIdx.x);
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows }) else fmt(
+                \\extern "C" __global__ void {0s}(const float *input, const unsigned char *weight, float *output, unsigned int row_blocks, unsigned int out_dim) {{
+                \\    antfly_quant_row_gemv<{1s}, {2s}>(input, weight, output, row_blocks, out_dim, blockIdx.x, threadIdx.x);
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows }),
+        };
+    }
+}
+
+/// Helpers and the entries of `descs`.
+pub fn renderFamily(comptime descs: []const RowGemv, comptime lang: Lang) []const u8 {
+    comptime {
+        var out: []const u8 = renderHelpers(lang);
+        for (descs) |desc| out = out ++ renderEntry(desc, lang);
+        return out;
+    }
+}
+
+/// A standalone source for compiling outside the runtime library.
+pub fn renderSource(comptime descs: []const RowGemv, comptime lang: Lang) []const u8 {
+    const header = switch (lang) {
+        .metal => "#include <metal_stdlib>\nusing namespace metal;\nstruct antfly_metal_linear_params { uint rows, in_dim, out_dim, row_blocks, weight_offset, second_weight_offset; };\n",
+        .cuda => "#include <cuda_fp16.h>\n",
+    };
+    return header ++ renderFamily(descs, lang);
+}
+
+/// Q4_0 reference in f64: `out[r] = sum_b d_b * sum_i (q_i - 8) * x_i`.
+pub fn referenceQ4_0(weight: []const u8, x: []const f32, out_dim: usize, out: []f64) void {
+    const blocks = x.len / 32;
+    for (0..out_dim) |r| {
+        var total: f64 = 0;
+        for (0..blocks) |b| {
+            const block = weight[(r * blocks + b) * 18 ..][0..18];
+            const d: f64 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+            var s: f64 = 0;
+            for (0..16) |i| {
+                const byte = block[2 + i];
+                s += @as(f64, @floatFromInt(@as(i32, byte & 0x0f) - 8)) * x[b * 32 + i];
+                s += @as(f64, @floatFromInt(@as(i32, byte >> 4) - 8)) * x[b * 32 + 16 + i];
+            }
+            total += d * s;
+        }
+        out[r] = total;
+    }
+}
+
+/// The schedule's Q4_0 arithmetic on the CPU, with the 32-lane sum taken in
+/// xor-butterfly order (CUDA's; Metal's `simd_sum` rounds its own way).
+pub fn emulateQ4_0(weight: []const u8, x: []const f32, out_dim: usize, out: []f32) void {
+    const row_blocks = x.len / 32;
+    for (0..out_dim) |r| {
+        var lanes: [32]f32 = @splat(0);
+        for (&lanes, 0..) |*acc, lane| {
+            const piece = lane % 2;
+            var b = lane / 2;
+            while (b < row_blocks) : (b += 16) {
+                const xb = x[b * 32 ..][0..32];
+                var y: [16]f32 = undefined;
+                var sumy: f32 = 0;
+                for (0..8) |i| {
+                    y[i] = xb[8 * piece + i];
+                    y[i + 8] = xb[16 + 8 * piece + i];
+                    sumy += y[i] + y[i + 8];
+                }
+                const block = weight[(r * row_blocks + b) * 18 ..][0..18];
+                var a: [4]f32 = @splat(0);
+                var i: usize = 0;
+                while (i < 8) : (i += 2) {
+                    const q = std.mem.readInt(u16, block[2 + 8 * piece + i ..][0..2], .little);
+                    a[0] += y[i] * @as(f32, @floatFromInt(q & 0x000F));
+                    a[1] += y[i + 1] * @as(f32, @floatFromInt(q & 0x0F00));
+                    a[2] += y[i + 8] * @as(f32, @floatFromInt(q & 0x00F0));
+                    a[3] += y[i + 9] * @as(f32, @floatFromInt(q & 0xF000));
+                }
+                const d: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+                acc.* += d * (a[0] + (1.0 / 256.0) * a[1] + (1.0 / 16.0) * a[2] + (1.0 / 4096.0) * a[3] - 8.0 * sumy);
+            }
+        }
+        var offset: usize = 16;
+        while (offset > 0) : (offset >>= 1) {
+            var next = lanes;
+            for (&next, 0..) |*v, lane| v.* = lanes[lane] + lanes[lane ^ offset];
+            lanes = next;
+        }
+        out[r] = lanes[0];
+    }
+}
+
+test "row GEMV Q4_0 schedule matches the f64 projection" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    const in_dim = 512;
+    const out_dim = 7;
+    var x: [in_dim]f32 = undefined;
+    for (&x) |*v| v.* = random.floatNorm(f32);
+    var weight: [out_dim * (in_dim / 32) * 18]u8 = undefined;
+    random.bytes(&weight);
+    var i: usize = 0;
+    while (i < weight.len) : (i += 18) std.mem.writeInt(u16, weight[i..][0..2], @bitCast(@as(f16, @floatCast(random.float(f32) * 0.05))), .little);
+    var got: [out_dim]f32 = undefined;
+    var want: [out_dim]f64 = undefined;
+    emulateQ4_0(&weight, &x, out_dim, &got);
+    referenceQ4_0(&weight, &x, out_dim, &want);
+    for (got, want) |g, w| try std.testing.expectApproxEqAbs(w, @as(f64, g), 1e-3);
+}
+
+test "row GEMV renders both dialects" {
+    const descs = [_]RowGemv{
+        .{ .name = "antfly_q4_0_row_gemv_rows4", .format = .q4_0, .rows = 4 },
+        .{ .name = "antfly_q4_k_pair_row_gemv_rows2", .format = .q4_k, .pair = true },
+    };
+    inline for (.{ Lang.metal, Lang.cuda }) |lang| {
+        const source = comptime renderSource(&descs, lang);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_q4_0_row_gemv_rows4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_quant_row_gemv_pair<antfly_row_q4_k, 2u>") != null);
+    }
+}

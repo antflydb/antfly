@@ -66,6 +66,7 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_argmax.wgsl", .data = wgsl.renderArgmax("tile_argmax") },
     .{ .path = "web/shaders/generated/tile_flash_attention.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention" }) },
     .{ .path = "web/shaders/generated/tile_flash_attention_decode.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention_decode", .queries = 1, .keys = 64 }) },
+    .{ .path = "web/shaders/generated/tile_decode_attention.wgsl", .data = @import("antfly_tile").decode_attention.renderSource(.{ .name = "tile_decode_attention", .key = .f32, .value = .f32 }, .wgsl) },
     .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 64 }) },
     .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 128 }) },
 };

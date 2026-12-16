@@ -1901,6 +1901,26 @@ pub const WasmCompute = struct {
     /// A kernel's output buffer as a GPU-resident tensor of `len` floats. Its
     /// host copy is allocated by the first download (`ensureHostData`): most
     /// intermediates never leave the GPU.
+    /// A [rows, cols] f32 tensor over a GPU buffer this backend does not
+    /// own, such as a layer of a web KV cache; freeing it leaves the buffer.
+    pub fn borrowGpuBuffer(self: *WasmCompute, id: wasm_extern.GpuBufferId, rows: usize, cols: usize) !CT {
+        if (!build_options.enable_webgpu or id == wasm_extern.invalid_buffer) return error.UnsupportedOperation;
+        const buf = try self.allocator.create(WasmBuf);
+        errdefer self.allocator.destroy(buf);
+        const dims = try self.allocator.dupe(i64, &.{ @intCast(rows), @intCast(cols) });
+        buf.* = .{
+            .allocator = self.allocator,
+            .data = &.{},
+            .len = try std.math.mul(usize, rows, cols),
+            .owned = true,
+            .shape = dims,
+            .gpu_tensor = id,
+            .gpu_tensor_owned = false,
+            .host_data_valid = false,
+        };
+        return fromBuf(buf);
+    }
+
     fn kernelOutput(self: *WasmCompute, result: *GpuTensor, len: usize, shape: ?[]const i64) !CT {
         // Consume the GPU allocation on every path, including failures
         // allocating its wrapper or copying its shape.
@@ -5362,6 +5382,31 @@ pub const WasmCompute = struct {
         if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
     }
 
+    /// Attention over the first `length` rows of dense key and value
+    /// caches on the GPU: the generated flash attention, grouped over key
+    /// heads, causal from the cache's end, with an optional window. The
+    /// result stays on the GPU. Host caches and non-causal reads decline.
+    fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (!build_options.enable_webgpu or !self.use_gpu or !causal) return null;
+        if (q_rows == 0 or q_rows > length or kv_heads == 0 or heads % kv_heads != 0 or head_dim == 0 or head_dim > WEBGPU_ATTN_MAX_HEAD_DIM) return null;
+        const keys = toBuf(k_cache);
+        const values = toBuf(v_cache);
+        const k_gpu = keys.gpu_tensor orelse return null;
+        const v_gpu = values.gpu_tensor orelse return null;
+        const kv_count = try std.math.mul(usize, length, kv_heads * head_dim);
+        if (keys.len < kv_count or values.len < kv_count) return error.InvalidAttentionShape;
+        const queries = toBuf(q);
+        const q_count = try std.math.mul(usize, q_rows, heads * head_dim);
+        if (queries.len != q_count) return error.InvalidAttentionShape;
+        var q_gpu = GpuInputTensor.fromBuf(queries);
+        defer q_gpu.deinit();
+        var out = GpuTensor.create(try dotGpuByteLen(q_count));
+        if (out.id == wasm_extern.invalid_buffer) return error.OutOfMemory;
+        wasm_extern.gpu_flash_attention(q_gpu.id, k_gpu, v_gpu, out.id, 1, @intCast(q_rows), @intCast(length), @intCast(heads), @intCast(kv_heads), @intCast(head_dim), 1, @intCast(window));
+        return try self.kernelOutput(&out, q_count, &.{ @intCast(q_rows), @intCast(heads * head_dim) });
+    }
+
     fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_start: usize, src: CT, src_start: usize, rows: usize, cols: usize) anyerror!bool {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const target = toBuf(dst);
@@ -6005,6 +6050,7 @@ pub const WasmCompute = struct {
         .allocUninitF32Shape = allocUninitF32ShapeOp,
         .copyRows2D = copyRows2DOp,
         .cacheWrite = cacheWriteOp,
+        .cacheAttention = cacheAttentionOp,
         .concatRows2D = concatRows2DOp,
         .sliceRows2D = sliceRows2DOp,
         .linear = linearOp,

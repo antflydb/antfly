@@ -27,6 +27,8 @@ const core = @import("qwen4_graph.zig");
 const Decode = core.Graph(Device);
 const sync = @import("antfly_platform").sync;
 const PrefillQueue = @import("../runtime/embedding_scheduler.zig").Scheduler;
+const plan_mod = @import("../plan/root.zig");
+const resident_plan = @import("resident_plan.zig");
 pub const max_active_requests = core.execution_streams;
 
 pub const Effort = enum {
@@ -56,6 +58,9 @@ pub const Runtime = struct {
     batch_execution: std.Io.Mutex,
     pending_decode: ?*DecodeStep,
     next_request_id: std.atomic.Value(u64),
+    /// Single-token steps through the plan executor
+    /// (`ANTFLY_QWEN4_PLANNED_DECODE=1`); null runs the request's own graph.
+    planned: ?*resident_plan.Planner = null,
     long_prefills: PrefillQueue,
     long_prefill_gate: std.atomic.Mutex,
     model: core.Model,
@@ -72,15 +77,56 @@ pub const Runtime = struct {
         batch: ?*anyopaque = null,
         members: [max_active_requests]u64 = @splat(0),
 
+        /// The plan executor's handle on this request's step.
+        planned: ?*resident_plan.Planner = null,
+        step: ?resident_plan.Step = null,
+
         fn deinit(self: *RequestGraphs) void {
             self.graph.gpu.ctx.destroyGraphExec(self.single);
             self.graph.gpu.ctx.destroyGraphExec(self.batch);
+            if (self.planned) |planned| if (self.step) |step| planned.unregister(step);
         }
         fn singleToken(self: *RequestGraphs, prediction: u64) !i32 {
+            if (self.planned) |planned| if (self.plannable()) return self.plannedToken(planned, prediction);
             if (self.single == null) self.single = try self.graph.capture(1);
             return self.graph.gpu.token(self.single, prediction);
         }
+
+        /// GGUF weights on the F16 cache, without cache matching: the
+        /// kernels a step launches are the same every time.
+        fn plannable(self: *const RequestGraphs) bool {
+            return self.graph.model.* != .modelopt and !self.graph.fp8 and !self.graph.shared_kv and self.graph.history_hooks == null;
+        }
+
+        /// One token as a planned forward on the plan backend's stream: the
+        /// request's stages (`Decode.stage`) through `residentStage`. They
+        /// read the position and the last token from device state, so the
+        /// plan relaunches the step as one graph from its third token on.
+        fn plannedToken(self: *RequestGraphs, planned: *resident_plan.Planner, prediction: u64) !i32 {
+            planned.lock();
+            defer planned.unlock();
+            const device = self.graph.gpu;
+            // The plan's frames record the backend's stream.
+            const own = device.ctx.stream;
+            device.ctx.stream = planned.stream();
+            defer device.ctx.stream = own;
+            const registered = self.step orelse made: {
+                self.step = try planned.register(self.graph, runStage, self.graph.states);
+                break :made self.step.?;
+            };
+            try planned.run(registered, Decode.stages, plan_mod.key("qwen4-step", &.{@intCast(registered.id)}));
+            return device.awaitToken(prediction);
+        }
+
+        fn runStage(context: *anyopaque, stage: u32) anyerror!void {
+            const graph: *Decode = @ptrCast(@alignCast(context));
+            try graph.stage(stage);
+        }
     };
+
+    fn plannedDecodeRequested() bool {
+        return @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_PLANNED_DECODE");
+    }
 
     const DecodeStep = struct {
         request: *RequestGraphs,
@@ -123,6 +169,12 @@ pub const Runtime = struct {
                 device.dense_staging = try device.allocateWithPurpose(core.nvfp4.dense_staging_bytes, .command_workspace);
             }
         }
+        self.planned = null;
+        if (plannedDecodeRequested() and manifest.usesGgufWeights()) self.planned = resident_plan.Planner.create(allocator, null) catch |err| blk: {
+            std.log.warn("Qwen4 planned decode unavailable: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        errdefer if (self.planned) |planned| planned.destroy(allocator);
         self.resident_bytes = 0;
         for (&self.devices) |*device| self.resident_bytes += device.ctx.device_allocations.snapshot().physical_live;
         std.log.info("loaded Qwen4 native CUDA graph on SM121 with {d} resident bytes and up to {d} FP8 context positions", .{ self.resident_bytes, core.fp8_max_ctx });
@@ -239,6 +291,7 @@ pub const Runtime = struct {
 
     fn close(ptr: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
+        if (self.planned) |planned| planned.destroy(self.allocator);
         for (&self.devices) |*device| device.deinit();
         self.arena.deinit();
         self.allocator.destroy(self);
@@ -509,7 +562,7 @@ pub const Pipeline = struct {
             } else graph.history_hooks = null;
             if (permit.lease) |*lease| try owner.plan.retainDecodeLease(lease, owner);
         }
-        var graphs: Runtime.RequestGraphs = .{ .graph = &graph, .slot = stream_slot, .id = self.resident.next_request_id.fetchAdd(1, .monotonic) };
+        var graphs: Runtime.RequestGraphs = .{ .graph = &graph, .slot = stream_slot, .id = self.resident.next_request_id.fetchAdd(1, .monotonic), .planned = self.resident.planned };
         defer graphs.deinit();
         var in_thought = self.effort != .off;
         var thought: Utf8Text = .{};

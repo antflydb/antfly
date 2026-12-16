@@ -14543,6 +14543,11 @@ pub const Node = struct {
                     return err;
                 };
             }
+            const bulk = if (device_lease != null and self.config.generation_budget_overrides.scratch_limit_bytes == 0)
+                device_lease.?.scopeBulkScratch()
+            else
+                null;
+            defer if (bulk) |scope| scope.end();
             // Keep the existing model lock through CB and workspace-view
             // cleanup. Every retry first unlocks and releases both permits.
             if (execution_mutex) |mutex| try effective.lock(mutex);
@@ -14784,6 +14789,11 @@ pub const Node = struct {
             device_lease = try self.model_manager.acquireRunResourceAmounts(if (gpu) .gpu else .cpu, device_limits, .{ .backend_scratch_bytes = device_bytes, .host_scratch_bytes = additional_host_bytes });
         }
 
+        const bulk = if (device_lease != null and self.config.generation_budget_overrides.scratch_limit_bytes == 0)
+            device_lease.?.scopeBulkScratch()
+        else
+            null;
+        defer if (bulk) |scope| scope.end();
         if (backend == .pjrt) {
             options.compiled_session = loaded.session;
             // Session.run owns provider admission and its execution lane. Do not
@@ -17257,6 +17267,7 @@ pub const Node = struct {
                 .id = @intCast(chunk.id),
                 .mime_type = chunk.mime_type,
                 .text = chunk.text,
+                .section_index = if (chunk.section_index) |n| @intCast(n) else null,
                 .start_char = if (chunk.start_char) |v| @intCast(v) else null,
                 .end_char = if (chunk.end_char) |v| @intCast(v) else null,
                 .data = encoded_data,
@@ -20596,6 +20607,38 @@ pub const Node = struct {
                                 } else {
                                     return error.UnsupportedGenerateMediaMimeType;
                                 }
+                            } else if (std.mem.eql(u8, ptype, "input_audio")) {
+                                // OpenAI's audio part: base64 data and its format.
+                                media_part_count += 1;
+                                if (media_part_count > max_generate_media_parts_per_item)
+                                    return error.GenerateMediaPartLimitExceeded;
+                                const input = obj.get("input_audio") orelse return error.GenerateMediaContentPartMissingData;
+                                if (input != .object) return error.GenerateMediaContentPartMissingData;
+                                const data_value = input.object.get("data") orelse return error.GenerateMediaContentPartMissingData;
+                                if (data_value != .string) return error.GenerateMediaContentPartMissingData;
+                                if (input.object.get("format")) |format| {
+                                    if (format != .string) return error.UnsupportedGenerateMediaMimeType;
+                                    const known = [_][]const u8{ "wav", "mp3", "m4a", "mp4", "aac", "ogg", "opus", "flac", "webm" };
+                                    for (known) |name| {
+                                        if (std.ascii.eqlIgnoreCase(name, format.string)) break;
+                                    } else return error.UnsupportedGenerateMediaMimeType;
+                                }
+                                const decoded_payload = decodeMediaDataWithBudget(allocator, data_value.string, media_budget) catch |err| switch (err) {
+                                    error.OutOfMemory, error.RemoteContentTooLarge => return err,
+                                    else => return error.InvalidGenerateMediaBase64,
+                                };
+                                defer if (decoded_payload.mime_type) |mime_type| allocator.free(mime_type);
+                                var owns_decoded_data = true;
+                                errdefer if (owns_decoded_data) allocator.free(decoded_payload.data);
+                                if (decoded_payload.mime_type) |mime_type| if (!std.ascii.startsWithIgnoreCase(mime_type, "audio/"))
+                                    return error.GenerateMediaDataMimeTypeMismatch;
+                                try decoded_audio.ensureUnusedCapacity(allocator, 1);
+                                try decoded_audio_owned.ensureUnusedCapacity(allocator, 1);
+                                decoded_audio.appendAssumeCapacity(decoded_payload.data);
+                                decoded_audio_owned.appendAssumeCapacity(true);
+                                owns_decoded_data = false;
+                                try msg_audio.append(allocator, decoded_payload.data);
+                                try msg_parts.append(allocator, .{ .audio = msg_audio.items.len - 1 });
                             } else {
                                 return error.UnsupportedGenerateContentPart;
                             }
@@ -25978,7 +26021,16 @@ pub const Node = struct {
                     }
                 }
                 if (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err))) {
-                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
+                    var diagnostic = @import("../execution_control.zig").DocumentDiagnostic{};
+                    var ctl = httpInferenceExecutionControl(self, ctx);
+                    ctl.document_diagnostic = &diagnostic;
+                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, ctl) catch |err| {
+                        if (err == error.InvalidDocumentSelection and diagnostic.page_count != null)
+                            return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Selected page exceeds the source page count", .page_count = diagnostic.page_count });
+                        if (err == error.DocumentOutputTooLarge and diagnostic.max_output_bytes != 0)
+                            return ctx.status(413).json(.{ .@"error" = @errorName(err), .message = "Read smaller page ranges", .limit = .{ .name = "max_output_bytes", .maximum = diagnostic.max_output_bytes }, .page_count = diagnostic.page_count, .page_number = diagnostic.page_number, .output_bytes = diagnostic.output_bytes });
+                        return documentFailureResponse(ctx, err);
+                    };
                     defer ctx.allocator.free(result);
                     try ctx.setHeader("content-type", "application/json");
                     _ = ctx.response.body(result);
@@ -28889,7 +28941,7 @@ pub const Node = struct {
         }
         if (request.model_identity != null) return error.UnsupportedDecideModel;
         for (public_request.policies) |policy| if (policy.embedding_configured or policy.kind == .multi_choice) return error.UnsupportedDecideModel;
-        for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return error.UnsupportedDecideModel;
+        for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return if (owner == .http_route) error.UnsupportedDecideExamples else error.UnsupportedDecideModel;
         if (manifest.glide_declared) {
             // GLiDE truncates (encoder) or rejects (decoder) long prompts itself.
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
@@ -29569,6 +29621,12 @@ pub const Node = struct {
             if (failure.limit != null) return extractionV2FailureResponse(ctx, err, failure);
             if (err == error.UnsupportedEmbeddingDecisionKind)
                 return unsupportedFeatureResponse(ctx, request_json, err, .{}, "INVALID_REQUEST", "Embedding similarity supports single and multi label sets");
+            if (err == error.InvalidDecideRequest or err == error.UnsupportedDecideExamples or err == error.ReservedExtractionMarker) {
+                var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer arena.deinit();
+                if (try @import("decision_diagnostics.zig").diagnose(arena.allocator(), request_json, err)) |problem|
+                    return ctx.status(400).json(problem);
+            }
             return decideFailureResponse(ctx, err);
         };
         defer ctx.allocator.free(response_json);
@@ -32451,6 +32509,7 @@ test {
     _ = @import("../documents/executor.zig");
     _ = @import("../documents/artifacts.zig");
     _ = @import("../documents/service.zig");
+    _ = @import("decision_diagnostics.zig");
     _ = @import("antfly_documents").ooxml;
     _ = @import("antfly_cloudflare");
     _ = @import("gliner_boundary_service_test.zig");
@@ -37866,6 +37925,29 @@ test "generate parser consumes generic image and audio media parts strictly" {
     try std.testing.expectEqual(@as(usize, 3), messages.messages[0].content_parts.?.len);
     try std.testing.expect(messages.messages[0].content_parts.?[1] == .image);
     try std.testing.expect(messages.messages[0].content_parts.?[2] == .audio);
+
+    // OpenAI's audio part goes where it appears, like a generic one.
+    const input_audio_json =
+        \\{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AwQ=","format":"wav"}},{"type":"text","text":"transcribe"}]}]}
+    ;
+    var input_audio = try std.json.parseFromSlice(api.GenerateRequest, alloc, input_audio_json, .{ .ignore_unknown_fields = true });
+    defer input_audio.deinit();
+    var input_audio_budget = RequestMediaBudget.init(128);
+    var input_audio_messages = try node.parseGenerateMessagesWithBudget(alloc, input_audio.value, &input_audio_budget);
+    defer input_audio_messages.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4 }, input_audio_messages.messages[0].audio_bytes.?[0]);
+    try std.testing.expect(input_audio_messages.messages[0].content_parts.?[0] == .audio);
+    try std.testing.expectEqualStrings("transcribe", input_audio_messages.messages[0].content_parts.?[1].text);
+    const input_audio_shape = generateRequestMediaShape(input_audio.value);
+    try std.testing.expect(input_audio_shape.has_audio);
+    try std.testing.expectEqual(@as(usize, "AwQ=".len), input_audio_shape.inline_transport_bytes);
+    const bad_format_json =
+        \\{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AwQ=","format":"midi"}}]}]}
+    ;
+    var bad_format = try std.json.parseFromSlice(api.GenerateRequest, alloc, bad_format_json, .{ .ignore_unknown_fields = true });
+    defer bad_format.deinit();
+    var bad_format_budget = RequestMediaBudget.init(128);
+    try std.testing.expectError(error.UnsupportedGenerateMediaMimeType, node.parseGenerateMessagesWithBudget(alloc, bad_format.value, &bad_format_budget));
 
     const unknown_json =
         \\{"model":"m","messages":[{"role":"user","content":[{"type":"metadata"}]}]}
@@ -43587,7 +43669,10 @@ fn applyFixedChunkConfig(config: *lib_chunker.FixedChunkConfig, raw: api.ChunkCo
         if (text.overlap_tokens) |value| {
             if (value < 0 or value > max_chunk_target_tokens) return error.InvalidChunkOverlapTokens;
             candidate.text.overlap_tokens = @intCast(value);
+        } else if (candidate.text.overlap_tokens >= candidate.text.target_tokens) {
+            candidate.text.overlap_tokens = candidate.text.target_tokens / 10;
         }
+        if (text.hard_separator) |enabled| candidate.text.hard_separator = enabled;
         if (text.min_chars) |value| {
             if (value < 0 or value > max_chunk_target_tokens) return error.InvalidChunkMinChars;
             candidate.text.min_chars = @intCast(value);
@@ -47972,6 +48057,15 @@ fn generateRequestMediaShapeWithAttachments(
             if (std.mem.eql(u8, part_type.string, "image_url")) {
                 const image_url = part.object.get("image_url") orelse continue;
                 shape.addImageUrl(image_url);
+                continue;
+            }
+            if (std.mem.eql(u8, part_type.string, "input_audio")) {
+                const input = part.object.get("input_audio") orelse continue;
+                if (input != .object) continue;
+                const data = input.object.get("data") orelse continue;
+                if (data != .string) continue;
+                shape.addEncodedInline(data.string, false);
+                shape.has_audio = true;
                 continue;
             }
             if (!std.mem.eql(u8, part_type.string, "media")) continue;

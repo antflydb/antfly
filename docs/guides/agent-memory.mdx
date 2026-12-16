@@ -384,3 +384,12 @@ Then prompt it with the outcome, for example "give my agent an Antfly memory spa
 - [Antfly Lite](/docs/guides/lite) to ship the memory inside your agent as a single file.
 - [Laya typed decisions](/docs/guides/models/laya) when the agent also needs to make and record yes or no calls.
 - [Use Antfly from n8n](/docs/guides/n8n) for connecting an agent over MCP.
+
+### Locate an assertion write error
+
+A failed assertion batch remains atomic. On an ID conflict, HTTP 409 includes
+the zero-based `assertion_index`, a JSON Pointer such as `/assertions/1/id`,
+and the submitted `conflicting_id`. Check the previous assertion before
+retrying. For an unknown assertion field or invalid `kind`, HTTP 400 includes
+`path`. An invalid `kind` also includes `allowed_values`. These diagnostics
+apply to the assertions in both assertion and observation writes.

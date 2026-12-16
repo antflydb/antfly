@@ -128,7 +128,9 @@ fn metalEncoderSlotsPrepared(cb: *const ComputeBackend, config: Config) bool {
 }
 
 fn preplanMetalEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !bool {
-    if (cb.kind() != .metal or !metalEncoderFrameEnabled() or cb.decoderRuntimeHasActiveFrame()) return false;
+    // Resident slots are a backend region; a backend without them (or a
+    // plan that hides them) takes the generic linear and norm paths.
+    if (cb.vtable.regions.decoder.prepareLinear == null or !metalEncoderFrameEnabled() or cb.decoderRuntimeHasActiveFrame()) return false;
 
     const layer_count: usize = @intCast(config.num_hidden_layers);
     const hidden: usize = @intCast(config.hidden_size);

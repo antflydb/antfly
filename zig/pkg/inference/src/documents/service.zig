@@ -51,6 +51,7 @@ pub const Attachments = union(enum) {
 };
 
 pub const ReadRequest = struct {
+    metadata_only: bool = false,
     model: []const u8,
     retain_artifact: bool = false,
     audio: ?[]const u8 = null,
@@ -328,6 +329,7 @@ pub fn Service(comptime Node: type) type {
             defer arena.deinit();
             const a = arena.allocator();
             const request = try std.json.parseFromSliceLeaky(ReadRequest, a, bytes, .{ .duplicate_field_behavior = .@"error" });
+            if (request.metadata_only and (request.documents == null or definition_operation != .read)) return error.InvalidDocumentSource;
             const forms = @as(usize, @intFromBool(request.images != null)) + @intFromBool(request.documents != null) + @intFromBool(request.audio != null);
             if (forms != 1 or std.mem.trim(u8, request.model, " \t\r\n").len == 0) return error.InvalidDocumentSource;
             const audio_input = if (request.audio) |value| blk: {
@@ -426,7 +428,7 @@ pub fn Service(comptime Node: type) type {
             defer response.deinit();
             try response.begin("list", request.model);
             var page_count: usize = 0;
-            var fingerprints = std.ArrayList(struct { id: []const u8, sha256: []const u8, page_number: ?u32 = null }).empty;
+            var fingerprints = std.ArrayList(struct { id: []const u8, sha256: []const u8, page_count: usize, page_number: ?u32 = null }).empty;
             const pinned_sources = if (run.durable != null) try prepareDurableSources(node, a, backing, inputs.items, attached, control, run) else null;
             for (inputs.items, 0..) |input_value, source_index| {
                 var input = input_value;
@@ -435,7 +437,9 @@ pub fn Service(comptime Node: type) type {
                 const source_alloc = source_arena.allocator();
                 run.source_count += 1;
                 var source_limits = run.limits;
-                source_limits.max_pages = run.limits.max_pages -| run.usage.visited_pages;
+                // Metadata visits no pages. Keep the source parser's absolute
+                // bound even when the reader has a smaller processing budget.
+                source_limits.max_pages = if (request.metadata_only) sources.max_source_pages else run.limits.max_pages -| run.usage.visited_pages;
                 source_limits.max_source_bytes = run.limits.max_source_bytes -| run.source_bytes;
                 const source_bytes = if (pinned_sources) |refs|
                     try run.durable.?.store.read(source_alloc, refs[source_index], source_limits.max_source_bytes)
@@ -446,14 +450,17 @@ pub fn Service(comptime Node: type) type {
                     input.media_type = payload.audio.mime_type;
                 };
                 if (input.media_type.len == 0) input.media_type = if (request.audio != null) try sources.audioMime(source_bytes) else image.inferenceMimeEssenceForFormat(image.detectFormat(source_bytes)) orelse return error.UnsupportedDocumentFormat;
-                var source = sources.Source.init(source_alloc, input, source_bytes, source_limits, run.control) catch |err| {
+                const diagnostic = if (shared == null) supplied.document_diagnostic else null;
+                if (diagnostic) |info| info.* = .{ .max_output_bytes = response_limit };
+                var source = sources.Source.initReporting(source_alloc, input, source_bytes, source_limits, run.control, if (diagnostic) |info| &info.page_count else null) catch |err| {
                     try run.control.check();
                     return err;
                 };
                 defer source.deinit();
                 inputs.items[source_index].media_type = source.input.media_type;
-                try fingerprints.append(a, .{ .id = input.id, .sha256 = try a.dupe(u8, &source.fingerprint), .page_number = if (attached) |attachments| attachments.pageNumber(source_index) else null });
                 const count = try source.pageCount();
+                try fingerprints.append(a, .{ .id = input.id, .page_count = count, .sha256 = try a.dupe(u8, &source.fingerprint), .page_number = if (attached) |attachments| attachments.pageNumber(source_index) else null });
+                if (request.metadata_only) continue;
                 // Sources freeze their shared PDF index before workers borrow
                 // it; every page owns mutable decode/render state and scratch.
                 const io: ?std.Io = if (control.io) |owned_io| owned_io else if (@hasDecl(Node, "documentIo")) node.documentIo() else null;
@@ -530,6 +537,10 @@ pub fn Service(comptime Node: type) type {
                     // Only the bounded wave is buffered. Publication and events
                     // follow source order even when models finish out of order.
                     for (tasks[0..filled]) |*task| {
+                        if (diagnostic) |info| {
+                            info.page_number = task.number;
+                            info.output_bytes = response.len();
+                        }
                         if (task.failure) |err| return err;
                         try task.publish();
                         for (task.run.events.items) |event| {
@@ -571,7 +582,7 @@ pub fn Service(comptime Node: type) type {
             for (model_limits, graph.snapshots.items) |*limit, pinned| limit.* = .{ .model = pinned.binding.model, .operation = pinned.binding.operation, .max_total_tokens = pinned.max_total_tokens, .token_usage = pinned.token_usage, .adjustable_output_budget = pinned.adjustable_output_budget };
             const runtime_version = @import("build_info").version();
             var run_digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(try std.json.Stringify.valueAlloc(a, .{ .definition = std.fmt.bytesToHex(definition_digest, .lower), .sources = fingerprints.items, .models = models.items, .model_limits = model_limits, .options = source_options, .prompt = request.prompt, .max_tokens = request.max_tokens, .audio_options = request.audio_options, .audio_executions = graph.audio_pins.items, .limits = run.limits, .adapter_version = adapter_version, .runtime_version = runtime_version }, .{}), &run_digest, .{});
+            std.crypto.hash.sha2.Sha256.hash(try std.json.Stringify.valueAlloc(a, .{ .definition = std.fmt.bytesToHex(definition_digest, .lower), .sources = fingerprints.items, .metadata_only = request.metadata_only, .models = models.items, .model_limits = model_limits, .options = source_options, .prompt = request.prompt, .max_tokens = request.max_tokens, .audio_options = request.audio_options, .audio_executions = graph.audio_pins.items, .limits = run.limits, .adapter_version = adapter_version, .runtime_version = runtime_version }, .{}), &run_digest, .{});
             try run.emit(.{ .phase = .complete, .source_id = "", .page_number = 0, .status = status });
             try response.raw("],\"document\":");
             try response.value(.{ .version = @as(u32, 1), .status = status, .sources = fingerprints.items, .definition_sha256 = @as([]const u8, &std.fmt.bytesToHex(definition_digest, .lower)), .run_sha256 = @as([]const u8, &std.fmt.bytesToHex(run_digest, .lower)), .runtime_version = runtime_version, .models = models.items, .adapter_version = adapter_version });
@@ -2110,6 +2121,9 @@ test "document extraction keeps independent sources atomic and reuses retained r
         publication: ?durable.Digest = null,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
             // The current PDF fixture must exhaust either budget on its first source.
+            if (std.mem.eql(u8, name, "single-page-reader")) return try a.dupe(u8,
+                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_pages":1}}
+            );
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
                 \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":512}}
             );
@@ -2284,6 +2298,20 @@ test "document extraction keeps independent sources atomic and reuses retained r
     , .{}));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     fake.downloads = 0;
+    {
+        var reader = Fake{};
+        const summary = try Service(Fake).readJson(&reader, a,
+            \\{"model":"single-page-reader","metadata_only":true,"documents":[{"id":"pdf","url":"fixture","media_type":"application/pdf"}]}
+        , .{});
+        defer a.free(summary);
+        const summary_result = try std.json.parseFromSlice(V, a, summary, .{});
+        defer summary_result.deinit();
+        try std.testing.expectEqual(@as(i64, 2), summary_result.value.object.get("document").?.object.get("sources").?.array.items[0].object.get("page_count").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), summary_result.value.object.get("usage").?.object.get("visited_pages").?.integer);
+        try std.testing.expectError(error.DocumentPageLimitExceeded, Service(Fake).readJson(&reader, a,
+            \\{"model":"single-page-reader","documents":[{"id":"pdf","url":"fixture","media_type":"application/pdf"}]}
+        , .{}));
+    }
     try std.testing.expectError(error.DocumentOutputTooLarge, Service(Fake).readJson(&fake, a,
         \\{"model":"limited-output-reader","documents":[{"id":"one","url":"output-regions","media_type":"application/pdf"},{"id":"two","url":"output-regions","media_type":"application/pdf"}]}
     , .{}));

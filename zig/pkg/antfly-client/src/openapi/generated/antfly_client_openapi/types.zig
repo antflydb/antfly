@@ -4755,6 +4755,7 @@ pub const ChatToolsConfig = struct {
     }
 };
 
+/// GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION], [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions. Input text is unrestricted.
 pub const ChoiceDecisionQuestion = struct {
     type: []const u8,
     name: []const u8,
@@ -12872,6 +12873,8 @@ pub const DocumentArtifactManifest = struct {
     /// Human-readable last extraction or materialization error summary, when available.
     last_error_message: OpenApiOptionalNullable([]const u8) = .absent,
     reprocess: ?DocumentArtifactReprocessStatus = null,
+    /// Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
+    resolution: ?std.json.Value = null,
     /// Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it.
     manifest_json: ?[]const u8 = null,
     /// Optional opaque JSON state for incremental processing. Present only for raw detail responses.
@@ -12907,6 +12910,7 @@ pub const DocumentArtifactManifest = struct {
         .{ "last_error_code", "last_error_code", false },
         .{ "last_error_message", "last_error_message", false },
         .{ "reprocess", "reprocess", true },
+        .{ "resolution", "resolution", true },
         .{ "manifest_json", "manifest_json", true },
         .{ "state_json", "state_json", false },
     };
@@ -13016,6 +13020,10 @@ pub const DocumentArtifactManifest = struct {
         }
         if (self.reprocess) |value| {
             try jw.objectField("reprocess");
+            try jw.write(value);
+        }
+        if (self.resolution) |value| {
+            try jw.objectField("resolution");
             try jw.write(value);
         }
         if (self.manifest_json) |value| {
@@ -32069,6 +32077,8 @@ pub const InferenceChunkObject = struct {
     object: []const u8,
     /// Position of this chunk object in the response data array.
     index: i64,
+    /// Zero-based separator section containing the start of a text chunk, including empty sections.
+    section_index: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -32084,6 +32094,7 @@ pub const InferenceChunkObject = struct {
         .{ "mime_type", "mime_type", true },
         .{ "object", "object", false },
         .{ "index", "index", false },
+        .{ "section_index", "section_index", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -32140,6 +32151,10 @@ pub const InferenceChunkObject = struct {
         try jw.write(self.object);
         try jw.objectField("index");
         try jw.write(self.index);
+        if (self.section_index) |value| {
+            try jw.objectField("section_index");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -36382,6 +36397,8 @@ pub const InferenceReadObject = struct {
 
 /// Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
 pub const InferenceReadRequest = struct {
+    /// Return document source fingerprints and page counts without processing pages.
+    metadata_only: ?bool = null,
     /// Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
     model: []const u8,
     audio_options: ?InferenceAudioReadOptions = null,
@@ -36402,6 +36419,7 @@ pub const InferenceReadRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "metadata_only", "metadata_only", true },
         .{ "model", "model", false },
         .{ "audio_options", "audio_options", true },
         .{ "audio", "audio", true },
@@ -36423,6 +36441,10 @@ pub const InferenceReadRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.metadata_only) |value| {
+            try jw.objectField("metadata_only");
+            try jw.write(value);
+        }
         try jw.objectField("model");
         try jw.write(self.model);
         if (self.audio_options) |value| {
@@ -63415,12 +63437,14 @@ pub const TextBoxSeed = struct {
 pub const TextChunkOptions = struct {
     /// Target number of tokens per chunk.
     target_tokens: ?i64 = null,
-    /// Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers.
+    /// Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less.
     overlap_tokens: ?i64 = null,
     /// Minimum non-whitespace Unicode scalar values in a fixed text chunk. Shorter chunks are omitted before storage and embedding; original source offsets are preserved. Zero disables filtering (default). Does not filter model-aware media windows or image/audio chunks.
     min_chars: ?i64 = null,
-    /// Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers.
+    /// Preferred split point. Short sections may share a chunk by default.
     separator: ?[]const u8 = null,
+    /// Prevent packing and overlap across the separator in fixed text chunk requests.
+    hard_separator: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -63428,6 +63452,7 @@ pub const TextChunkOptions = struct {
         .{ "overlap_tokens", "overlap_tokens", true },
         .{ "min_chars", "min_chars", true },
         .{ "separator", "separator", true },
+        .{ "hard_separator", "hard_separator", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -63454,6 +63479,10 @@ pub const TextChunkOptions = struct {
         }
         if (self.separator) |value| {
             try jw.objectField("separator");
+            try jw.write(value);
+        }
+        if (self.hard_separator) |value| {
+            try jw.objectField("hard_separator");
             try jw.write(value);
         }
         try jw.endObject();
