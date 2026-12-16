@@ -4317,7 +4317,7 @@ pub const Opened = struct {
             .miss => return self.viewExact(request.located),
             .admit => {
                 const value = try self.viewExact(request.located);
-                cache.put(file.shared.identity, loc.vector_offset, value.bytes);
+                cache.putExact(file.shared.identity, loc.vector_offset, value.bytes);
                 return value;
             },
         }
