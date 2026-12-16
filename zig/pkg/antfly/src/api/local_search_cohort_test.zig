@@ -232,6 +232,7 @@ fn namedTextLists() !void {
         try db.setSchemaJson(a,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
+        try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
         for ([_][]const u8{ "alpha", "beta" }) |name| try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
     }
     try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive manual\",\"n\":2}" }}, .sync_level = .full_index });
@@ -259,6 +260,31 @@ fn namedTextLists() !void {
     const shard = (try @import("table_reads.zig").rankedShardRequest(a, req)) orelse return error.UnsupportedQueryRequest;
     try std.testing.expect(!shard.include_stored and shard.highlight == null);
     const ids = [_]u64{ 21, 34 };
+    var population = req;
+    population.highlight = null;
+    population.full_text_queries = &.{
+        .{ .name = "one", .index_name = "alpha", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
+        .{ .name = "two", .index_name = "primary", .query = .{ .match = .{ .field = "body", .text = "manual" } } },
+    };
+    population.aggregations_json =
+        \\{"all":{"type":"significant_terms","field":"body"},"subset":{"type":"significant_terms","field":"body","background_filter":{"match":{"body":"archive"}}}}
+    ;
+    const routes = @import("table_reads.zig");
+    try std.testing.expect(try routes.rankedShardRequest(a, population) == null);
+    population.primary_text_index_name = "primary";
+    const full = (try routes.rankedShardRequest(a, population)) orelse return error.UnsupportedQueryRequest;
+    var l: Group = .{ .db = &left, .request = &full, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
+    var r: Group = .{ .db = &right, .request = &full, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
+    // Fail on the second real owner after the first pin succeeds.
+    // Reuse the participants to verify no fence or proof survived.
+    var invalid = full;
+    invalid.minimum_revision = 1;
+    r.request = &invalid;
+    try std.testing.expectError(error.UnsupportedQueryRequest, sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 }));
+    try std.testing.expect(l.held == null and r.held == null and l.target == null and r.target == null);
+    r.request = &full;
+    var cohort = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
+    defer cohort.deinit();
     var first: Group = .{ .db = &left, .request = &shard, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
     var second: Group = .{ .db = &right, .request = &shard, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
     var ranked = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
@@ -266,6 +292,27 @@ fn namedTextLists() !void {
     try std.testing.expect(first.held == null and second.held == null);
     try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":80}" }}, .sync_level = .full_index });
+    // Each owner fits the limit independently. The combined domain
+    // must be rejected before publishing either metrics or diagnostics.
+    var rejected: query_api.QueryResponseMeta = .{};
+    defer rejected.deinit(a);
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &ids, population, &cohort, &rejected, 1));
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &ids, req, &ranked, &rejected, 1));
+    try std.testing.expectEqual(0, rejected.shard_reads.len);
+    try std.testing.expectEqual(0, rejected.aggregation_results.len);
+    var population_meta: query_api.QueryResponseMeta = .{};
+    defer population_meta.deinit(a);
+    var hits = try routes.executeRankedCohortBounded(a, &ids, population, &cohort, &population_meta, 2);
+    defer hits.deinit();
+    try std.testing.expectEqual(2, hits.hits.len);
+    try std.testing.expectEqual(2, population_meta.aggregation_results.len);
+    for (population_meta.aggregation_results) |metric| {
+        const metadata = try std.json.parseFromSlice(std.json.Value, a, metric.metadata_json.?, .{});
+        defer metadata.deinit();
+        const all = std.mem.eql(u8, metric.name, "all");
+        try std.testing.expectEqual(@as(i64, 2), metadata.value.object.get("fg_doc_count").?.integer);
+        try std.testing.expectEqual(@as(i64, if (all) 2 else 1), metadata.value.object.get("bg_doc_count").?.integer);
+    }
     // Both lists use body. The second term matches the sole authorized
     // right-hand row, while the first matches only an excluded row.
     const right_pin = try ranked.reader(ids[1]);

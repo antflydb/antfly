@@ -9759,7 +9759,7 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
         if (!db_mod.DB.RankedStatement.supportsReductionPage(req)) return null;
         const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
         defer query_api.freeAggregationRequests(alloc, requests);
-        if (!db_mod.aggregations.supportsStatementDomain(requests, req.full_text_queries.len <= 1)) return null;
+        if (!db_mod.aggregations.supportsStatementDomain(requests, db_mod.DB.RankedStatement.hasBackgroundAnchor(req))) return null;
         shard.limit = aggregationFullResultBudget();
         const numeric = db_mod.aggregations.NumericMetric.supports(requests);
         shard.include_stored = !numeric;
@@ -9775,6 +9775,13 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
 /// The caller owns the physical leases through encoding. No table lookup or
 /// new search session may occur between collecting statistics and reduction.
 pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, meta: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
+    return executeRankedCohortBounded(alloc, group_ids, req, ranked, meta, std.math.maxInt(u32));
+}
+
+/// A coordinator may admit a smaller aggregate domain than the shard
+/// collection window. Charge every owner before reducing any rows.
+pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, meta: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
+    const candidate_limit = @min(requested_limit, aggregationFullResultBudget());
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
     // Merge only corresponding lists across shards. Two logical lists can
@@ -9828,8 +9835,8 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
             return error.CatalogGenerationChanged;
         if (aggregate) {
             try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
-            total +|= results[i].hits.len;
-            if (total > aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
+            if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
+            total += results[i].hits.len;
         }
     }
     try checkQueryDeadline(req);

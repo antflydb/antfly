@@ -106,12 +106,13 @@ fn releaseReaders(comptime Pin: type, readers: []Reader(Pin)) void {
     }
 }
 
-fn checkCover(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin)) !void {
+fn checkCover(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !void {
     if (participants.len == 0) return error.CatalogGenerationChanged;
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(alloc);
     var expected: ?[]const u8 = "";
     for (participants) |part| {
+        try opts.check();
         if (part.group_id == 0 or !std.mem.eql(u8, part.start_key, expected orelse return error.CatalogGenerationChanged))
             return error.CatalogGenerationChanged;
         if (part.end_key) |end| if (std.mem.order(u8, part.start_key, end) != .lt) return error.CatalogGenerationChanged;
@@ -125,7 +126,7 @@ fn checkCover(comptime Pin: type, alloc: std.mem.Allocator, participants: []cons
 /// On all exits drop the fences before retiring any pinned readers.
 pub fn acquire(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
     try opts.check();
-    try checkCover(Pin, alloc, participants);
+    try checkCover(Pin, alloc, participants, opts);
     return acquireChecked(Pin, alloc, participants, opts);
 }
 
@@ -138,6 +139,7 @@ pub fn acquireRouted(comptime Pin: type, alloc: std.mem.Allocator, participants:
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(alloc);
     for (groups, participants) |group, participant| {
+        try opts.check();
         if (group == 0 or group != participant.group_id or (try seen.getOrPut(alloc, group)).found_existing) return error.CatalogGenerationChanged;
     }
     return acquireChecked(Pin, alloc, participants, opts);

@@ -32,13 +32,15 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify mixed multi-text and vector search on a single owner, both replay orders and multiple named lists in API responses.
 - [x] Verify cancellation while waiting to acquire the joint publication lock.
 - [x] Qualify per-list statistics, field projection and highlighting with two named indexes on fenced resident shards.
-- [ ] Cover distributed unit grouping, multi-index background statistics, joins and nonresident readers.
+- [ ] Cover distributed unit grouping, joins and nonresident readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
 - [x] Verify cancellation during statistics merge and cleanup on every allocation failure. Four API cases and twelve extra resident repetitions passed on each branch.
-- [ ] Verify scoped significant terms on named text lists with an explicit complete primary reader on each shard.
-- [ ] Verify candidate limits and partial cleanup throughout execution, including distributed admission.
+- [x] Verify scoped significant terms on named text lists with an explicit complete primary reader on each shard.
+- [x] Check the aggregate candidate limit across resident owners and cleanup after the second owner rejects admission.
+- [ ] Verify candidate limits and partial cleanup for remote owners and nonresident readers.
+- [ ] Check independent index sets during a concurrent replay stall.
 - [x] Highlight each named text list from its retained analyzer and hydrate excerpts after deletion on Lite and LSM.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
 - [x] Pin term statistics and identity visibility through deletion. Main `2d356d758f` and v0.3.x `6207f25673` passed 33 storage tests each and 30 additional rounds per engine and branch. The stripped reader suites also passed 74 and 71 cases respectively, including 200 extra statistics cases combined.
@@ -346,7 +348,7 @@ The initial byte-budget change passed all 33 focused storage cases on each branc
 
 The new test deletes the best vector match after revision 2 and pauses vector replay. The old pair still owns its primary transaction and the previous document mapping. A current tombstone in the writable database cannot disqualify that cut. At revision 3 the same query must no longer select the deleted document. The retained structured predicate and the tombstone set must constrain both branches of fusion.
 
-The first regression on `7a8899d381` and `84e54cea16` rejected the lagging pair with `UnsupportedQueryRequest` on both engines. Allowing the older compatible visibility set exposed a second failure on both engines. The caught-up vector lookup returned `DenseSnapshotNeedsPrimary` because replay had already removed the deleted vector's mapping. Standalone dense aggregation lost its revision through compatibility fallback. A missing mapping can be skipped only when the ordinal state in the same pinned document transaction records its deletion. Missing live and unknown mappings still fail closed. Compaction of the mapping list invalidates positional hints.
+The first regression on `7a8899d381` and `84e54cea16` rejected the lagging pair with `UnsupportedQueryRequest` on both engines. Allowing the older compatible visibility set exposed a second failure on both engines. The caught-up vector lookup returned `DenseSnapshotNeedsPrimary` because replay had already removed the deleted vector's mapping. Standalone dense aggregation lost its revision through compatibility fallback. A missing mapping can be skipped only when the ordinal state in the same pinned document transaction records its deletion. At that checkpoint missing live and unknown mappings still failed closed. The sparse membership section below covers live rows without embeddings. Compaction of the mapping list invalidates positional hints.
 
 ### Vector windows and count-only text
 
@@ -962,3 +964,58 @@ Resident requests poll cancellation and the statement deadline at each
 field, every 64 terms during accumulation and output construction, and
 before returning the result. The regression cancels successively later
 in the same 65-term input until one merge completes.
+
+### Background statistics across named query lists
+
+Named lists can score the same documents on different indexes.
+Significant terms uses the deduplicated foreground after fusion.
+A statement with several lists selects one complete primary reader
+by its internal `primary_text_index_name` binding. The list order
+does not determine the population. A field-only index may contribute
+matches but cannot establish coverage of every document. Missing
+or ambiguous bindings remain unsupported on this path.
+
+The primary supplies the background snapshot and analyzer. Resolve
+visibility and key constraints once per owner, verify ordinal coverage
+on all participating readers and use the same scope for implicit and
+explicit backgrounds. Each shard contributes its own scoped population
+exactly once. Owners share no ordinal numbers.
+
+The original regression on both branches passed 41 of 45 cases.
+Lite and LSM each rejected the named background with and without
+a dense list. The fixture pauses replay of one text index, removes
+a matching document and advances the other index. At read revision 1
+and target 2, the authorized background has three documents. The
+filtered background has one. The foreground includes two text matches
+and, for hybrid search, one additional vector candidate.
+
+### Sparse vector membership
+
+Once named populations were accepted, both text cases passed but
+both hybrid cases still failed with `DenseSnapshotNeedsPrimary` on
+each branch. The allowed set included two live rows with no embedding.
+
+A missing ordinal mapping alone cannot prove absence. Resolve the
+ordinal state, document key and live reverse identity on the pinned
+transaction. Check the document mapping and legacy ordinal mapping.
+For older unmapped vectors, check ordinal and deterministic IDs against
+the retained ANN metadata. A known live document with no vector in
+any supported representation contributes only to text. Unknown identity
+or inconsistent mapped metadata still fails. Never consult a newer ANN
+or reopen primary storage to complete the mapping.
+
+The reducer consumes borrowed batch values before point lookups.
+Cancellation and deadlines apply before mapping, between batches and
+during sparse resolution. Mapped vectors still use batched lookup.
+
+Both branches passed 45 storage cases, four ranked API cases and twelve
+extra repetitions each of the four named-list cases and the two-owner
+API scenario. Use `zig build antfly-storage-db-text-query-test -Dstrip=true -j1`
+and `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` in `zig/`.
+
+In the two-owner regression the second owner rejects admission after
+the first reader is pinned. Both fences release, clear their target
+and permit fresh admission. Each shard returns one authorized hit.
+A coordinator limit of one rejects the combined result before metrics
+or observations escape. A limit of two returns both rows, background
+population two and restricted population one despite subsequent writes.
