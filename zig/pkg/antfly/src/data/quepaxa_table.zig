@@ -2492,24 +2492,22 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
             }
 
+            const waits_for_visibility = req.sync_level != .propose and req.sync_level != .write;
             {
                 var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control, .index_root_generation = index_root_generation } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
                 try self.submitQueuedRows(a, table, waiter.work);
             }
-            if (req.sync_level == .propose or req.sync_level == .write) return;
-            // The mutation is already durable. Honor the routed deadline
-            // while waiting for its projection so a forwarding peer can
-            // return the committed-pending outcome before the transport ends.
-            const visibility: @import("visibility_wait.zig").VisibilityWait = .{
-                .clock = if (fence.admission_deadline_ns != null) clock else .{},
-                .cancellation = cancellation,
-            };
+            if (!waits_for_visibility) return;
+            // The mutation is already durable. Share the request budget
+            // with projection work so the caller can receive an applied
+            // receipt even if local visibility still needs to catch up.
+            const visibility: @import("visibility_wait.zig").VisibilityWait = .{ .clock = clock, .cancellation = cancellation };
             if (comptime linked_storage) {
                 const owner = self.apply.kernel_owner_source orelse return error.EnrichmentRetryInProgress;
                 owner.waitForCurrentSyncGroupLocalWithContext(group, table, req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);
-                source.publishStorageOwnerRuntimeStatusChange(a, group, table);
+                source.scheduleStorageOwnerRuntimeStatusRefresh(table);
             } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
         }
 

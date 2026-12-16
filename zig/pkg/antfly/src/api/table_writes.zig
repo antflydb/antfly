@@ -17842,6 +17842,11 @@ pub const ProvisionedTableWriteSource = struct {
         self.notifyLocalChange(table_name, .runtime_status);
     }
 
+    /// Let the control loop observe the current index or enrichment status.
+    pub fn scheduleStorageOwnerRuntimeStatusRefresh(self: *ProvisionedTableWriteSource, table_name: []const u8) void {
+        self.notifyLocalChange(table_name, .runtime_status);
+    }
+
     pub fn notifyLocalIndexRepairDebt(
         self: *ProvisionedTableWriteSource,
         table_name: []const u8,
