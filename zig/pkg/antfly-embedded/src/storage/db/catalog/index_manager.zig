@@ -12302,6 +12302,28 @@ pub const IndexManager = struct {
 
     pub fn refreshDensePostingPayloadPage(self: *IndexManager, allow_mutation: bool) !hbc_mod.HBCIndex.PostingRefreshProgress {
         var total: hbc_mod.HBCIndex.PostingRefreshProgress = .{};
+        // The server's periodic sweep is separate from runUntilIdle.
+        // Offer at most one physical rewrite per clean inspection. Keep
+        // backup -> apply ordering and skip busy owners without setting
+        // payload-repair debt or lengthening the retry cadence.
+        if (!allow_mutation) if (self.resource_manager) |manager| {
+            if (manager.dense_idle_row_gc and manager.dense_checkpoint_builders.load(.acquire) == 0) {
+                for (self.dense_indexes.items) |*entry| {
+                    if (!entry.native_physical_v2 or self.repairUnavailable(entry.config.name)) continue;
+                    if (!self.native_backup_pin_mu.tryLock()) break;
+                    defer self.native_backup_pin_mu.unlock();
+                    if (!entry.apply_mutex.tryLock()) continue;
+                    defer entry.apply_mutex.unlock();
+                    const started = entry.index.startIdleRowReclamation() catch |err| {
+                        // Failure to start an optional rewrite must not starve
+                        // posting payload repair below, including other indexes.
+                        std.log.warn("idle posting reclamation deferred index={s} err={s}", .{ entry.config.name, @errorName(err) });
+                        break;
+                    };
+                    if (started) break;
+                }
+            }
+        };
         for (self.dense_indexes.items) |*entry| {
             if (!entry.apply_mutex.tryLock()) {
                 total.pending = true;
