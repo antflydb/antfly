@@ -274,6 +274,11 @@ pub const SegmentShared = struct {
     deleted_count: std.atomic.Value(u32) = .init(0),
     deletion_revision: std.atomic.Value(u64) = .init(0),
     deletion_lock: std.atomic.Value(u32) = .init(0),
+    // A single immutable mask per observed deletion generation. Readers
+    // retain it under the deletion lease. The next mutation detaches the
+    // cache reference without waiting for those statements to finish.
+    statement_visibility: std.atomic.Value(?*SegmentShared) = .init(null),
+
     /// Lazily populated physical column summaries plus an atomically
     /// maintained count of missing values that still belong to live
     /// documents. Segment admission records only the typed-column names;
@@ -299,6 +304,39 @@ pub const SegmentShared = struct {
         self.last_mapped_access_ns.store(platform_time.monotonicNs(), .release);
         const prior = self.mapped_residency_state.swap(mapped_residency_resident, .acq_rel);
         if (prior != mapped_residency_resident) self.observeResidency(null);
+    }
+
+    fn releaseVisibility(self: *SegmentShared) void {
+        if (@atomicRmw(u32, &self.ref_count, .Sub, 1, .acq_rel) == 1)
+            SegmentEntry.destroyShared(self.allocator, self);
+    }
+
+    fn invalidateVisibility(self: *SegmentShared) void {
+        if (self.statement_visibility.swap(null, .acq_rel)) |cell| cell.releaseVisibility();
+    }
+
+    fn retainVisibility(self: *SegmentShared, data: SegmentData) !*SegmentShared {
+        self.lockDeletionShared();
+        defer self.unlockDeletionShared();
+        const cell = self.statement_visibility.load(.acquire) orelse blk: {
+            const a = self.allocator;
+            const candidate = try a.create(SegmentShared);
+            SegmentEntry.initShared(a, candidate, data, &.{});
+            errdefer SegmentEntry.destroyShared(a, candidate);
+            if (self.deleted) |*mask| {
+                candidate.deleted = try mask.clone(a);
+                // Live counts can be conservatively adjusted outside the
+                // writer lease. Derive the exact count from the same mask.
+                candidate.deleted_count.store(@intCast(mask.cardinality()), .monotonic);
+            }
+            if (self.statement_visibility.cmpxchgStrong(null, candidate, .acq_rel, .acquire)) |winner| {
+                SegmentEntry.destroyShared(a, candidate);
+                break :blk winner.?;
+            }
+            break :blk candidate;
+        };
+        _ = @atomicRmw(u32, &cell.ref_count, .Add, 1, .monotonic);
+        return cell;
     }
 
     pub fn lockDeletionShared(self: *SegmentShared) void {
@@ -341,6 +379,7 @@ pub const SegmentShared = struct {
         const previous = self.deletion_lock.fetchOr(deletion_writer_bit, .acq_rel);
         std.debug.assert((previous & deletion_writer_bit) == 0);
         while (self.deletion_lock.load(.acquire) != deletion_writer_bit) spinOrYield();
+        self.invalidateVisibility();
         if (comptime builtin.single_threaded) {
             self.deletion_revision.raw +%= 1;
         } else {
@@ -677,6 +716,7 @@ pub const SegmentEntry = struct {
     }
 
     fn destroyShared(alloc: Allocator, shared: *SegmentShared) void {
+        shared.invalidateVisibility();
         if (shared.stored_key_directory_manager) |manager| manager.unregisterReclaimer(shared.stored_key_directory_reclaimer);
         for (shared.stored_key_directories) |slot| {
             if (slot) |directory| directory.release();
@@ -2017,7 +2057,7 @@ pub const IndexSnapshot = struct {
         }
         self.bound_segments.deinit(alloc);
         if (self.private_visibility) {
-            for (self.segments) |seg| SegmentEntry.destroyShared(alloc, seg.shared);
+            for (self.segments) |seg| seg.shared.releaseVisibility();
             alloc.free(self.segments);
         } else if (self.inventory_owner == null) {
             for (self.segments) |*seg| seg.releaseRef();
@@ -4447,15 +4487,9 @@ pub const IndexWriter = struct {
         const entries = try a.dupe(SegmentEntry, old.segments);
         errdefer a.free(entries);
         var built: usize = 0;
-        errdefer for (entries[0..built]) |seg| SegmentEntry.destroyShared(a, seg.shared);
+        errdefer for (entries[0..built]) |seg| seg.shared.releaseVisibility();
         for (entries) |*entry| {
-            const cell = try a.create(SegmentShared);
-            errdefer a.destroy(cell);
-            const state = try entry.cloneDeletedState(a);
-            SegmentEntry.initShared(a, cell, entry.data, &.{});
-            cell.deleted = state.bitmap;
-            cell.deleted_count.store(state.count, .release);
-            entry.shared = cell;
+            entry.shared = try entry.shared.retainVisibility(entry.data);
             built += 1;
         }
         const empty = try IndexWriter.init(a);
