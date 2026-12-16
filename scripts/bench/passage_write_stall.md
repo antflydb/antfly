@@ -8089,3 +8089,54 @@ in B with either setting. All 519 build arrivals completed without skips
 or errors. Each process caught up before restart and each restart verified
 262,144 rows. The variation between controls and the longer catch-up with
 caching in B warrant a matched storage trial before changing defaults.
+
+### Testing four-bit splits from native incremental rows
+
+`ANTFLY_EXPERIMENT_ROW_SPLIT_REUSE=1` allows the append-only split path to
+use a committed four-bit row manifest as its prefix. The immutable reader
+checks the manifest, dependency chain, allocation cursor and membership.
+One run borrows its columns. Several runs use a temporary scoring set for
+that leaf. A pending payload replacement, a second membership change or
+incompatible code width disqualifies reuse. The ordinary append checks and
+the repeated-code exact-routing guard still apply. The experiment changes
+ANN partitioning and remains disabled by default. The existing three
+VectorDBBench arms leave it off.
+
+Run the following from `zig/` with Python 3.12, a new output directory
+and the same standalone executable for both arms.
+
+```sh
+zig build install-passage-replacement-bench
+bin=zig-out/bin/passage-replacement-bench
+python3 ../scripts/bench/passage_split_reopen.py "$bin" --row-deltas
+python3 ../scripts/bench/passage_split_reopen.py "$bin" --quality "$OUT"
+python3 ../scripts/bench/passage_split_reopen.py "$bin" --verify-quality "$OUT"
+python3 ../scripts/bench/passage_split_reopen.py "$bin" --quality "$OUT" --effort-check
+python3 ../scripts/bench/passage_split_reopen.py "$bin" --verify-quality "$OUT" --effort-check
+```
+
+A deferred membership edit can leave a valid manifest for an older set
+of IDs. When the ordered prefix changes, the writer rebuilds the leaf
+even if membership counts agree. The mirrored mutation case exercises
+this path with row reuse both disabled and enabled.
+
+The restart comparison requires an increase in split reuse and checks
+each arm's own ordered results after a new process opens its store.
+Both arms can reuse ordinary, contiguous four-bit prefixes. Only the
+candidate can also reuse row manifests. The scoped comparison uses
+4,096 synthetic vectors, three insertion orders and eight probes per
+order. It covers unique vectors, seven-copy groups, and mirrored tenant
+groups with moves, deletes and inserts. Each result must reproduce
+its own ordered document digests after reopen. The verifier checks
+fixture hashes and reports tied-cutoff hits at 10 and 100 separately.
+`prefix` counts reconstructed rows and `requested` counts the subset
+requested again for exact routing. These are logical counts. Device I/O,
+ingestion throughput and broader recall require separate qualification.
+
+In the small synthetic comparison, the unique-vector control and candidate
+scored 1,452 and 1,407 hits out of 2,400 at depth 100. Raising search
+effort to 0.55 for both arms yielded 1,521 and 1,470. The candidate still
+lost recall at matched effort. Both seven-copy cases tied their controls
+(1,483 hits for repeated vectors and 1,814 with mirrored mutations).
+Exact routing requested all reconstructed prefix rows in those cases.
+Keep row split reuse experimental pending broader quality measurements.
