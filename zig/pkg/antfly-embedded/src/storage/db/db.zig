@@ -50768,6 +50768,38 @@ pub const DB = struct {
             return request;
         }
 
+        pub fn supportsReductionPage(req: types.SearchRequest) bool {
+            return !req.include_stored or (req.include_all_fields and req.fields.len == 0) or
+                RelationalProjectionPlan.supports(req.fields, req.include_all_fields);
+        }
+
+        /// The reducer saw complete documents. Project only the final page,
+        /// using its owned bytes. No callback may open a live document.
+        pub fn projectReductionPage(req: types.SearchRequest, result: *types.SearchResult) !void {
+            if (!supportsReductionPage(req)) return error.UnsupportedQueryRequest;
+            if (req.include_stored and !db_query_projection.shouldProjectSearchStored(req)) return;
+            const loader = struct {
+                fn reject(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror!?std.json.Value {
+                    return error.UnsupportedQueryRequest;
+                }
+            };
+            for (result.hits) |*hit| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                const bytes = hit.stored_data orelse return error.UnsupportedQueryRequest;
+                hit.stored_data = null;
+                if (!req.include_stored) {
+                    result.alloc.free(bytes);
+                    continue;
+                }
+                hit.stored_data = try db_query_projection.projectOwnedStoredBytesForSearch(result.alloc, req, hit.id, bytes, .{
+                    .ctx = null,
+                    .load_chunks = loader.reject,
+                    .load_embeddings = loader.reject,
+                    .load_artifacts = loader.reject,
+                });
+            }
+        }
+
         pub fn textStats(statement: *@This(), a: Allocator) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             return db_query_search.collectPinnedSearchRequestTextStats(a, try statement.scopedRequest(), &statement.reader.source);
