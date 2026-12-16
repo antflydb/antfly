@@ -985,7 +985,10 @@ pub fn Replica(comptime voters: usize) type {
             } else false;
             const published_split = if (split_owner) |split| split.publication != null else false;
             if (published_split and !admitted) return error.MissingReplicaLog;
-            const mode = if (admitted or (restore_owner != null and restore_owner.?.published)) .recover else options.mode;
+            // Restore publication can complete on a quorum before this voter
+            // enrolls. Its durable admission marker still requires recovery
+            // once it has been allowed to vote.
+            const mode = if (admitted) .recover else options.mode;
             const name = std.fs.path.basename(options.root);
             self.genesis = if (successor == null)
                 try Genesis.open(io, parent, name, config, mode)
@@ -1104,7 +1107,7 @@ pub fn Replica(comptime voters: usize) type {
             };
             try self.validateProjection(options.projection);
             if (restore_owner) |value|
-                try self.prepareRestoreOwner(options, value);
+                try self.prepareRestoreOwner(options, value, mode);
             if (successor) |input| {
                 const cut = config.parent.?.index;
                 for (0..input.max_replay_entries) |_| {
@@ -1490,7 +1493,7 @@ pub fn Replica(comptime voters: usize) type {
             return true;
         }
 
-        fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner) !void {
+        fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner, mode: Genesis.Mode) !void {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const a = self.alloc;
             const group = options.authority.assignment.genesis.group_id;
@@ -1510,10 +1513,11 @@ pub fn Replica(comptime voters: usize) type {
                 return error.RestoreStagingScopeChanged;
             const applied = try self.checkpoint.appliedIndex(group);
             const native = options.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            if (applied > 1 or admitted.published) {
+            if (applied > 1 or (admitted.published and mode == .recover)) {
                 // The protocol barrier alone does not modify the native image.
-                // A replica that has applied restore commands needs its owner
-                // from the same physical root before it can replay or serve.
+                // A previously admitted replica needs its existing image.
+                // A late voter can prime from the authorized bootstrap and
+                // replay the committed restore commands from its peers.
                 const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ options.admission_root.?, group });
                 defer a.free(path);
                 std.Io.Dir.cwd().access(self.genesis.io, path, .{}) catch |err| switch (err) {
