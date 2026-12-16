@@ -31806,7 +31806,7 @@ fn implementationTests() type {
             };
             {
                 var unsupported = base;
-                unsupported.offset = 1;
+                unsupported.return_mode = .parent_with_chunks;
                 try std.testing.expect(try tryStatementAggregations(&database, a, unsupported) == null);
                 unsupported.read_mode = .published;
                 try std.testing.expectError(error.UnsupportedQueryRequest, tryStatementAggregations(&database, a, unsupported));
@@ -31815,14 +31815,17 @@ fn implementationTests() type {
                 try std.testing.expectError(error.UnsupportedQueryRequest, tryStatementAggregations(&database, a, base));
                 try std.testing.expect(db_mod.DB.test_statement_reduction_error == null);
             }
-            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false };
+            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0 };
             for ([_]Case{
                 .{ .text = true, .vector = false, .total = 5 },
                 .{ .text = true, .vector = false, .total = 5, .count_only = true },
+                .{ .text = true, .vector = false, .offset = 1, .total = 5 },
+                .{ .text = true, .vector = true, .offset = 1, .total = 105 },
                 .{ .text = true, .vector = true, .total = 105 },
                 .{ .text = false, .vector = true, .total = 100 },
             }) |case| {
                 var req = base;
+                req.offset = case.offset;
                 if (case.count_only) {
                     req.count_only = true;
                     req.limit = 0;

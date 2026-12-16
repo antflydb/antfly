@@ -50914,8 +50914,7 @@ pub const DB = struct {
         if (req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
             req.dense != null or (direct == null and req.query != .match_all) or req.doc_filter_bindings.len != 0 or
-            req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
-            req.offset != 0) return error.UnsupportedQueryRequest;
+            req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0) return error.UnsupportedQueryRequest;
         var shape = req;
         shape.read_mode = .published;
         shape.minimum_revision = null;
@@ -51069,6 +51068,11 @@ pub const DB = struct {
             scoped.exclusion_query_json = "";
             scoped.resolved_doc_filter = &parent_filter;
         }
+        // Rank a common prefix. Applying the caller's offset inside each
+        // retriever can discard winners before fusion. Only the final page
+        // gets projected, highlighted and expanded into grouped hits.
+        scoped.limit = std.math.add(u32, request.offset, request.limit) catch return error.QueryCandidateBudgetExceeded;
+        scoped.offset = 0;
         var combined = scoped;
         if (aggregates.len != 0) combined.count_only = false;
         scoped.index_name = reader.source.name;
@@ -51133,6 +51137,8 @@ pub const DB = struct {
                     try db_query_search.pageCapturedWindow(&result, 0, 0);
             }
         }
+        if (request.offset != 0 and result.hits.len != 0)
+            try db_query_search.pageCapturedWindow(&result, @min(request.offset, result.hits.len), @min(scoped.limit, result.hits.len));
         if (request.highlight != null and result.hits.len != 0) {
             if (builtin.is_test) if (test_before_highlight) |hook| hook.pause(hook.ctx);
             try reader.highlight(request, term, &result);
@@ -124421,6 +124427,31 @@ fn checkHybridAggregation(comptime lite: bool) !void {
     try db.executor.waitForIndexes(1, &.{"vec"});
     try scoped.check(&db, 1, 1, .published, false, 12);
     try scoped.check(&db, 1, 1, null, true, 5);
+    // Two single-hit pages must equal the combined window for the same
+    // pinned hybrid query. Its sum includes the complete vector prefix.
+    {
+        var page = types.SearchRequest{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 2 } }},
+            .read_mode = .published,
+            .limit = 2,
+            .include_stored = false,
+            .aggregations_json = "{\"total\":{\"type\":\"sum\",\"field\":\"n\"}}",
+        };
+        var prefix = try db.search(a, page);
+        defer prefix.deinit();
+        try std.testing.expectEqual(@as(usize, 2), prefix.hits.len);
+        page.offset = 1;
+        page.limit = 1;
+        page.read_mode = null;
+        var second = try db.search(a, page);
+        defer second.deinit();
+        try std.testing.expectEqual(@as(?u64, 1), second.read_revision);
+        try std.testing.expectEqual(@as(usize, 1), second.hits.len);
+        try std.testing.expectEqualStrings(prefix.hits[1].id, second.hits[0].id);
+        try std.testing.expectEqualStrings(prefix.statement_aggregations[0].value_json.?, second.statement_aggregations[0].value_json.?);
+    }
     // A zero window contributes no neighbors. A count-only response can
     // still request a nonempty window without exposing its hits.
     for ([_]u32{ 0, 1 }) |limit| {
@@ -124546,6 +124577,7 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             req.graph_index_complete_snapshot = true;
             req.filter_doc_ids_positive = true;
             req.filter_doc_ids = &.{ "a", "b" };
+            req.offset = 1;
             var result = database.search(a, req) catch |err| {
                 std.debug.print("aggregation read failed revision={d} mode={any} err={s}\n", .{ revision, mode, @errorName(err) });
                 return err;
@@ -124557,6 +124589,8 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             const row = try std.json.parseFromSlice(std.json.Value, a, result.hits[0].stored_data.?, .{});
             defer row.deinit();
             try std.testing.expect(row.value.object.get("tag") == null);
+            const before = if (std.mem.eql(u8, result.hits[0].id, "a")) "first" else "second";
+            try std.testing.expectEqualStrings(if (revision == 1) before else "changed", row.value.object.get("page").?.string);
             {
                 var meta: @import("../../api/query_contract.zig").QueryResponseMeta = .{};
                 defer meta.deinit(a);
@@ -124602,6 +124636,40 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             \\{"tags":{"type":"terms","field":"tag"}}
             ,
         };
+        {
+            var page = req;
+            page.count_only = false;
+            page.include_stored = true;
+            page.include_all_fields = false;
+            page.fields = &.{"page"};
+            page.limit = 1;
+            page.offset = std.math.maxInt(u32);
+            try std.testing.expectError(error.QueryCandidateBudgetExceeded, db.search(a, page));
+            page.offset = 0;
+            page.limit = 2;
+            var prefix = try db.search(a, page);
+            defer prefix.deinit();
+            try std.testing.expectEqual(@as(usize, 2), prefix.hits.len);
+            try std.testing.expect(!std.mem.eql(u8, prefix.hits[0].id, prefix.hits[1].id));
+            page.limit = 1;
+            for ([_]u32{ 1, 2, 0 }) |offset| {
+                page.offset = offset;
+                var response = try db.search(a, page);
+                defer response.deinit();
+                try std.testing.expectEqual(@as(?u64, 1), response.read_revision);
+                try std.testing.expectEqual(@as(u32, 2), response.total_hits);
+                try std.testing.expectEqual(@as(usize, if (offset == 2) 0 else 1), response.hits.len);
+                if (offset < 2) {
+                    try std.testing.expectEqualStrings(prefix.hits[offset].id, response.hits[0].id);
+                    const body = try std.json.parseFromSlice(std.json.Value, a, response.hits[0].stored_data.?, .{});
+                    defer body.deinit();
+                    try std.testing.expectEqualStrings(if (std.mem.eql(u8, response.hits[0].id, "a")) "first" else "second", body.value.object.get("page").?.string);
+                    try std.testing.expect(body.value.object.get("tag") == null);
+                }
+                try std.testing.expectEqual(@as(usize, 1), response.statement_aggregations.len);
+                try std.testing.expectEqual(@as(i64, 2), response.statement_aggregations[0].buckets[0].count);
+            }
+        }
         {
             // Simulate a reduction that discovers an unsupported input after
             // ranking. An implicit read must never run a second executor.
@@ -124673,7 +124741,10 @@ fn checkStatementAggregates(comptime lite: bool) !void {
         defer thread.join();
         defer reader.release.set(std.testing.io);
         try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-        try db.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"page\":\"changed\",\"body\":\"archive\",\"tag\":\"red\",\"n\":7}" }}, .sync_level = .full_index });
+        try db.batch(.{ .writes = &.{
+            .{ .key = "a", .value = "{\"page\":\"changed\",\"body\":\"archive\",\"tag\":\"red\",\"n\":2}" },
+            .{ .key = "b", .value = "{\"page\":\"changed\",\"body\":\"archive\",\"tag\":\"red\",\"n\":7}" },
+        }, .sync_level = .full_index });
         try scoped.check(&db, 2, null);
         try scoped.check(&db, 2, .at_least);
     }
