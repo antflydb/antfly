@@ -84,3 +84,26 @@ matches across tables, zero-prefix maintenance and unmatched handoffs.
 All handoffs still contribute to total written bytes. The ratio describes
 posting reconstruction only. It excludes the primary store and does not
 measure device write amplification.
+
+### Prefix comparisons
+
+Run the same three arms on the first 2,000,000 shuffled rows before
+selecting an arm for 5M. Build a separate exhaustive cosine oracle once
+outside the timed window. The published full-dataset neighbors cannot
+supply 100 correct neighbors for the smaller corpus.
+
+```sh
+python vdb_prefix.py "$DATA" 2000000 "$OUT/top-2m.json"
+for arm in shipping candidate incremental
+do
+  python vdb_scale.py --dataset "$DATA" --binary "$BIN" --rows 2000000 \
+    --prefix-oracle "$OUT/top-2m.json" --output "$OUT/$arm" --arm "$arm"
+done
+```
+
+The oracle compares all 1,000 queries with every vector in the prefix,
+using float64 cosine over the same float32 training values, breaking
+ties by ascending ID. Compare oracle digests between runs. The tail rate
+starts at the last acknowledged batch boundary at or before 250,000 rows
+from the end. Report the actual tail row count. A 250,000-row run is
+suitable for development. Use its own oracle if measuring recall.

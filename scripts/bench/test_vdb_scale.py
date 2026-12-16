@@ -170,6 +170,22 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual(ratio["excluded_handoffs"], 3)
             self.assertEqual(ratio["segment_per_wal_byte"], 4)
 
+    def test_streamed_oracle_preserves_ties_across_blocks(self):
+        import importlib.util
+
+        if not importlib.util.find_spec("numpy"):
+            self.skipTest("requires benchmark dependencies")
+        from vdb_prefix import exact
+
+        questions = [[1, 0], [0, 1]]
+        blocks = [
+            ([6, 2, 3], [[1, 0], [0, 3], [2, 0]]),
+            ([1, 4, 7], [[5, 0], [0, 1], [-1, 0]]),
+        ]
+        self.assertEqual(exact(questions, blocks, 2), [[1, 3], [2, 4]])
+        with self.assertRaises(ValueError):
+            exact(questions, [([1], [[0, 0]])], 1)
+
     def test_mixed_document(self):
         r = row(987, "abc")
         self.assertEqual(r["_embeddings"], {"vec": "abc"})

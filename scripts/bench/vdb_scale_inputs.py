@@ -33,9 +33,14 @@ def digest(path):
         return h.hexdigest()
 
 
-def stage(root):
+def stage(root, rows=5_000_000):
     root.mkdir(exist_ok=True, parents=True)
     for name, expected in json.loads(MANIFEST.read_text()).items():
+        if (
+            name.startswith("shuffle_train-")
+            and int(name.split("-")[1]) * 500_000 >= rows
+        ):
+            continue
         path = root / name
         if not path.exists():
             pending = path.with_suffix(".part")
