@@ -269,7 +269,7 @@ pub const Cohort = struct {
     }
 
     pub fn requiredVersion(self: Cohort) u16 {
-        return if (self.hasHybridProofs()) protocol.managed_file_installation_pq_version else self.scope.requiredVersion();
+        return if (self.hasHybridProofs()) @import("hybrid_proof.zig").Policy.managed_file.version() else self.scope.requiredVersion();
     }
 
     pub fn validate(self: Cohort, a: A) !void {

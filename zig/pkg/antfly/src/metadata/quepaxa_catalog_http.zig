@@ -15,6 +15,7 @@
 
 //! Metadata routing and table lifecycle backed by the hosted QuePaxa catalog.
 const std = @import("std");
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const api = @import("api.zig");
 const AdminSnapshotSource = @import("admin_snapshot_source.zig");
 const http = @import("http_server.zig");
@@ -322,8 +323,8 @@ fn AdapterFor(comptime Group: type) type {
                 if (ready <= Catalog.table_topology_version) return;
                 // Hybrid root enrollment requires the full SQL proof decoder.
                 // Neither a restore nor a lower intermediate floor enables it.
-                const proof = ready == topology_protocol.pq_store_root_version or ready == topology_protocol.sql_binding_pq_version or
-                    (self.restore_control and ready == topology_protocol.native_restore_mldsa87_version);
+                const proof = ready == topology_protocol.pq_store_root_version or ready == ProofPolicy.sql_binding.version() or
+                    (self.restore_control and ready == ProofPolicy.native_restore.version());
                 if (ready == topology_protocol.sql_external_completion_version) {
                     // The graph registry decoder includes SQL history plans.
                     // Require its membership-bound activation for this floor.
@@ -336,7 +337,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Some ordinary operations inherit the stored decoder floor.
                 // They may retain it without enabling new catalog commands.
                 const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
-                if (!active.satisfies(self.group.topologyActivation(if (proof) topology_protocol.sql_binding_pq_version else ready))) return error.TableTopologyProtocolUpgradeRequired;
+                if (!active.satisfies(self.group.topologyActivation(if (proof) ProofPolicy.sql_binding.version() else ready))) return error.TableTopologyProtocolUpgradeRequired;
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
@@ -455,7 +456,7 @@ fn AdapterFor(comptime Group: type) type {
                 try self.request.ensureActive();
                 // Graph and hybrid enrollment may activate their own decoder.
                 // The voter checks every live member before publication.
-                if (required_version != Catalog.graph_topology_version and required_version != topology_protocol.sql_binding_pq_version)
+                if (required_version != Catalog.graph_topology_version and required_version != ProofPolicy.sql_binding.version())
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
@@ -493,13 +494,13 @@ fn AdapterFor(comptime Group: type) type {
                     // Capture, voting and terminal delivery share the publisher
                     // floor. Check the current membership again at submission.
                     activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_publication_slot_version))
-                else if (command == .apply_sql_relation_boot and required == topology_protocol.sql_binding_pq_version)
+                else if (command == .apply_sql_relation_boot and required == ProofPolicy.sql_binding.version())
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
-                else if (self.restore_control and command == .apply_restore_staging and required == topology_protocol.native_restore_mldsa87_version)
+                else if (self.restore_control and command == .apply_restore_staging and required == ProofPolicy.native_restore.version())
                     // A hybrid receipt may use the enrolled SQL proof decoder.
                     // Never activate a separate restore floor or admit other
                     // commands just because a prior membership enrolled.
-                    activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_binding_pq_version))
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(ProofPolicy.sql_binding.version()))
                 else if (self.restore_control and command == .apply_restore_staging)
                     Catalog.restoreTopologyDecoderVersion(required) != null
                 else
@@ -1500,7 +1501,7 @@ fn AdapterFor(comptime Group: type) type {
             var source = snapshotSource(self, index);
             // Do not trigger repeated registration probes before enrollment.
             if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
-                const version = topology_protocol.sql_binding_pq_version;
+                const version = ProofPolicy.sql_binding.version();
                 if (active.satisfies(self.topologyActivation(version)))
                     source.snapshot_status.store_registration_protocol_version = version;
             }

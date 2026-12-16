@@ -25,6 +25,7 @@ pub const Binding = struct { key_id: Digest, evidence: Digest };
 /// A policy groups proofs that share a signing grant and therefore must
 /// activate together. Enrollment comes from the catalog, never the wire.
 pub const Policy = enum {
+    native_restore,
     managed_file,
     initial_fk_retirement,
     sql_binding,
@@ -33,12 +34,30 @@ pub const Policy = enum {
     pub fn version(comptime self: Policy) u16 {
         const protocol = @import("topology_protocol.zig");
         return switch (self) {
+            .native_restore => protocol.native_restore_mldsa87_version,
             .managed_file => protocol.managed_file_installation_pq_version,
             .initial_fk_retirement => protocol.initial_fk_retirement_pq_version,
             .sql_binding => protocol.sql_binding_pq_version,
             .index_publication => protocol.index_ack_pq_version,
         };
     }
+
+    /// Root enrollment advances every supported policy at or below the
+    /// selected decoder. Derive the probes from the registry so an intermediate
+    /// decoder cannot be skipped when the fleet is upgrading.
+    pub const enrollment_versions = versions: {
+        const policies = std.meta.tags(Policy);
+        var versions: [policies.len]u16 = undefined;
+        for (policies, 0..) |policy, i| versions[i] = policy.version();
+        std.mem.sort(u16, &versions, {}, std.sort.desc(u16));
+        var count: usize = 0;
+        for (versions) |version_number| {
+            if (count != 0 and versions[count - 1] == version_number) continue;
+            versions[count] = version_number;
+            count += 1;
+        }
+        break :versions versions[0..count].*;
+    };
 
     pub fn active(comptime self: Policy, activated: u16) bool {
         return activated >= self.version();

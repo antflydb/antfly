@@ -19,6 +19,7 @@ const std = @import("std");
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const storage = @import("../metadata/storage/apply_store.zig");
 const protocol = @import("../metadata/topology_protocol.zig");
+const ProofPolicy = @import("../metadata/hybrid_proof.zig").Policy;
 const operation = @import("antfly_local_sources").api_operation;
 const tables_api = @import("../api/tables.zig");
 const indexes_api = @import("../api/indexes.zig");
@@ -982,39 +983,51 @@ pub fn mutateSqlView(svc: anytype, alloc: std.mem.Allocator, context: operation.
 // rolling upgrade. Only a decoder incompatibility permits an older policy.
 fn activateStoreRootProofDecoders(svc: anytype, context: operation.RequestContext) !void {
     const service = @import("../metadata/service.zig");
-    for ([_]u16{ protocol.index_ack_pq_version, protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version }) |version| {
+    for (ProofPolicy.enrollment_versions) |version| {
         service.ensureDurableDecoderActivation(svc, context, version) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => continue,
             else => return err,
         };
         return;
     }
-    try service.activateNativeRestorePqWithContext(svc, context);
+    // Older membership can still stage a root at pq_store_root_version.
+    // storeRootMutation independently requires that decoder before enrollment.
 }
 
 test "store root enrollment activates the newest supported proof policy" {
     const Probe = struct {
         ceiling: u16,
-        attempts: [4]u16 = @splat(0),
+        unavailable_at: ?u16 = null,
+        attempts: [ProofPolicy.enrollment_versions.len]u16 = @splat(0),
         count: usize = 0,
 
         pub fn ensureCatalogDecoderActivation(self: *@This(), _: operation.RequestContext, required: u16) !void {
             self.attempts[self.count] = required;
             self.count += 1;
-            if (self.ceiling == 0) return error.ReadUnavailable;
+            if (self.unavailable_at == required) return error.ReadUnavailable;
             if (required > self.ceiling) return error.TableTopologyProtocolUpgradeRequired;
         }
     };
-    const versions = [_]u16{ protocol.index_ack_pq_version, protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version, protocol.native_restore_mldsa87_version };
+    const versions = [_]u16{
+        protocol.index_ack_pq_version,
+        protocol.sql_binding_pq_version,
+        protocol.initial_fk_retirement_pq_version,
+        protocol.managed_file_installation_pq_version,
+        protocol.native_restore_mldsa87_version,
+    };
+    try std.testing.expectEqualSlices(u16, &versions, &ProofPolicy.enrollment_versions);
     const context: operation.RequestContext = .{ .deadline_ns = 1 };
     for (versions, 1..) |ceiling, expected| {
         var probe: Probe = .{ .ceiling = ceiling };
         try activateStoreRootProofDecoders(&probe, context);
         try std.testing.expectEqualSlices(u16, versions[0..expected], probe.attempts[0..probe.count]);
+        var unavailable: Probe = .{ .ceiling = ceiling, .unavailable_at = ceiling };
+        try std.testing.expectError(error.ReadUnavailable, activateStoreRootProofDecoders(&unavailable, context));
+        try std.testing.expectEqualSlices(u16, versions[0..expected], unavailable.attempts[0..unavailable.count]);
     }
-    var unavailable: Probe = .{ .ceiling = 0 };
-    try std.testing.expectError(error.ReadUnavailable, activateStoreRootProofDecoders(&unavailable, context));
-    try std.testing.expectEqual(@as(usize, 1), unavailable.count);
+    var staging: Probe = .{ .ceiling = protocol.pq_store_root_version };
+    try activateStoreRootProofDecoders(&staging, context);
+    try std.testing.expectEqualSlices(u16, &versions, staging.attempts[0..staging.count]);
 }
 
 pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
@@ -1025,7 +1038,7 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     const pq = enroll and input.store_root_enroll.mldsa87 != null;
     const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
     if (pq) try activateStoreRootProofDecoders(svc, context);
-    const required = if (hybrid_ack) protocol.initial_fk_retirement_pq_version else if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
+    const required = if (hybrid_ack) ProofPolicy.initial_fk_retirement.version() else if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
@@ -1737,7 +1750,7 @@ pub fn acknowledgeRelationalIndexOwner(svc: anytype, alloc: std.mem.Allocator, c
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const required = if (request.signed.mldsa87 != null or request.owner_mldsa87 != null) protocol.index_ack_pq_version else protocol.index_publication_head_version;
+    const required = if (request.signed.mldsa87 != null or request.owner_mldsa87 != null) ProofPolicy.index_publication.version() else protocol.index_publication_head_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
@@ -2346,8 +2359,8 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.signed.verify();
-    const required: u16 = if (request.signed.closure_mldsa87 != null or (request.consumed != null and request.consumed.?.consumption_mldsa87 != null)) protocol.index_ack_pq_version else for (request.signed.data.parts.items) |part| {
-        if (part.target.claim_mldsa87 != null) break protocol.index_ack_pq_version;
+    const required: u16 = if (request.signed.closure_mldsa87 != null or (request.consumed != null and request.consumed.?.consumption_mldsa87 != null)) ProofPolicy.index_publication.version() else for (request.signed.data.parts.items) |part| {
+        if (part.target.claim_mldsa87 != null) break ProofPolicy.index_publication.version();
     } else protocol.index_delivery_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
@@ -2378,7 +2391,7 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (request.consumed.consumption_mldsa87 != null) protocol.index_ack_pq_version else protocol.index_delivery_version);
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (request.consumed.consumption_mldsa87 != null) ProofPolicy.index_publication.version() else protocol.index_delivery_version);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;

@@ -15,6 +15,7 @@
 
 //! Ordered catalog commands and reads for a dedicated metadata group.
 const std = @import("std");
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const storage = @import("storage/mod.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
@@ -51,7 +52,7 @@ pub fn restoreTopologyDecoderVersion(version: u16) ?u16 {
 
 /// A durable SQL proof floor does not enable additional restore commands.
 pub fn catalogDecoderVersion(version: u16) ?u16 {
-    if (version == topology_protocol.sql_binding_pq_version) return version;
+    if (version == ProofPolicy.sql_binding.version()) return version;
     return restoreTopologyDecoderVersion(version);
 }
 

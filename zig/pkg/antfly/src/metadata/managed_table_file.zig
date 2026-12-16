@@ -17,6 +17,7 @@
 //! has authenticated both envelopes. Metadata compares the acknowledgment with
 //! its committed expectation and current enrolled placement.
 const std = @import("std");
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const local = @import("antfly_local_sources");
 const keys = local.common_config.primary_key_policy;
 const storage = local.storage_lite_protected_documents;
@@ -962,7 +963,7 @@ pub const Command = union(enum) {
 
     pub fn proofProtocolVersion(self: Command) ?u16 {
         if (self == .reserve_offer or (self == .acknowledge and self.acknowledge.installed.mldsa87 != null))
-            return @import("topology_protocol.zig").managed_file_installation_pq_version;
+            return ProofPolicy.managed_file.version();
         return self.rotationProtocolVersion();
     }
 

@@ -359,6 +359,56 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
+    def test_enrollment_and_catalog_admission_share_proof_versions(self):
+        root = ROOT / "antfly/src"
+        registry = "metadata/hybrid_proof.zig"
+        # Keep the wire-version expectations in tests independent of the
+        # policy mapping. These helper functions live outside Zig test blocks.
+        fixtures = {
+            ("metadata/fk_initial_retirement_ack.zig", "testHybridRetirement"),
+            ("metadata/storage/apply_store.zig", "testIndexAckActivation"),
+            ("metadata/storage/apply_store.zig", "testIndexClaimActivation"),
+            ("metadata/storage/apply_store.zig", "testRaftSourceAcceptance"),
+        }
+        source = (root / registry).read_text()
+        fields = {t.value for t in tokens(source) if t.value.endswith("_version")}
+        versions = {
+            name for owner, name in operations(source, fields) if owner == "version"
+        }
+        self.assertTrue(
+            {
+                "native_restore_mldsa87_version",
+                "managed_file_installation_pq_version",
+                "initial_fk_retirement_pq_version",
+                "sql_binding_pq_version",
+                "index_ack_pq_version",
+            }
+            <= versions
+        )
+        observed = []
+        for layer in ("metadata", "system_catalog"):
+            for path in (root / layer).rglob("*.zig"):
+                name = path.relative_to(root).as_posix()
+                if name == registry:
+                    continue
+                observed.extend(
+                    (name, owner, field)
+                    for owner, field in operations(
+                        path.read_text(), versions | {"enrollment_versions"}
+                    )
+                    if (name, owner) not in fixtures
+                )
+        self.assertEqual(
+            observed,
+            [
+                (
+                    "system_catalog/operations.zig",
+                    "activateStoreRootProofDecoders",
+                    "enrollment_versions",
+                )
+            ],
+        )
+
     def test_index_adapters_use_the_shared_signature_and_activation_policy(self):
         # Discover new adapters too. Family-specific payloads belong here,
         # direct ML-DSA operations and activation thresholds belong in metadata.

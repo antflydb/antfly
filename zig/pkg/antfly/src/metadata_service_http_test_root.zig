@@ -27,6 +27,8 @@ const http_server = @import("metadata/http_server.zig");
 test {
     _ = @import("metadata/schema_reader_wire.zig");
     _ = @import("metadata/topology_protocol.zig");
+    _ = @import("metadata/quepaxa_catalog.zig");
+    _ = @import("metadata/quepaxa_catalog_host.zig");
     _ = @import("system_catalog/operations.zig");
     _ = service;
     _ = @import("system_catalog/server_call.zig");

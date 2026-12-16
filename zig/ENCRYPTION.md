@@ -10097,6 +10097,16 @@ Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.
 
+Store-root enrollment and renewal probe the [registered proof
+policies](pkg/antfly/src/metadata/hybrid_proof.zig) in descending decoder
+order. A cluster capped at 338 can activate managed-file countersignatures
+before it supports initial foreign-key retirement (339), SQL bindings (340)
+or index publication (341). Native restore uses 304. Only an explicit
+protocol incompatibility permits the next probe. An unavailable catalog
+stops enrollment. A cluster that supports key enrollment at 300 can stage
+the verifier and renew it after upgrading. QuePaxa still checks its own
+catalog command allowlist.
+
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)
 with ML-DSA-87. The signature binds the Ed25519 receipt commitment, the

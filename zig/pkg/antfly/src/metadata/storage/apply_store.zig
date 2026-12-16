@@ -13338,7 +13338,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         const public = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
         const pq: keys.PqIdentity = .{ .seed = @splat(14), .root_incarnation = signing_root.root_incarnation, .key_id = keys.pqKeyId(&public) };
         const upgrade = try std.json.parseFromSliceLeaky(http.Request, proof_alloc, try http.encodePqEnrollmentAlloc(proof_alloc, enrollment.identity, signing_root, pq), .{});
-        var activation: topology_protocol.Activation = .{ .version = topology_protocol.managed_file_installation_pq_version, .incarnation = ticket.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+        var activation: topology_protocol.Activation = .{ .version = ProofPolicy.managed_file.version(), .incarnation = ticket.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
         try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
         try recovered.applyStandaloneCommand(group_id, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(proof_alloc, try upgrade.toDomain(), .{}) });
         const request = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 18, .{ .store_id = 30, .root_incarnation = 41, .limit = 1 }, signing_root.seed);
@@ -13348,7 +13348,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         _ = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = classic });
         const hybrid: fk_initial_retirement_wire.AckRequest = .{ .signed = try fk_initial_retirement_auth.SignedReceipt.signHybrid(signing_root, &pq, receipt) };
         try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = hybrid }));
-        activation.version = topology_protocol.initial_fk_retirement_pq_version;
+        activation.version = ProofPolicy.initial_fk_retirement.version();
         try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
         try std.testing.expectError(error.Forbidden, recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request }));
         var signed_page = request;
@@ -20983,7 +20983,7 @@ pub const ApplyStore = struct {
                 };
             }
             if (std.mem.startsWith(u8, row.key, sql_prefix)) {
-                _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, topology_protocol.sql_binding_pq_version);
+                _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, ProofPolicy.sql_binding.version());
                 const next = row.value orelse return error.InvalidMetadataHAEffect;
                 if (!sql_binding_auth.validProofRow(row.key[sql_prefix.len..], next)) return error.InvalidMetadataHAEffect;
                 if (try stagingGet(&txn, row.key)) |old| if (!std.mem.eql(u8, old, next)) return error.InvalidMetadataHAEffect;
@@ -25396,7 +25396,7 @@ pub const ApplyStore = struct {
     }
 
     fn verifyNativeRestorePqMarkerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, parent: []const u8, marker: []const u8) !void {
-        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_mldsa87_version);
+        const activation = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_restore.version());
         const raw = (try stagingGet(txn, parent)) orelse return error.StoreRootEnrollmentChanged;
         var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, raw, .{});
         defer parsed.deinit();
@@ -25431,7 +25431,7 @@ pub const ApplyStore = struct {
             return false;
         };
         if (pinned) |id| if (!std.mem.eql(u8, id, &key_id)) return error.StoreRootEnrollmentChanged;
-        _ = self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_mldsa87_version) catch |err| switch (err) {
+        _ = self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_restore.version()) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => if (!required) return false else return err,
             else => return err,
         };
@@ -30534,13 +30534,13 @@ pub const ApplyStore = struct {
                     try requireManagedRotationSlot(a, reader, plan, cohort.bytes, true);
             }
             const resumed = if (entry.installed) |ack| ack.root.reporter_incarnation != selected.reporter_incarnation else false;
-            return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) topology_protocol.managed_file_installation_pq_version else entry.rotationProtocolVersion() orelse if (resumed)
+            return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) ProofPolicy.managed_file.version() else entry.rotationProtocolVersion() orelse if (resumed)
                 topology_protocol.managed_file_provision_ticket_version
             else
                 topology_protocol.managed_cohort_file_version };
         }
         if (try relationOptional(reader, try managed_birth.rangeKey(&key, group, plan.group.group_id)) != null) return error.InvalidCatalogRecord;
-        return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) topology_protocol.managed_file_installation_pq_version else topology_protocol.managed_table_file_version };
+        return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) ProofPolicy.managed_file.version() else topology_protocol.managed_table_file_version };
     }
 
     fn requireStandardManagedFilePlacementTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, plan: managed_file.Plan, store: metadata.StoreRecord) !void {
@@ -69774,7 +69774,7 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: any
     const floor = try ApplyStore.relationOptional(values, try ApplyStore.topologyActivationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
     var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, floor, .{});
     defer activation.deinit();
-    const min_version = if (pinned != null) topology_protocol.native_restore_mldsa87_version else topology_protocol.pq_store_root_version;
+    const min_version = if (pinned != null) ProofPolicy.native_restore.version() else topology_protocol.pq_store_root_version;
     if (pinned) |required| if (!std.mem.eql(u8, &pq_id, required)) return error.InvalidMetadataSnapshot;
     if (activation.value.version < min_version or activation.value.version > topology_protocol.current_version or
         activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0) or
@@ -69911,7 +69911,7 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         result.value_ptr.* = row.value;
     }
     var policy_buf: [256]u8 = undefined;
-    var minimum_version: u16 = if (has_sql_proofs) topology_protocol.sql_binding_pq_version else 0;
+    var minimum_version: u16 = if (has_sql_proofs) ProofPolicy.sql_binding.version() else 0;
     for (metadata_snapshot_group_policy_floors) |policy| if (seen.get(try policy.key(&policy_buf, group_id))) |marker| {
         if (!std.mem.eql(u8, marker, policy.marker)) return error.InvalidMetadataSnapshot;
         minimum_version = @max(minimum_version, policy.version);

@@ -252,7 +252,7 @@ pub const AckRequest = struct {
         if (value.value != .object) return protocol.current_version;
         const envelope = value.value.object.get("signed") orelse return protocol.current_version;
         if (envelope != .object) return protocol.current_version;
-        return if (envelope.object.contains("mldsa87")) protocol.initial_fk_retirement_pq_version else protocol.store_root_enrollment_version;
+        return if (envelope.object.contains("mldsa87")) @import("hybrid_proof.zig").Policy.initial_fk_retirement.version() else protocol.store_root_enrollment_version;
     }
 
     pub fn validate(self: @This(), metadata_group_id: u64) !void {

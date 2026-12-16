@@ -16,6 +16,7 @@
 const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const std = @import("std");
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const store_report_baseline = @import("store_report_baseline.zig");
 const store_report_update = @import("store_report_update.zig");
 const storage_source_options = @import("storage_source_options");
@@ -3837,7 +3838,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         0;
     const audience_version = switch (command) {
         .apply_restore_staging => |bytes| if (wire.requiresNativeRestoreMldsa87(bytes))
-            metadata_topology_protocol.native_restore_mldsa87_version
+            ProofPolicy.native_restore.version()
         else
             restoreAudienceBindingsDecoderVersion(bytes),
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
@@ -5309,7 +5310,7 @@ fn managedCohortHttpExecutor(service: anytype, local: *?CohortHttp) !@import("an
 
 pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
+    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
     const cohort = @import("managed_replica_cohort.zig");
     const Catalog = struct {
         fn read(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, query: cohort.CandidateQuery) ![]u8 {
@@ -5395,7 +5396,7 @@ pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context
     if (cohort.scope.range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
     const bytes = try std.json.Stringify.valueAlloc(a, cohort, .{});
     errdefer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
+    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();
@@ -5418,7 +5419,7 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     const context = try coordinator.setupDeadline(input);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
+    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
     const bytes = try store.managedCohortFileWorkJson(a, service.metadata_group_id, request);
     defer a.free(bytes);
     if (bytes.len > files.ReservationWork.max_bytes) return error.InvalidCatalogRecord;
@@ -6152,7 +6153,7 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     if (command.proofProtocolVersion()) |version| {
         if (context.setting_admin) try ensureDurableDecoderActivation(service, context, version);
     }
-    if (command == .reserve) try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
+    if (command == .reserve) try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();
@@ -6263,15 +6264,6 @@ pub fn ensureMaterializedViewCapabilityWithContext(service: anytype, context: ap
 
 pub fn ensureQueryPopulationCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_population_version);
-}
-
-/// An administrative PQ enrollment or renewal is a rollout opportunity.
-/// Existing PQ enrollment remains available to a mixed-version membership.
-pub fn activateNativeRestorePqWithContext(service: anytype, context: api_operation.RequestContext) !void {
-    ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_restore_mldsa87_version) catch |err| switch (err) {
-        error.TableTopologyProtocolUpgradeRequired => {},
-        else => return err,
-    };
 }
 
 fn restoreActionRequiresSourceGuard(action: @import("restore_staging.zig").Command.Action) bool {
