@@ -248,13 +248,17 @@ def _boot_observation(metadata_url, table_id=None, *, node=2):
     query = {"node": node}
     if table_id is not None:
         query["binding_table"] = table_id
-    body = json.dumps({"sql_relation_boot_read": query}).encode()
+    return _catalog_read(metadata_url, {"sql_relation_boot_read": query}, grant="admin")
+
+
+def _catalog_read(metadata_url, request, *, grant="read"):
+    body = json.dumps(request).encode()
     response = requests.post(
         metadata_url + "/internal/v1/system-catalog",
         data=body,
         headers={
             **internal_service_headers(),
-            **setting_authority_header(body, "admin"),
+            **setting_authority_header(body, grant),
             "Content-Type": "application/json",
             "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
             "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
@@ -269,7 +273,7 @@ def _boot_observation(metadata_url, table_id=None, *, node=2):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("creation", ["empty", "populated", "inline"])
+@pytest.mark.parametrize("creation", ["empty", "populated", "inline", "inline_hidden"])
 def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(creation):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
@@ -320,7 +324,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(creation):
         # Observe the physical generation separately from the asynchronous
         # catalog migration. An owner receipt alone cannot certify both.
         expected = [["7"]] if creation == "populated" else []
-        if creation == "inline":
+        if creation.startswith("inline"):
             added = _sql(
                 server,
                 "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, "
@@ -351,9 +355,6 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(creation):
                 return int(response.json()["table_id"])
             return None
 
-        child_id = wait_until(published, timeout_s=30)
-        assert child_id, (added, server.debug_logs())
-
         def fully_enforced():
             response = requests.get(
                 server.api_url + "/tables/raft_child/constraints/status",
@@ -370,15 +371,45 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(creation):
                 and ranges[0]["state"] == "enforced"
             )
 
-        assert wait_until(fully_enforced, timeout_s=30), server.debug_logs()
-        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == expected
+        hidden = creation == "inline_hidden"
+        if hidden:
+            # Each parent step needs its own supervisor round. Stop after
+            # provisioning and verify metadata still holds the private image
+            # once the data process exits.
+            private_phases = {
+                "staging_parents",
+                "activating_parents",
+                "acknowledging_parents",
+            }
 
-        child_before = _boot_observation(server.metadata_admin_url, child_id)[
-            "initialized"
-        ]
+            def provisioned():
+                work = _catalog_read(
+                    server.metadata_admin_url, {"fk_initial_create_work": 0}
+                )
+                if work and work["phase"] in private_phases:
+                    assert work["native_owner"]
+                    return work["child_table_id"]
+                return None
+
+            child_id = wait_until(provisioned, timeout_s=15, interval_s=0.03)
+            assert child_id, (added, server.debug_logs())
+            job = _catalog_read(
+                server.metadata_admin_url, {"fk_initial_create_status": child_id}
+            )
+            child_before = job["native_initialized"]
+        else:
+            child_id = wait_until(published, timeout_s=30)
+            assert child_id, (added, server.debug_logs())
+
+            assert wait_until(fully_enforced, timeout_s=30), server.debug_logs()
+            assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == expected
+
+            child_before = _boot_observation(server.metadata_admin_url, child_id)[
+                "initialized"
+            ]
         assert child_before["kind"] == "initialized" and child_before["version"] == 2
         assert child_before["boot_generation"] == first["generation"]
-        if creation == "inline":
+        if creation.startswith("inline"):
             assert child_before["creation_scope"]["plan_id"]
             assert child_before["creation_scope"]["plan_digest"]
 
@@ -389,6 +420,12 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(creation):
         assert (
             closed["phase"] == "clean" and closed["generation"] == first["generation"]
         )
+        if hidden:
+            job = _catalog_read(
+                server.metadata_admin_url, {"fk_initial_create_status": child_id}
+            )
+            assert job["phase"] in private_phases | {"published_hidden"}
+            assert job["native_initialized"] == child_before
         server.pause()
         server.resume()
 
@@ -403,6 +440,8 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(creation):
         adopted = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
         assert adopted["kind"] == "adopted" and adopted["version"] == 2
         assert adopted["boot_generation"] == second["generation"]
+        if hidden:
+            assert wait_until(published, timeout_s=30) == child_id, server.debug_logs()
         child_after = _boot_observation(server.metadata_admin_url, child_id)[
             "initialized"
         ]

@@ -11248,7 +11248,29 @@ pub const DataServer = struct {
                 !std.meta.eql(job.native_initialized, candidate.table.initialized) or job.plan.child_ranges.len != 1 or
                 job.plan.child_ranges[0].group_id != hidden.group or child.sql_persistence == null or !child.sql_persistence.?.eql(candidate.table.descriptor))
                 return error.SqlRelationOwnerChanged;
+            // Reconstruct the expected private catalog from the sealed plan.
+            // Recovery may observe an existing image, never provision one.
+            var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(a, child.schema_json);
+            defer schema.deinit(a);
+            var compiled = try @import("../metadata/fk_generation_publication.zig").compileCatalogWithCoverage(a, schema, hidden.table, null, job.plan.catalog_coverage);
+            defer compiled.deinit();
+            var public_digest: [32]u8 = undefined;
+            var catalog_digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(child.schema_json, &public_digest, .{});
+            std.crypto.hash.Blake3.hash(compiled.value, &catalog_digest, .{});
+            const expected: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap = .{
+                .plan_id = job.plan.id,
+                .plan_digest = job.plan_digest,
+                .namespace = .{ .table_id = hidden.table, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id },
+                .schema_version = schema.version,
+                .schema_digest = compiled.catalog.schema_digest,
+                .public_schema_json_digest = public_digest,
+                .catalog_digest = catalog_digest,
+            };
+            const encoded = try std.json.Stringify.valueAlloc(a, expected, .{});
+            defer a.free(encoded);
             const descriptor: @import("../storage/kernel_owner_descriptor.zig").Descriptor = .{
+                .initial_child_bootstrap_json = encoded,
                 .identity = .{ .table_id = hidden.table, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id },
                 .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(hidden.group),
                 .sql_persistence = child.sql_persistence,

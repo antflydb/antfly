@@ -10521,10 +10521,16 @@ inline creation and adding a reference with `ALTER TABLE` on both an
 empty child and one with an existing valid row. It checks the enrolled
 owner hint, catalog and range enforcement, and child contents before and
 after clean adoption. It then drops the child and a separate unlogged
-table. The control-write tests inject flush and sync failures. A crash
-or clean restart while the child is still hidden, canceled-root cleanup,
-and QuePaxa execution remain unqualified. An unclean restart cannot
-adopt a stale private image.
+table. A separate case stops the data owner cleanly after provisioning
+the private child and before publication. Recovery reconstructs the catalog
+from the sealed plan, checks the signed creation scope and matches the
+durable publication record before signing adoption. The binding-only open
+cannot provision a missing child. The test verifies that the physical root
+and creation scope survive the restart and that enforcement resumes.
+
+The control-write tests inject flush and sync failures. A crash while the
+child is still hidden, canceled-root cleanup and QuePaxa execution remain
+unqualified. An unclean restart cannot adopt a stale private image.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

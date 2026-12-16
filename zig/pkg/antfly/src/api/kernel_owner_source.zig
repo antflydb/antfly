@@ -2933,6 +2933,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             boot.generation <= before.boot_generation or before.binding.table_id != descriptor.identity.table_id or
             before.binding.shard_id != descriptor.identity.shard_id or before.binding.range_id != descriptor.identity.range_id)
             return error.SqlRelationOwnerChanged;
+        if (descriptor.initial_child_bootstrap_json.len != 0) {
+            const scope = try initialChildCreationScope(alloc, descriptor);
+            if (!std.meta.eql(scope, before.creation_scope orelse return error.InitialChildPublicationChanged))
+                return error.InitialChildPublicationChanged;
+        }
         const guard: P.CleanAdoption = .{ .before = lifetime, .metadata_group_id = metadata_group, .boot_generation = boot.generation, .table_id = before.binding.table_id, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id, .physical_root_incarnation = before.binding.physical_root_incarnation };
         var lease = try self.acquireDescriptorWithMode(group, table_name, path, descriptor, true, .transient, .{
             .native_adoption = .{ .host = .{ .node_id = lifetime.owner_node_id, .store_id = lifetime.owner_store_id, .execution_instance = actual, .generation_instance = lifetime.generation_instance, .data_generation = lifetime.data_generation }, .boot = .{ .instance = actual, .unclean_restart = false, .adoption = guard } },
@@ -10905,6 +10910,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .lsm_root_generation = raw_descriptor.lsm_root_generation,
                 .identity = raw_descriptor.identity,
                 .sql_persistence = lifetime,
+                // The private plan is a read-only assertion about the
+                // durable image, checked against the signed predecessor.
+                .initial_child_bootstrap_json = raw_descriptor.initial_child_bootstrap_json,
             };
             return self.acquireProjectedDescriptorOnce(group_id, table_name, path, binding, &.{ .bytes = "" }, admission, residency, controls);
         }
@@ -11294,7 +11302,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .sql_persistence_context_json = .fromSlice(lifetime_context_json),
             .persistence_boot_json = .fromSlice(lifetime_boot_json),
             .restore_bootstrap_json = .fromSlice(if (controls.native_adoption != null) "" else descriptor.restore_bootstrap_json),
-            .initial_child_bootstrap_json = .fromSlice(if (controls.native_adoption != null) "" else descriptor.initial_child_bootstrap_json),
+            .initial_child_bootstrap_json = .fromSlice(descriptor.initial_child_bootstrap_json),
             .restore_cancel_recovery = @intFromBool(controls.native_adoption == null and descriptor.restore_cancel_recovery),
             .restore_ha_replay = @intFromBool(controls.native_adoption == null and descriptor.restore_ha_replay),
             .online_source_authority = if (descriptor.sql_persistence != null) 2 else @backingInt(self.online_source_authority),
