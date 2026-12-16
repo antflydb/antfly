@@ -1245,14 +1245,31 @@ def database_digest(db):
     return digest.hexdigest()
 
 
-def copy_preload(source, dest, contract):
+def read_preload(source, contract, require_rows=False):
     manifest = json.loads((source / "preload.json").read_text())
     if manifest["contract"] != contract:
         raise ValueError("preload binary or input mismatch")
+    if (
+        require_rows
+        and (manifest.get("experiment_settings") or {}).get("POSTING_ROW_DELTAS") != "1"
+    ):
+        raise ValueError(
+            "row scoring requires a preload prepared with POSTING_ROW_DELTAS=1"
+        )
+    return manifest
+
+
+def copy_preload(source, dest, contract, *, require_rows=False, receipt=None):
+    manifest = read_preload(source, contract, require_rows)
     shutil.copytree(source / "db", dest, symlinks=True)
     observed = database_digest(dest)
     if observed != manifest["sha256"]:
         raise ValueError("preload database mismatch")
+    if receipt is not None:
+        receipt["preload_experiment_settings"] = manifest.get("experiment_settings")
+        receipt["preload_manifest_sha256"] = hashlib.sha256(
+            encoded(manifest)
+        ).hexdigest()
     return observed
 
 
@@ -1458,7 +1475,13 @@ def run(args):
             dense_embeddings=args.dense_embeddings,
         )
         if source:
-            receipt["preload_sha256"] = copy_preload(source, root / "db", contract)
+            receipt["preload_sha256"] = copy_preload(
+                source,
+                root / "db",
+                contract,
+                require_rows=getattr(args, "require_row_scoring", False),
+                receipt=receipt,
+            )
     receipt["experiment_settings"] = {
         k: os.getenv("ANTFLY_EXPERIMENT_" + k)
         for k in (
@@ -1536,6 +1559,7 @@ def run(args):
             server.stop()
             manifest = dict(
                 contract=contract,
+                experiment_settings=receipt["experiment_settings"],
                 sha256=database_digest(root / "db"),
                 rankings=expected,
             )
@@ -2082,14 +2106,16 @@ if __name__ == "__main__":
     if args.crash_after_ack and (args.verify_replacement or args.stop_after_ack):
         parser.error("crash recovery requires a separate trial")
     if args.require_row_scoring and (
-        not args.profile_reads
+        not args.from_preload
+        or not args.profile_reads
         or args.warm_only
         or args.prepare_only
+        or args.crash_after_ack
         or args.stop_after_ack
         or os.getenv("ANTFLY_BENCH_METRICS") != "1"
     ):
         parser.error(
-            "--require-row-scoring needs a profiled ingestion run with ANTFLY_BENCH_METRICS=1"
+            "--require-row-scoring needs a profiled ingestion run with --from-preload and ANTFLY_BENCH_METRICS=1"
         )
     if args.stop_after_ack and (args.verify_replacement or args.prepare_only):
         parser.error("shutdown diagnosis requires a separate write trial")

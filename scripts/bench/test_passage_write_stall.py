@@ -757,6 +757,33 @@ class OutstandingWriteTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "duplicate"):
             serving_query(server, b"{}")
 
+    def test_preload_row_gate_checks_construction_before_copying(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory)
+            db = source / "db"
+            db.mkdir()
+            (db / "segment").write_bytes(b"test")
+            digest = database_digest(db)
+            manifest = dict(contract={}, sha256=digest)
+            arm = source / "arm"
+            for settings in (None, {}, {"POSTING_ROW_DELTAS": "0"}):
+                manifest["experiment_settings"] = settings
+                (source / "preload.json").write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "POSTING_ROW_DELTAS"):
+                    copy_preload(source, arm, {}, require_rows=True)
+                self.assertFalse(arm.exists())
+            receipt = {}
+            manifest["experiment_settings"] = {"POSTING_ROW_DELTAS": "1"}
+            (source / "preload.json").write_text(json.dumps(manifest))
+            self.assertEqual(
+                copy_preload(source, arm, {}, require_rows=True, receipt=receipt),
+                digest,
+            )
+            self.assertEqual(
+                receipt["preload_experiment_settings"], manifest["experiment_settings"]
+            )
+            self.assertEqual(len(receipt["preload_manifest_sha256"]), 64)
+
     def test_preload_copy_is_independent_and_rejects_drift(self):
         with TemporaryDirectory() as root:
             source = Path(root)
