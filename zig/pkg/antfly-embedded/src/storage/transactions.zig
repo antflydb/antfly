@@ -1732,7 +1732,11 @@ pub const TxnManager = struct {
             const participant = try frozen.value.localMember(namespace[0..24].*);
             if (frozen.value.admission.version >= 2) {
                 const supplied = extra_batch.completion_input_digest orelse return error.SourceTransactionIdentityConflict;
-                if (!std.mem.eql(u8, &supplied, &participant.input_digest.?)) return error.SourceTransactionIdentityConflict;
+                // A second DAG vote augments the sealed source intent.
+                // The checks below require it to carry no new row input.
+                const sealed_source_vote = record.dag_source_required and !extra_batch.dag_source_provisional and extra_batch.dag_prepare != null;
+                if (!sealed_source_vote and !std.mem.eql(u8, &supplied, &participant.input_digest.?))
+                    return error.SourceTransactionIdentityConflict;
                 const binding = extra_batch.completion_owner orelse return error.InvalidHistoryAdmission;
                 if (!std.mem.eql(u8, &binding.namespace, namespace)) return error.HistoryResynchronizationRequired;
                 try frozen.value.admission.requireRoutedOwner(binding);
@@ -1787,7 +1791,7 @@ pub const TxnManager = struct {
             const owner = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
             if (record.native_pin != null or
                 extra_batch.dag_source != null or extra_batch.dag_prepare != null or extra_batch.publication_capture != null or
-                extra_batch.replication_prepare != null or extra_batch.completion_owner != null)
+                extra_batch.replication_prepare != null)
                 return error.InvalidTxnRecord;
             if (record.dag_source_required) {
                 if (!try self.dagSourcePrepareStatus(txn_id, owner, digest)) return error.IntentSnapshotChanged;

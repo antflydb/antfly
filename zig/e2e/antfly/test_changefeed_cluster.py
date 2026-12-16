@@ -31,6 +31,7 @@ from test_cdc import (
     _exercise_changefeed_pressure,
     _exercise_partitioned_changefeed,
 )
+from test_graph import _add_taxonomy_to_hosted_table
 from test_relational_integrity_recovery import _schema
 from test_standalone_trusted_principal import _token
 
@@ -78,6 +79,52 @@ def test_distributed_changefeed_replays_snapshot_after_cold_voters(
         _exercise_partitioned_changefeed(
             client, cluster.data_api_urls[0], table, cluster.debug_logs, cold_restart
         )
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("restart_voters", [False, True], ids=["live", "cold"])
+def test_dag_changefeed_replays_snapshot(
+    distributed_feed_principal, three_by_three_backup_cluster, restart_voters
+):
+    cluster = three_by_three_backup_cluster
+    table = "dag_snapshot_feed"
+    base = cluster.data_api_urls[0]
+    with requests.Session() as client, requests.Session() as reader:
+        client.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        reader.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 3}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        ), cluster.debug_logs()
+        _add_taxonomy_to_hosted_table(cluster, client, base, table)
+
+        def cold_restart():
+            _restart_data_voters(cluster)
+            return cluster.data_api_urls[1]
+
+        try:
+            _exercise_partitioned_changefeed(
+                client,
+                base,
+                table,
+                cluster.debug_logs,
+                cold_restart if restart_voters else None,
+                feed_client=reader,
+                stream_row={"phase": "stream", "parents": ["a-seed"]},
+                rejected_cycle=(
+                    {
+                        "11-cycle": {"parents": ["z-cycle"]},
+                        "z-cycle": {"parents": ["11-cycle"]},
+                    }
+                    if restart_voters
+                    else None
+                ),
+            )
+        except (TimeoutError, requests.RequestException) as error:
+            error.add_note(cluster.debug_logs())
+            raise
 
 
 def _changefeed_expiry_worker(cluster):

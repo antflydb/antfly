@@ -3540,7 +3540,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 false;
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
-            if (routing.has_dag and !isDagActivationCommand(req) and req.leann_record == null and req.relational_generation_gc == null) {
+            // Ordered history controls have no graph effects. They still
+            // require the current catalog binding and shard below.
+            if (routing.has_dag and !history_control and !isDagActivationCommand(req) and req.leann_record == null and req.relational_generation_gc == null) {
                 // New graph effects still require the transaction coordinator
                 // or fenced publication. An authenticated merge copies effects
                 // whose DAG authority already resides on the surviving shard.

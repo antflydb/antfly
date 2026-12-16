@@ -3246,19 +3246,28 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
         server.stop()
 
 
-def _exercise_partitioned_changefeed(client, base, table, debug_logs, restart=None):
+def _exercise_partitioned_changefeed(
+    client,
+    base,
+    table,
+    debug_logs,
+    restart=None,
+    *,
+    feed_client=None,
+    stream_row=None,
+    rejected_cycle=None,
+):
     seeds = {f"{letter}-seed": {"phase": "snapshot"} for letter in "amz"}
     table_url = f"{base}/tables/{table}"
 
     def write(rows):
-        reply = client.post(
+        return client.post(
             f"{table_url}/batch",
             json={"inserts": rows, "sync_level": "write"},
             timeout=15,
         )
-        reply.raise_for_status()
 
-    write(seeds)
+    write(seeds).raise_for_status()
     table_state = client.get(table_url, timeout=10)
     table_state.raise_for_status()
     assert len(table_state.json()["shards"]) == 3
@@ -3271,13 +3280,21 @@ def _exercise_partitioned_changefeed(client, base, table, debug_logs, restart=No
     headers = {"Idempotency-Key": table}
 
     def call(method, url, **options):
-        return _changefeed_call(client, method, url, **options)
+        return _changefeed_call(feed_client or client, method, url, **options)
 
     enrollment = call("POST", feeds, headers=headers, json=definition).json()
     assert call("POST", feeds, headers=headers, json=definition).json() == enrollment
     feed = f"{feeds}/{enrollment['id']}"
     cursor = enrollment["cursor"]
-    write({"post-cut": {"phase": "stream"}})
+    if rejected_cycle is not None:
+        reply = write(rejected_cycle)
+        assert reply.status_code == 409 and reply.json()["code"] == "graph_cycle", (
+            reply.text,
+            debug_logs(),
+        )
+    if stream_row is None:
+        stream_row = {"phase": "stream"}
+    write({"post-cut": stream_row}).raise_for_status()
     delivered = set()
     for page_number in range(8):
         reply = call("GET", f"{feed}/events", params={"after": cursor, "limit": 1})
@@ -3307,7 +3324,7 @@ def _exercise_partitioned_changefeed(client, base, table, debug_logs, restart=No
         events = reply.json()["events"]
         if events:
             assert [(event["key"]["value"], event["after"]) for event in events] == [
-                ("post-cut", {"phase": "stream"})
+                ("post-cut", stream_row)
             ]
             break
         cursor = reply.headers["Antfly-Changefeed-Cursor"]
@@ -3443,10 +3460,14 @@ def _changefeed_call(client, method, url, *, timeout=15, **options):
     replay_safe = method == "GET" or (
         method == "POST" and options.get("headers", {}).get("Idempotency-Key")
     )
+    last_unavailable = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"{method} {url} exceeded the changefeed retry deadline")
+            raise TimeoutError(
+                f"{method} {url} exceeded the changefeed retry deadline "
+                f"(last response: {last_unavailable})"
+            )
         try:
             reply = client.request(
                 method, url, timeout=min(timeout, remaining), **options
@@ -3467,6 +3488,7 @@ def _changefeed_call(client, method, url, *, timeout=15, **options):
                 exc.add_note(reply.text[:2048])
                 raise
             return reply
+        last_unavailable = f"{reply.status_code}: {reply.text[:256]}"
         time.sleep(0.2)
 
 

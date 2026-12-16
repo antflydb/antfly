@@ -232,7 +232,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                 return error.InvalidBatchRequest;
             if (resolve.dag_source_acceptances.len != 0 and (raft_entry == null or
                 resolve.external_decision_owner == null or resolve.status != .committed or
-                resolve.completion_owner != null or resolve.replication_source_permit != null or req.restore_staging_scope != null))
+                resolve.replication_source_permit != null or req.restore_staging_scope != null))
                 return error.InvalidBatchRequest;
             const local_participant = try local_transaction_contract.participantIdForGroupScoped(alloc, table_name, group_id, req.restore_staging_scope, req.restore_staging_plan_id);
             defer alloc.free(local_participant);
@@ -252,6 +252,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                         if (resolve.source_purpose != null or resolve.source_scope != null) return error.InvalidBatchRequest;
                         return db.resolveExternalTransaction(.{
                             .completion_owner = binding,
+                            .dag_source_acceptances = resolve.dag_source_acceptances,
                             .txn_id = resolve.txn_id,
                             .owner = owner,
                             .status = resolve.status,

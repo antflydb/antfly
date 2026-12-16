@@ -166,6 +166,22 @@ pub fn requiresGraphRequestReceipt(bytes: []const u8) bool {
     return requiresMarker(bytes, "graph_request");
 }
 
+pub fn requiresGraphHistoryCompletion(bytes: []const u8) bool {
+    return requiresMarker(bytes, "@graph-commit-kind") and requiresMarker(bytes, "history_completion");
+}
+
+test "graph history requires a graph transaction and retained history" {
+    try std.testing.expect(requiresGraphHistoryCompletion(
+        \\{"admit":{"identity":{"kind":"graph_commit","history_completion":{}}}}
+    ));
+    try std.testing.expect(!requiresGraphHistoryCompletion(
+        \\{"admit":{"identity":{"kind":"session_commit","history_completion":{}}},"table_name":"graph_commit"}
+    ));
+    try std.testing.expect(!requiresGraphHistoryCompletion(
+        \\{"admit":{"identity":{"kind":"graph_commit","history_completion":null}}}
+    ));
+}
+
 pub fn requiresSqlPreparedCatalogCompletion(bytes: []const u8) bool {
     return requiresMarker(bytes, "catalog_complete") or requiresMarker(bytes, "catalog_participant");
 }
@@ -560,14 +576,15 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
             _ = try scanner.next();
             while (try scanner.peekNextTokenType() != .object_end) {
                 const key = try scanner.nextAllocMax(alloc, .alloc_if_needed, 1024);
-                const Marker = enum { none, present, non_null, empty_database, comment_action };
+                const Marker = enum { none, present, non_null, empty_database, literal };
                 const Match = struct {
                     fn keyKind(name: []const u8) Marker {
                         if (comptime std.mem.eql(u8, marker_name, "@sql-notifications")) {
                             inline for (.{ "notification_plan", "notification_control", "notification_generation", "notification_bind", "notification_offer", "notification_ack", "notification_gc" }) |notification| if (std.mem.eql(u8, name, notification)) return .non_null;
                             return .none;
                         }
-                        if (comptime std.mem.eql(u8, marker_name, "@catalog-resource-comments")) return if (std.mem.eql(u8, name, "action")) .comment_action else .none;
+                        if (comptime std.mem.eql(u8, marker_name, "@catalog-resource-comments")) return if (std.mem.eql(u8, name, "action")) .literal else .none;
+                        if (comptime std.mem.eql(u8, marker_name, "@graph-commit-kind")) return if (std.mem.eql(u8, name, "kind")) .literal else .none;
                         if (comptime std.mem.eql(u8, marker_name, "@sql-role-defaults")) {
                             if (std.mem.eql(u8, name, "principal_instance") or std.mem.eql(u8, name, "role_defaults_only") or std.mem.eql(u8, name, "database_id")) return .present;
                             if (std.mem.eql(u8, name, "database")) return .empty_database;
@@ -586,17 +603,18 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                     else => return error.InvalidMetadataTransitionEncoding,
                 };
                 if (marker == .present) return true;
-                if (marker == .comment_action and try scanner.peekNextTokenType() == .string) {
+                if (marker == .literal and try scanner.peekNextTokenType() == .string) {
+                    const expected = comptime if (std.mem.eql(u8, marker_name, "@graph-commit-kind")) "graph_commit" else "comment";
                     const value = try scanner.nextAllocMax(alloc, .alloc_if_needed, 1024);
-                    const comment = switch (value) {
-                        .string => |text| std.mem.eql(u8, text, "comment"),
+                    const matches = switch (value) {
+                        .string => |text| std.mem.eql(u8, text, expected),
                         .allocated_string => |text| blk: {
                             defer alloc.free(text);
-                            break :blk std.mem.eql(u8, text, "comment");
+                            break :blk std.mem.eql(u8, text, expected);
                         },
                         else => return error.InvalidMetadataTransitionEncoding,
                     };
-                    if (comment) return true;
+                    if (matches) return true;
                     continue;
                 }
                 if (marker == .empty_database and try scanner.peekNextTokenType() == .string) {

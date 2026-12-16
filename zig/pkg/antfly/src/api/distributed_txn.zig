@@ -1382,11 +1382,13 @@ pub const GeneratedDagSourceSeal = struct {
     seal: @FieldType(ExternalDagPreparation, "seal"),
 };
 
+const CompletionOwner = @import("completion_plan.zig").completion.RoutedOwner;
+
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     /// Schedule a recovery pass on the current owner of the selected shard.
     may_schedule: ?*const fn (*anyopaque, u64) anyerror!bool = null,
-    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
+    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
 };
 
@@ -1726,6 +1728,9 @@ pub const ExternalPreparation = struct {
             // The independent revision reservation is bound to the external
             // admission owner when the prepare packet is dispatched.
             intent.document_revision_handoff = null;
+            // Authority votes are built from sealed source packets after
+            // BEGIN. The frozen history plan contains the row input only.
+            intent.dag_domains = &.{};
             input.* = .{ .table_name = part.table_name, .group_id = part.group_id, .topology_epoch = part.topology_epoch, .intent = intent };
         }
         var history = (try coordinator.prepare(a, transaction_id, begin_timestamp, inputs, context)) orelse return;
@@ -1801,8 +1806,7 @@ pub const ExternalPreparation = struct {
         const has_dag_participants = for (self.manifest) |member| {
             if (member.dag != null) break true;
         } else false;
-        if (has_dag_participants and (identity.history_completion != null or authority.dag_preparation == null))
-            return error.GraphConstraintNotReady;
+        if (has_dag_participants and authority.dag_preparation == null) return error.GraphConstraintNotReady;
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
@@ -1918,6 +1922,12 @@ const ExternalFanoutTask = struct {
                     if (member.routed_owner.?.group_id == p.route.route.group_id) break at;
                 } else return error.InvalidParticipant;
                 const member = admission.participants[plan_index];
+                if (operation == .resolve and record.decision.?.status == .committed) {
+                    if (p.dag) |dag| if (dag.capturesSource()) {
+                        const port = resolver orelse return error.GraphConstraintNotReady;
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, member.routed_owner));
+                    };
+                }
                 var prepared_input: ?@import("antfly_local_sources").api_internal_batch.OwnedBatchRequest = null;
                 defer if (prepared_input) |*owned| owned.deinit(a);
                 var trigger_proof: ?[]const u8 = null;
@@ -1934,11 +1944,32 @@ const ExternalFanoutTask = struct {
                     },
                     .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => blk: {
                         const plan = &preparation.?.history.?.plan;
-                        prepared_input = try plan.prepare(a, plan_index);
+                        prepared_input = plan.prepare(a, plan_index) catch |err| {
+                            std.log.debug("history participant input rejected phase={s} group={} err={s}", .{ @tagName(operation), p.route.route.group_id, @errorName(err) });
+                            return err;
+                        };
                         var batch = prepared_input.?.req;
                         batch.transaction.?.prepare.external_decision_owner = owner;
                         batch.transaction.?.prepare.document_revision_handoff = preparation.?.participants.items[index].document_revision_handoff;
                         batch.transaction.?.prepare.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
+                        if (operation == .vote_dag_source or operation == .vote_dag_authority) {
+                            var intent = try db_mod.types.TransactionIntentRequest.fromBatch(batch);
+                            prepareDagVote(a, authority, record, p, owner, operation, &intent) catch |err| {
+                                std.log.debug("graph history vote planning failed phase={s} group={} err={s}", .{ @tagName(operation), p.route.route.group_id, @errorName(err) });
+                                return err;
+                            };
+                            if (operation == .vote_dag_authority and p.dag.?.capturesSource()) {
+                                const time = batch.timestamp_ns;
+                                const scheme = batch.document_version_scheme;
+                                batch = intent.asBatch(record.identity.txn_id, p.route.topology_epoch);
+                                batch.timestamp_ns = time;
+                                batch.document_version_scheme = scheme;
+                                batch.sync_level = .write;
+                            } else {
+                                batch.transaction.?.prepare.dag_domains = intent.dag_domains;
+                                batch.transaction.?.prepare.dag_source_provisional = intent.dag_source_provisional;
+                            }
+                        }
                         if (batch.trigger_receipts.len != 0) {
                             const minter = p.route.admission_trigger_minter orelse return error.SqlTriggerContextRequired;
                             batch = try @import("antfly_local_sources").sql_catalog.trigger_native_admission.seal(a, minter, p.route.route.group_id, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), batch);
@@ -1955,7 +1986,17 @@ const ExternalFanoutTask = struct {
                     } } },
                     else => unreachable,
                 };
-                return dispatch(authority.ptr, a, member, p, request, deadline);
+                dispatch(authority.ptr, a, member, p, request, deadline) catch |err| {
+                    std.log.debug("history participant dispatch failed phase={s} group={} err={s}", .{ @tagName(operation), p.route.route.group_id, @errorName(err) });
+                    return err;
+                };
+                if (operation == .vote_dag_source and request.transaction.?.prepare.dag_source_provisional) {
+                    sealDagVote(a, authority, record, p, owner) catch |err| {
+                        std.log.debug("graph history source seal failed group={} err={s}", .{ p.route.route.group_id, @errorName(err) });
+                        return err;
+                    };
+                }
+                return;
             }
         }
         switch (operation) {
@@ -1974,33 +2015,9 @@ const ExternalFanoutTask = struct {
                 var intent = preparation.?.participants.items[index].intentRequest();
                 intent.external_decision_owner = owner;
                 intent.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
-                if (operation == .vote_dag_authority) {
-                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
-                    const dag = p.dag.?;
-                    if (dag.capturesSource()) {
-                        intent = .{ .external_decision_owner = owner, .schema_version = intent.schema_version };
-                    }
-                    const domains = dag.domains;
-                    try checkDagPort(port.plan(port.ptr, a, p, record.identity.txn_id, record.participants, &intent.dag_domains));
-                    if (intent.dag_domains.len != domains.len) return error.GraphConstraintAttemptConflict;
-                    for (intent.dag_domains, domains) |vote, domain| {
-                        if (!std.mem.eql(u8, &vote.domain, &domain) or !std.mem.eql(u8, &vote.attempt.transaction, &record.identity.txn_id))
-                            return error.GraphConstraintAttemptConflict;
-                    }
-                } else if (p.dag) |dag| {
-                    intent.dag_domains = &.{};
-                    intent.dag_source_provisional = dag.capturesSource();
-                }
+                try prepareDagVote(a, authority, record, p, owner, operation, &intent);
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
-                if (intent.dag_source_provisional) {
-                    const seal: GeneratedDagSourceSeal = if (p.dag.?.publication_upload != null)
-                        authority.generated_source_seal orelse return error.GraphConstraintNotReady
-                    else ordinary: {
-                        const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
-                        break :ordinary .{ .ptr = port.ptr, .seal = port.seal };
-                    };
-                    try checkDagPort(seal.seal(seal.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp));
-                }
+                if (intent.dag_source_provisional) try sealDagVote(a, authority, record, p, owner);
             },
             .activate => try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{
                 .txn_id = record.identity.txn_id,
@@ -2020,7 +2037,7 @@ const ExternalFanoutTask = struct {
                     const durable_source = if (p.dag) |dag| dag.capturesSource() else false;
                     if (durable_source) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
-                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants));
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, null));
                     }
                 }
                 const request: TxnResolveRequest = .{
@@ -2041,6 +2058,37 @@ const ExternalFanoutTask = struct {
                 if (deadline) |limit| try worker.resolveGroupUntil(a, p.route.route.group_id, p.table_name, request, limit) else try worker.resolveGroupWithCancellation(a, p.route.route.group_id, p.table_name, request, .none);
             },
         }
+    }
+
+    fn prepareDagVote(a: std.mem.Allocator, authority: ExternalAuthority, record: ExternalRecord, participant: ExternalParticipant, owner: transactions_mod.ExternalDecisionOwner, operation: Operation, intent: *db_mod.types.TransactionIntentRequest) !void {
+        const dag = participant.dag orelse return;
+        if (operation != .vote_dag_authority) {
+            intent.dag_domains = &.{};
+            intent.dag_source_provisional = dag.capturesSource();
+            return;
+        }
+        const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+        if (dag.capturesSource()) {
+            // The second vote attaches authority to the sealed source
+            // without repeating its already prepared row intent.
+            intent.* = .{ .external_decision_owner = owner, .schema_version = intent.schema_version, .completion_owner = intent.completion_owner };
+        }
+        try checkDagPort(port.plan(port.ptr, a, participant, record.identity.txn_id, record.participants, &intent.dag_domains));
+        if (intent.dag_domains.len != dag.domains.len) return error.GraphConstraintAttemptConflict;
+        for (intent.dag_domains, dag.domains) |vote, domain| {
+            if (!std.mem.eql(u8, &vote.domain, &domain) or !std.mem.eql(u8, &vote.attempt.transaction, &record.identity.txn_id))
+                return error.GraphConstraintAttemptConflict;
+        }
+    }
+
+    fn sealDagVote(a: std.mem.Allocator, authority: ExternalAuthority, record: ExternalRecord, participant: ExternalParticipant, owner: transactions_mod.ExternalDecisionOwner) !void {
+        const seal: GeneratedDagSourceSeal = if (participant.dag.?.publication_upload != null)
+            authority.generated_source_seal orelse return error.GraphConstraintNotReady
+        else ordinary: {
+            const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+            break :ordinary .{ .ptr = port.ptr, .seal = port.seal };
+        };
+        try checkDagPort(seal.seal(seal.ptr, a, participant, record.identity.txn_id, owner, record.identity.begin_timestamp));
     }
 };
 
@@ -2313,8 +2361,13 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
                     if (index == 0 or (!native and !dag_handoff) or
                         record.nativeRetirementMask() & (@as(u64, 1) << @intCast(index)) != 0) continue;
-                    const id = try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
-                    defer a.free(id);
+                    // A history follower enlists the original coordinator
+                    // as its single durable roster member.
+                    const id = if (record.identity.history_completion) |admission|
+                        (try admission.coordinatorMember()).locator
+                    else
+                        try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
+                    defer if (record.identity.history_completion == null) a.free(id);
                     const acknowledged = single: {
                         const callback = worker.vtable.acknowledge_group orelse break :single false;
                         callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{

@@ -65,6 +65,7 @@ pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
         .apply_sql_prepared_transaction => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresReplicatedSubscriptionDecoder(bytes)) break :blk topology_protocol.replicated_subscription_version;
+            if (wire.requiresGraphHistoryCompletion(bytes)) break :blk topology_protocol.graph_history_completion_version;
             break :blk wire.sqlPreparedPublicationDecoder(bytes);
         },
         .apply_table_topology => |topology| switch (topology) {
@@ -85,7 +86,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
         restore_activation_decoder_version
     else switch (version) {
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
-        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.native_schema_migration_version, topology_protocol.native_fk_loss_version, topology_protocol.native_initial_fk_receipt_version, topology_protocol.native_initial_fk_cancel_version, topology_protocol.native_initial_fk_adoption_version, topology_protocol.native_initial_fk_provision_recovery_version, topology_protocol.native_initial_fk_forward_recovery_version, topology_protocol.native_initial_fk_image_replacement_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version => version,
+        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.native_schema_migration_version, topology_protocol.native_fk_loss_version, topology_protocol.native_initial_fk_receipt_version, topology_protocol.native_initial_fk_cancel_version, topology_protocol.native_initial_fk_adoption_version, topology_protocol.native_initial_fk_provision_recovery_version, topology_protocol.native_initial_fk_forward_recovery_version, topology_protocol.native_initial_fk_image_replacement_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,
         else => null,
     };
 }

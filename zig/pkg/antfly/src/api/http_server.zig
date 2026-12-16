@@ -1866,6 +1866,7 @@ pub const ApiHttpServerConfig = struct {
     native_history_decision: ?@import("history_decision_operations.zig").Port = null,
     native_history_owner: ?@import("history_owner_operations.zig").Port = null,
     routed_history_owner: ?@import("history_owner_operations.zig").Port = null,
+    routed_completion_recovery: ?@import("completion_recovery.zig").Recovery = null,
     native_split_cut: ?@import("topology_history_operations.zig").Split.Port = null,
     native_merge_cut: ?@import("topology_history_operations.zig").Merge.Port = null,
     native_artifact_history: ?@import("artifact_history_operations.zig").Port = null,

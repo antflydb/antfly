@@ -34002,8 +34002,12 @@ pub const DB = struct {
         row_policy_lease: ?*const row_policy_gate_mod.Gate.Lease,
         atomic_execution: ?*NativeAtomicExecution,
     ) !backend_erased_mod.Ticket {
-        if (incoming_req.dag_domains.len != 0 and (atomic_execution != null or incoming_req.restore_staging_scope != null or
-            incoming_req.completion_owner != null or (incoming_req.external_decision_owner != null and ordered_receipt == null))) return error.InvalidBatchRequest;
+        if (incoming_req.dag_domains.len != 0) {
+            const external_vote = incoming_req.external_decision_owner != null;
+            if (atomic_execution != null or incoming_req.restore_staging_scope != null or
+                (incoming_req.completion_owner != null and !external_vote) or
+                (external_vote and ordered_receipt == null)) return error.InvalidBatchRequest;
+        }
         var req = incoming_req;
         const capture_input: ?@import("logical_replication_outbox.zig").Preparation = if (req.publication_capture) |demand| capture: {
             const ordered = ordered_receipt orelse return error.LogicalPublicationTransactionRequired;
@@ -34028,7 +34032,14 @@ pub const DB = struct {
             };
         } else null;
         const dag_source_input_digest: ?[32]u8 = if (req.dag_source_provisional) digest: {
-            const encoded = try @import("../../api/batch_internal.zig").encodeBatchRequest(self.alloc, req.asBatch(txn_id, 0));
+            // The retained-history owner independently binds the input.
+            // Keep the graph source seal stable across protocol attachment.
+            var source_input = req;
+            source_input.completion_owner = null;
+            source_input.external_vote_admitted_at_ns = 0;
+            source_input.completion_ordinary_producer = false;
+            source_input.completion_input_digest = null;
+            const encoded = try @import("../../api/batch_internal.zig").encodeBatchRequest(self.alloc, source_input.asBatch(txn_id, 0));
             defer self.alloc.free(encoded);
             var hash: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(encoded, &hash, .{});
@@ -34054,6 +34065,12 @@ pub const DB = struct {
             }
             var manager = try self.core.initTxnManager();
             defer manager.deinit();
+            // An authority vote can augment an already sealed source. Its
+            // graph evidence must be checked even when the row input exists.
+            const completion_prepared = if (req.completion_owner != null and req.dag_domains.len != 0)
+                null
+            else
+                try manager.completionPrepareProducerStatus(txn_id, req.completion_input_digest, source_purpose, req.completion_owner, req.completion_source_scope, req.completion_ordinary_producer, req.completion_legacy_producer);
             if (dag_source_input_digest) |digest| {
                 if (try manager.dagSourcePrepareStatus(txn_id, req.external_decision_owner.?, digest)) {
                     var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
@@ -34062,13 +34079,13 @@ pub const DB = struct {
                     return backend_erased_mod.Ticket.alreadyDurable();
                 }
             }
-            if (try manager.completionPrepareProducerStatus(txn_id, req.completion_input_digest, source_purpose, req.completion_owner, req.completion_source_scope, req.completion_ordinary_producer, req.completion_legacy_producer)) |prepared| {
+            if (completion_prepared) |prepared| {
                 if (ordered_receipt == null) {
                     var read = try self.core.store.beginReadTxn();
                     defer read.abort();
                     _ = try @import("../source_authority.zig").require(&read, .native, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
                 }
-                if (prepared) {
+                if (prepared and !req.dag_source_provisional) {
                     // Keep first materialized images; only this actual entry's
                     // applied marker advances on a fresh ordered retry.
                     if (ordered_receipt) |identity| {

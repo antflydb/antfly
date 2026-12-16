@@ -501,6 +501,7 @@ fn AdapterFor(comptime Group: type) type {
                 if (required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
+                    required_version != topology_protocol.graph_history_completion_version and
                     required_version != topology_protocol.transaction_sessions_version and
                     required_version != topology_protocol.index_delivery_version and
                     required_version != topology_protocol.quepaxa_index_receipt_version and

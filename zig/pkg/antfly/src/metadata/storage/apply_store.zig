@@ -65910,6 +65910,9 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and
             @import("../schema_reader_wire.zig").requiresGraphRequestReceipt(row.value))
             required_version = @max(required_version, topology_protocol.graph_request_receipt_version);
+        if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and
+            @import("../schema_reader_wire.zig").requiresGraphHistoryCompletion(row.value))
+            required_version = @max(required_version, topology_protocol.graph_history_completion_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(row.value))
             required_version = @max(required_version, topology_protocol.sql_catalog_completion_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedPublicationTerminal(row.value))

@@ -2218,7 +2218,9 @@ pub const RaftTableApplyStateMachine = struct {
         primary_effect_absent: ?*bool,
     ) !void {
         const protocol = @import("../common/data_raft_protocol.zig");
-        const required_protocol = if (history_commit_time_ns != null)
+        const required_protocol = if (protocol.dagHistoryCompletion(req))
+            protocol.batch_dag_history_completion_protocol_version
+        else if (history_commit_time_ns != null)
             @import("history_clock_entry.zig").required_protocol_version
         else
             protocol.withExactEnvelopeFloor(try protocol.completionProtocolVersion(self.alloc, req), exact_prepare);
@@ -10224,6 +10226,7 @@ pub const DataServer = struct {
         api_server_cfg.native_history_decision = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyDecisionOperation } else null;
         api_server_cfg.native_history_owner = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyOwnerOperation } else null;
         api_server_cfg.routed_history_owner = if (api_server_cfg.native_history_owner != null) self.historyOwnerPort() else null;
+        api_server_cfg.routed_completion_recovery = if (api_server_cfg.native_history_owner != null) self.completionRecovery() else null;
         api_server_cfg.native_history_publication = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPublicationOperation } else null;
         api_server_cfg.native_history_roots = if (linked_storage and (self.data_raft != null or self.remote_metadata != null)) self.historyRootsSource() else null;
         api_server_cfg.backend_runtime = self.backend_runtime;
@@ -19912,12 +19915,12 @@ pub const DataServer = struct {
         return leadership.isLocalLeader(group);
     }
 
-    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) DagKernelAbi.Status {
-        resolveDurableDagSourceImpl(ptr, alloc, table, fence, transaction, owner, commit_version, participants) catch |err| return DagKernelAbi.statusFromError(err);
+    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant, completion_owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "completion_owner")) DagKernelAbi.Status {
+        resolveDurableDagSourceImpl(ptr, alloc, table, fence, transaction, owner, commit_version, participants, completion_owner) catch |err| return DagKernelAbi.statusFromError(err);
         return .ok;
     }
 
-    fn resolveDurableDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
+    fn resolveDurableDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant, completion_owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "completion_owner")) !void {
         if (commit_version == 0) return error.InvalidBatchRequest;
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const source_route = activationRouteForFence(fence);
@@ -20008,6 +20011,7 @@ pub const DataServer = struct {
                 .status = .committed,
                 .commit_version = commit_version,
                 .external_decision_owner = owner,
+                .completion_owner = completion_owner,
                 .dag_source_acceptances = acceptances,
             } },
         }, budget.token()) catch |err| return classifyDagEvidenceError(&budget, err);
@@ -21563,6 +21567,9 @@ pub const DataServer = struct {
     }
 
     pub fn raftBatchRequestForActiveProtocol(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (protocol.dagHistoryCompletion(req) and active_protocol_version < protocol.batch_dag_history_completion_protocol_version)
+            return error.Unavailable;
         if (batchRequiresDagConstraintProtocol(req) and active_protocol_version < @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version)
             return error.Unavailable;
         if (req.transaction) |mutation| if (mutation == .prepare and mutation.prepare.completion_owner != null) {
@@ -21618,6 +21625,9 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (protocol.dagHistoryCompletion(req))
+            required = @max(required, protocol.batch_dag_history_completion_protocol_version);
         if (req.online_source) |command| {
             if (command == .seal_dag_handoff)
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_seal_protocol_version);

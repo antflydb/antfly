@@ -101,7 +101,18 @@ pub const batch_dag_producer_fence_protocol_version: u16 = 92;
 pub const batch_dag_manifest_scan_protocol_version: u16 = 93;
 pub const batch_dag_donor_merge_protocol_version: u16 = 94;
 pub const batch_subscription_ordered_image_protocol_version: u16 = 95;
-pub const batch_protocol_version: u16 = batch_subscription_ordered_image_protocol_version;
+/// DAG votes and source resolutions can carry a retained-history owner.
+pub const batch_dag_history_completion_protocol_version: u16 = 96;
+pub const batch_protocol_version: u16 = batch_dag_history_completion_protocol_version;
+
+pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
+    return switch (req.transaction orelse return false) {
+        .prepare => |prepare| prepare.completion_owner != null and
+            (prepare.dag_source_provisional or prepare.dag_domains.len != 0),
+        .resolve => |resolve| resolve.completion_owner != null and resolve.dag_source_acceptances.len != 0,
+        else => false,
+    };
+}
 
 pub fn replicationSourceProtocol(req: @import("antfly_local_sources").storage_db_types.BatchRequest) ?u16 {
     const permit = req.replicationSourcePermit() orelse return null;

@@ -4420,6 +4420,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_catalog_completion_version;
     if (command == .apply_sql_prepared_transaction) {
         const wire = @import("schema_reader_wire.zig");
+        if (wire.requiresGraphHistoryCompletion(command.apply_sql_prepared_transaction))
+            return metadata_topology_protocol.graph_history_completion_version;
         if (wire.requiresReplicatedSubscriptionDecoder(command.apply_sql_prepared_transaction))
             return metadata_topology_protocol.replicated_subscription_version;
         const publication = wire.sqlPreparedPublicationDecoder(command.apply_sql_prepared_transaction);

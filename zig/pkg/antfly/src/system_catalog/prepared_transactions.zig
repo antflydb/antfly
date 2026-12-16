@@ -284,6 +284,7 @@ pub const Identity = struct {
 
     pub fn minimumDecoderVersion(self: Identity) u16 {
         const protocol = @import("../metadata/topology_protocol.zig");
+        if (self.kind == .graph_commit and self.history_completion != null) return protocol.graph_history_completion_version;
         if (self.graph_request != null) return protocol.graph_request_receipt_version;
         if (self.kind == .graph_commit) return protocol.graph_external_commit_version;
         if (self.history_completion != null) return protocol.sql_external_completion_version;
@@ -350,7 +351,7 @@ pub const Identity = struct {
         try validateGid(self.gid);
         if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or self.session.?.connection_id == null)) return error.InvalidCatalogMutation;
         if (self.kind == .graph_commit and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
-            self.history_completion != null or self.catalog_participant != null))
+            self.catalog_participant != null))
             return error.InvalidCatalogMutation;
         if (self.autoCommit() and self.commit_sync_level == .propose) return error.InvalidCatalogMutation;
         if (self.kind == .named and self.commit_sync_level != .write) return error.InvalidCatalogMutation;
