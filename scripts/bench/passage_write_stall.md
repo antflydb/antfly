@@ -7678,3 +7678,27 @@ before the watchdog fired. The remaining shutdown blocker is unknown.
 There were no logged capacity errors or container OOM kills in that arm.
 Keep the feature opt-in. Repeat with the same initial serving generation
 and check progress through publication before considering a default.
+
+### Synthetic contention and shutdown diagnostics
+
+Start from one stopped synthetic preload per binary. Use `--from-preload`
+with that directory for each arm. Add `--read-burst 8 --profile-reads` to
+schedule eight readers every half second and record dense route counters.
+This is a stress diagnostic at 16 requests/s. Keep the default 2 requests/s
+and profiling off for qualification. Compare ordered ID digests with the
+preload and check scope independently. A route change can alter ranking
+even with an unchanged serving table. It still fails strict equality.
+
+In a profiled 16,384-row filtered preload with 768 dimensions, seed 721
+and unique payloads on 856c0c469d, the control and scan-rotation arms
+together changed 57 rankings. All changes came from exact filtered scans.
+Every exact result agreed with exhaustive squared L2 over the eligible
+half of the generated rows. HBC reranks could hit 20 cached vectors while
+the exact route loaded 8,192 vectors. Compare the route counts and timings
+before attributing a latency difference to storage scheduling.
+
+For a separate shutdown probe, replace `--verify-replacement` with
+`--stop-after-ack`. The harness samples indexed rows and sequences after
+the last acknowledgement and stops without waiting for catch-up. Check
+the shutdown exit code and elapsed seconds. This deliberately incomplete
+run cannot establish convergence or restart correctness.
