@@ -35783,6 +35783,32 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const fuse_heads = fused_head_shape and !layer.shares_kv and
             (use_layer_planned_block_scope or kv_suffix_dest == null) and
             !getenvBool("ANTFLY_METAL_DISABLE_FUSED_QKV_HEADS");
+        // A MoE layer's head kernel also stores K and V into the paged cache.
+        if (fuse_heads and layer.moe != null and !use_layer_planned_block_scope and
+            !getenvBool("ANTFLY_METAL_DISABLE_FUSED_CACHE_HEADS"))
+        {
+            try attention_setup_plan.endActiveScope();
+            return self.runActiveA4bMoeLayerDeviceMt(
+                request,
+                layer,
+                layer_index,
+                q_projected,
+                k_projected,
+                v_projected,
+                residual_mt,
+                attention,
+                ple_input_for_block,
+                output_scale_value,
+                .{
+                    .q_slot = q_norm_slot,
+                    .k_slot = layer.k_head_norm_slot orelse return null,
+                    .rotary_width = layer.rope_active_dim,
+                    .theta = layer.rope_theta,
+                    .freq_scale = request.rope_freq_scale,
+                    .v_eps = request.norm_eps,
+                },
+            );
+        }
         if (fuse_heads) {
             // Each logical op advances the graph plan once, including a clean pre-encode decline.
             for (0..3) |_| _ = attention_setup_plan.beforeNext();
@@ -35987,6 +36013,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 attention,
                 ple_input_for_block,
                 output_scale_value,
+                null,
             );
         }
         var kv_suffix_written = false;

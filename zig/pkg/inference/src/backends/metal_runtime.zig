@@ -3532,13 +3532,22 @@ pub const PrefillSplitHeads = extern struct {
     query_scale: f32,
 };
 pub extern fn antfly_metal_prefill_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
+pub extern fn antfly_metal_qkv_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
+extern fn antfly_metal_rms_norm_slot_buffer(runtime: ?*RawMetalDecodeRuntime, slot: usize, handle: *?*anyopaque, bytes: *usize) bool;
+
+/// A prepared norm slot's weight buffer as a head-kernel view.
+pub fn rmsNormSlotView(runtime: ?*RawMetalDecodeRuntime, slot: usize) ?HeadBufferView {
+    var handle: ?*anyopaque = null;
+    var bytes: usize = 0;
+    if (!antfly_metal_rms_norm_slot_buffer(runtime, slot, &handle, &bytes)) return null;
+    return .{ .handle = handle, .offset = 0, .bytes = bytes };
+}
 pub extern fn antfly_metal_append_prefill_split_heads(runtime: *RawMetalDecodeRuntime, slot: usize, keys: *anyopaque, key_offset: usize, values: *anyopaque, value_offset: usize, total: usize, rows: usize, kv_heads: usize, width: usize, position_offset: usize, table: [*]const u32, blocks: usize, page: usize, heads: *const PrefillSplitHeads) c_int;
 extern fn antfly_metal_qkv_heads_available(runtime: ?*RawMetalDecodeRuntime) bool;
-extern fn antfly_metal_qkv_heads_geometry_supported(heads: u32, kv_heads: u32, width: u32, rotary_width: u32) bool;
-
+/// The fused head kernel's geometries, from its description (C rechecks them).
 pub fn qkvHeadsGeometrySupported(heads: usize, kv_heads: usize, width: usize, rotary_width: usize) bool {
     if (heads > std.math.maxInt(u32) or kv_heads > std.math.maxInt(u32) or width > std.math.maxInt(u32) or rotary_width > std.math.maxInt(u32)) return false;
-    return antfly_metal_qkv_heads_geometry_supported(@intCast(heads), @intCast(kv_heads), @intCast(width), @intCast(rotary_width));
+    return @import("antfly_tile").qkv_heads.supported(@intCast(heads), @intCast(kv_heads), @intCast(width), @intCast(rotary_width));
 }
 extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32) c_int;
 
