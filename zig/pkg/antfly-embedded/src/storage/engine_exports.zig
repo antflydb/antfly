@@ -1755,6 +1755,15 @@ fn search(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.
     return .{ .value = self.search(alloc, received) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn tryStatementAggregation(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.Outcome(?db.SearchWithCapturedRequestResult) {
+    var source = req.native_key_predicate;
+    var received = req;
+    if (source) |*predicate| received.native_key_predicate = predicate.receiver();
+    var result = self.tryStatementAggregation(alloc, received) catch |err| return .{ .failure = .init(@errorName(err)) };
+    if (result) |*captured| captured.request.native_key_predicate = req.native_key_predicate;
+    return .{ .value = result };
+}
+
 fn searchWithCapturedRequest(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.Outcome(db.SearchWithCapturedRequestResult) {
     var source = req.native_key_predicate;
     var received = req;

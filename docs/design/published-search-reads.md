@@ -102,7 +102,35 @@ Cross-process acquisition and Lake background readers remain open.
 - [ ] Profile the read-only deficit and compare optimized builds at matched load. Bound memory and disk retention and verify recovery after restart.
 - [ ] Once storage evidence holds, remove normal Sources index probes, generation comparisons and consistency retries. Verify compatibility with older servers.
 - [ ] Keep publication and authorization in Colony. Verify JobsAF scheduling, progress, partial import recovery and provider permission renewal.
+- [x] Verify the shared client contract locally. Main’s stripped grepaf passed terminal and JSON checks against the Sources HTTP handler and a simulated two-shard response, with one scoped query per invocation. Nectar passed 23 hosted checks. Colony passed 78 distinct fixture checks. See Colony `docs/dev/connected-source-search.md` for revisions and scope. These consumers are shared across engine branches.
 - [ ] Verify grepaf and Nectar use public search and freshness diagnostics. Test Engineering, private Drive, Gmail, Calendar and delegated Slack across users. Separate confirmed production findings from local reproductions.
+
+### Statement admission and execution
+
+The local owner selects the executor before ranking. It can decline an
+implicit request when the shape requires the leased executor. An explicit
+published request must propagate an unsupported shape. Once a reader has
+been acquired, a failed scoped predicate, ranking pass or reduction must
+propagate its error. Waiting for a minimum revision only applies while
+acquiring a compatible reader. Retrying a failed reduction can otherwise
+switch revisions after the caller's requested frontier was already met.
+
+On main `5fd9ae5f29` and v0.3.x `657e777b97`, a synthetic failure after
+ranking caused both Lite and LSM to return a second executor's result.
+Each stripped storage run reported 33 passes and two failures
+(`TestUnexpectedLegacyRetry`). With fallback limited to capture, each
+passed all 35 tests with zero leaks or skips. The test consumes a one-shot
+error so a retry cannot accidentally look like error propagation.
+This is local evidence of an executor selection defect. It does not
+establish which error occurred on a hosted request.
+
+The aggregation API asks the owner for an optional statement result.
+Only a decline before execution lets an implicit request use a lease.
+The native interface now has a matching entry and descriptor version
+88 on main and 46 on v0.3.x. Rebuild the storage archive with its consumer.
+Both branches passed the four focused ranked API tests, including an
+unsupported offset, a late reduction failure and a normal two-owner query.
+These tests exercise the embedded path, not a separately linked archive.
 
 ### Distributed publication evidence
 

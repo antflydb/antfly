@@ -1967,18 +1967,14 @@ fn tryStatementAggregations(db: *db_mod.DB, alloc: std.mem.Allocator, req: db_mo
         req.dense_queries.len > 1 or (req.dense != null and (req.full_text != null or req.full_text_queries.len != 0 or req.dense_queries.len != 0)) or req.profile or
         (req.limit == 0 and (req.dense_queries.len != 0 or req.dense != null))) return null;
     if (req.read_mode != null and req.read_mode != .published and req.read_mode != .at_least) return null;
-    var probe = req;
-    if (probe.read_mode == null) probe.read_mode = .published;
-    var captured = db.searchWithCapturedRequest(alloc, probe) catch |err| switch (err) {
-        error.UnsupportedQueryRequest => if (req.read_mode == null) return null else return err,
-        else => return err,
+    var captured = (try db.tryStatementAggregation(alloc, req)) orelse {
+        if (req.read_mode != null) return error.UnsupportedQueryRequest;
+        return null;
     };
     if (captured.result.statement_aggregations.len == 0) {
         captured.result.deinit();
-        if (req.read_mode == null) return null;
         return error.UnsupportedQueryRequest;
     }
-    captured.request.read_mode = req.read_mode;
     return .{ .request = captured.request, .result = captured.result };
 }
 
@@ -31808,6 +31804,17 @@ fn implementationTests() type {
                 \\{"total":{"type":"sum","field":"n"}}
                 ,
             };
+            {
+                var unsupported = base;
+                unsupported.offset = 1;
+                try std.testing.expect(try tryStatementAggregations(&database, a, unsupported) == null);
+                unsupported.read_mode = .published;
+                try std.testing.expectError(error.UnsupportedQueryRequest, tryStatementAggregations(&database, a, unsupported));
+                db_mod.DB.test_statement_reduction_error = error.UnsupportedQueryRequest;
+                defer db_mod.DB.test_statement_reduction_error = null;
+                try std.testing.expectError(error.UnsupportedQueryRequest, tryStatementAggregations(&database, a, base));
+                try std.testing.expect(db_mod.DB.test_statement_reduction_error == null);
+            }
             const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false };
             for ([_]Case{
                 .{ .text = true, .vector = false, .total = 5 },
