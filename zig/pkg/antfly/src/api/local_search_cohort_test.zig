@@ -379,8 +379,21 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         ,
     });
     defer alloc.free(bounded_json);
-    var bounded = try query_api.parseQueryRequest(alloc, null, "docs", bounded_json);
+    var bounded = try query_api.parsePublicQueryRequest(alloc, null, "docs", bounded_json);
     defer bounded.deinit(alloc);
+    // Follow the public HTTP planner through active-index selection before
+    // testing admission. A schema with a default text index must still
+    // select primary readers for this bounded hourly aggregation.
+    const routing = @import("tables.zig");
+    try routing.routeQueryRequestToActiveReadIndex(alloc, &.{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = "{\"version\":0}",
+        .indexes_json = routing.default_indexes_json,
+        .placement_role = "data",
+    }, &bounded.req);
+    try std.testing.expect(bounded.req.primary_text_index_name == null);
+    try std.testing.expect(bounded.req.index_name == null);
     const hour_req = try primary_routes.rankedShardRequest(alloc, bounded.req) orelse return error.ExpectedTemporalReduction;
     // Fold on the remote owner. Reopening a live primary here would lose
     // two cells after the writes below.

@@ -5728,28 +5728,34 @@ pub const DB = struct {
 
     // A worker may be satisfying a synchronous writer. Do not reacquire
     // database apply admission here. The requested primary is already pinned.
-    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) void {
+    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) enum { done, busy } {
         const manager = ctx.index_manager;
-        if (!manager.catalog_mutex.tryLockShared()) return;
+        if (!manager.catalog_mutex.tryLockShared()) return .busy;
         defer manager.catalog_mutex.unlockShared();
-        const entry = manager.textIndexEntry(name) orelse return;
+        const entry = manager.textIndexEntry(name) orelse return .done;
         defer if (entry.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision, entry.text_group.load(.acquire));
-        const pin = entry.takePendingThrough(revision) orelse {
+        if ((entry.pendingRevision() orelse std.math.maxInt(u64)) > revision) {
             seedPrimaryCut(ctx, entry, revision) catch {};
-            return;
-        };
+            return .done;
+        }
+        // A missed try-lock is not a consumed replay boundary. Leave the
+        // primary in the single coalescing slot until both locks are held.
+        // Never wait here for a writer that may be waiting on this worker.
+        if (!entry.apply_mutex.tryLock()) return .busy;
+        defer entry.apply_mutex.unlock();
+        if (!entry.analysis_mutex.tryLockShared()) return .busy;
+        defer entry.analysis_mutex.unlockShared();
+        const pin = entry.takePendingThrough(revision) orelse return .done;
         defer pin.release();
         // Never combine a skipped primary boundary with later postings.
-        if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or !entry.apply_mutex.tryLock()) return;
-        defer entry.apply_mutex.unlock();
-        if (!entry.analysis_mutex.tryLockShared()) return;
-        defer entry.analysis_mutex.unlockShared();
-        if (entry.projection_revision != pin.binding.projection or entry.instance_id != pin.binding.instance) return;
-        if (manager.textCutPressure()) return;
-        const view = entry.persistent.writer.acquireStatementSnapshot() catch return;
+        if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or
+            entry.projection_revision != pin.binding.projection or entry.instance_id != pin.binding.instance or
+            manager.textCutPressure()) return .done;
+        const view = entry.persistent.writer.acquireStatementSnapshot() catch return .done;
         defer view.release();
         // The consuming statement checks schema, root and current visibility.
         entry.publishCut(manager.alloc, &pin.primary, view, revision, pin.identity, pin.binding);
+        return .done;
     }
 
     // Replay has released its watermark mutex. Never wait for apply here:
@@ -5893,14 +5899,15 @@ pub const DB = struct {
 
     fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64) void {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
-        refreshTextCut(ctx, index_name, applied_sequence);
+        const text_attempt = refreshTextCut(ctx, index_name, applied_sequence);
         // A try-lock miss must not silently consume the only completion
         // edge. Retry after status publication with all leases released.
         // Never park a worker behind a writer waiting for this watermark.
         const attempt = refreshHybridCut(ctx, index_name, applied_sequence);
-        defer if (attempt == .busy) {
-            _ = refreshHybridCut(ctx, index_name, applied_sequence);
-        };
+        defer {
+            if (text_attempt == .busy) _ = refreshTextCut(ctx, index_name, applied_sequence);
+            if (attempt == .busy or text_attempt == .busy) _ = refreshHybridCut(ctx, index_name, applied_sequence);
+        }
         // The executor invokes this only after persistence, publishing its live
         // applied watermark, and releasing its mutex. Dense lifecycle status
         // must be captured at this post-watermark boundary: the preceding
@@ -127203,6 +127210,15 @@ test "published text query pins primary while a writer replaces it" {
         try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"last\",\"tenant\":\"archive\"}" }}, .sync_level = .write });
         try std.testing.expectError(error.IndexRebuilding, db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1 }));
         requested = db.core.nextDerivedSequence();
+        // Contention on the completion edge must leave the exact primary
+        // available for replay even when the next write supersedes it.
+        {
+            const entry = db.core.textIndexEntry("text").?;
+            try std.testing.expect(entry.apply_mutex.tryLock());
+            defer entry.apply_mutex.unlock();
+            try std.testing.expect(DB.refreshTextCut(db.async_context, "text", requested) == .busy);
+            try std.testing.expectEqual(@as(?u64, requested), entry.pendingRevision());
+        }
         // Move the primary past the requested boundary before the worker
         // even opens its cursor. No reader can seed an intermediate view.
         try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"later\",\"tenant\":\"changed\"}" }}, .sync_level = .write });

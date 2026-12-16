@@ -141,6 +141,31 @@ Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`
 from `zig`. Both branches passed 12 coordinator cases and two contract
 tests without skips or leaks. This is separate from server qualification.
 
+### Storage and routing qualification, December 16
+
+Run each target with `zig build <target> -Dstrip=true -j1 --summary all`
+in `zig/`. The following passed on both branches with no skips or leaks.
+
+- [x] `antfly-api-ranked-cohort-test` (14). Parse the public hourly
+  request and apply schema routing with a default full-text index before
+  testing pinned acceleration and exact fallback.
+- [x] `antfly-storage-db-text-query-test` (48). Contend on the replay
+  completion lock with a primary queued, then advance the primary and
+  require the selected postings and original row to publish together.
+  Preserve a single pending slot and recheck after status notification.
+  A longer contention interval still needs sustained qualification.
+- [x] `lake-native-source-test` (14). Reopen a sparse checkpoint in a
+  new scratch directory and publish a second checkpoint. Before the fix
+  the LSM parent sync reached above the overlay on main and failed with
+  `InvalidNativeLakeFileRoot`. Ignore only scratch ancestor syncs. Reject
+  sibling syncs and ordinary file reads above the root.
+- [ ] Prove public hybrid retrieval, projection and an aggregate over the
+  entire candidate set across a real Lake generation replacement. Run
+  `test_lake_sql.py -k native_remote_incremental_generations`.
+- [ ] Qualify the complete HTTP binary. The v0.3.x storage client was
+  missing the policy lease operation used by temporal reads. Match the
+  versioned main contract and validate policy after releasing admission.
+
 ### Cross-shard review and open gates
 
 The first main public binary with the kernel temporal callback (before
@@ -154,8 +179,15 @@ The bounded 16-shard run produced 56 materialized responses, 22 HTTP
 422s and two HTTP 503s. The backfill and both single-shard controls
 passed. Replaying the four-shard quiet request against this same binary
 with a mandatory shard-observation check failed with
-`missing_shard_proof`. These are pre-fix observations. The subsequent
-standalone routing edits and v0.3.x server have not been qualified.
+`missing_shard_proof`. The main server at `520cb8db6e` then built with
+`zig build antfly -Dstrip=true -j1`. Running
+`pytest -q e2e/antfly/test_hourly_statement.py` against it passed four
+controls and failed all four multi-owner cases before concurrent writes.
+A reduced 96-row case also lacked shard observations for unbounded
+reads and returned HTTP 422 for bounded reads. The HTTP schema router
+binds the default text index for match-all, which excludes the resulting
+request from primary reduction. Test shared admission through schema
+routing and require the full workload before closing this gate.
 
 - [ ] Verify standalone routing on both branches. A non-replicated local
   owner has no frozen Raft proof. Admit a local cohort only under explicit
