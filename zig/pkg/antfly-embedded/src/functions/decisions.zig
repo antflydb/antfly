@@ -21,6 +21,7 @@ const generating = @import("antfly_generating");
 const constrained = @import("antfly_structured");
 pub const Json = std.json.Value;
 pub const Input = @import("decision_input.zig").Input;
+const gemini = @import("gemini.zig");
 /// Request-arena-owned wire payload; adapters supply transport metadata along
 /// with their body so the shared executor is independent of vendor formats.
 pub const WirePayload = struct {
@@ -31,7 +32,7 @@ pub const WirePayload = struct {
     content_type: []const u8 = "application/json",
     headers: []const [2][]const u8 = &.{},
 };
-pub const Provider = enum { antfly, jev, openai, cloudflare };
+pub const Provider = enum { antfly, jev, openai, cloudflare, gemini, vertex };
 pub const Kind = enum { choice, multi_choice, score, noul };
 pub const Function = enum { ai_decide, ai_choice, ai_score, ai_probability };
 pub const Capabilities = struct {
@@ -57,7 +58,10 @@ pub const cascade_contract = contract.cascade;
 /// Configured decider names cannot contain it.
 pub const cascade_stage_separator = '#';
 pub fn capabilities(provider: Provider) Capabilities {
-    return .{ .max_levels = if (provider == .antfly) 64 else 10, .images = provider != .antfly, .messages = provider != .antfly };
+    return .{ .max_levels = switch (provider) {
+        .antfly, .gemini, .vertex => 64,
+        .jev, .openai, .cloudflare => 10,
+    }, .images = provider != .antfly, .messages = provider != .antfly };
 }
 pub const RateLimit = struct {
     pacing: ?enum { token_bucket, completion } = null,
@@ -101,6 +105,10 @@ pub const DeciderConfig = struct {
     api_key: ?[]const u8 = null,
     account_id: ?[]const u8 = null,
     gateway_id: ?[]const u8 = null,
+    /// Vertex AI only. The project defaults to the one named by the credentials.
+    project_id: ?[]const u8 = null,
+    location: ?[]const u8 = null,
+    credentials_path: ?[]const u8 = null,
     max_rows: u32 = 10000,
     max_input_tokens: u64 = 1000000,
     /// Operator-supplied upper bound for one image's token contribution for
@@ -120,7 +128,7 @@ pub const DeciderConfig = struct {
         }
         const qualified = std.mem.startsWith(u8, self.model, "connections/");
         if (qualified) {
-            if (self.decision_method != .typed or self.url.len != 0 or self.api_key != null or self.account_id != null or self.gateway_id != null) return error.InvalidDeciderConfig;
+            if (self.decision_method != .typed or self.url.len != 0 or self.api_key != null or self.account_id != null or self.gateway_id != null or self.project_id != null or self.location != null or self.credentials_path != null) return error.InvalidDeciderConfig;
         } else if (self.provider == .cloudflare) {
             if (self.account_id == null or self.decision_method != .typed) return error.InvalidDeciderConfig;
             if (!std.mem.eql(u8, self.model, "@cf/cloudflare/clef") and !std.mem.eql(u8, self.model, "@cf/cloudflare/clef-flash")) return error.UnsupportedCloudflareModel;
@@ -128,6 +136,12 @@ pub const DeciderConfig = struct {
             var fixed = std.heap.FixedBufferAllocator.init(&buf);
             _ = try contract.cloudflare.endpoint(fixed.allocator(), self.account_id.?, self.model);
         } else if (self.account_id != null or self.gateway_id != null) return error.InvalidDeciderConfig;
+        if (self.provider == .vertex) {
+            if (self.project_id) |project| if (!gemini.validProject(project)) return error.InvalidDeciderConfig;
+            if (self.location) |location| if (!gemini.validLocation(location)) return error.InvalidDeciderConfig;
+            if (self.credentials_path) |path| if (path.len == 0) return error.InvalidDeciderConfig;
+        } else if (self.project_id != null or self.location != null or self.credentials_path != null) return error.InvalidDeciderConfig;
+        if ((self.provider == .gemini or self.provider == .vertex) and self.decision_method != .typed) return error.InvalidDeciderConfig;
         if (self.decision_method == .generated) {
             const generator = self.generator orelse return error.InvalidDeciderConfig;
             try generator.validate();
@@ -162,7 +176,7 @@ pub const DeciderConfig = struct {
         if (self.provider != defaults.provider or self.generator != null or self.embedder != null or self.output != defaults.output or
             self.probabilities != defaults.probabilities or self.instructions.len != 0 or !std.meta.eql(self.batch, defaults.batch) or
             self.model.len != 0 or self.model_identity != null or self.embedding_options != null or self.url.len != 0 or self.api_key != null or
-            self.account_id != null or self.gateway_id != null or self.max_image_input_tokens != null or self.rate_limit != null or
+            self.account_id != null or self.gateway_id != null or self.project_id != null or self.location != null or self.credentials_path != null or self.max_image_input_tokens != null or self.rate_limit != null or
             self.max_rows != defaults.max_rows or self.max_input_tokens != defaults.max_input_tokens or self.batch_size != defaults.batch_size) return error.InvalidDeciderConfig;
         var arena = std.heap.ArenaAllocator.init(if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator);
         defer arena.deinit();
@@ -230,6 +244,8 @@ pub const DeciderConfig = struct {
             .jev => "https://api.typesafe.ai",
             .openai => "https://api.openai.com/v1",
             .cloudflare => "https://api.cloudflare.com",
+            .gemini => "https://generativelanguage.googleapis.com/v1beta",
+            .vertex => gemini.vertexBase(self.location orelse gemini.default_location),
         };
     }
     pub fn clone(self: @This(), a: std.mem.Allocator) !@This() {
@@ -240,6 +256,12 @@ pub const DeciderConfig = struct {
         errdefer if (result.account_id) |v| a.free(v);
         result.gateway_id = if (self.gateway_id) |v| try a.dupe(u8, v) else null;
         errdefer if (result.gateway_id) |v| a.free(v);
+        result.project_id = if (self.project_id) |v| try a.dupe(u8, v) else null;
+        errdefer if (result.project_id) |v| a.free(v);
+        result.location = if (self.location) |v| try a.dupe(u8, v) else null;
+        errdefer if (result.location) |v| a.free(v);
+        result.credentials_path = if (self.credentials_path) |v| try a.dupe(u8, v) else null;
+        errdefer if (result.credentials_path) |v| a.free(v);
         result.model = try a.dupe(u8, self.model);
         errdefer a.free(result.model);
         result.url = try a.dupe(u8, self.url);
@@ -265,6 +287,9 @@ pub const DeciderConfig = struct {
         a.free(self.instructions);
         if (self.account_id) |v| a.free(v);
         if (self.gateway_id) |v| a.free(v);
+        if (self.project_id) |v| a.free(v);
+        if (self.location) |v| a.free(v);
+        if (self.credentials_path) |v| a.free(v);
         a.free(self.model);
         a.free(self.url);
         if (self.api_key) |key| a.free(key);
@@ -946,6 +971,33 @@ test "decision provider OpenAI configuration and score limits" {
     const questions = try questionsFor(a, .ai_score, &.{ .{ .string = "context" }, .{ .string = "Risk?" }, levels, .{ .string = "openai" } });
     try std.testing.expectError(error.DecisionLimitExceeded, validateQuestions(questions, capabilities(.openai)));
     try validateQuestions(questions, capabilities(.antfly));
+}
+
+test "decision provider Gemini and Vertex configuration" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(Json, a, "{\"provider\":\"vertex\",\"model\":\"gemini-decision-2\",\"project_id\":\"my-project\",\"location\":\"eu\",\"credentials_path\":\"/etc/gcp.json\"}", .{});
+    defer parsed.deinit();
+    var cfg = try parseConfig(a, parsed.value);
+    defer cfg.deinit(a);
+    try std.testing.expectEqual(Provider.vertex, cfg.provider);
+    try std.testing.expectEqualStrings("https://aiplatform.eu.rep.googleapis.com/v1beta1", cfg.baseUrl());
+    try std.testing.expectEqualStrings("my-project", cfg.project_id.?);
+    try std.testing.expectEqualStrings("/etc/gcp.json", cfg.credentials_path.?);
+    const caps = cfg.resolvedCapabilities();
+    try std.testing.expect(caps.images and caps.messages and caps.full_distribution and !caps.proxied_decisions);
+    try std.testing.expectEqual(@as(usize, 64), caps.max_levels);
+    try (DeciderConfig{ .provider = .gemini, .model = "gemini-decision-2", .max_image_input_tokens = 1120 }).validate();
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta", (DeciderConfig{ .provider = .gemini, .model = "gemini-decision-2" }).baseUrl());
+    for ([_]DeciderConfig{
+        .{ .provider = .gemini },
+        .{ .provider = .gemini, .model = "gemini-decision-2", .project_id = "my-project" },
+        .{ .provider = .gemini, .model = "gemini-decision-2", .location = "global" },
+        .{ .provider = .openai, .model = "gpt-6-luna", .credentials_path = "/etc/gcp.json" },
+        .{ .provider = .vertex, .model = "gemini-decision-2", .location = "us-central1" },
+        .{ .provider = .vertex, .model = "gemini-decision-2", .project_id = "a/b" },
+        .{ .provider = .vertex, .model = "gemini-decision-2", .decision_method = .embedding_similarity },
+        .{ .provider = .vertex, .model = "connections/google/models/gemini-decision-2", .location = "eu" },
+    }) |invalid| try std.testing.expectError(error.InvalidDeciderConfig, invalid.validate());
 }
 
 test "decision provider multi choice cutoffs retain the configured ambiguity margin" {

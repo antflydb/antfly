@@ -1,6 +1,6 @@
 ---
 title: Google Gemini and Vertex AI
-description: Gemini API and Vertex AI embeddings, generation, reranking, reading, transcription, speech, and web search
+description: Gemini API and Vertex AI embeddings, generation, decisions, reranking, reading, transcription, speech, and web search
 order: 10
 ---
 
@@ -19,6 +19,7 @@ grounding services.
 | Transcriber | | ✓ | Audio | Speech-to-Text v2, default model `latest_long` |
 | Speech synthesizer | | ✓ | Text | Cloud Text-to-Speech |
 | Generator | ✓ | ✓ | Text, images, audio, video, PDF (model-dependent) | Streaming and function tools |
+| Decider | ✓ | ✓ | Text, images | [Gemini Decisions](#decisions), for example `gemini-decision-2`; a model is required |
 | Web search | | ✓ | Text | See [Web search providers](/docs/guides/providers/web-search) |
 
 Generation sends media as inline data with its MIME type, so a Gemini model
@@ -55,6 +56,57 @@ and count toward the agent's context limit.
   }
 }
 ```
+
+## Decisions
+
+A `gemini` or `vertex` decider sends typed decisions to the
+[Gemini Decisions API](https://aistudio.google.com/docs/decisions-api). The
+model scores every question in one pass and returns probabilities, so answers
+carry complete distributions, as with other typed deciders.
+
+```json
+{
+  "deciders": {
+    "triage": {
+      "provider": "gemini",
+      "model": "gemini-decision-2",
+      "api_key": "${secret:gemini.api_key}"
+    },
+    "triage-vertex": {
+      "provider": "vertex",
+      "model": "gemini-decision-2",
+      "project_id": "my-project",
+      "location": "global"
+    }
+  }
+}
+```
+
+- **Endpoints.** `gemini` posts to
+  `https://generativelanguage.googleapis.com/v1beta/decisions`. `vertex` posts to
+  `/v1beta1/projects/{project_id}/locations/{location}/decisions`. Decisions on
+  Vertex AI is in preview and served only from `global` (the default), `us`, and
+  `eu`; other locations are rejected when the config is saved.
+- **Credentials.** `vertex` uses `credentials_path` or Application Default
+  Credentials, and takes `project_id` from them when it is not set. Setting
+  `api_key` sends that value as the bearer token instead.
+- **Questions.** Choice, score (2–64 levels), and predicate questions.
+  Multi-choice needs an embedding-similarity or generated decider. Choice values
+  cannot start or end with a space or contain control characters.
+- **Images.** Send images inline as `data:` URLs (PNG, JPEG, WebP, GIF) and set
+  `max_image_input_tokens` on the decider. `detail: low` or `high` selects the
+  media resolution. Remote image URLs are rejected, because the API needs each
+  file's media type. Audio, video, and PDF evidence are not sent through
+  deciders yet.
+- **Blocked input.** Input rejected by Google's safety filters fails the request
+  as a refusal instead of returning answers.
+- **Confidence.** Choice answers report the winning probability
+  (`max_probability`). Score answers report Antfly's normalized inverse entropy,
+  not Google's own confidence value.
+
+To use a general Gemini model as a decider instead, configure a
+[generated decider](/docs/reference/decisions) with a `gemini` or `vertex`
+generator.
 
 ## Extraction
 

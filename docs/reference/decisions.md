@@ -187,8 +187,10 @@ deciders:
 SQL references the configured name. Omitting `url` uses linked inference when
 available. For HTTP use `http://127.0.0.1:8090`, or the standalone base including
 `/ai/v1`; the provider appends `/decisions`. OpenAI uses `/decisions`; Jev's
-private adapter retains its upstream wire format. Responses normalize to the
-same public answer arrays.
+private adapter retains its upstream wire format. `gemini` and `vertex` deciders
+call the Gemini Decisions API with a model such as `gemini-decision-2`; see
+[Google Gemini and Vertex AI](../guides/providers/google.mdx#decisions).
+Responses normalize to the same public answer arrays.
 
 ```sql
 SELECT ai_decide('Please refund my charge.',

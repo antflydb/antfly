@@ -122,7 +122,11 @@ for query scopes, budgets, materialization and enrichment.
 
 Antfly HTTP providers use `/decisions`; linked providers use the same direct
 entry point. OpenAI uses its generated official request and response types.
-Jev's upstream map format is translated privately. Normalization checks the
+Jev's upstream map format is translated privately. Gemini Decisions
+(`functions/gemini.zig`) serves both `gemini` and `vertex`: questions travel
+under positional keys because upstream keys are restricted, rounded
+distributions are rescaled, and blocked input is a refusal. Vertex AI resolves
+Google credentials through the shared credential manager. Normalization checks the
 configured provider capabilities and complete distributions, preserves model
 and usage metadata, and rejects malformed outputs. Score labels survive every
 adapter. Multi-choice requires the embedding provider capability.
@@ -136,7 +140,7 @@ client methods and tests.
 
 Contract tests cover per-question policy isolation, duplicate names, batches,
 labels, diagnostics, empty sets, abstention and rejection of removed aliases.
-Provider HTTP mocks cover Antfly, Jev and OpenAI serialization, authentication,
+Provider HTTP mocks cover Antfly, Jev, OpenAI and Gemini serialization, authentication,
 budgets and normalization. Managed real-model tests exercise the checkpoint,
 prototype reuse, identity pins, HTTP presentation and cancellation on Metal
 and CPU. A small Laya fixture checks transport and batch conformance; it is not

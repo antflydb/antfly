@@ -8,6 +8,7 @@ from attrs import define as _attrs_define
 from ..models.constrained_output import ConstrainedOutput
 from ..models.constrained_probabilities import ConstrainedProbabilities
 from ..models.decider_config_decision_method import DeciderConfigDecisionMethod
+from ..models.decider_config_location import DeciderConfigLocation
 from ..models.decider_config_provider import DeciderConfigProvider
 from ..types import UNSET, Unset
 
@@ -46,12 +47,18 @@ class DeciderConfig:
         probabilities (ConstrainedProbabilities | Unset): Token probabilities require complete decoder evidence for the
             allowed values. Verdict-only is explicit opt-in; model-reported confidence is never used.
         batch (ConstrainedGenerationBatch | Unset):
-        model (str | Unset): Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Typed deciders may
-            select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef or
-            @cf/cloudflare/clef-flash.
+        model (str | Unset): Required for Antfly, OpenAI, Cloudflare, Gemini, and Vertex AI; Jev defaults to jev-latest.
+            Typed deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef
+            or @cf/cloudflare/clef-flash. Gemini and Vertex AI use a Gemini Decisions model such as gemini-decision-2.
         account_id (str | Unset): Workers AI account identifier. Required for a direct Cloudflare model. A connection-
             qualified model takes it from its connection.
         gateway_id (str | Unset): Optional Cloudflare AI Gateway identifier.
+        project_id (str | Unset): Vertex AI only. Google Cloud project that serves and bills the request. Defaults to
+            the project named by the credentials. A connection-qualified model takes it from its connection.
+        location (DeciderConfigLocation | Unset): Vertex AI only. Gemini Decisions is served from the global and multi-
+            region locations. Default: DeciderConfigLocation.GLOBAL.
+        credentials_path (str | Unset): Vertex AI only. Google credentials file. Defaults to Application Default
+            Credentials.
         model_identity (str | Unset): Pin the exact EmbeddingGemma 2 assets and recipe. Requires embedding_similarity.
         embedder (str | Unset): Named dense embedder for provider-neutral embedding_similarity routing. Specify matching
             embedding_options.dimensions. Native fitted calibrations require the original Antfly model path; hosted routes
@@ -61,8 +68,11 @@ class DeciderConfig:
             Direct Antfly model routes support EmbeddingGemma 2 dimensions and fitted calibrations. Acceptance is serialized
             onto each question and can be overridden per question. Raw cosine similarities never represent probabilities.
         url (str | Unset): Provider base URL; endpoint path is selected by provider. OpenAI defaults to
-            https://api.openai.com/v1 and appends /decisions.
-        api_key (str | Unset): API key or secret reference. Defaults to the provider environment variable.
+            https://api.openai.com/v1 and appends /decisions. Gemini defaults to
+            https://generativelanguage.googleapis.com/v1beta and appends /decisions; Vertex AI defaults to the v1beta1
+            endpoint of its location and appends /projects/{project_id}/locations/{location}/decisions.
+        api_key (str | Unset): API key or secret reference. Defaults to the provider environment variable. For Vertex
+            AI, an optional bearer token used instead of Google credentials.
         max_rows (int | Unset):  Default: 10000.
         max_input_tokens (int | Unset):  Default: 1000000.
         max_image_input_tokens (int | Unset): Provider/model upper bound on the input-token contribution of one image.
@@ -88,6 +98,9 @@ class DeciderConfig:
     model: str | Unset = UNSET
     account_id: str | Unset = UNSET
     gateway_id: str | Unset = UNSET
+    project_id: str | Unset = UNSET
+    location: DeciderConfigLocation | Unset = DeciderConfigLocation.GLOBAL
+    credentials_path: str | Unset = UNSET
     model_identity: str | Unset = UNSET
     embedder: str | Unset = UNSET
     embedding_options: DeciderConfigEmbeddingOptions | Unset = UNSET
@@ -135,6 +148,14 @@ class DeciderConfig:
         account_id = self.account_id
 
         gateway_id = self.gateway_id
+
+        project_id = self.project_id
+
+        location: str | Unset = UNSET
+        if not isinstance(self.location, Unset):
+            location = self.location.value
+
+        credentials_path = self.credentials_path
 
         model_identity = self.model_identity
 
@@ -185,6 +206,12 @@ class DeciderConfig:
             field_dict["account_id"] = account_id
         if gateway_id is not UNSET:
             field_dict["gateway_id"] = gateway_id
+        if project_id is not UNSET:
+            field_dict["project_id"] = project_id
+        if location is not UNSET:
+            field_dict["location"] = location
+        if credentials_path is not UNSET:
+            field_dict["credentials_path"] = credentials_path
         if model_identity is not UNSET:
             field_dict["model_identity"] = model_identity
         if embedder is not UNSET:
@@ -274,6 +301,17 @@ class DeciderConfig:
 
         gateway_id = d.pop("gateway_id", UNSET)
 
+        project_id = d.pop("project_id", UNSET)
+
+        _location = d.pop("location", UNSET)
+        location: DeciderConfigLocation | Unset
+        if isinstance(_location, Unset):
+            location = UNSET
+        else:
+            location = DeciderConfigLocation(_location)
+
+        credentials_path = d.pop("credentials_path", UNSET)
+
         model_identity = d.pop("model_identity", UNSET)
 
         embedder = d.pop("embedder", UNSET)
@@ -316,6 +354,9 @@ class DeciderConfig:
             model=model,
             account_id=account_id,
             gateway_id=gateway_id,
+            project_id=project_id,
+            location=location,
+            credentials_path=credentials_path,
             model_identity=model_identity,
             embedder=embedder,
             embedding_options=embedding_options,

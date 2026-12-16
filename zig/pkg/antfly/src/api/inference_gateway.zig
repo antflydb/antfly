@@ -1509,7 +1509,7 @@ fn executeVendorConnection(server: anytype, ctx: *httpx.Context, task: gateway.T
         try defaultCloudflareTaskURL(a, task, cfg.account_id orelse return error.InvalidConfig, target.connection.model)
     else switch (task) {
         .generate, .rewrite => try defaultVendorGenerationURL(a, cfg.provider, cfg.region),
-        .decide => defaultVendorDecisionURL(cfg.provider),
+        .decide => defaultVendorDecisionURL(cfg.provider, cfg.location),
         .rerank => defaultVendorRerankingURL(cfg.provider),
         .read => defaultVendorReadingURL(cfg.provider),
         .transcribe => defaultVendorTranscriptionURL(cfg.provider),
@@ -1652,20 +1652,25 @@ test "inference gateway scopes vendor reranking, reading, and audio to adapter d
     try std.testing.expectEqualStrings("https://api.elevenlabs.io/v1", defaultVendorSynthesisURL("elevenlabs").?);
 }
 
-fn defaultVendorDecisionURL(provider_name: []const u8) ?[]const u8 {
+fn defaultVendorDecisionURL(provider_name: []const u8, location: ?[]const u8) ?[]const u8 {
     const decisions = sources.functions_decisions;
     const provider = std.meta.stringToEnum(decisions.Provider, provider_name) orelse return null;
     return switch (provider) {
-        .jev, .openai => (decisions.DeciderConfig{ .provider = provider }).baseUrl(),
+        .jev, .openai, .gemini => (decisions.DeciderConfig{ .provider = provider }).baseUrl(),
+        // Decisions are served per location; an unsupported one fails decider validation.
+        .vertex => (decisions.DeciderConfig{ .provider = provider, .location = location }).baseUrl(),
         .antfly, .cloudflare => null,
     };
 }
 
 test "inference gateway typed decision defaults use the decision adapter endpoints" {
-    try std.testing.expectEqualStrings("https://api.typesafe.ai", defaultVendorDecisionURL("jev").?);
-    try std.testing.expectEqualStrings("https://api.openai.com/v1", defaultVendorDecisionURL("openai").?);
-    try std.testing.expectEqual(@as(?[]const u8, null), defaultVendorDecisionURL("antfly"));
-    try std.testing.expectEqual(@as(?[]const u8, null), defaultVendorDecisionURL("anthropic"));
+    try std.testing.expectEqualStrings("https://api.typesafe.ai", defaultVendorDecisionURL("jev", null).?);
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", defaultVendorDecisionURL("openai", null).?);
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta", defaultVendorDecisionURL("gemini", null).?);
+    try std.testing.expectEqualStrings("https://aiplatform.googleapis.com/v1beta1", defaultVendorDecisionURL("vertex", null).?);
+    try std.testing.expectEqualStrings("https://aiplatform.eu.rep.googleapis.com/v1beta1", defaultVendorDecisionURL("vertex", "eu").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), defaultVendorDecisionURL("antfly", null));
+    try std.testing.expectEqual(@as(?[]const u8, null), defaultVendorDecisionURL("anthropic", null));
 }
 
 fn defaultVendorGenerationURL(arena: std.mem.Allocator, provider_name: []const u8, region: ?[]const u8) !?[]const u8 {

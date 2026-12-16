@@ -500,7 +500,7 @@ Sparse named embedders declare `sparse: true` in the existing embedder config.
 Sparse output cannot request dense dimensions or base64 encoding. Multimodal
 requests retain ordered parts and groups; unsupported modalities fail explicitly.
 
-Named OpenAI and Jev deciders accept the same multimodal `input` on
+Named OpenAI, Jev, Gemini and Vertex AI deciders accept the same multimodal `input` on
 `POST /ai/v1/decisions`:
 
 ```json
@@ -556,7 +556,8 @@ batches. Generated deciders preserve message and image evidence through constrai
 generation, batching, and selective repair when the selected model supports both
 images and the requested output mode. Native generated requests accept the same
 evidence through `decision_method: "generated"`. Native trained runtime batches
-remain text-only. Jev batches require inline PNG/JPEG images;
+remain text-only. Jev batches require inline PNG/JPEG images, and Gemini and
+Vertex AI deciders require inline images;
 HTTP(S) image URLs in the example above require an OpenAI decider.
 
 Existing string inputs continue to work. Message order and content order are
@@ -622,6 +623,8 @@ expression decision functions accept it as a JSON input.
 OpenAI receives the ordered content parts, including `detail` (`auto`, `low`,
 `high`). It also accepts public HTTP(S) image URLs, WebP, and GIF images.
 Jev requires inline PNG or JPEG data URLs and `detail: "auto"` (or omission).
+Gemini and Vertex AI deciders require inline PNG, JPEG, WebP, or GIF data URLs
+and map `detail` `low` and `high` to the media resolution.
 Antfly sends Jev images as multipart binary assets with the experimental
 `TypeSafe-Danger-Zone-Images: true` header, following the
 [official TypeSafe SDK](https://github.com/typesafe-ai/typesafe-sdk-js#images).

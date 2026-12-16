@@ -70,7 +70,7 @@ components:
       properties:
         provider:
           type: string
-          enum: [antfly, jev, openai, cloudflare]
+          enum: [antfly, jev, openai, cloudflare, gemini, vertex]
         decision_method:
           type: string
           enum: [typed, embedding_similarity, generated, cascade]
@@ -92,13 +92,25 @@ components:
           $ref: '../shared/generating.yaml#/components/schemas/ConstrainedGenerationBatch'
         model:
           type: string
-          description: Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Typed deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash.
+          description: Required for Antfly, OpenAI, Cloudflare, Gemini, and Vertex AI; Jev defaults to jev-latest. Typed deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash. Gemini and Vertex AI use a Gemini Decisions model such as gemini-decision-2.
         account_id:
           type: string
           description: Workers AI account identifier. Required for a direct Cloudflare model. A connection-qualified model takes it from its connection.
         gateway_id:
           type: string
           description: Optional Cloudflare AI Gateway identifier.
+        project_id:
+          type: string
+          description: Vertex AI only. Google Cloud project that serves and bills the request. Defaults to the project named by the credentials. A connection-qualified model takes it from its connection.
+        location:
+          type: string
+          enum: [global, us, eu]
+          default: global
+          description: Vertex AI only. Gemini Decisions is served from the global and multi-region locations.
+        credentials_path:
+          type: string
+          minLength: 1
+          description: Vertex AI only. Google credentials file. Defaults to Application Default Credentials.
         model_identity:
           type: string
           pattern: '^[0-9a-f]{64}$'
@@ -136,10 +148,10 @@ components:
               maximum: 2
         url:
           type: string
-          description: Provider base URL; endpoint path is selected by provider. OpenAI defaults to https://api.openai.com/v1 and appends /decisions.
+          description: Provider base URL; endpoint path is selected by provider. OpenAI defaults to https://api.openai.com/v1 and appends /decisions. Gemini defaults to https://generativelanguage.googleapis.com/v1beta and appends /decisions; Vertex AI defaults to the v1beta1 endpoint of its location and appends /projects/{project_id}/locations/{location}/decisions.
         api_key:
           type: string
-          description: API key or secret reference. Defaults to the provider environment variable.
+          description: API key or secret reference. Defaults to the provider environment variable. For Vertex AI, an optional bearer token used instead of Google credentials.
         max_rows:
           type: integer
           minimum: 1
