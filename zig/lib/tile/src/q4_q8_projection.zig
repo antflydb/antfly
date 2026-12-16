@@ -556,6 +556,115 @@ pub const rows_impl_source =
     \\
 ;
 
+/// One output per workgroup with the weight blocks of the next stride
+/// prefetched into L2: llama.cpp's mmvq row schedule. Each lane's blocks,
+/// per-block dot, warp sum and warp-ordered fold are the column entries',
+/// so an entry here matches the column entry with the same `warps` bit for
+/// bit; on GB10 it is 6-14% faster on every weight above 6 MB and level
+/// below. `pair` multiplies activation(gate) by up as the pair entries do.
+///
+/// | kernel | grid | threads |
+/// |--------|------|---------|
+/// | row linear / pair | out_dim, rows | 32 * warps |
+pub const Row = struct {
+    name: []const u8,
+    warps: u32,
+    pair: bool,
+};
+
+pub const row_entries = [_]Row{
+    .{ .name = "antfly_linear_q4_0_q8_1_f32_row_w4", .warps = 4, .pair = false },
+    .{ .name = "antfly_linear_q4_0_q8_1_f32_row_w8", .warps = 8, .pair = false },
+    .{ .name = "antfly_linear_q4_0_pair_activation_q8_1_f32_row_w4", .warps = 4, .pair = true },
+    .{ .name = "antfly_linear_q4_0_pair_activation_q8_1_f32_row_w8", .warps = 8, .pair = true },
+};
+
+const row_impl =
+    \\template<unsigned int Warps, bool Pair>
+    \\__device__ __forceinline__ void antfly_q4_0_q8_1_row_impl(
+    \\    float* dst,
+    \\    const unsigned char* q8_input,
+    \\    const unsigned char* weight_gate,
+    \\    const unsigned char* weight_up,
+    \\    unsigned int rows,
+    \\    unsigned int in_dim,
+    \\    unsigned int out_dim,
+    \\    unsigned int activation
+    \\) {
+    \\    unsigned int col = blockIdx.x;
+    \\    unsigned int row = blockIdx.y;
+    \\    if (col >= out_dim || row >= rows) return;
+    \\    unsigned int tid = threadIdx.x;
+    \\    unsigned int lane = tid & 31u;
+    \\    unsigned int warp = tid >> 5;
+    \\    unsigned int row_blocks = in_dim / 32u;
+    \\    const unsigned char* gate_row = weight_gate + (size_t)col * row_blocks * 18u;
+    \\    const unsigned char* up_row = weight_up + (size_t)col * row_blocks * 18u;
+    \\    __shared__ float gate_partial[Warps];
+    \\    __shared__ float up_partial[Warps];
+    \\    float gate_acc = 0.0f;
+    \\    float up_acc = 0.0f;
+    \\
+    \\    unsigned int iqs = (tid & 1u) * 2u;
+    \\    for (unsigned int block = tid >> 1u; block < row_blocks; block += Warps * 16u) {
+    \\        const unsigned int ahead = block + Warps * 16u;
+    \\        if (ahead < row_blocks) {
+    \\            asm volatile("prefetch.global.L2 [%0];" :: "l"(gate_row + ahead * 18u));
+    \\            if (Pair) asm volatile("prefetch.global.L2 [%0];" :: "l"(up_row + ahead * 18u));
+    \\        }
+    \\        const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
+    \\#include "../kernels/q4_q8_half_block_load.cuh"
+    \\
+    \\        gate_acc += antfly_q4_0_q8_1_partial_mmvq2(gate_row + block * 18u, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+    \\        if (Pair) up_acc += antfly_q4_0_q8_1_partial_mmvq2(up_row + block * 18u, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+    \\    }
+    \\
+    \\    const float gate_sum = antfly_device_warp_reduce_sum(gate_acc);
+    \\    const float up_sum = Pair ? antfly_device_warp_reduce_sum(up_acc) : 0.0f;
+    \\    if (lane == 0u) {
+    \\        gate_partial[warp] = gate_sum;
+    \\        if (Pair) up_partial[warp] = up_sum;
+    \\    }
+    \\    __syncthreads();
+    \\    if (tid == 0u) {
+    \\        float gate_y = 0.0f;
+    \\        float up_y = 0.0f;
+    \\        #pragma unroll
+    \\        for (unsigned int w = 0u; w < Warps; ++w) {
+    \\            gate_y += gate_partial[w];
+    \\            if (Pair) up_y += up_partial[w];
+    \\        }
+    \\        dst[row * out_dim + col] = Pair ? antfly_decoder_activation_precise_f32(gate_y, activation) * up_y : gate_y;
+    \\    }
+    \\}
+    \\
+;
+
+fn renderRowCuda(comptime r: Row) []const u8 {
+    const warps = fmt("{d}", .{r.warps});
+    if (r.pair) return template.render(
+        \\
+        \\extern "C" __global__ void {{name}}(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
+        \\    antfly_q4_0_q8_1_row_impl<{{warps}}u, true>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
+        \\}
+        \\
+    , .{ .name = r.name, .warps = warps });
+    return template.render(
+        \\
+        \\extern "C" __global__ void {{name}}(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+        \\    antfly_q4_0_q8_1_row_impl<{{warps}}u, false>(dst, q8_input, weight, weight, rows, in_dim, out_dim, 0u);
+        \\}
+        \\
+    , .{ .name = r.name, .warps = warps });
+}
+
+/// The row impl and its four entries, one region of the CUDA artifact.
+pub const cuda_rows_prefetch: []const u8 = blk: {
+    var out: []const u8 = row_impl;
+    for (row_entries) |r| out = out ++ renderRowCuda(r);
+    break :blk out;
+};
+
 /// Threads per workgroup for `p`.
 pub fn threads(comptime p: Projection) u32 {
     return 32 * p.warps;
@@ -570,4 +679,6 @@ test "q4 q8 projections render their schedule" {
     try std.testing.expect(std.mem.indexOf(u8, fixed, "const unsigned int row_blocks = 320u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed, "<4u, 10u, true, true>") != null);
     try std.testing.expectEqual(@as(u32, 320), comptime threads(find("antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down")));
+    try std.testing.expect(std.mem.indexOf(u8, cuda_rows_prefetch, "antfly_q4_0_q8_1_row_impl<8u, true>(dst, q8_input, weight_gate, weight_up") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cuda_rows_prefetch, "antfly_q4_0_q8_1_row_impl<4u, false>(dst, q8_input, weight, weight") != null);
 }

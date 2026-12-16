@@ -45,4 +45,5 @@ pub const row_gemv = @import("row_gemv.zig");
 pub const qkv_heads = @import("qkv_heads.zig");
 pub const routed_gemv = @import("routed_gemv.zig");
 pub const q4_q8_projection = @import("q4_q8_projection.zig");
+pub const q6_q8_head = @import("q6_q8_head.zig");
 pub const native_sampling = @import("native_sampling.zig");

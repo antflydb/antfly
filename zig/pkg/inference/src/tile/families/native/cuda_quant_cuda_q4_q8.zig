@@ -19,4 +19,4 @@ const q4_q8 = @import("antfly_tile").q4_q8_projection;
 
 pub const source_0 = q4_q8.cuda_store_columns;
 pub const source_1 = q4_q8.cuda_columns_partial;
-pub const source_2 = q4_q8.cuda_pair_impl;
+pub const source_2 = q4_q8.cuda_pair_impl ++ "\n" ++ q4_q8.cuda_rows_prefetch;

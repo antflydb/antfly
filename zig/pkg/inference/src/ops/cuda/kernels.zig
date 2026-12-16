@@ -2654,6 +2654,8 @@ pub const KernelModule = struct {
     linear_q6_k_argmax_rows_stage1_tile8: driver_mod.CUfunction = null,
     linear_q6_k_argmax_rows_stage1_tile16: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_argmax_rows_stage1_tile8: driver_mod.CUfunction = null,
+    linear_q6_k_q8_1_argmax_rows_stage1_staged_rb6: driver_mod.CUfunction = null,
+    linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_argmax_generated_k2560: driver_mod.CUfunction = null,
@@ -3040,6 +3042,10 @@ pub const KernelModule = struct {
     linear_q4_0_q8_1_f32_tile2_w8: driver_mod.CUfunction = null,
     linear_q4_0_qkv_q8_1_f32_tile2_w4: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8: driver_mod.CUfunction = null,
+    linear_q4_0_q8_1_f32_row_w4: driver_mod.CUfunction = null,
+    linear_q4_0_q8_1_f32_row_w8: driver_mod.CUfunction = null,
+    linear_q4_0_pair_activation_q8_1_f32_row_w4: driver_mod.CUfunction = null,
+    linear_q4_0_pair_activation_q8_1_f32_row_w8: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_rows2: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_rows4: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_rows8_c4: driver_mod.CUfunction = null,
@@ -4731,7 +4737,7 @@ pub const KernelModule = struct {
     /// No buffer allocation or numerical work occurs during selection.
     pub const Q4_0Q8_1Recipe = struct {
         pub const Family = enum { tile4, tile4_w8, tile8 };
-        const Leaf = enum { generic, columns2, rows2, rows4, rows8, attention2048, attention4096, down, down_rows, down_w10, k256_n2560, k2560_n256, down_single };
+        const Leaf = enum { generic, row, columns2, rows2, rows4, rows8, attention2048, attention4096, down, down_rows, down_w10, k256_n2560, k2560_n256, down_single };
         family: Family,
         leaf: Leaf = .generic,
         function: driver_mod.CUfunction,
@@ -4742,6 +4748,17 @@ pub const KernelModule = struct {
             (out_dim == 2816 and (in_dim == 2112 or in_dim == 4096 or in_dim == 8192)));
     }
 
+    /// The one-output-per-workgroup entry with the same warps as `family`'s
+    /// column entry: bit-identical results, the next stride prefetched.
+    fn q4_0Q8_1RowFunction(self: *const KernelModule, warps8: bool) driver_mod.CUfunction {
+        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_ROW", true)) return null;
+        return if (warps8) self.linear_q4_0_q8_1_f32_row_w8 else self.linear_q4_0_q8_1_f32_row_w4;
+    }
+    fn q4_0PairActivationQ8_1RowFunction(self: *const KernelModule, warps8: bool) driver_mod.CUfunction {
+        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_ROW", true)) return null;
+        return if (warps8) self.linear_q4_0_pair_activation_q8_1_f32_row_w8 else self.linear_q4_0_pair_activation_q8_1_f32_row_w4;
+    }
+
     pub inline fn q4_0Q8_1Recipe(self: *const KernelModule, family: Q4_0Q8_1Recipe.Family, rows: usize, in_dim: usize, out_dim: usize) ?Q4_0Q8_1Recipe {
         const variant: Q4_0Q8_1PrefillRowsVariant = if (rows <= 1) .single else .generic_rows;
         switch (family) {
@@ -4749,6 +4766,9 @@ pub const KernelModule = struct {
             .tile4 => {
                 if (self.small_q4_q8_decode and rows == 1 and in_dim == 256 and out_dim == 2560) {
                     if (self.q4_q8_projection_k256_n2560) |function| return .{ .family = family, .leaf = .k256_n2560, .function = function, .variant = variant };
+                }
+                if (rows == 1) {
+                    if (self.q4_0Q8_1RowFunction(false)) |function| return .{ .family = family, .leaf = .row, .function = function, .variant = variant };
                 }
                 if (rows == 1 and out_dim == 2560) {
                     if (in_dim == 2048) {
@@ -4777,7 +4797,11 @@ pub const KernelModule = struct {
                     if (@field(self, row_schedules.linear4.kernel_field)) |function| return .{ .family = family, .leaf = .rows4, .function = function, .variant = .rows4 };
                     if (@field(self, row_schedules.linear2.kernel_field)) |function| return .{ .family = family, .leaf = .rows2, .function = function, .variant = .rows2 };
                 }
-                if (in_dim == 10240 and out_dim == 2560) {
+                const e4b_down = in_dim == 10240 and out_dim == 2560;
+                if (rows == 1 and !(e4b_down and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_TILE4_W10_E4B_DOWN", false))) {
+                    if (self.q4_0Q8_1RowFunction(true)) |function| return .{ .family = family, .leaf = .row, .function = function, .variant = variant };
+                }
+                if (e4b_down) {
                     if (rows == 1 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_TILE4_W10_E4B_DOWN", false)) {
                         if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_DOWN_PREFETCH_L2", false)) {
                             if (self.e4b_down_prefetch_l2) |function| return .{ .family = family, .leaf = .down_w10, .function = function, .variant = variant };
@@ -6230,8 +6254,20 @@ pub const KernelModule = struct {
         try checkRawBytes(weight_raw, try checkedTensorElements(try checkedTensorElements(out_dim, row_blocks), q6_k_block_bytes));
         try checkRawBytes(suppress_token_ids, try checkedTensorElements(suppress_count, @sizeOf(i32)));
 
-        const prefetch = if (use_e4b_stage1) self.e4bPrefetchFunction(ctx, .head) else null;
-        const stage1 = if (prefetch) |function| function else if (use_a4b_stage1)
+        // The staged head matches tile8's partials bit for bit and reads the
+        // tile with 16-byte loads; it covers rows of up to ten Q6_K blocks.
+        const staged: ?struct { function: driver_mod.CUfunction, threads: usize } = if (!use_a4b_stage1 and weight_raw.ptr % 16 == 0 and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q6_K_LM_HEAD_STAGED", true))
+            if (row_blocks <= 6 and self.linear_q6_k_q8_1_argmax_rows_stage1_staged_rb6 != null)
+                .{ .function = self.linear_q6_k_q8_1_argmax_rows_stage1_staged_rb6, .threads = 768 }
+            else if (row_blocks <= 10 and self.linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10 != null)
+                .{ .function = self.linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10, .threads = 640 }
+            else
+                null
+        else
+            null;
+        const prefetch = if (staged == null and use_e4b_stage1) self.e4bPrefetchFunction(ctx, .head) else null;
+        const stage1 = if (staged) |s| s.function else if (prefetch) |function| function else if (use_a4b_stage1)
             self.linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b orelse return error.CudaKernelUnavailable
         else if (use_e4b_stage1)
             self.linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b orelse return error.CudaKernelUnavailable
@@ -6241,7 +6277,7 @@ pub const KernelModule = struct {
         var arguments = try quantArgmaxArguments(true, partial_values, partial_indices, input_q8_1, weight_raw, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
         var stage1_params = launch_abi.fieldsFor("Q8_QUANT_ARGMAX", &arguments);
         const stage_head_tile = use_a4b_stage1 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and weight_raw.ptr % 16 == 0;
-        const stage1_threads: usize = if (stage_head_tile and cuda_artifact.is_fatbin) 768 else if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
+        const stage1_threads: usize = if (staged) |s| s.threads else if (stage_head_tile and cuda_artifact.is_fatbin) 768 else if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
         const shared_bytes = if (stage_head_tile) q6_k_col_tile8 * row_blocks * q6_k_block_bytes else 0;
         try launchBlocksShared(stage1, ctx, partial_count, stage1_threads, shared_bytes, &stage1_params);
         if (prefetch != null) self.noteE4bPrefetchLaunch(.head);
@@ -13647,6 +13683,7 @@ pub const KernelModule = struct {
             .down, .down_w10 => if (rows != 1 or in_dim != 10240 or out_dim != 2560) return error.InvalidCudaState,
             .down_rows => if (rows <= 1 or in_dim != 10240 or out_dim != 2560) return error.InvalidCudaState,
             .rows2, .rows4, .rows8 => if (rows <= 1 or recipe.family != .tile4_w8) return error.InvalidCudaState,
+            .row => if (recipe.family == .tile8) return error.InvalidCudaState,
             .generic => {},
         }
         if (in_dim == 0 or in_dim % q4_0_values_per_block != 0 or q4_0_values_per_block != q8_1_values_per_block) return error.InvalidCudaState;
@@ -13689,7 +13726,7 @@ pub const KernelModule = struct {
                 var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr });
                 return launch2d(recipe.function, ctx, out_dim / q4_0_col_tile, rows, q4_0_tiled_threads, &params);
             },
-            .generic, .columns2 => {},
+            .generic, .row, .columns2 => {},
         }
         if (recipe.family == .tile8) {
             var arguments = try projectionArguments("Q8_INPUT_LINEAR", .{ .dst = dst, .q8_input = input_q8_1, .weight = weight_raw }, rows, in_dim, out_dim, 0);
@@ -13700,7 +13737,11 @@ pub const KernelModule = struct {
         var in_dim_u32 = try toU32(in_dim);
         var out_dim_u32 = try toU32(out_dim);
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        const columns: usize = if (recipe.leaf == .columns2) 2 else q4_0_col_tile;
+        const columns: usize = switch (recipe.leaf) {
+            .columns2 => 2,
+            .row => 1,
+            else => q4_0_col_tile,
+        };
         const threads: usize = if (recipe.family == .tile4_w8) q4_0_tiled_threads else q4_0_tiled_threads_w4;
         try launch2d(recipe.function, ctx, (out_dim + columns - 1) / columns, rows, threads, &params);
     }
@@ -14939,6 +14980,9 @@ pub const KernelModule = struct {
 
         var arguments = try projectionArguments("Q8_INPUT_PAIR_ACTIVATION", .{ .dst = dst, .q8_input = input_q8_1, .weight_gate = weight_gate, .weight_up = weight_up }, rows, in_dim, out_dim, activation);
         var params = launch_abi.fieldsFor("Q8_INPUT_PAIR_ACTIVATION", &arguments);
+        if (rows == 1) {
+            if (self.q4_0PairActivationQ8_1RowFunction(false)) |row_function| return launch2d(row_function, ctx, out_dim, rows, q4_0_tiled_threads_w4, &params);
+        }
         try launchBlocks(function, ctx, total_tiles, q4_0_tiled_threads_w4, &params);
     }
 
@@ -14971,12 +15015,21 @@ pub const KernelModule = struct {
         var weight_gate_ptr = weight_gate.ptr;
         var weight_up_ptr = weight_up.ptr;
         var activation_u32: u32 = activation;
+        var rows_u32_row = try toU32(rows);
+        var in_dim_u32_row = try toU32(in_dim);
+        var out_dim_u32_row = try toU32(out_dim);
         if (self.small_q4_q8_decode and rows == 1 and in_dim == 2560 and out_dim == 10240) {
             if (self.q4_q8_gate_up_k2560_n10240) |small| {
                 var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&input_ptr), @ptrCast(&weight_gate_ptr), @ptrCast(&weight_up_ptr), @ptrCast(&activation_u32) };
                 try launchBlocks(small, ctx, out_dim, q4_0_tiled_threads_w5, &params);
                 self.small_q4_q8_gate_up_down_calls += 1;
                 return;
+            }
+        }
+        if (rows == 1) {
+            if (self.q4_0PairActivationQ8_1RowFunction(true)) |row_function| {
+                var row_params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &rows_u32_row, &in_dim_u32_row, &out_dim_u32_row, &activation_u32 });
+                return launch2d(row_function, ctx, out_dim, rows, q4_0_tiled_threads, &row_params);
             }
         }
         if (rows == 1 and in_dim == 2560 and out_dim == 10240) {
@@ -25120,6 +25173,23 @@ test "CUDA A4B baseline primitives execute on the loaded device without a GPU al
     if (cuda_artifact.is_fatbin and module.runtime_jit_module_count == 0 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1)
         try std.testing.expect(module.routed_down_q4_0_q8_1_f32_tile2_w2 != null);
     try smokeGemma4A4BExactDown(std.testing.allocator, &ctx, &module);
+}
+
+test "CUDA q8_1 single-row decode takes the row entry with the column entry's warps" {
+    var module: KernelModule = .{};
+    module.linear_q4_0_q8_1_f32_tile4 = @ptrFromInt(16);
+    module.linear_q4_0_q8_1_f32_tile4_w8 = @ptrFromInt(32);
+    const Leaf = KernelModule.Q4_0Q8_1Recipe.Leaf;
+    try std.testing.expectEqual(Leaf.generic, module.q4_0Q8_1Recipe(.tile4, 1, 1536, 4096).?.leaf);
+    module.linear_q4_0_q8_1_f32_row_w4 = @ptrFromInt(48);
+    module.linear_q4_0_q8_1_f32_row_w8 = @ptrFromInt(64);
+    const w4 = module.q4_0Q8_1Recipe(.tile4, 1, 1536, 4096).?;
+    try std.testing.expectEqual(Leaf.row, w4.leaf);
+    try std.testing.expectEqual(module.linear_q4_0_q8_1_f32_row_w4.?, w4.function);
+    const w8 = module.q4_0Q8_1Recipe(.tile4_w8, 1, 12288, 1536).?;
+    try std.testing.expectEqual(Leaf.row, w8.leaf);
+    try std.testing.expectEqual(module.linear_q4_0_q8_1_f32_row_w8.?, w8.function);
+    try std.testing.expectEqual(Leaf.generic, module.q4_0Q8_1Recipe(.tile4, 2, 1536, 4096).?.leaf);
 }
 
 test "CUDA two-column A4B decode requires a qualified shape and a loaded kernel" {

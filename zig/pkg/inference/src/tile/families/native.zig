@@ -144,6 +144,7 @@ pub const regions = r.regions(&.{
     r.cudaFamily("quant_cuda.q8_0_tile", @import("native/cuda_quant_cuda_q8_0_tile.zig")),
     r.cudaFamily("quant_cuda.quantize_q8_1", @import("native/cuda_quant_cuda_quantize_q8_1.zig")),
     r.cudaFamily("quant_cuda.q4_q8", @import("native/cuda_quant_cuda_q4_q8.zig")),
+    r.cudaFamily("quant_cuda.q6_q8_head", @import("native/cuda_quant_cuda_q6_q8_head.zig")),
     r.cudaFamily("quant_cuda.q4_0_tile", @import("native/cuda_quant_cuda_q4_0_tile.zig")),
     r.cudaFamily("quant_cuda.tc_hmma", @import("native/cuda_quant_cuda_tc_hmma.zig")),
     r.cudaFamily("quant_cuda.k_quant", @import("native/cuda_quant_cuda_k_quant.zig")),
