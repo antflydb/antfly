@@ -1021,7 +1021,11 @@ Stripped ReleaseFast data and metadata servers from `e038941a8e` passed
 the donor-owned QuePaxa DAG snapshot recovery case and the QuePaxa
 foreign-key snapshot-owner recovery case with the opt-in backend enabled.
 The same builds passed the Raft foreign-key snapshot-owner case and
-the active DAG snapshot recovery case on both backends.
+the active DAG snapshot recovery case on both backends. With stripped
+ReleaseFast servers from `f22a34c6e4`, the shared active graph matrix passed
+all four QuePaxa cases and both Raft DAG cases. The Raft graph-only case returned
+HTTP 500 on a post-cutover traversal during the matrix and passed three isolated
+reruns. The fixture skips the Raft donor-owned case.
 [Distributed merge scenarios](../../e2e/antfly/test_online_merge_recovery.py)
 
 The DAG authority handoff storage protocol seals a quiescent donor domain
