@@ -38,7 +38,10 @@ RESOURCES = (
 )
 
 
-def parse(log, rate, buckets=False):
+STAGES = ("projection", "release", "handoff", "scratch", "unpin", "retire", "policy")
+
+
+def parse(log, rate, buckets=False, allocator="testing"):
     cases = {}
     if "1 passed; 0 skipped; 0 failed; 0 leaked" not in log or "[err]" in log:
         raise ValueError("expected one clean statement test")
@@ -46,6 +49,8 @@ def parse(log, rate, buckets=False):
         if "statement lite=" not in line:
             continue
         fields = dict(re.findall(r"(\w+)=(\w+)", line))
+        if fields.get("allocator", "testing") != allocator:
+            raise ValueError(f"binary did not use {allocator} allocator")
         labels = tuple(fields[k] for k in ("lite", "mixed", "locked"))
         if any(value not in ("true", "false") for value in labels):
             raise ValueError(f"bad workload labels {labels}")
@@ -72,7 +77,7 @@ def parse(log, rate, buckets=False):
             )
         }
         # Old comparison binaries only reported the combined cleanup cost.
-        for stage in ("projection", "release", "handoff"):
+        for stage in STAGES:
             column = f"{stage}_p99_us"
             if column in fields:
                 row[column] = int(fields[column])
@@ -177,6 +182,12 @@ def main():
         action="store_true",
         help="isolate fixtures and sample allocated disk and process peak RSS",
     )
+    parser.add_argument(
+        "--allocator",
+        choices=("testing", "runtime"),
+        default="testing",
+        help="use the leak-checking test allocator or the Antfly process allocator",
+    )
     args = parser.parse_args()
     if args.resources and sys.platform not in ("linux", "darwin"):
         parser.error("--resources requires Linux or macOS")
@@ -188,6 +199,10 @@ def main():
         ANTFLY_BENCH_STATEMENT="1",
         ANTFLY_STATEMENT_WRITES_PER_SECOND=str(args.rate),
     )
+    if args.allocator == "runtime":
+        env["ANTFLY_STATEMENT_RUNTIME_ALLOCATOR"] = "1"
+    else:
+        env.pop("ANTFLY_STATEMENT_RUNTIME_ALLOCATOR", None)
     if args.buckets:
         env["ANTFLY_STATEMENT_BUCKETS"] = "1"
     else:
@@ -195,6 +210,7 @@ def main():
     datasets = {"candidate": []}
     if args.baseline:
         datasets["baseline"] = []
+    modes = set()
     for index, name in schedule(args.rounds, args.baseline is not None):
         binary = args.binary if name == "candidate" else args.baseline
         prefix = f"{name}-" if args.baseline else ""
@@ -212,7 +228,12 @@ def main():
                 subprocess.run(
                     command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True
                 )
-        datasets[name].append(parse(path.read_text(), args.rate, args.buckets))
+        log_text = path.read_text()
+        datasets[name].append(parse(log_text, args.rate, args.buckets, args.allocator))
+        modes.update(re.findall(r"\boptimize=(\w+)", log_text))
+        if len(modes) > 1:
+            raise ValueError(f"inconsistent optimization modes {sorted(modes)}")
+    print(f"allocator={args.allocator} optimize={next(iter(modes), 'unknown')}")
     for name, runs in datasets.items():
         if args.baseline:
             print(name)
@@ -225,7 +246,7 @@ def report(datasets):
         "rank_p99_us max_lag max_catchup_us total_mismatches",
         *(f"{name}_peak_bytes" for name in RESOURCES),
         "setup_p99_us gate_p99_us capture_p99_us cleanup_p99_us",
-        "projection_p99_us release_p99_us handoff_p99_us",
+        *(f"{stage}_p99_us" for stage in STAGES),
     )
     for key in sorted(datasets[0]):
         lite, mixed, locked = key
@@ -250,7 +271,7 @@ def report(datasets):
             values["cleanup_p99_us"],
             *(
                 values.get(f"{stage}_p99_us", "-") if not locked else "-"
-                for stage in ("projection", "release", "handoff")
+                for stage in STAGES
             ),
         )
 

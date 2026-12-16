@@ -1857,3 +1857,50 @@ changing the resource lifetime contract.
   filter selected no boundary tests. The corrected filter matches the
   renamed readiness and storage contention test. Both runs verified the
   case by name with zero skipped or leaked tests.
+
+### Native reader release and allocator comparison
+
+- [x] Separate scratch destruction, reader unpin, acquisition arena
+  retirement and policy release. Check the sum on each native sample
+  before reporting independent percentiles.
+- [x] Compare both allocators on both release builds. Keep the normal
+  leak-checking suite independent of process-allocator measurements.
+- [ ] Verify that cloning a plain native statement needs no additional
+  lifetime allocation. Preserve final-owner capability revocation on Lake.
+
+From each branch's Zig directory, use the test executable from the build
+summary as `$binary`. Use a fresh output directory for each invocation.
+
+```sh
+zig build antfly-storage-db-text-query-test -Dstrip=true -Doptimize=ReleaseSafe -j1 --summary all
+for allocator in testing runtime; do
+  python3 ../scripts/bench/statement_reads.py "$binary" "reads-$allocator" --allocator "$allocator" --rate 100 --buckets --rounds 2 --resources
+done
+```
+
+The runtime option uses the same process allocator selection as the
+server for both the database and the caller. It does not model the
+HTTP layer or change the default regression allocator. The harness
+rejects a runtime comparison if either binary lacks allocator support.
+
+Both stripped ReleaseSafe suites passed 47 tests. Each cell below
+summarizes two rounds of 4,096 searches using the runtime allocator.
+The last columns show independent p99 values in microseconds.
+
+| Branch | Engine | Load | Native QPS | Locked QPS | Native p99 | Locked p99 | Unpin p99 |
+|---|---|---|---:|---:|---:|---:|---:|
+| main | LSM | read | 68213 | 85910 | 35 | 21 | 1 |
+| main | LSM | mixed | 27390.5 | 69624.5 | 70 | 44.5 | 1 |
+| main | Lite | read | 58890.5 | 59546.5 | 39.5 | 58.5 | 1 |
+| main | Lite | mixed | 25088.5 | 56962.5 | 86 | 45 | 2.5 |
+| v0.3.x | LSM | read | 77505.5 | 94406 | 17 | 15 | 1 |
+| v0.3.x | LSM | mixed | 51193 | 82697 | 34 | 19.5 | 1 |
+| v0.3.x | Lite | read | 55231.5 | 64235 | 84.5 | 24 | 1 |
+| v0.3.x | Lite | mixed | 37481 | 53711 | 63 | 35 | 4 |
+
+Across both allocators the 131,072 native queries had zero mismatches.
+Locked results had 3,715 mismatches with the runtime allocator and
+4,137 with the testing allocator. Arena retirement p99 was 5.5–7.5 µs
+under the testing allocator and 1 µs under the runtime allocator.
+The release path alone does not explain the mixed throughput deficit.
+The short runs and concurrent machine load make tail comparisons noisy.

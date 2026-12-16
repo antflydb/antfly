@@ -61469,9 +61469,18 @@ pub const DB = struct {
         }
 
         pub fn deinit(statement: *@This()) void {
+            if (builtin.is_test) if (statement_trace) |trace| {
+                trace.returned = platform_time.monotonicNs();
+            };
             statement.releaseVector();
             statement.reader.release();
+            if (builtin.is_test) if (statement_trace) |trace| {
+                trace.unpinned = platform_time.monotonicNs();
+            };
             statement.arena.deinit();
+            if (builtin.is_test) if (statement_trace) |trace| {
+                trace.retired = platform_time.monotonicNs();
+            };
             if (statement.policy) |*lease| lease.release();
             if (builtin.is_test) if (statement_trace) |trace| {
                 trace.released = platform_time.monotonicNs();
@@ -62753,7 +62762,7 @@ pub const DB = struct {
 
     // Test-only stage timestamps permit attributing the tail of a single
     // query without adding an observer or a runtime clock read in production.
-    const StatementTrace = struct { waiting: u64 = 0, acquired: u64 = 0, admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0, projected: u64 = 0, released: u64 = 0 };
+    const StatementTrace = struct { waiting: u64 = 0, acquired: u64 = 0, admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0, projected: u64 = 0, returned: u64 = 0, unpinned: u64 = 0, retired: u64 = 0, released: u64 = 0 };
     threadlocal var statement_trace: ?*StatementTrace = null;
 
     threadlocal var test_before_passage_expansion: @TypeOf(test_snapshot_before_scoring) = null;
@@ -138668,7 +138677,6 @@ test "published text query pins reject a primary overtaken by replay before enqu
 }
 
 test "published text query pins one document generation under continuous replay" {
-    const a = std.testing.allocator;
     const Harness = struct {
         database: *DB,
         interval_ns: u64,
@@ -138687,6 +138695,10 @@ test "published text query pins one document generation under continuous replay"
             cleanup: u64,
             projection: u64,
             release: u64,
+            scratch: u64,
+            unpin: u64,
+            retire: u64,
+            policy: u64,
             handoff: u64,
 
             fn less(_: void, left: @This(), right: @This()) bool {
@@ -138722,7 +138734,7 @@ test "published text query pins one document generation under continuous replay"
             }
         }
 
-        fn query(database: *DB, locked: bool, buckets: bool) !types.SearchResult {
+        fn query(a: Allocator, database: *DB, locked: bool, buckets: bool) !types.SearchResult {
             const req: types.SearchRequest = .{
                 .index_name = "text",
                 .full_text = .{ .match = .{ .field = "state", .text = "selected" } },
@@ -138756,6 +138768,8 @@ test "published text query pins one document generation under continuous replay"
         }
     };
     const bench = platform.env.getenv("ANTFLY_BENCH_STATEMENT") != null;
+    const runtime = bench and platform.env.getenv("ANTFLY_STATEMENT_RUNTIME_ALLOCATOR") != null;
+    const a = if (runtime) platform.allocator.processAllocator(if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator) else std.testing.allocator;
     const buckets = !bench or platform.env.getenv("ANTFLY_STATEMENT_BUCKETS") != null;
     const rate = if (platform.env.getenv("ANTFLY_STATEMENT_WRITES_PER_SECOND")) |raw| try std.fmt.parseInt(u32, raw, 10) else 0;
     inline for (.{ false, true }) |lite| {
@@ -138790,7 +138804,7 @@ test "published text query pins one document generation under continuous replay"
                 );
                 try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
                 try Harness.write(&database, false, true);
-                var seed = try Harness.query(&database, locked, buckets);
+                var seed = try Harness.query(a, &database, locked, buckets);
                 const initial = seed.read_revision;
                 seed.deinit();
                 var writer = Harness{ .database = &database, .interval_ns = if (rate == 0) 0 else std.time.ns_per_s / rate };
@@ -138824,7 +138838,7 @@ test "published text query pins one document generation under continuous replay"
                     for (samples) |*sample| {
                         const before = platform_time.monotonicNs();
                         if (before - start > 45 * std.time.ns_per_s) return error.StatementBenchmarkTimeout;
-                        var result = Harness.query(&database, locked, buckets) catch |err| {
+                        var result = Harness.query(a, &database, locked, buckets) catch |err| {
                             std.debug.print("statement failed lite={} locked={} writes={d} observed={d} peak_lag={d} err={s}\n", .{ lite, locked, writer.commits.load(.acquire), observed, max_lag, @errorName(err) });
                             return err;
                         };
@@ -138840,6 +138854,10 @@ test "published text query pins one document generation under continuous replay"
                             .cleanup = if (bench) end -| trace.ranked else 0,
                             .projection = if (locked) 0 else trace.projected -| trace.ranked,
                             .release = if (locked) 0 else trace.released -| trace.projected,
+                            .scratch = if (locked) 0 else trace.returned -| trace.projected,
+                            .unpin = if (locked) 0 else trace.unpinned -| trace.returned,
+                            .retire = if (locked) 0 else trace.retired -| trace.unpinned,
+                            .policy = if (locked) 0 else trace.released -| trace.retired,
                             .handoff = if (locked or !bench) 0 else end -| trace.released,
                         };
                         defer result.deinit();
@@ -138886,6 +138904,7 @@ test "published text query pins one document generation under continuous replay"
                     try std.testing.expect(usage.peak_bytes > 0 and usage.peak_bytes <= usage.hard_limit_bytes);
                 }
                 if (bench) {
+                    std.debug.print("allocator={s} optimize={s} ", .{ if (runtime) "runtime" else "testing", @tagName(builtin.mode) });
                     const stats = database.snapshotTextMergeStats();
                     try std.testing.expect(stats.enabled);
                     try std.testing.expectEqual(@as(u64, 0), stats.failed_merges);
@@ -138909,9 +138928,10 @@ test "published text query pins one document generation under continuous replay"
                     // outer policy check. Preserve the original total and
                     // report the individual components on native executions.
                     if (!locked) for (samples) |item| {
+                        try std.testing.expectEqual(item.release, item.scratch + item.unpin + item.retire + item.policy);
                         try std.testing.expectEqual(item.cleanup, item.projection + item.release + item.handoff);
                     };
-                    inline for (.{ "setup", "wait", "gate", "capture", "rank", "cleanup", "projection", "release", "handoff" }) |name| {
+                    inline for (.{ "setup", "wait", "gate", "capture", "rank", "cleanup", "projection", "release", "handoff", "scratch", "unpin", "retire", "policy" }) |name| {
                         for (samples, stage) |item, *value| value.* = @field(item, name);
                         std.mem.sort(u64, stage, {}, std.sort.asc(u64));
                         std.debug.print("{s}_p99_us={d} ", .{ name, stage[percentile] / 1000 });
