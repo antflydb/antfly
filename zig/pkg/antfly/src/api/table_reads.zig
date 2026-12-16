@@ -10540,7 +10540,7 @@ fn validateRequiredIdentityGenerations(
 fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (!queryNeedsDistributedTextStats(req) or req.native_query_cut != null or req.minimum_revision != null or
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
-        req.document_authority_mode != .none or req.count_only or req.limit == 0 or
+        req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
         req.hierarchy_grouped_matches or req.hierarchy_children != null or req.fusion_union or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
@@ -10551,11 +10551,15 @@ fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest)
     shard.limit = try std.math.add(u32, req.limit, req.offset);
     shard.defer_stored_projection = false;
     if (req.aggregations_json.len != 0) {
-        if (!req.include_stored or !req.include_all_fields or req.fields.len != 0) return null;
+        if (!db_mod.DB.RankedStatement.supportsReductionPage(req)) return null;
         const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
         defer query_api.freeAggregationRequests(alloc, requests);
         if (!db_mod.aggregations.supportsStatementRows(requests)) return null;
         shard.limit = aggregationFullResultBudget();
+        shard.include_stored = true;
+        shard.include_all_fields = true;
+        shard.fields = &.{};
+        shard.count_only = false;
         shard.aggregations_json = "";
     }
     return shard;
@@ -10603,7 +10607,8 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
     if (aggregate) {
         if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
         try applyAggregationResults(alloc, req, merged, .{}, meta);
-        try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, req.limit);
+        try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
+        try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
     }
     try attachDistributedIdentityGenerations(alloc, &merged, group_ids, identities);
     const reads = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, group_ids.len);

@@ -2,6 +2,8 @@
 
 ## Living requirements checklist
 
+For a low-memory run, serialize targets and branches. Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` from each branch’s `zig` directory for the two-owner regression.
+
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
 
 ### Active capability — statement-consistent aggregations
@@ -15,6 +17,10 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [ ] Verify candidate limits, allocation failures and cleanup of partially built results. Extend count-only coverage to vector and hybrid requests.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
+- [x] Pin term statistics and identity visibility through deletion. Main `2d356d758f` and v0.3.x `6207f25673` passed 33 storage tests each and 30 additional rounds per engine and branch. The stripped reader suites also passed 74 and 71 cases respectively, including 200 extra statistics cases combined.
+- [x] Encode per-shard observations. Main `e541cfbc3d` and v0.3.x `755ed582b4` passed schema regeneration and the published consistency contract suites. The checks cover duplicate owners, revisions above target, contradictory scalar observations and unsupported minimum revisions.
+- [x] Verify a single fenced statement across statistics, scoring, hydration and metrics on two writable resident owners. Main `cf4dbcb198` and v0.3.x `d0608b629f` passed the focused two-DB test and ten additional repetitions each. The test captures unequal sequences, releases all fences, deletes one hit and updates another before scoring. It verifies equal global scores, per-shard revisions and the sum before and after paging. Both aggregation suites passed 21 cases during implementation.
+- [x] Qualify restricted document statistics, projected pages and count-only aggregation in the same two-owner test. Each branch passed the focused build and 20 repetitions. The test excludes a second match before statistics and scoring, projects away the metric input and checks that count-only and projected responses retain the same sum.
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
@@ -25,6 +31,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [ ] Finish consistent defaults across all ranked shapes, including derived highlights, deferred projection and scoped predicates. Bind schema, identity, primary and all index readers once. Release apply before execution.
 - [x] Share deletion masks by immutable revision. Preserve mapping lifetime across composed reader retirement and cancelled capture.
 - [x] Account for statement arrays and shared deletion masks. Exercise hard-pressure and age-based retirement in a vector-only catalog while a reader retains its own pin.
+- [x] Reserve deferred unlink capacity before publication and drain a burst larger than the old 256-entry queue. A reader delayed one of 258 files while the other 257 were reclaimed. Verify abort and allocation failure. Main `1a10c12a17` passed 52 tests and v0.3.x `54ca46f741` passed 42. Both passed ten extra rounds of six lifetime tests.
 - [ ] Measure page and obsolete file retention, allocator overhead and sustained compaction under pressure.
 - [ ] Close missed publication windows during ingestion and index replacement. Coalesce replay work, preserve the last compatible view and account for retained pages, segments and obsolete files without per-commit pins or database copies.
 - [ ] Verify bounded minimum waits, optional retained snapshots, and separate consistency and freshness diagnostics across supported routes.
@@ -39,6 +46,16 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [ ] Once storage evidence holds, remove normal Sources index probes, generation comparisons and consistency retries. Verify compatibility with older servers.
 - [ ] Keep publication and authorization in Colony. Verify JobsAF scheduling, progress, partial import recovery and provider permission renewal.
 - [ ] Verify grepaf and Nectar use public search and freshness diagnostics. Test Engineering, private Drive, Gmail, Calendar and delegated Slack across users. Separate confirmed production findings from local reproductions.
+
+### Statement ownership across shards (under qualification)
+
+The provisioned local coordinator leases every resident owner under the routing snapshot before attempting capture. It must hold the primary and replay fences on all of them at one instant. Each pin must match its own current target, table, group, schema and routing epoch. Local revision counters can differ. Partial capture releases the fences and every acquired reference. A successful capture releases all fences before term statistics, scoring, hydration or reduction. Physical leases remain until the response is encoded.
+
+The coordinator gathers term statistics from those readers, merges statistics once and uses them for every shard. A full-domain aggregation must fit the configured candidate budget and have an exact hit count before paging. The public response can carry per-shard observations in `shard_reads`. There is no fabricated scalar revision. Supporting lag in the response format does not establish a compatible lagging cut on multiple shards.
+
+The first implementation covers local resident primary text readers. Cross-process ownership, independently lagging replicas, minimum revision tokens, derived field projections and remote vector fusion need additional coordination. A compatible lagging cut must preserve dependencies across transactions. Reusing arbitrary previous cuts from different owners would break that guarantee.
+
+A deletion exposed a separate problem in both embedded engines. The new test captured revision 2 with three rows, collected term statistics, deleted a row and finished scoring. The held statement returned the expected total of 109. A fresh query fell back to legacy execution with two hits, no observed revision and no statement metrics. An explicit length assertion replaced the test’s out-of-bounds access. The regression now requires revision 3, a sum of 9, and a scoped sum of 2. Visibility must come from the identity records in the same native primary read as hydration.
 
 ## Contract and rollout
 
@@ -124,7 +141,7 @@ For a supported primary text statement, ranking and aggregation share the same p
 
 The local response metadata takes ownership of completed buckets and nested labels. A failed or unused result releases them itself. The Lite envelope can identify a primary hit as a member or a parent. Unit-level grouping, background statistics, joins, multiple vector windows and distributed merging still need distinct proofs. The legacy query lease remains available for unsupported implicit requests.
 
-The two embedded cases use a one-hit projected page, two matching keys and an excluded third key. A writer replaces a value after ranking while the old reader is paused. The old terms bucket has count 2 and sum 5. The next statement observes sum 9. Both branches passed all 27 focused tests and 50 further iterations per engine with no reported leaks. The `antfly-api-aggregation-test` suite also passed on both branches. Its bound local API case checks one encoded hit, a two-row sum and consistency metadata for implicit and explicit published requests. The separate C API entry points still need runtime verification.
+The two embedded cases use a one-hit projected page, two matching keys and an excluded third key. A writer replaces a value after ranking while the old reader is paused. The old terms bucket has count 2 and sum 5. The next statement observes sum 9. Both branches passed all 27 focused tests and 50 further iterations per engine with no reported leaks. The `antfly-api-aggregation-test` suite also passed on both branches. Its bound local API case checks one encoded hit, a two-row sum and consistency metadata for implicit and explicit published requests. The physical Lite C API checks are described under Local protocol checks.
 
 ### Primary hybrid aggregations
 
@@ -154,11 +171,11 @@ Both branches passed 33 embedded cases. The focused index runs passed 40 tests o
 
 When narrowing a retained request to one physical group, validate the contiguous partition and selected slot before dropping the logical range list. Every slot uses the same generation identity format. Old namespace-based covers and explicit generation IDs are distinct formats. Two isolated contract tests per branch include a regression where narrowing previously discarded evidence of a gap.
 
-Lake uses the prepared statement for domain collection, preserves the response page’s delivery state, and hydrates unique metric inputs at the selected manifest and WAL boundary. Nested background statistics, significant terms and joins require additional readers and remain unsupported. Three cases passed 30 iterations on each branch. They exercise the archive boundary, a real WAL-backed text rank and hydrate pass, and a simulated hybrid component union. End-to-end distributed ranked reductions remain open. A list of shard identity generations alone cannot establish the primary and index versions used by a later pass.
+Lake uses the prepared statement for domain collection, preserves the response page’s delivery state, and hydrates unique metric inputs at the selected manifest and WAL boundary. Nested background statistics, significant terms and joins require additional readers and remain unsupported. Three cases passed 30 iterations on each branch. They exercise the archive boundary, a real WAL-backed text rank and hydrate pass, and a simulated hybrid component union. The resident owner regression above covers two local groups. Remote end-to-end ranked reductions remain open. A list of shard identity generations alone cannot establish the primary and index versions used by a later pass.
 
 ### Local protocol checks
 
-The bound response matrix passed for implicit and explicit requests on both branches. Run `zig build antfly-api-aggregation-test -Dstrip=true -j2` in `zig`. The four suites ran 20 cases per branch. The primary page contains one hit with a sum of 5, the hybrid sum is 105 and the vector-only sum is 100. Count-only text returns the same sum as the primary query with no hits.
+The bound response matrix passed for implicit and explicit requests on both branches. Run `zig build antfly-api-aggregation-test -Dstrip=true -j1` in `zig`. The four suites ran 20 cases per branch. The primary page contains one hit with a sum of 5, the hybrid sum is 105 and the vector-only sum is 100. Count-only text returns the same sum as the primary query with no hits.
 
 The physical Lite C ABI regression passed 50 times per branch with no leaks. Build with `zig build capi-contract-owner-test-build -Dstrip=true -j1` and run `./zig-out/bin/capi-contract-owner-tests --test-filter 'complete aggregates on Lite'`. A public request during stalled replay returned the previous sum after a value changed from 2 to 88 and reported lag. The local statement chooses its compatible identity. Remote leases and unsupported implicit reductions retain stamped admission.
 
@@ -244,10 +261,10 @@ The optional revision token identifies a composite frontier. Callers cannot comp
 Run from the Zig directory.
 
 ```sh
-zig build query-contract-test -Dstrip=true -j3
-ANTFLY_BENCH_PUBLISHED_READS=1 zig build antfly-storage-db-text-query-test -Dstrip=true -j3
-ANTFLY_BENCH_STATEMENT=1 zig build antfly-storage-db-text-query-test -Dstrip=true -j3
-ANTFLY_BENCH_STATEMENT=1 ANTFLY_STATEMENT_WRITES_PER_SECOND=200 zig build antfly-storage-db-text-query-test -Dstrip=true -j3
+zig build query-contract-test -Dstrip=true -j1
+ANTFLY_BENCH_PUBLISHED_READS=1 zig build antfly-storage-db-text-query-test -Dstrip=true -j1
+ANTFLY_BENCH_STATEMENT=1 zig build antfly-storage-db-text-query-test -Dstrip=true -j1
+ANTFLY_BENCH_STATEMENT=1 ANTFLY_STATEMENT_WRITES_PER_SECOND=200 zig build antfly-storage-db-text-query-test -Dstrip=true -j1
 ```
 
 The statement fixture runs the embedded DB and threaded replay worker against the default LSM and an external Lite primary with sync disabled. One writer swaps the selected term and payload between two documents in a single batch. Each native query must report a monotonic revision, return exactly one hit, select the ID implied by that revision and hydrate the matching payload. The test waits for replay convergence after stopping the writer. Benchmark mode runs 512 unpaced or 4,096 paced queries per configuration and compares the previous locked executor with the normal statement path. The locked executor supplies no revision proof, so its mismatch count checks only cardinality and payload. Throughput includes validation and writer startup and shutdown. Per-query latency excludes validation. The optional write rate caps the start frequency of batches. Slow commits never cause catch-up bursts. The writer reports actual batches per second. Stage times describe the query at the p99 rank in admission, acquisition, search including hydration, and cleanup order.

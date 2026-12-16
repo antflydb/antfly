@@ -41,7 +41,7 @@ pub fn rankedAggregation() !void {
     try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2}" }}, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{
         .{ .key = "x", .value = "{\"body\":\"archive\",\"n\":3}" },
-        .{ .key = "y", .value = "{\"body\":\"other\",\"n\":90}" },
+        .{ .key = "y", .value = "{\"body\":\"archive\",\"n\":90}" },
         .{ .key = "z", .value = "{\"body\":\"other\",\"n\":91}" },
     }, .sync_level = .full_index });
 
@@ -54,6 +54,10 @@ pub fn rankedAggregation() !void {
         .include_all_fields = true,
         .include_stored = true,
         .limit = 100,
+        // Keep the restricted row out of statistics, ranking and metrics.
+        .filter_doc_ids_positive = true,
+        .filter_doc_ids = &.{ "a", "x", "y", "z", "w" },
+        .exclude_doc_ids = &.{"y"},
         .aggregations_json = "",
     };
     const ids = [_]u64{ 21, 34 };
@@ -70,6 +74,12 @@ pub fn rankedAggregation() !void {
     // or aggregation. Only the two old rows are valid for this statement.
     try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":80}" }}, .sync_level = .full_index });
+    const right_stats = try (try ranked.reader(ids[1])).textStats(alloc);
+    defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(alloc, right_stats);
+    try std.testing.expectEqual(1, right_stats.len);
+    try std.testing.expectEqual(3, right_stats[0].global_doc_count);
+    try std.testing.expectEqual(1, right_stats[0].term_doc_freqs.len);
+    try std.testing.expectEqual(1, right_stats[0].term_doc_freqs[0].doc_freq);
     var req = shard;
     req.aggregations_json =
         \\{"total":{"type":"sum","field":"n"}}
@@ -98,10 +108,28 @@ pub fn rankedAggregation() !void {
     defer page_meta.deinit(alloc);
     req.offset = 1;
     req.limit = 1;
+    req.fields = &.{"body"};
+    req.include_all_fields = false;
     var page = try @import("table_reads.zig").executeRankedCohort(alloc, &ids, req, &ranked, &page_meta);
     defer page.deinit();
     try std.testing.expectEqual(1, page.hits.len);
     try std.testing.expectEqualStrings(b.id, page.hits[0].id);
+    const projected = try std.json.parseFromSlice(std.json.Value, alloc, page.hits[0].stored_data.?, .{});
+    defer projected.deinit();
+    try std.testing.expectEqualStrings("archive", projected.value.object.get("body").?.string);
+    try std.testing.expect(!projected.value.object.contains("n"));
+    var count_meta: query_api.QueryResponseMeta = .{};
+    defer count_meta.deinit(alloc);
+    req.count_only = true;
+    req.limit = 0;
+    req.offset = 0;
+    req.include_stored = false;
+    var count = try @import("table_reads.zig").executeRankedCohort(alloc, &ids, req, &ranked, &count_meta);
+    defer count.deinit();
+    try std.testing.expectEqual(0, count.hits.len);
+    try std.testing.expectEqual(2, count.total_hits);
+    try std.testing.expectEqual(1, count_meta.aggregation_results.len);
+    try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, count_meta.aggregation_results[0].value_json.?));
     try std.testing.expectEqual(1, page_meta.aggregation_results.len);
     try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, page_meta.aggregation_results[0].value_json.?));
     try std.testing.expectEqual(1, meta.aggregation_results.len);
