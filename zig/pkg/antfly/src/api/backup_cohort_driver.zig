@@ -138,6 +138,7 @@ pub fn Session(comptime Source: type) type {
             defer self.alloc.free(json);
             (self.source.compareAndSetBackupCohort(self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |zig017_err| {
                 zig017_return_error = zig017_err;
+                if (zig017_err == error.BackupCohortChanged and try self.adoptCancellationProgress(replacement)) return;
                 return zig017_err;
             });
             (replacement.applyTo(&self.parsed.value) catch |zig017_err| {
@@ -152,6 +153,28 @@ pub fn Session(comptime Source: type) type {
                 self.seal_capacity[self.parsed.value.seals.len] = value;
                 self.parsed.value.seals = self.seal_capacity[0 .. self.parsed.value.seals.len + 1];
             }
+        }
+
+        fn isCancellation(phase: cohort.Phase) bool {
+            return switch (phase) {
+                .cancelling, .cancel_reclaiming, .cancelled => true,
+                else => false,
+            };
+        }
+
+        fn adoptCancellationProgress(self: *Self, expected: cohort.Progress) !bool {
+            if (!isCancellation(expected.phase)) return false;
+            // Request cleanup and recovery can both resume a fenced attempt.
+            // Follow their shared durable cursor once it includes our step.
+            var current = (try load(self.alloc, self.source, self.read, self.write, self.request, self.parsed.value.id)) orelse return false;
+            var adopted = false;
+            defer if (!adopted) current.deinit();
+            if (!std.mem.eql(u8, &current.plan_digest, &self.plan_digest) or
+                !isCancellation(current.parsed.value.state.phase) or current.parsed.value.revision < expected.revision) return false;
+            self.deinit();
+            self.* = current;
+            adopted = true;
+            return true;
         }
 
         fn next(self: *Self, phase: cohort.Phase, receipt: ?cohort.SealReceipt) !void {
@@ -320,6 +343,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
         failure: ?anyerror = error.IntegrityTopologyBusy,
         actions: usize = 0,
         checkpoints: usize = 0,
+        recovered: ?cohort.Job = null,
         fn batch(ptr: *anyopaque, _: A, _: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.actions += 1;
@@ -329,8 +353,17 @@ test "backup cohort admission waits for producer drain without advancing or repl
             return {};
         }
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
-            try std.testing.expectEqual(@as(u64, 1), req.expected_revision);
             self.checkpoints += 1;
+            if (self.recovered != null) {
+                try std.testing.expectEqual(@as(u64, 6), req.expected_revision);
+                return error.BackupCohortChanged;
+            }
+            try std.testing.expectEqual(@as(u64, 1), req.expected_revision);
+        }
+        fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
+            const current = self.recovered orelse return null;
+            try std.testing.expectEqual(current.id, id);
+            return try std.json.Stringify.valueAlloc(alloc, current, .{});
         }
     };
     const job: cohort.Job = .{ .id = 1, .revision = 1, .backup_id = "backup", .location = "file:///fixture", .connection = "default", .tables = &.{.{ .table_id = 1, .name = "docs", .definition = @splat(1) }}, .state = .{ .metadata_digest = @splat(2), .owners = &.{.{ .table_name = "docs", .range_start = "", .range_end = "", .artifact_id = "pin", .fence = .{ .transition_id = 1, .attempt = 1, .admission_epoch = 1, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) } }} } };
@@ -340,7 +373,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     var fake: Fake = .{};
     var write_vtable: writes.TableWriteSource.VTable = undefined;
     write_vtable.batch = Fake.batch;
-    var session: Session(*Fake) = .{ .alloc = a, .source = &fake, .read = undefined, .write = .{ .ptr = &fake, .vtable = &write_vtable }, .request = .{}, .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}), .seal_capacity = &.{}, .plan_digest = @splat(4) };
+    var session: Session(*Fake) = .{ .alloc = a, .source = &fake, .read = undefined, .write = .{ .ptr = &fake, .vtable = &write_vtable }, .request = .{}, .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}), .seal_capacity = &.{}, .plan_digest = try job.planDigest(a) };
     defer session.deinit();
     try std.testing.expectEqual(.waiting_for_producers, try session.prepareSlice());
     try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
@@ -359,4 +392,15 @@ test "backup cohort admission waits for producer drain without advancing or repl
     session.request.cancellation = .fromAtomic(&canceled);
     try std.testing.expectError(error.Canceled, session.prepareSlice());
     try std.testing.expectEqual(@as(usize, 3), fake.actions);
+
+    session.request = .{};
+    session.parsed.value.revision = 6;
+    session.parsed.value.state.phase = .cancelling;
+    var completed = job;
+    completed.revision = 8;
+    completed.state.phase = .cancelled;
+    fake.recovered = completed;
+    try session.checkpoint(.cancel_reclaiming, 0, null, null);
+    try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
+    try std.testing.expectEqual(.cancelled, session.parsed.value.state.phase);
 }
