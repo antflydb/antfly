@@ -335,6 +335,8 @@ def device_counters(lines):
     # disks can double-count the same operations.
     devices = {}
     for line in lines:
+        if not line.strip():
+            continue
         key, *fields = line.split()
         counters = dict(pair.split("=", 1) for pair in fields if "=" in pair)
         if all(k in counters for k in ("rbytes", "wbytes", "rios", "wios")):
