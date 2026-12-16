@@ -34,6 +34,7 @@ from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     E2E_BACKUP_CONNECTION,
     internal_service_headers,
+    setting_authority_header,
 )
 from helpers import wait_until
 from test_backup_restore import (
@@ -3485,3 +3486,111 @@ def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
         cleanup = api._request("DELETE", path)
         assert cleanup.status_code in (204, 404), cleanup.text
         api.delete(f"/databases/{database}")
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_unlogged_relation_reinitializes_after_owner_crash(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "native_unlogged_crash"
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement):
+            return _execute_distributed_sql(
+                cluster, session, cluster.data_api_urls[0], statement
+            )
+
+        def native_boot(node, *, previous_generation=0):
+            body = json.dumps({"sql_relation_boot_read": {"node": node}}).encode()
+            for origin in cluster.metadata_admin_urls:
+                response = session.post(
+                    origin + "/internal/v1/system-catalog",
+                    data=body,
+                    headers={
+                        **internal_service_headers(),
+                        **setting_authority_header(body, "admin"),
+                        "Content-Type": "application/json",
+                        "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                        "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                        "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                    },
+                    timeout=5,
+                )
+                if response.status_code in (409, 503, 504):
+                    continue
+                assert response.ok, (response.status_code, response.text)
+                observed = response.json()
+                boot = observed.get("record") or {}
+                if (
+                    observed["registration_current"]
+                    and boot.get("phase") == "ready"
+                    and boot["generation"] > previous_generation
+                ):
+                    return boot
+            return None
+
+        initial = wait_until(
+            lambda: native_boot(cluster.data_node_ids[0]), timeout_s=40
+        )
+        assert initial, cluster.debug_logs()
+        created = sql(f"CREATE UNLOGGED TABLE {table} (n INTEGER)")
+        table_id = int(created["ddl_receipt"]["table_id"])
+
+        def binding():
+            for record in cluster.metadata_snapshot(0)["tables"]:
+                if int(record["table_id"]) == table_id:
+                    return record.get("sql_persistence")
+            return None
+
+        descriptor = wait_until(binding, timeout_s=30)
+        assert descriptor, cluster.debug_logs()
+        assert descriptor["kind"] == "unlogged", descriptor
+        owner_node = descriptor["owner_node_id"]
+        owner_index = list(cluster.data_node_ids).index(owner_node)
+        before_crash = wait_until(lambda: native_boot(owner_node), timeout_s=40)
+        assert before_crash, cluster.debug_logs()
+
+        def rows(statement):
+            response = session.post(
+                cluster.data_api_urls[0] + "/sql",
+                json={"statement": statement},
+                timeout=10,
+            )
+            result = response.json()
+            if (
+                response.status_code == 503
+                and result.get("code") in ("55000", "53300")
+                and result.get("retryable") is True
+            ):
+                return None
+            assert response.ok, (result, cluster.debug_logs())
+            return result["rows"]
+
+        assert wait_until(
+            lambda: rows(f"SELECT count(*) FROM {table}"), timeout_s=30
+        ) == [["0"]]
+        assert sql(f"INSERT INTO {table} VALUES (17)")["rows_affected"] == 1
+        assert sql(f"SELECT n FROM {table}")["rows"] == [["17"]]
+
+        owner = cluster.data_procs[owner_index]
+        owner.kill()
+        owner.wait(timeout=15)
+        cluster.restart_crashed_node(metadata=False, index=owner_index)
+        recovered = wait_until(
+            lambda: native_boot(
+                owner_node, previous_generation=before_crash["generation"]
+            ),
+            timeout_s=45,
+        )
+        assert recovered, cluster.debug_logs()
+
+        assert wait_until(
+            lambda: rows(f"SELECT count(*) FROM {table}"), timeout_s=30
+        ) == [["0"]]
+        assert sql(f"INSERT INTO {table} VALUES (23)")["rows_affected"] == 1
+        assert sql(f"SELECT n FROM {table}")["rows"] == [["23"]]
