@@ -54,9 +54,9 @@ pub const HostedGroupRouter = struct {
         /// Whether this mounted voter can obtain the requested quorum proof
         /// locally, without electing or forwarding to a leader.
         local_quorum_read: ?*const fn (ptr: *anyopaque, group_id: u64) bool = null,
-        /// Prefer the worker that can advance a named graph projection
-        /// before the read freezes its replay cut.
-        graph_work_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, budget: RouteBudget) anyerror!?GroupRoute = null,
+        /// Prefer the assigned worker for operations that wait for a shard's
+        /// derived projections. The destination still validates the request.
+        projection_work_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, budget: RouteBudget) anyerror!?GroupRoute = null,
         observe_read_endpoint_failure: ?*const fn (ptr: *anyopaque, uri: []const u8) void = null,
     };
 
@@ -64,6 +64,11 @@ pub const HostedGroupRouter = struct {
         var result = self;
         result.budget = budget;
         return result;
+    }
+
+    pub fn projectionWorkRoute(self: HostedGroupRouter, alloc: std.mem.Allocator, group: u64) !?GroupRoute {
+        const route = self.vtable.projection_work_route orelse return null;
+        return route(self.ptr, alloc, group, self.budget);
     }
 
     pub fn localNodeId(self: HostedGroupRouter) u64 {

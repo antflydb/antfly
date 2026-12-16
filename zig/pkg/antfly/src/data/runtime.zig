@@ -15084,23 +15084,21 @@ pub const DataServer = struct {
                 .node_base_uri_for_group = dataReadRouterNodeBaseUriForGroup,
                 .group_node_ids = dataReadRouterGroupNodeIds,
                 .resolve_group_routes = dataReadRouterResolveGroupRoutes,
-                .graph_work_route = dataGraphWorkRoute,
+                .projection_work_route = dataProjectionWorkRoute,
                 .observe_read_endpoint_failure = observeReadEndpointFailure,
             },
         };
     }
 
-    fn dataGraphWorkRoute(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, budget: antfly.public_api.table_router.RouteBudget) !?antfly.public_api.table_router.GroupRoute {
+    fn dataProjectionWorkRoute(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, budget: antfly.public_api.table_router.RouteBudget) !?antfly.public_api.table_router.GroupRoute {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (fence.route.execution != .replicated) return null;
         const host = self.quepaxa_shards orelse return null;
         try budget.check();
-        const group = fence.route.group_id;
         const mount = switch (host.route(group)) {
             .mounted => |mounted| mounted,
-            else => return null,
+            else => return self.discoverProjectionWorker(alloc, group, budget),
         };
-        const node = mount.workOwnerHint(group) orelse return null;
+        const node = mount.workOwnerHint(group) orelse return self.discoverProjectionWorker(alloc, group, budget);
         const local = self.store_registration orelse return null;
         if (node == local.node_id) return .local;
         const uri = (try dataReadRouterNodeBaseUriForGroup(ptr, alloc, group, node, budget)) orelse return null;
@@ -15109,6 +15107,29 @@ pub const DataServer = struct {
             return null;
         }
         return .{ .remote = .{ .node_id = node, .base_uri = uri } };
+    }
+
+    fn discoverProjectionWorker(self: *DataServer, alloc: std.mem.Allocator, group: u64, budget: antfly.public_api.table_router.RouteBudget) !?antfly.public_api.table_router.GroupRoute {
+        const metadata = self.remote_metadata orelse return null;
+        const key = self.api_server_cfg.internal_service_secret orelse return null;
+        const peers = try metadata.acquireControlReadGeneration(budget);
+        defer peers.release();
+        if (!peers.hasQuePaxaReadRoster(group)) return null;
+        const context: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = budget.clock.deadline_ns,
+            .deadline_io = budget.clock.io,
+            .cancellation = budget.cancellation orelse .none,
+        };
+        var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return null;
+        defer self.status_source.freeAdminSnapshot(&snapshot);
+        const table_id = for (snapshot.ranges) |range| {
+            if (range.group_id == group) break range.table_id;
+        } else return null;
+        var client = antfly.public_api.ApiHttpClient.init(alloc, try self.distributedReadExecutor());
+        _ = client.withInternalServiceAuth(key, self.api_server_cfg.internal_service_issuer);
+        const owner = (try @import("../metadata/quepaxa_shard_work.zig").resolvePublicOwner(alloc, &snapshot, table_id, group, &client, context)) orelse return null;
+        // The public-owner resolver allocates the URI for the caller.
+        return .{ .remote = .{ .node_id = owner.work.placement.node, .base_uri = @constCast(owner.uri) } };
     }
 
     fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {

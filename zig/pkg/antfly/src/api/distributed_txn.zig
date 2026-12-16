@@ -914,7 +914,28 @@ pub const HostedParticipantWorker = struct {
         if (deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0 };
         const operation_cancellation = if (deadline_ns != null) deadline_cancellation.token() else cancellation;
-        var route = (try (if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
+        var route: table_router.GroupRoute = selected: {
+            const replicated = if (req.route_fence) |fence| fence.route.execution == .replicated else true;
+            if (replicated and req.restore_staging_scope == null and req.status == .committed and
+                (req.sync_level == .full_index or req.sync_level == .enrichments))
+            {
+                // Any voter can apply the commit, but ordered enrichment work
+                // runs at its assigned publisher. Send visibility waits there
+                // so a follower's local backlog cannot hold the receipt open.
+                var budget = self.router.budget;
+                budget.cancellation = operation_cancellation;
+                const preferred = self.router.withBudget(budget).projectionWorkRoute(alloc, group_id) catch |err| switch (err) {
+                    error.Cancelled => return error.Canceled,
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => null,
+                };
+                if (preferred) |owner| break :selected owner;
+            }
+            break :selected (try (if (req.route_fence) |fence|
+                table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader)
+            else
+                table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
+        };
         defer route.deinit(alloc);
         if (through_service and route == .local) {
             // Recovery may execute on a host that also has a standalone write

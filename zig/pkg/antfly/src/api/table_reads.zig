@@ -4631,9 +4631,8 @@ pub const ProvisionedTableReadSource = struct {
                 const fence = owned.fenceAt(i, input.deadline_ns, input.cancellation);
                 var route: table_router.GroupRoute = if (self.distributed_router) |router| routed: {
                     const bounded = router.withBudget(.fromRequest(opts));
-                    if (prefer_work_owner and (table.indexes == null or table.indexes.?.len != 0)) {
-                        if (bounded.vtable.graph_work_route) |work_route|
-                            if (try work_route(bounded.ptr, alloc, fence, bounded.budget)) |preferred| break :routed preferred;
+                    if (prefer_work_owner and fence.route.execution == .replicated and (table.indexes == null or table.indexes.?.len != 0)) {
+                        if (try bounded.projectionWorkRoute(alloc, group)) |preferred| break :routed preferred;
                     }
                     break :routed (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, bounded, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
                 } else .local;
