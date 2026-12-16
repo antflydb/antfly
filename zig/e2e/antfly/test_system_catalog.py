@@ -1393,7 +1393,13 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
     with requests.Session() as session:
 
         def sql(origin, statement):
-            return _execute_distributed_sql(cluster, session, origin, statement)
+            return _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+            )
 
         def rewrite(statement):
             def admit():
