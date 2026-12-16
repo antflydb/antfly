@@ -1894,11 +1894,14 @@ pub const IndexManager = struct {
 
     /// One native primary/index pair for an actively queried projection.
     /// The catalog owns one reference. Readers fork their own cursor state.
-    pub const TextCut = struct {
+    // A primary transaction may serve text, dense or both. Dense-only
+    // publications have no text snapshot and cannot satisfy a text read.
+    pub const TextCut = StatementCut;
+    pub const StatementCut = struct {
         alloc: Allocator,
         refs: std.atomic.Value(usize) = .init(1),
         primary: docstore_mod.DocStore.Txn,
-        snapshot: *index_mod.IndexSnapshot,
+        snapshot: ?*index_mod.IndexSnapshot,
         revision: u64,
         identity: u64,
         binding: Binding,
@@ -1913,7 +1916,7 @@ pub const IndexManager = struct {
 
         pub fn release(self: *TextCut) void {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-            self.snapshot.release();
+            if (self.snapshot) |view| view.release();
             self.primary.abort();
             self.alloc.destroy(self);
         }
@@ -2742,11 +2745,27 @@ pub const IndexManager = struct {
         }
 
         pub fn acquireHybrid(self: *DenseIndex, instance: u64) ?HybridCut {
+            return self.acquireStatement(instance);
+        }
+        pub fn acquireStatement(self: *DenseIndex, instance: ?u64) ?HybridCut {
             while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.hybrid_mutex.unlock();
             const pair = self.hybrid_cut orelse return null;
-            if (pair.text.binding.instance != instance or pair.incarnation != self.capture_incarnation or pair.ann.owner() != self.index) return null;
+            if (instance) |id| if (pair.text.snapshot == null or pair.text.binding.instance != id) return null;
+            if (pair.incarnation != self.capture_incarnation or pair.ann.owner() != self.index) return null;
             return HybridCut.retain(self, pair.text, pair.blocks, pair.ann);
+        }
+
+        pub fn publishVector(self: *DenseIndex, dense: *DenseReadSnapshot, identity: u64, root: u64, schema: u64, version: ?u32) void {
+            const a = dense.source.context.manager.alloc;
+            const txn = if (dense.source.read_txn) |*txn| txn else return;
+            const candidate = a.create(StatementCut) catch return;
+            candidate.* = .{ .alloc = a, .primary = txn.forkStatementRead() catch {
+                a.destroy(candidate);
+                return;
+            }, .snapshot = null, .identity = identity, .revision = dense.ann.sourceSequence(), .binding = .{ .root = root, .schema = schema, .version = version, .instance = 0, .projection = 0 } };
+            defer candidate.release();
+            self.publishHybrid(candidate, dense);
         }
 
         pub fn publishHybrid(self: *DenseIndex, text: *TextCut, dense: *const DenseReadSnapshot) void {
@@ -2754,6 +2773,12 @@ pub const IndexManager = struct {
             const blocks = dense.source.snapshot_generation;
             while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
             var old = self.hybrid_cut;
+            // A standalone read must not evict the last compatible hybrid
+            // generation while the text worker is behind.
+            if (text.snapshot == null and old != null and old.?.text.snapshot != null) {
+                self.hybrid_mutex.unlock();
+                return;
+            }
             const install = old == null or old.?.text.revision < text.revision or
                 !std.meta.eql(old.?.text.binding, text.binding) or old.?.incarnation != self.capture_incarnation;
             if (install) self.hybrid_cut = HybridCut.retain(self, text, blocks, dense.ann);
