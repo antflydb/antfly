@@ -7663,6 +7663,19 @@ pub const DataServer = struct {
         if (definitions.len > 33) return error.ResourceBudgetExceeded;
         if (server.group_source_worker == null) server.group_source_worker = .{ .allocator = server.alloc, .identity = @import("antfly_local_sources").storage_db_group_sources.digest(try std.json.Stringify.valueAlloc(a, .{ definitions[0].source_owner, server.backgroundRealtimeMs() }, .{})) };
         const worker = &server.group_source_worker.?;
+        const process_identity = worker.identity;
+        defer worker.identity = process_identity;
+        if (job.authority.? == .quepaxa) {
+            // The committed work token fences each submitted transition.
+            // A stable shard identity lets its new owner resume the existing
+            // grouped-source lease without waiting for its timer to expire.
+            const token = job.authority.?.quepaxa;
+            var scope: [48]u8 = undefined;
+            std.mem.writeInt(u64, scope[0..8], token.group, .big);
+            std.mem.writeInt(u64, scope[8..16], token.application, .big);
+            scope[16..].* = token.incarnation;
+            worker.identity = @import("antfly_local_sources").storage_db_group_sources.digest(&scope);
+        }
         const selected = try worker.nextDefinition(definitions[0].namespace, definitions.len);
         const definition = definitions[selected];
         job.definition = definition;
