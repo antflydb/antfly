@@ -5808,7 +5808,7 @@ pub const ProvisionedTableReadSource = struct {
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         try rejectPreRerankHitGraph(req);
-        if (comptime !control_only_storage_sources) {
+        {
             if (group_ids.len > 1 and prepared.full_ranked_span and routed.local_read_source != null and
                 routed.local_read_source.?.remote_statement_fences_safe and req.aggregations_json.len == 0 and
                 !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.relation_aggregations_json.len == 0 and
@@ -5822,11 +5822,16 @@ pub const ProvisionedTableReadSource = struct {
                     var merged = try executeRankedCohort(alloc, group_ids, req, &pins, &meta);
                     defer merged.deinit();
                     try applyQueryPostProcessing(alloc, req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
+                    // A sibling may have spent time scoring since the first
+                    // owner replied. Revalidate every lease before delivery.
+                    for (pins.readers) |*entry| try entry.value.validateCurrent();
                     try checkQueryDeadline(req);
                     meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
                     return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, merged, delivery);
                 }
             }
+        }
+        if (comptime !control_only_storage_sources) {
             if (group_ids.len > 1 and routed.local_read_source == null and routed.distributed_router == null and prepared.full_ranked_span) {
                 if (try rankedShardRequest(alloc, req)) |shard| capture: {
                     var ranked = routed.acquireLocalRankedCohort(alloc, table_name, &prepared, shard) catch |err| switch (err) {
@@ -5839,6 +5844,7 @@ pub const ProvisionedTableReadSource = struct {
                     var merged = try executeRankedCohort(alloc, group_ids, req, &ranked.pins, &meta);
                     defer merged.deinit();
                     try applyQueryPostProcessing(alloc, req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
+                    for (ranked.pins.readers) |*entry| try entry.value.validateCurrent();
                     try checkQueryDeadline(req);
                     meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
                     return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, merged, delivery);
@@ -10726,6 +10732,7 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
     if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(shard)) return null;
     shard.defer_stored_projection = false;
     if (req.aggregations_json.len != 0) {
+        if (comptime control_only_storage_sources) return null;
         if (!db_mod.DB.RankedStatement.supportsReductionPage(req)) return null;
         const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
         defer query_api.freeAggregationRequests(alloc, requests);
@@ -10764,6 +10771,12 @@ const RoutedRankedPin = struct {
         self.* = undefined;
     }
 
+    fn validateCurrent(self: *@This()) !void {
+        switch (self.owner) {
+            .local => |read| try read.validate(),
+            .remote => |*read| try read.validateCurrent(),
+        }
+    }
     fn identity(self: *@This()) u64 {
         return switch (self.owner) {
             .local => |read| read.identity_generation,
@@ -10864,7 +10877,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const aggregate = req.aggregations_json.len != 0;
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
-    const supports_numeric = db_mod.aggregations.NumericMetric.supports(requests);
+    const supports_numeric = if (comptime routed_pins) false else db_mod.aggregations.NumericMetric.supports(requests);
     var numeric = false;
     var total: usize = 0;
     for (readers, 0..) |*entry, i| {
@@ -10985,6 +10998,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         observation.* = .{ .group_id = id, .read_revision = result.read_revision.?, .target_revision = result.target_revision.? };
     }
     meta.shard_reads = reads;
+    if (comptime !routed_pins) for (readers) |*entry| try entry.value.validateCurrent();
     try checkQueryDeadline(req);
     out.shard_count = @intCast(reads.len);
     out.shard_reads = reads;

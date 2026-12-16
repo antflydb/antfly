@@ -150,6 +150,15 @@ pub const Owner = struct {
         return .{ .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation };
     }
 
+    pub fn validateRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !void {
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        try read.validate();
+        try lease.validate(time.monotonicNs());
+    }
+
     pub fn rankedStats(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, component: usize) ![]u8 {
         var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
         defer lease.deinit();
@@ -502,7 +511,11 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("needle", input.request.full_text.?.match.text);
                     self.ranked_token = input.request.cancellation.?;
                     try std.testing.expect(self.ranked_token.ptr != self.capture_token.ptr);
-                    return .{ .ptr = self, .vtable = &.{ .field = field, .stats = stats, .search = search, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .schema_version = input.schema_version };
+                    return .{ .ptr = self, .vtable = &.{ .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .schema_version = input.schema_version };
+                }
+                fn validateRankedFixture(ptr: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try self.ranked_token.check();
                 }
                 fn field(_: *anyopaque, _: usize) !?[]const u8 {
                     return "body";
@@ -653,6 +666,10 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(?u64, 6), result.read_revision);
                 try std.testing.expectEqualStrings("{\"field\":\"body\"}", result.read_projection.?);
                 try std.testing.expectEqual(0, result.hits.len);
+                try remote.validateCurrent();
+                peer.bound.authorization_revision += 1;
+                try std.testing.expectError(error.RetainedReadScopeChanged, remote.validateCurrent());
+                peer.bound.authorization_revision -= 1;
             }
             try std.testing.expectEqual(2, fixture.ranked_closed);
         }

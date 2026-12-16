@@ -377,6 +377,11 @@ fn checkOwnerPair(comptime Pin: type, reopen: bool) !void {
         try std.testing.expectEqual(@as(?i64, 2), metric.buckets[0].bg_count);
         try std.testing.expectEqual(@as(?f64, if (all) 1 else 0), metric.buckets[0].score);
     }
+
+    try right.local_execution.row_policy_gate.beginPreparing(.disabled);
+    try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).componentStats(alloc, 0));
+    try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).searchShard(alloc, &.{right_stats}));
+    try std.testing.expectError(error.RowPolicyCatalogChanged, mixed.readers[1].value.owner.remote.validateCurrent());
 }
 
 fn namedTextLists() !void {

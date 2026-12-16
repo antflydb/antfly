@@ -28,7 +28,7 @@ fn unpublishedAdmissionBusy(operation: @FieldType(rpc.Request, "operation"), sta
         .admit, .admit_graph, .capture, .validate, .snapshot, .open => true,
         // These operations can run after query evaluation/row delivery. A
         // negative reply never authorizes replay of an advanced cursor.
-        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search => false,
+        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_validate => false,
     };
 }
 
@@ -181,6 +181,16 @@ pub const Client = struct {
             self.proof.target_revision = revision.target_revision;
             self.proof.identity_generation = revision.identity_generation;
             self.pinned = true;
+        }
+
+        pub fn validateCurrent(self: *@This()) !void {
+            if (!self.pinned) return error.RetainedReadSequenceMismatch;
+            const c = self.client;
+            var response = try self.invoke(c.alloc, .{ .operation = .ranked_validate, .schema_version = c.schema_version, .token = c.token });
+            defer response.deinit(c.alloc);
+            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            defer parsed.deinit();
+            if (parsed.value.busy or parsed.value.token != null) return error.InvalidRetainedReadResponse;
         }
 
         pub fn component(self: *@This(), a: std.mem.Allocator, i: usize) !std.json.Parsed(Component) {

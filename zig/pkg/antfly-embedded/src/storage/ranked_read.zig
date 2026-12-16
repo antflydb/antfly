@@ -32,6 +32,7 @@ pub const Read = struct {
 
     pub const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
     pub const VTable = struct {
+        validate: *const fn (*anyopaque) anyerror!void,
         field: *const fn (*anyopaque, usize) anyerror!?[]const u8,
         stats: *const fn (*anyopaque, Allocator, usize) anyerror!Stats,
         search: *const fn (*anyopaque, Allocator, []const Stats) anyerror!types.SearchResult,
@@ -39,6 +40,9 @@ pub const Read = struct {
     };
     const Abi = callbacks.Boundary(VTable);
 
+    pub fn validate(self: Read) !void {
+        return Abi.call("validate", self.boundary_dispatch, self.vtable.validate, .{self.ptr});
+    }
     pub fn componentField(self: Read, i: usize) !?[]const u8 {
         return Abi.call("field", self.boundary_dispatch, self.vtable.field, .{ self.ptr, i });
     }
@@ -63,6 +67,9 @@ pub const Read = struct {
             pin: DB.RankedStatement,
             fn from(raw: *anyopaque) *@This() {
                 return @ptrCast(@alignCast(raw));
+            }
+            fn check(raw: *anyopaque) !void {
+                try from(raw).pin.validateCurrent();
             }
             fn field(raw: *anyopaque, i: usize) !?[]const u8 {
                 return from(raw).pin.componentField(i);
@@ -93,7 +100,7 @@ pub const Read = struct {
         if (owner.pin.revision() != target or try db.statementFenceSequence(fence) != target) return error.CatalogGenerationChanged;
         return .{
             .ptr = owner,
-            .vtable = &.{ .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .release = Owner.release },
+            .vtable = &.{ .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,
