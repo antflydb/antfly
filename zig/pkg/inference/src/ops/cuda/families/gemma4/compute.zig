@@ -707,9 +707,9 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     });
 }
 
-/// Any request the bounded replay capacity covers (up to 512 output tokens
-/// and 4096 in all): a served request's prompt and output length are the
-/// caller's, not a qualification lane's.
+/// Any request the bounded replay capacity covers (4096 tokens in all): a
+/// served request's prompt and output length are the caller's, not a
+/// qualification lane's.
 fn a4bRequestReplayShape(prompt: usize, output: usize) bool {
     return gemma4RequestReplayCapacity(prompt, output) != null;
 }
@@ -730,7 +730,8 @@ test "A4B request replay admits every request the replay capacity bounds" {
         try std.testing.expect(a4bRequestReplayShape(33, output));
         try std.testing.expect(a4bRequestReplayShape(871, output));
     }
-    try std.testing.expect(!a4bRequestReplayShape(29, 513));
+    try std.testing.expect(a4bRequestReplayShape(29, 513));
+    try std.testing.expect(a4bRequestReplayShape(29, 2048));
     try std.testing.expect(!a4bRequestReplayShape(3750, 512));
     try std.testing.expect(!a4bRequestReplayShape(0, 64));
 }
@@ -1430,11 +1431,12 @@ fn cudaMtpMaskedSelectHiddenFusionEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_MASKED_SELECT_HIDDEN_FUSION", false);
 }
 
-// This initial envelope covers the qualified short-text, page, 2K and media
-// requests, including their EOS quality probes. Longer requests keep the
-// existing capacity policy until they have their own replay qualification.
+// The replay reserves the request's whole KV (prompt plus output, at most
+// 4096 tokens). Outputs past 512 take the same captured route as shorter
+// ones: A4B gives the same tokens with replay on and off at 513-2048
+// tokens; E2B and E4B replay was already its own qualified route below 512.
 fn gemma4RequestReplayCapacity(prompt: usize, output: usize) ?usize {
-    if (prompt == 0 or output == 0 or output > 512) return null;
+    if (prompt == 0 or output == 0) return null;
     const total = std.math.add(usize, prompt, output) catch return null;
     if (total > 4096) return null;
     return std.mem.alignForward(usize, total, 16);
@@ -1448,7 +1450,9 @@ test "Gemma4 CUDA request replay capacity covers the admitted decode tail" {
     try std.testing.expectEqual(@as(?usize, 144), gemma4RequestReplayCapacity(80, 64));
     try std.testing.expectEqual(@as(?usize, 4096), gemma4RequestReplayCapacity(4095, 1));
     try std.testing.expect(gemma4RequestReplayCapacity(4096, 1) == null);
-    try std.testing.expect(gemma4RequestReplayCapacity(1, 513) == null);
+    try std.testing.expectEqual(@as(?usize, 528), gemma4RequestReplayCapacity(1, 513));
+    try std.testing.expectEqual(@as(?usize, 2080), gemma4RequestReplayCapacity(29, 2048));
+    try std.testing.expect(gemma4RequestReplayCapacity(100, 4000) == null);
     try std.testing.expect(gemma4RequestReplayCapacity(0, 64) == null);
     try std.testing.expect(gemma4RequestReplayCapacity(32, 0) == null);
     try std.testing.expect(gemma4RequestReplayCapacity(std.math.maxInt(usize), 64) == null);
