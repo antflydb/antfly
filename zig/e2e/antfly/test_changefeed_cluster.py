@@ -81,6 +81,49 @@ def test_distributed_changefeed_replays_snapshot_after_cold_voters(
         )
 
 
+@backups.both_replication_backends
+def test_artifact_changefeed_keeps_its_start_after_cold_data_restart(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"artifact_feed_{time.time_ns()}"
+    base = cluster.data_api_urls[0]
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _changefeed_call(
+            client,
+            "POST",
+            f"{base}/tables/{table}/batch",
+            json={"inserts": {"initial": {"value": "seed"}}, "sync_level": "write"},
+        )
+        create = {
+            "headers": {"Idempotency-Key": table},
+            "json": {"tables": [table], "events": ["artifact_published"]},
+        }
+        admitted = _changefeed_call(
+            client, "POST", f"{base}/changefeeds", **create
+        ).json()
+        _restart_data_voters(cluster)
+        recovered_base = cluster.data_api_urls[1]
+        recovered = _changefeed_call(
+            client, "POST", f"{recovered_base}/changefeeds", **create
+        ).json()
+        assert recovered == admitted
+        feed = f"{recovered_base}/changefeeds/{admitted['id']}"
+        page = _changefeed_call(
+            client, "GET", f"{feed}/events", params={"after": admitted["cursor"]}
+        )
+        assert page.json()["events"] == []
+        _changefeed_call(client, "DELETE", feed)
+
+
 @backups._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("restart_voters", [False, True], ids=["live", "cold"])
 def test_dag_changefeed_replays_snapshot(

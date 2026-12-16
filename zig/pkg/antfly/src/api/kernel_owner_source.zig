@@ -4620,7 +4620,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         if (proof.quepaxa != null) {
             switch (kind) {
-                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication => {},
+                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication, .artifact_history => {},
                 else => return error.ChangefeedCapabilityUnsupported,
             }
         } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;

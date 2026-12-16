@@ -1171,10 +1171,17 @@ fn createMetadataEventFeed(a: A, policy: *Policy, meta: config.Port, key: []cons
                 const owners = source.?.artifact_owners orelse return error.ChangefeedCapabilityUnsupported;
                 const bytes = try scratch.alloc(u8, routes.roots.len * @sizeOf(u64));
                 for (routes.roots, 0..) |route, index| {
-                    const owner = try owners.read(scratch, route.fence, route.table_name, .{
+                    const query: @import("history_owner_operations.zig").Request = .{
                         .version = 1,
                         .expected_table_binding = route.table_binding,
-                    }, request);
+                    };
+                    const owner = owners.read(scratch, route.fence, route.table_name, query, request) catch |err| switch (err) {
+                        error.ChangefeedCapabilityUnsupported => try (@import("history_policy_provisioning.zig").Provisioner{
+                            .controls = source.?.controls,
+                            .owners = owners,
+                        }).ensure(scratch, route.fence, route.table_name, query, request),
+                        else => return err,
+                    };
                     std.mem.writeInt(u64, bytes[index * @sizeOf(u64) ..][0..8], owner.owner.root_generation, .big);
                 }
                 const encoder = std.base64.url_safe_no_pad.Encoder;
