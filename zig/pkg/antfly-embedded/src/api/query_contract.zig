@@ -3611,9 +3611,10 @@ test "api query contract published consistency reports independent shard revisio
     });
     var meta: QueryResponseMeta = .{ .shard_count = 2, .shard_reads = reads };
     defer meta.deinit(a);
-    var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0, .read_projection = try a.dupe(u8, "{\"type\":\"full_text\",\"field\":\"body\"}") };
+    defer result.deinit();
     for ([_]?db_mod.types.ReadMode{ null, .published }) |mode| {
-        var response = try encodeQueryResponses(a, "docs", .{ .read_mode = mode }, meta, result);
+        var response = try encodeQueryResponses(a, "docs", .{ .read_mode = mode, .index_name = "notes" }, meta, result);
         defer response.deinit(a);
         var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
         defer body.deinit();
@@ -3625,6 +3626,8 @@ test "api query contract published consistency reports independent shard revisio
             const observation = shard.object.get("consistency").?.object;
             const freshness = shard.object.get("freshness").?.object;
             try std.testing.expectEqual(@as(i64, @intCast(read.group_id)), shard.object.get("group_id").?.integer);
+            try std.testing.expectEqualStrings("notes", observation.get("index").?.string);
+            try std.testing.expectEqualStrings("body", observation.get("config").?.object.get("field").?.string);
             try std.testing.expectEqualStrings("published", observation.get("mode").?.string);
             try std.testing.expectEqual(@as(i64, @intCast(read.read_revision)), observation.get("read_revision").?.integer);
             try std.testing.expectEqual(@as(i64, @intCast(read.target_revision)), freshness.get("target_revision").?.integer);
@@ -4982,12 +4985,16 @@ fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, met
     errdefer a.free(reads);
     var groups = std.AutoHashMapUnmanaged(u64, void).empty;
     defer groups.deinit(a);
+    // The coordinator checks projection agreement before releasing the
+    // participant results. Share the parsed descriptor in the response arena.
+    const config = if (result.read_projection) |raw| try takeOpenApiObjectMap(a, try ant_json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) else null;
+    const index = if (req.full_text_queries.len == 1) req.full_text_queries[0].index_name else req.index_name;
     for (meta.shard_reads, reads) |proof, *read| {
         if (proof.group_id == 0 or proof.read_revision > proof.target_revision or
             (try groups.getOrPut(a, proof.group_id)).found_existing) return error.InvalidQueryRequest;
         read.* = .{
             .group_id = proof.group_id,
-            .consistency = .{ .mode = "published", .read_revision = proof.read_revision },
+            .consistency = .{ .mode = "published", .read_revision = proof.read_revision, .index = index, .config = config },
             .freshness = .{ .target_revision = proof.target_revision, .caught_up = proof.read_revision == proof.target_revision },
         };
     }
