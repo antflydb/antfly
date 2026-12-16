@@ -131,3 +131,28 @@ slots. A tick delayed by a full interval counts as scheduler lateness,
 even if all slots are occupied. An on-time tick with eight outstanding
 requests counts as a client-limit skip. Arrival latency includes dispatch
 delay. Request time starts in the worker and includes client processing.
+
+### Compare staged trials
+
+Run the comparison on the benchmark host after all three trials finish.
+Replace the device number with the guest data disk from that VM.
+
+```sh
+python vdb_compare.py --device 253:16 two-shipping two-candidate two-incremental > comparison.json
+```
+
+The report checks matched binaries, driver, manifest, oracle and batch sizes,
+recomputes counts from the raw schedule and checks the server logs.
+A completed trial with skipped requests remains visible with a serving
+warning. Review warnings across all three arms, including shipping.
+Percentages are relative to shipping. Negative latency changes and positive
+throughput changes indicate improvement. The 5% checks apply to throughput
+and warm p95. Inspect any ordered-result change before drawing conclusions
+about storage equivalence. An independently built preload can differ even
+when each run preserves its own results.
+
+Checkpoint bytes cover the full server log including preload and recovery,
+normalized by replacement rows. Guest I/O and disk growth cover only load
+and drain. Peak cgroup usage includes preload and filesystem cache.
+These diagnostics cannot authorize a default change or replace the
+separate cold, recovery and tenant-isolation qualification.

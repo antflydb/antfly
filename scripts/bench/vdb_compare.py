@@ -1,0 +1,201 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compare three matched VectorDBBench lifecycle receipts offline."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+from vdb_scale import (
+    N,
+    arm_args,
+    checkpoint_summary,
+    device_difference,
+    progress_summary,
+    serving_counts,
+    serving_phases,
+    summary,
+)
+
+ARMS = ("shipping", "candidate", "incremental")
+MATCH = (
+    "rows",
+    "preload",
+    "batch",
+    "binary_sha256",
+    "driver_sha256",
+    "input_manifest_sha256",
+    "oracle_sha256",
+)
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def read(root, device):
+    def load(name):
+        return json.loads((root / name).read_text())
+
+    r = load("summary.json")
+    rows = r["rows"]
+    check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
+    check(
+        r["acknowledged"] == rows
+        and r["verified"] == r["complete"]
+        and len(r["shutdown"]) == 2
+        and all(s["code"] == "0" for s in r["shutdown"])
+        and r["recovered_witnesses"] > 0,
+        "unfinished lifecycle",
+    )
+    check(0 <= r["recall_at_100"] <= 1 and r["catchup_s"] >= 0, "invalid measurements")
+    samples = load("reads.json")
+    writes = load("writes_ms.json")
+    check(
+        len(writes) == math.ceil(rows / r["batch"])
+        and summary(writes) == r["writes_ms"],
+        "write schedule mismatch",
+    )
+    counts = serving_counts(samples, r["scheduled_seconds"])
+    check(
+        all(r[k] == v for k, v in counts.items())
+        and r["serving_phases"] == serving_phases(samples, r["ingestion_s"]),
+        "read schedule mismatch",
+    )
+    check(
+        progress_summary(root / "progress.jsonl") == r["progress"], "progress mismatch"
+    )
+    checkpoints = checkpoint_summary(root / "server.log")
+    check(checkpoints == r["checkpoints"], "checkpoint counters mismatch")
+    io = device_difference(r["baseline"], r["before_restart"])
+    check(
+        io == r["load_and_drain_io"] and device in io,
+        "missing or inconsistent guest I/O",
+    )
+    metrics = {
+        "rows_per_s": rows / r["ingestion_s"],
+        "tail_rows_per_s": r.get("tail_rows_per_s"),
+        "tail_rows": r.get("tail_rows"),
+        "rows_per_s_through_catchup": rows / (r["ingestion_s"] + r["catchup_s"]),
+        "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
+        "guest_io": io[device],
+        "peak_cgroup_bytes": r["before_restart"]["peak"],
+        "disk_growth_bytes": r["baseline"]["disk_free"]
+        - r["before_restart"]["disk_free"],
+        **{
+            k: r[k]
+            for k in (
+                "arrivals",
+                "errors",
+                "skips",
+                "serving_phases",
+                "writes_ms",
+                "catchup_s",
+                "recall_at_100",
+                "query_per_s",
+                "warm_after",
+                "document_s",
+                "shutdown",
+                "progress",
+                "checkpoints",
+                "measured_read_rate",
+                "ordered_sha256",
+            )
+        },
+    }
+    return r, metrics
+
+
+def compare(receipts):
+    base = receipts["shipping"][0]
+    for field in MATCH:
+        value = base[field]
+        check(
+            value or (field == "oracle_sha256" and base["rows"] == N),
+            f"missing {field}",
+        )
+        check(
+            all(r[field] == value for r, _ in receipts.values()), f"unmatched {field}"
+        )
+    control = receipts["shipping"][1]
+    result = {}
+    for arm in ARMS:
+        r, m = receipts[arm]
+        check(r["arm"] == arm, "wrong comparison arm")
+        result[arm] = review(r, m, control)
+    return {"matched": {k: base[k] for k in MATCH}, "arms": result}
+
+
+def review(r, m, control):
+    flags = []
+    changes = {}
+
+    def track(key, x, y, throughput=False):
+        check(
+            math.isfinite(x) and math.isfinite(y) and min(x, y) > 0,
+            "invalid " + key,
+        )
+        changes[key] = 100 * (x / y - 1)
+        if x <= y * 0.95 if throughput else x >= y * 1.05:
+            flags.append(key)
+
+    for k in ("rows_per_s", "tail_rows_per_s", "rows_per_s_through_catchup"):
+        if k == "tail_rows_per_s":
+            check(m["tail_rows"] == control["tail_rows"], "tail window mismatch")
+            if r["rows"] <= 250000:
+                continue
+            check(
+                250000 <= m["tail_rows"] < 250000 + r["batch"],
+                "missing tail window",
+            )
+        track(k, m[k], control[k], True)
+    for width in ("1", "8"):
+        warm = m["warm_after"][width]
+        ref = control["warm_after"][width]
+        track("warm_qps_" + width, warm["qps"], ref["qps"], True)
+        track("warm_p95_" + width, warm["ms"]["p95"], ref["ms"]["p95"])
+    for issue, failed in {
+        "serving": not r["complete"] or m["errors"] or m["skips"],
+        "ranking_changed": m["ordered_sha256"] != control["ordered_sha256"],
+        "lower_recall": m["recall_at_100"] < control["recall_at_100"],
+        "warm_latency": m["warm_after"]["1"]["ms"]["p95"] >= 50,
+        "write_latency": m["writes_ms"]["p95"] >= 500,
+        "restart_latency": m["document_s"] >= 2,
+        "no_precheckpoint_witness": not m["progress"][
+            "distinct_rank_one_ahead_of_checkpoint"
+        ],
+        "no_checkpoint_bytes": not m["checkpoint_bytes_per_row"],
+    }.items():
+        if failed:
+            flags.append(issue)
+    return {"review": flags, "percent_vs_shipping": changes, "metrics": m}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", required=True, help="Guest data disk major:minor")
+    for name in ARMS:
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args()
+    print(
+        json.dumps(
+            compare({a: read(getattr(args, a), args.device) for a in ARMS}),
+            indent=2,
+            allow_nan=False,
+        )
+    )
