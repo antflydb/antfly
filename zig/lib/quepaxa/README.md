@@ -63,6 +63,10 @@ the outcome at the checkpoint boundary remain available from the archive.
 The archive stores a compact per-block expiry bitmap and allocates
 result codes only for retained rejections. It retains each slot's decision
 digest to verify the committed prefix.
+The compaction fixture uses the real log at the retry boundary and restores
+the snapshot against a reopened compacted voter. It checks that the
+expired result is retired, a live rejection keeps its original effect
+flag, and an opaque receipt with the same request bits stays readable.
 Compaction that captures a local snapshot also omits the expired results
 from the transferable checkpoint on the same pass. Mounted compaction
 uses the private rewritten log to make that decision while the source

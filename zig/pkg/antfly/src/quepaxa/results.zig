@@ -1626,7 +1626,8 @@ test "QuePaxa sparse snapshot restores expired and retained outcomes against the
     const a = std.testing.allocator;
     const io = std.testing.io;
     const base = Log.retry_window_slots - 1;
-    const cut = base + 3;
+    const opaque_index = base + 3;
+    const cut = opaque_index + 1;
     const config: Log.Config = .{
         .node = 1,
         .group = 7,
@@ -1649,7 +1650,10 @@ test "QuePaxa sparse snapshot restores expired and retained outcomes against the
     const opaque_value = Log.digest(expired, "opaque");
     try source.catchUp(2, try source.slot(base + 1), expired_value, expired, "expired");
     try source.catchUp(2, try source.slot(base + 2), live_value, live, "live");
-    try source.catchUp(2, try source.slot(cut), opaque_value, expired, "opaque");
+    const boundary = Log.slotBoundRequest(cut, 13);
+    const boundary_value = Log.slotBoundDigest(boundary, "boundary");
+    try source.catchUp(2, try source.slot(opaque_index), opaque_value, expired, "opaque");
+    try source.catchUp(2, try source.slot(cut), boundary_value, boundary, "boundary");
 
     const snapshot: Log.Compaction = .{
         .snapshot = .{ .index = cut, .hash = try source.prefixHash(cut) },
@@ -1685,11 +1689,12 @@ test "QuePaxa sparse snapshot restores expired and retained outcomes against the
     };
     try original.append(base + 1, expired_value, try source.prefixHash(base + 1), .{ .rejection = "Conflict" });
     try original.append(base + 2, live_value, try source.prefixHash(base + 2), .{ .rejection = "Conflict", .primary_effect_absent = true });
-    try original.append(cut, opaque_value, snapshot.snapshot.hash, .{ .rejection = "Conflict" });
+    try original.append(opaque_index, opaque_value, try source.prefixHash(opaque_index), .{ .rejection = "Conflict" });
+    try original.append(cut, boundary_value, snapshot.snapshot.hash, .{});
     const pin = try original.pinSnapshotPrefix(a, dir.dir, &source, cut);
     defer pin.deinit();
     const prefix = try pin.validateWithExpiry(Results.SnapshotExpiry.fromLog(&cold));
-    var buffer: [21]u8 = undefined;
+    var buffer: [22]u8 = undefined;
     var output = std.Io.Writer.fixed(&buffer);
     try prefix.writePackedTo(&output);
     try std.testing.expectEqual(buffer.len, prefix.packed_len);
@@ -1707,5 +1712,7 @@ test "QuePaxa sparse snapshot restores expired and retained outcomes against the
     const live_result = try restored.outcome(base + 2, live_value, try cold.prefixHash(base + 2));
     try std.testing.expectEqual(error.Conflict, live_result.rejection.?);
     try std.testing.expect(live_result.primary_effect_absent);
-    try std.testing.expectEqual(error.Conflict, (try restored.outcome(cut, opaque_value, snapshot.snapshot.hash)).rejection.?);
+    try std.testing.expectEqual(@as(?u64, opaque_index), try cold.receipt(expired, opaque_value));
+    try std.testing.expectEqual(error.Conflict, (try restored.outcome(opaque_index, opaque_value, try cold.prefixHash(opaque_index))).rejection.?);
+    try std.testing.expectEqual(null, (try restored.outcome(cut, boundary_value, snapshot.snapshot.hash)).rejection);
 }
