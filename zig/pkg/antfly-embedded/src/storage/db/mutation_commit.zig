@@ -4100,6 +4100,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             target_indexes: []const IndexTargetVisibility,
             target_scope_known: bool,
         ) void {
+            ctx.index_manager.expireTextCuts(target_sequence);
             notifyQueryVisibilityEvent(ctx, .{
                 .change = .target_advanced,
                 .target_sequence = target_sequence,

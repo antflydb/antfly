@@ -368,7 +368,7 @@ pub const PublishedText = struct {
             // forkRead retains the immutable backend snapshot, but never
             // shares its mutable cursor or scratch buffers with another reader.
             var parent = pin.view().primary;
-            return .{ .pin = pin, .txn = try parent.forkRead() };
+            return .{ .pin = pin, .txn = try parent.forkStatementRead() };
         }
         pub fn acquireSource(self: *const Reader, name: ?[]const u8) !PinnedTextSource {
             const source = self.pin.view().source;
