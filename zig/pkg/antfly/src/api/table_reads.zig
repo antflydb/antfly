@@ -4552,10 +4552,11 @@ pub const ProvisionedTableReadSource = struct {
         input.deadline_ns = deadline;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            return openCypherStatementAttempt(ptr, alloc, input) catch |err| {
-                const unavailable = switch (err) {
+            return openCypherStatementAttempt(ptr, alloc, input, attempt == 0) catch |err| {
+                const normalized = @import("read_operational_errors.zig").normalizeDistributedReadTransportError(err);
+                const unavailable = switch (normalized) {
                     error.WriterLocked, error.StorageBusy => error.StorageReadTemporarilyUnavailable,
-                    error.NotLeader, error.ReadUnavailable, error.Backpressured, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable, error.CypherSnapshotNotReady, error.TopologyChanged => err,
+                    error.NotLeader, error.GroupLeaderUnavailable, error.ReadUnavailable, error.Backpressured, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable, error.CypherSnapshotNotReady, error.TopologyChanged => normalized,
                     else => return err,
                 };
                 if (attempt == 3) return unavailable;
@@ -4573,7 +4574,7 @@ pub const ProvisionedTableReadSource = struct {
         }
     }
 
-    fn openCypherStatementAttempt(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
+    fn openCypherStatementAttempt(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement, prefer_work_owner: bool) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(.read_index);
         if (input.tables.len == 0 or input.tables.len > 64) return error.CypherOwnerBudgetExceeded;
@@ -4626,12 +4627,16 @@ pub const ProvisionedTableReadSource = struct {
             if (routing.table_id != owned.table_id or routing.topology_epoch != owned.topology_epoch or !routing.covers_keyspace) return error.TopologyChanged;
             for (owned.group_ids, 0..) |group, i| {
                 if (plans.items.len >= 1024) return error.CypherOwnerBudgetExceeded;
-                var route: table_router.GroupRoute = if (self.distributed_router) |router|
-                    (try table_router.resolveGroupRoute(alloc, self.catalog, router.withBudget(.fromRequest(opts)), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable
-                else
-                    table_router.GroupRoute.local;
-                errdefer route.deinit(alloc);
                 const fence = owned.fenceAt(i, input.deadline_ns, input.cancellation);
+                var route: table_router.GroupRoute = if (self.distributed_router) |router| routed: {
+                    const bounded = router.withBudget(.fromRequest(opts));
+                    if (prefer_work_owner and (table.indexes == null or table.indexes.?.len != 0)) {
+                        if (bounded.vtable.graph_work_route) |work_route|
+                            if (try work_route(bounded.ptr, alloc, fence, bounded.budget)) |preferred| break :routed preferred;
+                    }
+                    break :routed (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, bounded, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+                } else .local;
+                errdefer route.deinit(alloc);
                 try plans.ensureUnusedCapacity(alloc, 1);
                 try routes.ensureUnusedCapacity(alloc, 1);
                 const range = try routing_session.rangeForGroup(owned.table_id, group, routing_budget);

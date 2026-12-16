@@ -15062,9 +15062,31 @@ pub const DataServer = struct {
                 .node_base_uri_for_group = dataReadRouterNodeBaseUriForGroup,
                 .group_node_ids = dataReadRouterGroupNodeIds,
                 .resolve_group_routes = dataReadRouterResolveGroupRoutes,
+                .graph_work_route = dataGraphWorkRoute,
                 .observe_read_endpoint_failure = observeReadEndpointFailure,
             },
         };
+    }
+
+    fn dataGraphWorkRoute(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, budget: antfly.public_api.table_router.RouteBudget) !?antfly.public_api.table_router.GroupRoute {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (fence.route.execution != .replicated) return null;
+        const host = self.quepaxa_shards orelse return null;
+        try budget.check();
+        const group = fence.route.group_id;
+        const mount = switch (host.route(group)) {
+            .mounted => |mounted| mounted,
+            else => return null,
+        };
+        const node = mount.workOwnerHint(group) orelse return null;
+        const local = self.store_registration orelse return null;
+        if (node == local.node_id) return .local;
+        const uri = (try dataReadRouterNodeBaseUriForGroup(ptr, alloc, group, node, budget)) orelse return null;
+        if (self.read_endpoint_backoff.coolingDown(uri, self.dataRaftMonotonicNs())) {
+            alloc.free(uri);
+            return null;
+        }
+        return .{ .remote = .{ .node_id = node, .base_uri = uri } };
     }
 
     fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {

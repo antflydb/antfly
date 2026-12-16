@@ -223,6 +223,7 @@ def test_authenticated_cypher_mutations_on_replicated_owners(
     _verify_cypher_mutations(three_by_three_backup_cluster, contract="mutations")
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("preexisting_producers", [False, True])
 def test_authenticated_cypher_producer_postimages_on_replicated_owners(
     preexisting_producers,
