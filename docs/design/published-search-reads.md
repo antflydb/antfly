@@ -86,7 +86,8 @@ Distributed reduction of significant terms remains outside this test.
 ### Qualification and consumers
 
 - [ ] Repeat embedded concurrency tests with continuous ingestion, slow readers, updates, deletes, replacement, cancellation and revocation. Require zero mixed revisions, unauthorized results or spurious rebuilding failures, writer progress and eventual convergence.
-- [ ] Compare throughput and p99 at matched read-only and mixed load on both branches. Bound memory and disk retention and verify recovery after restart.
+- [x] Compare read-only and paced mixed-load throughput and p99 on both branches in stripped Debug builds. See the eight-round statement benchmark.
+- [ ] Profile the read-only deficit and compare optimized builds at matched load. Bound memory and disk retention and verify recovery after restart.
 - [ ] Once storage evidence holds, remove normal Sources index probes, generation comparisons and consistency retries. Verify compatibility with older servers.
 - [ ] Keep publication and authorization in Colony. Verify JobsAF scheduling, progress, partial import recovery and provider permission renewal.
 - [ ] Verify grepaf and Nectar use public search and freshness diagnostics. Test Engineering, private Drive, Gmail, Calendar and delegated Slack across users. Separate confirmed production findings from local reproductions.
@@ -361,6 +362,47 @@ The statement fixture runs the embedded DB and threaded replay worker against th
 The separate published-reader fixture measures a prebound executor, a new reader per query and a concurrent writer. The writer makes 128 primary updates with a replay boundary every eight updates. It changes a stored value outside the indexed term. A reader remains pinned during this run. The earlier replacement case deletes a posting between ranking and hydration. Each sample checks the hydrated value against its pinned revision. The peak charge is a pool counter. These timings are neither baseline server measurements nor disk or RSS measurements.
 
 Production qualification must compare the same optimized build and corpus with the existing server path. Record throughput, p99, replay debt and convergence time, pinned bytes, RSS, disk usage and compaction backlog. Include cancellation, slow readers, source revocation, hybrid replacement and shard failure during acquisition. Confirm release of all previously acquired participants on failure.
+
+## Sequential statement benchmark after the visibility fix
+
+Storage revisions were main `fc996b620784deca74b9aa26cfcf789006bd885c` and
+v0.3.x `cd4dc18e1a1259995751cdc8ee39aaa62b3b8cbc`. The binaries included the
+pending API evidence edits later recorded in `9a598a7497` and `82c681e9d9`.
+Use one branch at a time. From its zig directory build the storage test as
+above, then use the test-local executable path printed by the build summary.
+
+```sh
+python3 ../scripts/bench/statement_reads.py "$binary" ./statement-results --rounds 8 --rate 200
+```
+
+These Debug results combine three rounds and a five-round repeat. Each
+workload ran 4096 queries per round. Cells show median queries/s, median
+per-run p99 in ms, median actual writer batches/s and total mismatches.
+The writer targets a ceiling and does not burst after a slow commit.
+
+| Branch | Engine | Load | Locked | Statement |
+|---|---|---|---|---|
+| main | LSM | read | 8326.5 / 0.372 / 0 / 0 | 7950 / 0.318 / 0 / 0 |
+| main | LSM | mixed | 4463.5 / 2.168 / 188 / 26494 | 4599 / 1.390 / 188 / 0 |
+| main | Lite | read | 7288 / 0.456 / 0 / 0 | 6434 / 0.403 / 0 / 0 |
+| main | Lite | mixed | 1757 / 2.868 / 109.5 / 24788 | 2185 / 1.222 / 106 / 0 |
+| v0.3.x | LSM | read | 8868.5 / 0.397 / 0 / 0 | 8530 / 0.360 / 0 / 0 |
+| v0.3.x | LSM | mixed | 3386 / 2.747 / 186 / 28988 | 4334 / 1.460 / 187 / 0 |
+| v0.3.x | Lite | read | 8020 / 0.388 / 0 / 0 | 7297.5 / 0.384 / 0 / 0 |
+| v0.3.x | Lite | mixed | 1910 / 5.066 / 174.5 / 27976 | 2690.5 / 3.966 / 187 / 0 |
+
+The 262144 native queries had zero mismatches. The locked path has no
+revision proof and was checked only for cardinality and matching payload.
+Mixed throughput and p99 improved in every row. Main Lite read-only
+throughput was 24% lower in the first three rounds but 1% lower in the next
+five. Across all eight rounds the read-only deficit was 9–12% on Lite
+and about 4% on LSM. Read-only apply wait p99 was 1 µs in the median native
+run. Acquisition and cleanup warrant profiling on optimized binaries. The
+native v0.3.x Lite mixed median apply wait p99 was 3360 µs and ranking p99
+was 551 µs. Worst observed lag was 37 revisions on v0.3.x LSM. Maximum
+post-write convergence time was 80.015 ms on main Lite. Actual write rates
+varied and executor order was fixed. These results establish local correctness
+for this workload and leave production performance qualification open.
 
 ## Admission and execution timing
 
