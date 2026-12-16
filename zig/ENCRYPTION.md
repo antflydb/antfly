@@ -43,6 +43,10 @@ by resource path and version. Unresolved aliases prevent clearance.
 Use `matched_retiring_keys` to locate each affected component. For verified
 backups the resource's `backup_recovery` links the pinned report digest and
 recovery time to the exact local reference, S3 version or GCS generation.
+The [receipt index](../scripts/recovery/evidence.py) also links live
+directory keys to voter and rollout evidence, distinguishes retained
+directories and links artifact roots and replication spools to cold-open
+checks. A partial rolling checkpoint cannot publish these links.
 The packaged CLI test collects a Lite file and an encrypted backup sharing
 a wrapping key and compares both envelope descriptors to the reconciled
 manifest. Keep the retirement verdict and recovery receipts with the

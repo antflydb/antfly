@@ -1056,13 +1056,28 @@ blocks retirement even when its inventory is complete.
   index or envelope revision never supplies a missing key version.
   `envelope` contains the authenticated descriptor when available. Pin
   `key_dependency_version` to 1 on eligible scopes to require descriptors.
+- When the plan verifies voter recovery, every audited directory key
+  carries `directory_use`. For `live_voter`, match the `voter_recovery`
+  report digest, cluster, voter, rollout and store ID to the restart
+  observation. The envelope digest is the resource's `sha256`.
+  `recovered_at` records that voter's cold reopen. Rolling plans also
+  record the pinned `membership_sha256` and the cluster's final
+  `verified_at` time after all voters passed their local reads.
+  A `retained` directory still contributes its key dependencies. The
+  classification alone says nothing about whether it was restored.
+- With artifact recovery enabled, each filesystem artifact root and
+  PostgreSQL wire replication spool has an `artifact_recovery` link.
+  Use its `report_sha256` and `recovered_at` with the scope ID, reference
+  and content digest to locate the verified cold-open observation.
+  Mirrors have separate observations even when they share a digest.
 - `provider_only` marks scopes without an application audit. For GCS,
   include generation restore receipts to collect application keys. For
   volume snapshots, each verified restored directory scope includes
   `restored_from`. Match its `scope_id` and `resource` to the provider
   scope and resource. Check `snapshot_recovery_sha256` against the
-  pinned report. The local components identify database keys inside
-  that snapshot.
+  pinned report. The `restored_at` and `recovered_at` times bracket
+  the local inventory audit. The local components identify database keys
+  inside that snapshot.
 - A null `cipher_scope_complete` means the audit selected keys only.
   `directory_ciphers` lists aggregate suites without assigning them to
   individual keys. Component `recovery_checks` describe required backup

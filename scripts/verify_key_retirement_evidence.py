@@ -47,14 +47,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from recovery.archives import (
-    BackupReceiptIndex,
     archive_bindings,
     managed_table_inventory,
     match_archive_payload,
     recovery_bindings,
     retained_archive_bindings,
 )
-from recovery.evidence import string_set, timestamp
+from recovery.evidence import RecoveryReceiptIndex, string_set, timestamp
 from recovery.snapshots import (
     EBS,
     VAULTS,
@@ -467,7 +466,7 @@ class FleetEvidence:
 
     def __init__(self, targets, *, manifest=False):
         self.resources = [] if manifest else None
-        self.receipts = BackupReceiptIndex() if manifest else None
+        self.receipts = RecoveryReceiptIndex() if manifest else None
         self.targets = (
             targets
             if isinstance(targets, RetirementTargets)
@@ -1722,6 +1721,22 @@ def match_voter_recovery(
             progress=progress,
             record_steps=record_steps,
         )
+    # Attach only after the complete roster and any rolling quorum checks
+    # have passed. Historical directories are never live restart evidence.
+    if not progress:
+        for scope, (entry, report, scan) in reports.items():
+            if scan.receipts is None or scope not in retained:
+                continue
+            refs = set(retained[scope])
+            for copy in report["copies"]:
+                if copy["ref"] in refs:
+                    scan.receipts.retained(copy)
+        for (cluster, _), receipt in observed.items():
+            index = reports[receipt["scope_id"]][2].receipts
+            if index is not None:
+                final = document["final"][cluster] if rolling else None
+                for ref in receipt["stores"]:
+                    index.voter(ref, receipt, recovery["sha256"], final)
     return result
 
 
@@ -2016,6 +2031,8 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
                 "scope_id": row["scope_id"],
                 "resource": row["source"],
                 "snapshot_recovery_sha256": recovery["sha256"],
+                "restored_at": row["restored_at"],
+                "recovered_at": row["recovered_at"],
             }
         used.add(local)
         envelope_count += len(stores)
@@ -2083,6 +2100,9 @@ def match_artifact_recovery(recovery, raw, reports, now):
             or verification != proof
         ):
             raise ValueError("stale or mismatched artifact recovery")
+        index = reports[row["scope_id"]][2].receipts
+        if index is not None:
+            index.artifact(row, recovery["sha256"])
     return {"status": "verified", "copy_count": len(rows)}
 
 
@@ -2179,7 +2199,7 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
             raise ValueError("incomplete, stale or mismatched backup recovery")
         scan = reports[row["scope_id"]][2]
         if scan is not None and scan.receipts is not None:
-            scan.receipts.verified(
+            scan.receipts.backup(
                 row["source"],
                 digest,
                 "backup_recovery",
@@ -2388,13 +2408,11 @@ def reconcile(
                     clock(),
                     allow_empty="snapshot_recovery" in recoveries or bool(cloud),
                 )
-                if any(
-                    scan.receipts is not None and scan.receipts.pending
-                    for _, _, scan in reports.values()
-                ):
-                    raise ValueError("unverified backup manifest resources")
                 if cloud:
                     outcome.update(cloud, status="verified")
+            if dependency_manifest:
+                for _, _, scan in reports.values():
+                    scan.receipts.require_complete(name)
         except (OSError, ValueError, TypeError, KeyError) as error:
             outcome = {"status": UNVERIFIED, "reason": str(error)}
             # Preserve known dependencies even when a recovery check fails.

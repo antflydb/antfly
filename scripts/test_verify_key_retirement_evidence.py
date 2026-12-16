@@ -1924,6 +1924,55 @@ def voter_plan(inventories, tmp_path):
     return plan, reports, receipts, path, publish, now
 
 
+def test_voter_manifest_distinguishes_live_and_retained_directories(voter_plan):
+    plan, reports, receipts, _, publish, now = voter_plan
+    receipts.reverse()
+    reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    reports["local"]["status"] = evidence.DEPENDENCY
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    rows = manifest_scopes(result)["local"]["resources"]
+    by_ref = {row["resource"]["ref"]: row for row in rows}
+    retained = by_ref["generation"]
+    assert retained["directory_use"] == "retained"
+    assert "voter_recovery" not in retained
+    assert retained["components"][0]["matched_retiring_keys"] == ["old"]
+    for receipt in receipts:
+        for ref, store in receipt["stores"].items():
+            row = by_ref[ref]
+            assert row["directory_use"] == "live_voter"
+            assert row["sha256"] == store["envelope_sha256"]
+            assert row["voter_recovery"] == {
+                "cluster": receipt["cluster"],
+                "voter": receipt["voter"],
+                "rollout": receipt["rollout"],
+                "store_id": store["store_id"],
+                "report_sha256": plan["voter_recovery"]["sha256"],
+                "recovered_at": receipt["recovered_at"],
+            }
+    receipts.pop()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+
+
+def test_manifest_links_voter_restarts_to_final_membership(rolling_plan):
+    plan, _, document, reconcile = rolling_plan
+    result = reconcile(dependency_manifest=True)
+    resources = manifest_scopes(result)["local"]["resources"]
+    final = document["final"]["cluster-1"]
+    proofs = [r["voter_recovery"] for r in resources if "voter_recovery" in r]
+    assert {p["voter"] for p in proofs} == {"1", "2", "3"}
+    for proof in proofs:
+        assert proof["report_sha256"] == plan["voter_recovery"]["sha256"]
+        assert proof["membership_sha256"] == final["membership_sha256"]
+        assert proof["verified_at"] == final["verified_at"]
+    final["local_reads"].pop()
+    failed = reconcile(dependency_manifest=True)
+    assert failed["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in failed
+
+
 def test_voter_recovery_and_retained_dependency(voter_plan, capsys):
     plan, reports, receipts, path, publish, now = voter_plan
     assert evidence.main([str(publish())]) == 0
@@ -5621,11 +5670,20 @@ def test_manifest_tracks_compute_key_versions_separately(compute_plan):
 
 
 def test_manifest_preserves_distinct_root_dependencies(artifact_plan):
-    _, _, write, now = artifact_plan
+    plan, observations, write, now = artifact_plan
+    observations["copies"][1]["recovered_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    observations["copies"].reverse()
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
     assert result["status"] == evidence.DEPENDENCY
     resources = manifest_scopes(result)["roots"]["resources"]
     uses = {r["resource"]["ref"]: r["components"] for r in resources}
+    times = {r["ref"]: r["recovered_at"] for r in observations["copies"]}
+    for resource in resources:
+        assert resource["artifact_recovery"] == {
+            "report_sha256": plan["artifact_recovery"]["sha256"],
+            "recovered_at": times[resource["resource"]["ref"]],
+        }
+        assert "voter_recovery" not in resource
     for ref in ("lake", "mirror", "cdc"):
         assert [c["role"] for c in uses[ref]] == ["root_envelope", "root_data"]
 
@@ -5885,7 +5943,13 @@ def test_compute_and_aws_snapshot_recovery_preserves_inner_keys(mixed_snapshots)
             "scope_id": row["scope_id"],
             "resource": row["source"],
             "snapshot_recovery_sha256": recovery["sha256"],
+            "restored_at": row["restored_at"],
+            "recovered_at": row["recovered_at"],
         }
+        for resource in scopes[row["local_scope_id"]]["resources"]:
+            if resource["resource"]["format"] == "directory_key":
+                assert resource["directory_use"] == "retained"
+                assert "voter_recovery" not in resource
     assert "restored_from" not in scopes["local"]
     restored = reports["restored-compute-4"]
     restored["copies"][0].update(wrapping_key_id="old", status="requires_key")

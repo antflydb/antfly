@@ -19,7 +19,6 @@ import re
 
 from .key_dependency import (
     ARCHIVE_CIPHERS,
-    BACKUP_FORMATS,
     NATIVE_PRIMARY_AFE_FORMAT,
     EnvelopeDependency,
     descriptor_fields,
@@ -46,53 +45,6 @@ MANAGED_CIPHERS = tuple(
 
 
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
-
-
-class BackupReceiptIndex:
-    """Link verified recovery to the exact retained copy within one scope."""
-
-    def __init__(self):
-        self.pending = {}
-
-    @staticmethod
-    def identity(source):
-        # The plan identifies the repository or bucket. Equal ciphertext
-        # can be retained in different versions and recovery locations.
-        if "ref" in source:
-            return ("local", source["ref"])
-        if "object_key" in source:
-            return ("s3", source["object_key"], source["version_id"])
-        return ("gcs", source["name"], source["generation"])
-
-    def register(self, row):
-        source = row["resource"]
-        if "object_key" not in source and source.get("format") not in BACKUP_FORMATS:
-            return
-        key = self.identity(source)
-        if key in self.pending:
-            raise ValueError("duplicate backup manifest resource")
-        self.pending[key] = row
-
-    def verified_archive(self, pin, receipt):
-        self.verified(
-            pin,
-            receipt["archive"]["sha256"],
-            receipt["audit"],
-            pin["report_sha256"],
-            receipt["completed_at"],
-        )
-
-    def verified(self, source, digest, method, report_sha256, recovered_at):
-        key = self.identity(source)
-        row = self.pending.get(key)
-        if row is None or row["sha256"] != digest:
-            raise ValueError("recovery differs from backup manifest resource")
-        row["backup_recovery"] = {
-            "method": method,
-            "report_sha256": report_sha256,
-            "recovered_at": recovered_at,
-        }
-        del self.pending[key]
 
 
 def valid_lite_recovery(proof):

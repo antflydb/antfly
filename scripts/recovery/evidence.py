@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Strict scalar and collection formats used by recovery reports."""
+"""Shared recovery evidence validation and manifest receipt attribution."""
 
 import re
 from datetime import UTC, datetime
+
+from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS
 
 
 def timestamp(value):
@@ -41,3 +43,105 @@ def string_set(values):
 def file_generation(info):
     """Identify the file generation through verification, ignoring access time."""
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class RecoveryReceiptIndex:
+    """Link verified recovery to the exact retained copy within one scope."""
+
+    def __init__(self):
+        self.pending = {}
+
+    @staticmethod
+    def identity(source):
+        # The plan identifies the repository or bucket. Equal ciphertext
+        # can be retained in different versions and recovery locations.
+        if "ref" in source:
+            return ("local", source["ref"])
+        if "object_key" in source:
+            return ("s3", source["object_key"], source["version_id"])
+        return ("gcs", source["name"], source["generation"])
+
+    def register(self, row):
+        source = row["resource"]
+        fmt = source.get("format")
+        if fmt == "directory_key":
+            kind = "voter_recovery"
+        elif fmt in ROOT_MEMBERS:
+            kind = "artifact_recovery"
+        elif fmt in BACKUP_FORMATS or "object_key" in source:
+            kind = "backup_recovery"
+        else:
+            return
+        key = self.identity(source)
+        required = self.pending.setdefault(kind, {})
+        if key in required:
+            raise ValueError(f"duplicate {kind} manifest resource")
+        required[key] = row
+
+    def require_complete(self, kind):
+        # An older plan need only cover its explicitly requested drills.
+        if self.pending.get(kind):
+            raise ValueError(f"unverified {kind} manifest resources")
+
+    def _take(self, kind, source, digest, *, expected_format=None):
+        key = self.identity(source)
+        required = self.pending.get(kind, {})
+        row = required.get(key)
+        if row is None or row["sha256"] != digest:
+            raise ValueError(f"recovery differs from {kind} manifest resource")
+        if expected_format is not None and row["resource"]["format"] != expected_format:
+            raise ValueError("recovery differs from artifact format")
+        del required[key]
+        return row
+
+    def retained(self, copy):
+        row = self._take("voter_recovery", copy, copy["expected_sha256"])
+        # Classification is not evidence of a successful cold reopen.
+        row["directory_use"] = "retained"
+
+    def voter(self, ref, receipt, report_sha256, final):
+        store = receipt["stores"][ref]
+        row = self._take("voter_recovery", {"ref": ref}, store["envelope_sha256"])
+        row["directory_use"] = "live_voter"
+        proof = {
+            "report_sha256": report_sha256,
+            "recovered_at": receipt["recovered_at"],
+            "cluster": receipt["cluster"],
+            "voter": receipt["voter"],
+            "rollout": receipt["rollout"],
+            "store_id": store["store_id"],
+        }
+        if final is not None:
+            proof["membership_sha256"] = final["membership_sha256"]
+            proof["verified_at"] = final["verified_at"]
+        row["voter_recovery"] = proof
+
+    def artifact(self, receipt, report_sha256):
+        proof = receipt["verification"]
+        row = self._take(
+            "artifact_recovery",
+            receipt,
+            proof["sha256"],
+            expected_format=proof["format"],
+        )
+        row["artifact_recovery"] = {
+            "report_sha256": report_sha256,
+            "recovered_at": receipt["recovered_at"],
+        }
+
+    def verified_archive(self, pin, receipt):
+        self.backup(
+            pin,
+            receipt["archive"]["sha256"],
+            receipt["audit"],
+            pin["report_sha256"],
+            receipt["completed_at"],
+        )
+
+    def backup(self, source, digest, method, report_sha256, recovered_at):
+        row = self._take("backup_recovery", source, digest)
+        row["backup_recovery"] = {
+            "method": method,
+            "report_sha256": report_sha256,
+            "recovered_at": recovered_at,
+        }

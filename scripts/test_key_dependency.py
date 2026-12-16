@@ -27,7 +27,7 @@ import pytest
 import backup_recovery_drill as recovery
 import verify_retained_backup_keys as local
 import verify_key_retirement_evidence as retirement
-from recovery.archives import BackupReceiptIndex
+from recovery.evidence import RecoveryReceiptIndex
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     EnvelopeDependency,
@@ -39,21 +39,50 @@ STREAM = "ab" * 16
 
 
 def test_manifest_receipts_require_one_match_by_location_and_digest():
-    index = BackupReceiptIndex()
+    index = RecoveryReceiptIndex()
     source = {"ref": "daily"}
     row = {"resource": dict(source, format="aflite"), "sha256": "ab" * 32}
     index.register(row)
-    with pytest.raises(ValueError, match="duplicate backup manifest resource"):
+    with pytest.raises(ValueError, match="duplicate backup_recovery manifest resource"):
         index.register(row)
     proof = ("backup_recovery", "ff" * 32, "2026-12-15T01:02:03Z")
     for location, digest in (({"ref": "offline"}, row["sha256"]), (source, "cd" * 32)):
-        with pytest.raises(ValueError, match="differs from backup manifest resource"):
-            index.verified(location, digest, *proof)
+        with pytest.raises(
+            ValueError, match="differs from backup_recovery manifest resource"
+        ):
+            index.backup(location, digest, *proof)
         assert "backup_recovery" not in row
-    index.verified(source, row["sha256"], *proof)
-    assert not index.pending
-    with pytest.raises(ValueError, match="differs from backup manifest resource"):
-        index.verified(source, row["sha256"], *proof)
+    index.backup(source, row["sha256"], *proof)
+    index.require_complete("backup_recovery")
+    with pytest.raises(
+        ValueError, match="differs from backup_recovery manifest resource"
+    ):
+        index.backup(source, row["sha256"], *proof)
+
+
+def test_recovery_receipts_cannot_cross_formats_or_drill_types():
+    index = RecoveryReceiptIndex()
+    digest = "ab" * 32
+    report = "cd" * 32
+    root = {"resource": {"ref": "ledger", "format": "pgwire_spool"}, "sha256": digest}
+    index.register(root)
+    index.require_complete("backup_recovery")
+    receipt = {
+        "ref": "ledger",
+        "recovered_at": "2026-12-15T01:02:03Z",
+        "verification": {"sha256": digest, "format": "artifact_root"},
+    }
+    with pytest.raises(ValueError, match="differs from artifact format"):
+        index.artifact(receipt, report)
+    with pytest.raises(ValueError, match="differs from voter_recovery"):
+        index.retained({"ref": "ledger", "expected_sha256": digest})
+    with pytest.raises(ValueError, match="unverified artifact_recovery"):
+        index.require_complete("artifact_recovery")
+    assert "artifact_recovery" not in root and "directory_use" not in root
+    receipt["verification"]["format"] = "pgwire_spool"
+    index.artifact(receipt, report)
+    index.require_complete("artifact_recovery")
+    assert root["artifact_recovery"]["report_sha256"] == report
 
 
 def envelope(**change):
