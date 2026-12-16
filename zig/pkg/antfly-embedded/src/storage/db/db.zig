@@ -60662,6 +60662,9 @@ pub const DB = struct {
         defer arena.deinit();
         var reader = try self.beginTextStatement(a, &arena, req, selected, term);
         defer reader.release();
+        if (builtin.is_test) if (statement_trace) |trace| {
+            trace.captured = platform_time.monotonicNs();
+        };
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         const request = reader.request;
         var scoped = request;
@@ -60684,6 +60687,9 @@ pub const DB = struct {
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(request);
         try externalizeSearchResultArtifactIds(a, &result);
+        if (builtin.is_test) if (statement_trace) |trace| {
+            trace.ranked = platform_time.monotonicNs();
+        };
         result.read_revision = reader.revision;
         result.target_revision = reader.target;
         if (reader.source.selected_field) |field| result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
@@ -60693,6 +60699,9 @@ pub const DB = struct {
     fn beginTextStatement(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery) !TextStatement {
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
+        if (builtin.is_test) if (statement_trace) |trace| {
+            trace.admitted = platform_time.monotonicNs();
+        };
         if (ttlDurationNs(self) != 0) return error.UnsupportedQueryRequest;
         if (try @import("privacy_read.zig").capture(self, arena.allocator()) != null) return error.UnsupportedQueryRequest;
         const request = try self.searchRequestAtCurrentIdentityGeneration(req);
@@ -60903,6 +60912,11 @@ pub const DB = struct {
             return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
+
+    // Test-only stage timestamps permit attributing the tail of a single
+    // query without adding an observer or a runtime clock read in production.
+    const StatementTrace = struct { admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0 };
+    threadlocal var statement_trace: ?*StatementTrace = null;
 
     pub threadlocal var test_snapshot_before_scoring: ?struct { ctx: *anyopaque, pause: *const fn (*anyopaque) void } = null;
 
@@ -136493,10 +136507,22 @@ test "published text query pins one document generation under continuous replay"
     const a = std.testing.allocator;
     const Harness = struct {
         database: *DB,
+        interval_ns: u64,
         stop: std.atomic.Value(bool) = .init(false),
         commits: std.atomic.Value(usize) = .init(0),
         outcome: anyerror!void = undefined,
 
+        const Sample = struct {
+            total: u64,
+            admission: u64,
+            capture: u64,
+            rank: u64,
+            cleanup: u64,
+
+            fn less(_: void, left: @This(), right: @This()) bool {
+                return left.total < right.total;
+            }
+        };
         fn write(database: *DB, swap: bool, sync: bool) !void {
             const yes = "{\"state\":\"selected\",\"payload\":\"selected\"}";
             const no = "{\"state\":\"hidden\",\"payload\":\"hidden\"}";
@@ -136513,9 +136539,16 @@ test "published text query pins one document generation under continuous replay"
         fn ingest(self: *@This()) !void {
             var i: usize = 0;
             while (!self.stop.load(.acquire)) {
+                const due = platform_time.monotonicNs() +| self.interval_ns;
                 try write(self.database, i % 2 == 0, false);
                 i += 1;
                 self.commits.store(i, .release);
+                // Never burst to catch up after a slow commit.
+                if (self.interval_ns != 0) while (!self.stop.load(.acquire)) {
+                    const remaining = due -| platform_time.monotonicNs();
+                    if (remaining == 0) break;
+                    sleepNs(@min(remaining, std.time.ns_per_ms));
+                };
             }
         }
 
@@ -136535,40 +136568,48 @@ test "published text query pins one document generation under continuous replay"
         }
     };
     const bench = platform.env.getenv("ANTFLY_BENCH_STATEMENT") != null;
+    const rate = if (platform.env.getenv("ANTFLY_STATEMENT_WRITES_PER_SECOND")) |raw| try std.fmt.parseInt(u32, raw, 10) else 0;
     inline for (.{ false, true }) |lite| {
-        var tmp = try TestDirectory.init("statement-mixed");
-        defer tmp.cleanup();
-        var primary_dir = try TestDirectory.init("statement-primary");
-        defer primary_dir.cleanup();
-        var resources = resource_manager_mod.ResourceManager.init(.{});
-        defer resources.deinit(a);
-        var opts = OpenOptions{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } };
-        var primary = if (lite) try @import("../lite/docstore.zig").Store.createWithOptions(a, primary_dir.path(), .{ .io = std.testing.io, .no_sync = true }) else {};
-        defer if (lite) primary.close();
-        var runtime_store = if (lite) try primary.runtimeStore(a) else {};
-        defer if (lite) runtime_store.deinit();
-        if (lite) {
-            opts.table_storage = null;
-            opts.primary_backend = .{ .mem = .{} };
-            opts.primary_runtime_store = &runtime_store;
-            opts.physical_root_mode = .external_backend;
-        }
-        var database = try DB.open(a, tmp.path(), opts);
-        defer database.close();
-        try database.setSchemaJson(a,
-            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
-        );
-        try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
         for ([_]bool{ false, true }) |mixed| {
             for ([_]bool{ true, false }) |locked| {
                 if (!bench and (locked or !mixed)) continue;
+                // Give every mode a clean index and primary store.
+                var tmp = try TestDirectory.init("statement-mixed");
+                defer tmp.cleanup();
+                var primary_dir = try TestDirectory.init("statement-primary");
+                defer primary_dir.cleanup();
+                var resources = resource_manager_mod.ResourceManager.init(.{});
+                defer resources.deinit(a);
+                // Test builds disable the text merge worker by default. Enable
+                // the normal owner so sustained updates do not grow the
+                // number of physical segments with every replay window.
+                var opts = OpenOptions{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false }, .text_merge = .{ .enabled = true } };
+                var primary = if (lite) try @import("../lite/docstore.zig").Store.createWithOptions(a, primary_dir.path(), .{ .io = std.testing.io, .no_sync = true }) else {};
+                defer if (lite) primary.close();
+                var runtime_store = if (lite) try primary.runtimeStore(a) else {};
+                defer if (lite) runtime_store.deinit();
+                if (lite) {
+                    opts.table_storage = null;
+                    opts.primary_backend = .{ .mem = .{} };
+                    opts.primary_runtime_store = &runtime_store;
+                    opts.physical_root_mode = .external_backend;
+                }
+                var database = try DB.open(a, tmp.path(), opts);
+                defer database.close();
+                try database.setSchemaJson(a,
+                    \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+                );
+                try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
                 try Harness.write(&database, false, true);
                 var seed = try Harness.query(&database, locked);
                 const initial = seed.read_revision;
                 seed.deinit();
-                var writer = Harness{ .database = &database };
-                var timings: [512]u64 = undefined;
-                const samples = timings[0..if (bench) @as(usize, 512) else 48];
+                var writer = Harness{ .database = &database, .interval_ns = if (rate == 0) 0 else std.time.ns_per_s / rate };
+                const samples = try a.alloc(Harness.Sample, if (!bench) 48 else if (rate == 0) 512 else 4096);
+                defer a.free(samples);
+                var trace = DB.StatementTrace{};
+                if (bench and !locked) DB.statement_trace = &trace;
+                defer DB.statement_trace = null;
                 var stale: usize = 0;
                 var mismatches: usize = 0;
                 var observed: u64 = 0;
@@ -136580,13 +136621,21 @@ test "published text query pins one document generation under continuous replay"
                         writer.stop.store(true, .release);
                         thread.join();
                     };
-                    for (samples) |*ns| {
+                    for (samples) |*sample| {
                         const before = platform_time.monotonicNs();
+                        if (before - start > 45 * std.time.ns_per_s) return error.StatementBenchmarkTimeout;
                         var result = Harness.query(&database, locked) catch |err| {
                             std.debug.print("statement failed lite={} locked={} writes={d} observed={d} peak_lag={d} err={s}\n", .{ lite, locked, writer.commits.load(.acquire), observed, max_lag, @errorName(err) });
                             return err;
                         };
-                        ns.* = platform_time.monotonicNs() - before;
+                        const end = platform_time.monotonicNs();
+                        sample.* = .{
+                            .total = end - before,
+                            .admission = trace.admitted -| before,
+                            .capture = trace.captured -| trace.admitted,
+                            .rank = trace.ranked -| trace.captured,
+                            .cleanup = if (locked) 0 else end -| trace.ranked,
+                        };
                         defer result.deinit();
                         if (!locked) {
                             const revision = result.read_revision orelse return error.NoReadRevision;
@@ -136618,9 +136667,16 @@ test "published text query pins one document generation under continuous replay"
                     try std.testing.expect(writer.commits.load(.acquire) > 0);
                     try database.executor.waitForIndexes(database.core.nextDerivedSequence(), &.{"text"});
                 }
+                const caught_up = platform_time.monotonicNs();
                 if (bench) {
-                    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
-                    std.debug.print("statement lite={} mixed={} locked={} qps={d} p99_ns={d} writes={d} behind={d} peak_lag={d} mismatches={d}\n", .{ lite, mixed, locked, samples.len * std.time.ns_per_s / @max(1, elapsed), samples[(samples.len * 99 - 1) / 100], writer.commits.load(.acquire), stale, max_lag, mismatches });
+                    const stats = database.snapshotTextMergeStats();
+                    try std.testing.expect(stats.enabled);
+                    try std.testing.expectEqual(@as(u64, 0), stats.failed_merges);
+                    std.debug.print("segments={d} merges={d} ", .{ stats.active_segments, stats.completed_merges });
+                    std.mem.sort(Harness.Sample, samples, {}, Harness.Sample.less);
+                    const tail = samples[(samples.len * 99 - 1) / 100];
+                    std.debug.print("rate={d} actual_wps={d} catchup_us={d} p99_stages_us={d}/{d}/{d}/{d} ", .{ rate, writer.commits.load(.acquire) * std.time.ns_per_s / @max(1, elapsed), (caught_up - start - elapsed) / 1000, tail.admission / 1000, tail.capture / 1000, tail.rank / 1000, tail.cleanup / 1000 });
+                    std.debug.print("statement lite={} mixed={} locked={} qps={d} p99_ns={d} writes={d} behind={d} peak_lag={d} mismatches={d}\n", .{ lite, mixed, locked, samples.len * std.time.ns_per_s / @max(1, elapsed), tail.total, writer.commits.load(.acquire), stale, max_lag, mismatches });
                 }
                 if (!locked) try std.testing.expectEqual(@as(usize, 0), mismatches);
             }
