@@ -69,6 +69,7 @@ from recovery.key_dependency import (
     require_descriptors,
     RETAINED_FORMATS,
     native_archive_descriptors,
+    repository_descriptors,
     managed_descriptors,
 )
 
@@ -943,6 +944,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 "verified_object_count"
             ] != len(wrappers):
                 raise ValueError("incomplete native repository evidence")
+            descriptors = repository_descriptors(copy)
             paths = [row["path"] for row in wrappers]
             if any(
                 not isinstance(path, str) or not path.strip() for path in paths
@@ -955,7 +957,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     row["wrapping_key_id"],
                     row["path"],
                     backup_suites(row),
-                    descriptor=EnvelopeDependency.read(row, "afe"),
+                    descriptor=descriptors.get(row["path"]),
                 )
         else:
             roles = {row["role"] for row in wrappers}

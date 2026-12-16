@@ -766,13 +766,17 @@ def managed_descriptors(tables, *, required=False):
     return result
 
 
-def require_repository_descriptors(copy):
+def repository_descriptors(copy, *, required=False):
     """Bind each stream to exactly one member of this signed repository cut."""
     rows = evidence_rows(copy["wrappers"])
+    # Old inventories may lack descriptors entirely. Once any member
+    # supplies one, reconcile the whole signed cut even in an unpinned audit.
+    if not required and not any("key_dependency" in row for row in rows):
+        return {}
     count = copy["verified_object_count"]
     if type(count) is not int or count != len(rows) or count < 2:
         raise ValueError("incomplete native repository descriptors")
-    paths, streams, digests = set(), set(), set()
+    descriptors, streams, digests = {}, set(), set()
     for row in rows:
         path = row["path"]
         if path == "catalog.afe":
@@ -787,16 +791,17 @@ def require_repository_descriptors(copy):
         if (
             row["role"] != role
             or not re.fullmatch("[0-9a-f]{64}", digest)
-            or path in paths
+            or path in descriptors
             or descriptor.member in streams
             or digest in digests
         ):
             raise ValueError("inconsistent native repository member")
-        paths.add(path)
+        descriptors[path] = descriptor
         streams.add(descriptor.member)
         digests.add(digest)
-    if "catalog.afe" not in paths:
+    if "catalog.afe" not in descriptors:
         raise ValueError("missing native repository catalog")
+    return descriptors
 
 
 def require_descriptors(copy):
@@ -807,7 +812,7 @@ def require_descriptors(copy):
     elif fmt in RAFT_DIRECTORY_FORMATS or fmt == MANAGED_PRIMARY_FORMAT:
         physical_descriptors(copy, required=True)
     elif fmt == "native_repository":
-        require_repository_descriptors(copy)
+        repository_descriptors(copy, required=True)
     elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
         native_archive_descriptors(copy, required=True)
     elif fmt in SINGLE_ENVELOPES:

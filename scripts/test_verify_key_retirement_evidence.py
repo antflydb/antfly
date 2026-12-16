@@ -2735,6 +2735,7 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         "blob-stream",
         "blob-cipher",
         "blob-envelope-cipher",
+        "partial-descriptors",
     ],
 )
 def test_native_repository_blobs_reconcile_with_independent_afe(
@@ -2815,7 +2816,24 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         inventory.read_bytes()
     ).hexdigest()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    if change == "manifest":
+    if change == "partial-descriptors":
+        for repository in rows[-3:-1]:
+            for member in repository["wrappers"]:
+                member["envelope_cipher"] = "aes256-gcm"
+                member["key_dependency"] = dict(
+                    version=1,
+                    role="backup_stream",
+                    scope="antfly/backup-stream-key/v1",
+                    member=member["stream_id"],
+                    revision=1,
+                    key_reference=member["wrapping_key_id"],
+                    key_version=None,
+                    cipher=member["envelope_cipher"],
+                    recovery="restore_and_read",
+                )
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        del catalog["key_dependency"]
+    elif change == "manifest":
         rows[-2]["manifest_sha256"] = "ab" * 32
     elif change == "catalog":
         catalog["role"] = "encrypted_shard"

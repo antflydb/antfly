@@ -3346,6 +3346,14 @@ ID and all frames while changing the envelope. Reconcile reports for
 identical ciphertext digests and retain both suites in retirement checks
 for local copies, native repository members, S3 versions and GCS generations.
 
+For a signed native repository, local and fleet retirement audits treat
+the catalog and encrypted shards as one inventory. If any member supplies
+a key descriptor, every member must supply one. Paths, stream identities
+and ciphertext digests must be unique within the inventory, and each
+descriptor must match its member's wrapping key and envelope cipher.
+Older inventories without any descriptors are accepted only when the
+audit does not require them.
+
 Before removing a wrapping key, check each retained Lite file, portable
 archive and directory key envelope against its immutable catalog digest.
 For `directory.key`, supply the enrolled directory owner and its recovery

@@ -211,9 +211,10 @@ def native_repository():
         (0, dict(stream_id="cd" * 16, key_dependency=envelope(member="cd" * 16))),
     ],
 )
-def test_repository_member_reconciliation_blocks_key_retirement(index, change):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_repository_member_reconciliation_blocks_key_retirement(index, change, pinned):
     repository = native_repository()
-    args = SimpleNamespace(require_key_descriptors=True, retiring_keys={"old"})
+    args = SimpleNamespace(require_key_descriptors=pinned, retiring_keys={"old"})
     assert (
         local.retirement_result(args, repository, repository)["status"]
         == "verified_other_key"
@@ -224,6 +225,23 @@ def test_repository_member_reconciliation_blocks_key_retirement(index, change):
     assert (
         local.retirement_result(args, repository, repository)["status"] == "unverified"
     )
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+def test_repository_optional_descriptors_are_all_or_none(missing):
+    repository = native_repository()
+    del repository["wrappers"][missing]["key_dependency"]
+    with pytest.raises(ValueError):
+        local.retained_dependencies(repository, False)
+
+    del repository["wrappers"][1 - missing]["key_dependency"]
+    components = local.retained_dependencies(repository, False).components
+    assert [(c.role, c.member, c.envelope) for c in components] == [
+        ("catalog", "catalog.afe", None),
+        ("encrypted_shard", "shard-42.afe", None),
+    ]
+    with pytest.raises(ValueError):
+        require_descriptors(repository)
 
 
 @pytest.mark.parametrize("count", [0, 1, 2.0, True, 3])
