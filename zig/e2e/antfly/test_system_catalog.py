@@ -1852,6 +1852,37 @@ def test_distributed_memory_worker_recovers_on_cold_data_majority(
             assert missing.status_code == 404, (missing.text, cluster.debug_logs())
 
 
+@both_replication_backends
+def test_distributed_enrichment_removal_survives_cold_catalog(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "enrichment_removal"
+    path = f"/tables/{table}/artifacts/turns/enrichment"
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        definition = {
+            "kind": "group",
+            "source": {
+                "group_by": "thread",
+                "order_by": "ordinal",
+                "segment_by": "turn",
+                "field": "text",
+                "max_bytes": 8192,
+                "max_members": 16,
+            },
+        }
+        created = session.put(
+            cluster.data_api_urls[0] + path, json=definition, timeout=20
+        )
+        assert created.ok, (created.text, cluster.debug_logs())
+        removed = session.delete(cluster.data_api_urls[1] + path, timeout=20)
+        assert removed.status_code == 201, (removed.text, cluster.debug_logs())
+        cluster.restart_cold_majority(metadata=True)
+        missing = session.delete(cluster.data_api_urls[1] + path, timeout=20)
+        assert missing.status_code == 404, (missing.text, cluster.debug_logs())
+
+
 @_replication_backends(auth_enabled=True)
 def test_distributed_sql_login_defaults_survive_cold_catalog(
     three_by_three_backup_cluster,

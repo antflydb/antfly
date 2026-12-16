@@ -163,6 +163,7 @@ pub fn Server(comptime voters: usize) type {
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
             try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
             try self.admin.registerCatalogCompatibilityReads(&self.http_server);
+            try self.admin.registerSourceScopeCapture(&self.http_server);
             try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
             try self.admin.registerProvisioningSnapshot(&self.http_server);
             try self.admin.registerRestoreStagingAuthority(&self.http_server);
@@ -187,7 +188,7 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerStatus(&self.http_server);
             try self.admin.registerTableLifecycleMutations(&self.http_server);
             try self.admin.registerTableDefinitionMutations(&self.http_server);
-            try self.admin.registerTableMerge(&self.http_server);
+            try self.admin.registerTableTopologyMutations(&self.http_server);
             if (credentials.restore) |restore| try restore.register(restore.ptr, &self.http_server);
             self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
             errdefer self.peer_listener.deinitWithTimeout(0) catch {};

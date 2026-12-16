@@ -3047,6 +3047,26 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
     timings.finish(cluster)
 
 
+def test_requested_split_preserves_rows_on_both_ranges(
+    drain_scaling_cluster: MultiNodeScalingCluster,
+) -> None:
+    cluster = drain_scaling_cluster
+    table = f"requested_split_{time.time_ns()}"
+    cluster.create_table(table, num_shards=1)
+    original = {"doc:a": {"rank": 1}, "doc:z": {"rank": 2}}
+    _insert_docs(cluster, table, original)
+    cluster.request_split(table, "doc:m")
+
+    def final_ranges() -> set[int] | None:
+        groups = _table_group_ids(cluster, table)
+        return groups if groups and len(groups) == 2 else None
+
+    assert wait_until(final_ranges, timeout_s=90, interval_s=0.5), cluster.debug_logs()
+    updated = {"doc:b": {"rank": 3}, "doc:y": {"rank": 4}}
+    _insert_docs(cluster, table, updated, min_group_count=2)
+    _assert_docs_readable(cluster, table, original | updated, consistency="read_index")
+
+
 def test_autoscaling_finalizes_shard_split_from_size_threshold(
     split_scaling_cluster: MultiNodeScalingCluster,
 ) -> None:

@@ -1433,36 +1433,32 @@ pub const AdminSource = struct {
         try flushMetadataServiceMutation(svc);
     }
 
-    fn metadataServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+    pub fn mutateArtifactEnrichmentOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: ?[]const u8) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
         const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
         if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
+        const indexes = if (enrichment_json) |definition|
+            try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, enrichment_name, definition)
+        else
+            (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, enrichment_name)) orelse return error.EnrichmentNotFound;
+        defer alloc.free(indexes);
+        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes);
+        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes);
         var updated = table.*;
-        updated.indexes_json = try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, enrichment_name, enrichment_json);
-        defer alloc.free(updated.indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated.indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated.indexes_json);
+        updated.indexes_json = indexes;
         try svc.replaceTableDefinition(table.*, updated);
+    }
+
+    fn metadataServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
+        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, enrichment_json);
         try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceDeleteArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
-        const indexes_json = (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, enrichment_name)) orelse return error.EnrichmentNotFound;
-        defer alloc.free(indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-        var updated = table.*;
-        updated.indexes_json = indexes_json;
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, null);
         try flushMetadataServiceMutation(svc);
     }
 
@@ -1559,27 +1555,11 @@ pub const AdminSource = struct {
     ) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
-        try group_ids.requireDataGroupId(source_group_id);
-        try validateSplitDocIdentityCompatibility(&snapshot, source_group_id);
-        const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, 0x53504c47, source_group_id);
-        try group_ids.requireDataGroupId(destination_group_id);
-        const transition_id = req.transition_id orelse deriveTransitionId(table_name, req.split_key, 0x53504c54);
-        if (findActiveSplitForSource(snapshot.split_transitions, source_group_id)) |active| {
-            if (splitRequestMatches(active, transition_id, source_group_id, destination_group_id, req.split_key)) return;
-            return error.SplitInProgress;
-        }
+        const intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
 
         var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
         defer workflow.deinit();
-        _ = try workflow.requestSplit(svc, .{
-            .transition_id = transition_id,
-            .table_id = table.table_id,
-            .source_group_id = source_group_id,
-            .destination_group_id = destination_group_id,
-            .split_key = req.split_key,
-        });
+        _ = try workflow.requestSplit(svc, intent);
         try finish(svc);
     }
 
@@ -1931,34 +1911,13 @@ pub const AdminSource = struct {
 
     fn metadataHttpServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
-        var updated = table.*;
-        updated.indexes_json = try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, enrichment_name, enrichment_json);
-        defer alloc.free(updated.indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated.indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated.indexes_json);
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, enrichment_json);
         try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceDeleteArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
-        const indexes_json = (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, enrichment_name)) orelse return error.EnrichmentNotFound;
-        defer alloc.free(indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-        var updated = table.*;
-        updated.indexes_json = indexes_json;
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, null);
         try flushMetadataHttpServiceMutation(svc);
     }
 
@@ -2228,7 +2187,7 @@ pub const MetadataHttpServer = struct {
         try self.registerRestoreStagingAuthority(server);
         try self.registerAuthoritativeRoutingReads(server);
         try self.registerCatalogCompatibilityReads(server);
-        try server.postWithBodyLimit(@import("../api/source_scope_metadata.zig").path, @import("../api/source_scope_metadata.zig").wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
+        try self.registerSourceScopeCapture(server);
         try self.registerPgPublicationState(server);
         try self.registerChangefeedState(server);
         try server.post(routes.Routes.internal_routing_change, httpx.Handler.bind(self, metadataRoutingChange));
@@ -2277,18 +2236,20 @@ pub const MetadataHttpServer = struct {
         const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
         try self.registerTableLifecycleMutations(server);
         try self.registerTableDefinitionMutations(server);
-        const enrichment_path = table_path ++ routes.Routes.internal_table_enrichments_infix ++ ":enrichment_name";
-        try server.put(enrichment_path, httpx.Handler.bind(self, metadataPutTableEnrichment));
-        try server.delete(enrichment_path, httpx.Handler.bind(self, metadataDeleteTableEnrichment));
         try server.post(table_path ++ routes.Routes.internal_table_restore_suffix, httpx.Handler.bind(self, metadataRestoreTable));
         try server.post(table_path ++ routes.Routes.internal_table_replication_sources_infix ++ ":source_ordinal" ++ routes.Routes.internal_table_reseed_exact_cutover_suffix, httpx.Handler.bind(self, metadataReseedReplicationSourceExactCutover));
-        try server.post(table_path ++ routes.Routes.internal_split_suffix, httpx.Handler.bind(self, metadataRequestTableSplit));
-        try self.registerTableMerge(server);
+        try self.registerTableTopologyMutations(server);
     }
 
-    pub fn registerTableMerge(self: *MetadataHttpServer, server: *httpx.Server) !void {
-        const path = routes.Routes.internal_tables_prefix ++ ":table_name" ++ routes.Routes.internal_merge_suffix;
-        try server.post(path, httpx.Handler.bind(self, metadataRequestTableMerge));
+    pub fn registerTableTopologyMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const path = routes.Routes.internal_tables_prefix ++ ":table_name";
+        try server.post(path ++ routes.Routes.internal_split_suffix, httpx.Handler.bind(self, metadataRequestTableSplit));
+        try server.post(path ++ routes.Routes.internal_merge_suffix, httpx.Handler.bind(self, metadataRequestTableMerge));
+    }
+
+    pub fn registerSourceScopeCapture(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const scopes = @import("../api/source_scope_metadata.zig");
+        try server.postWithBodyLimit(scopes.path, scopes.wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
     }
 
     fn metadataSecretPublish(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -4132,6 +4093,9 @@ pub const MetadataHttpServer = struct {
         const index_path = path ++ routes.Routes.internal_table_indexes_infix ++ ":index_name";
         try server.put(index_path, httpx.Handler.bind(self, metadataCreateTableIndex));
         try server.delete(index_path, httpx.Handler.bind(self, metadataDropTableIndex));
+        const enrichment_path = path ++ routes.Routes.internal_table_enrichments_infix ++ ":enrichment_name";
+        try server.put(enrichment_path, httpx.Handler.bind(self, metadataPutTableEnrichment));
+        try server.delete(enrichment_path, httpx.Handler.bind(self, metadataDeleteTableEnrichment));
     }
 
     pub fn registerTableLifecycleMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -5824,6 +5788,27 @@ fn findActiveSplitForSource(
         }
     }
     return null;
+}
+
+pub fn prepareSplitIntent(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, req: SplitRequest) !?metadata_table_manager.SplitIntent {
+    const table = findTableByName(snapshot, table_name) orelse return error.TableNotFound;
+    const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
+    try group_ids.requireDataGroupId(source_group_id);
+    try validateSplitDocIdentityCompatibility(snapshot, source_group_id);
+    const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, 0x53504c47, source_group_id);
+    try group_ids.requireDataGroupId(destination_group_id);
+    const transition_id = req.transition_id orelse deriveTransitionId(table_name, req.split_key, 0x53504c54);
+    if (findActiveSplitForSource(snapshot.split_transitions, source_group_id)) |active| {
+        if (splitRequestMatches(active, transition_id, source_group_id, destination_group_id, req.split_key)) return null;
+        return error.SplitInProgress;
+    }
+    return .{
+        .transition_id = transition_id,
+        .table_id = table.table_id,
+        .source_group_id = source_group_id,
+        .destination_group_id = destination_group_id,
+        .split_key = req.split_key,
+    };
 }
 
 fn splitRequestMatches(

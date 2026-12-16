@@ -45,6 +45,7 @@ const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 const notification_maintenance = @import("../api/sql/notifications/maintenance.zig");
 const abandoned_temporary = @import("../api/sql/recovery/abandoned_temporary.zig");
 const transaction_sessions = @import("transaction_session_wire.zig");
+const source_scopes = @import("../api/source_scope_metadata.zig");
 
 /// Retry the same immutable command after a lost prefix race. Each attempt
 /// recaptures the projection and reruns the operation's own validation.
@@ -886,6 +887,11 @@ fn AdapterFor(comptime Group: type) type {
             return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation orelse return error.MetadataSnapshotUnavailable };
         }
 
+        fn readSourceScope(raw: *anyopaque, a: std.mem.Allocator, request: source_scopes.wire.Request, context: operation.RequestContext) !source_scopes.wire.capture.Snapshot {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), context);
+            return source_scopes.wire.capture.readOnService(&session, a, request.query, context);
+        }
+
         fn supportsOrdinaryCatalogMutation(mutation: @import("antfly_local_sources").system_catalog_domain.Mutation) bool {
             return switch (mutation.kind) {
                 .table => switch (mutation.action) {
@@ -1616,6 +1622,49 @@ fn AdapterFor(comptime Group: type) type {
             return retryUnapplied(&session, request, topology.drop, .{ a, request, name });
         }
 
+        fn requestSplit(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, req: http.SplitRequest) !void {
+            const group: *Group = @ptrCast(@alignCast(raw));
+            const request: operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() + 2 * std.time.ns_per_s };
+            var session = CatalogMutation.init(group, request);
+            return retryUnapplied(&session, request, queueSplit, .{ a, name, req });
+        }
+
+        fn queueSplit(session: *CatalogMutation, a: std.mem.Allocator, name: []const u8, req: http.SplitRequest) !void {
+            var admin_view = try session.adminSnapshot();
+            defer session.freeAdminSnapshot(&admin_view);
+            const intent = (try http.prepareSplitIntent(&admin_view, name, req)) orelse return;
+            const store = session.group.store;
+            if (try store.tableHasPendingQuePaxaSuccessor(session.metadata_group_id, intent.table_id)) return error.TableTransitionActive;
+            const split_reconciliation = @import("quepaxa_split_reconciliation.zig");
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const source = (try split_reconciliation.admittedAssignment(arena.allocator(), store, session.metadata_group_id, intent.source_group_id, null, admin_view.placement_intents)) orelse return error.MetadataSnapshotUnavailable;
+
+            var planner = manager.TableManager.init(a);
+            defer planner.deinit();
+            try planner.replaceTopology(admin_view.tables, admin_view.ranges);
+            try planner.requestSplit(intent);
+            const desired = try planner.listDesiredSplitTransitions(a);
+            defer store.freeSplitTransitions(a, desired);
+            var queued = desired[0];
+            try @import("relational_topology_admission.zig").prepare(a, &queued.table_contract, admin_view.stores);
+            try queued.table_contract.validateForSplit();
+            session.group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len) catch |err| switch (err) {
+                error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                else => return err,
+            };
+            _ = try transition_commit.apply(session, session.request, .{ .admit_split_transition = .{
+                .expected_source_epoch = queued.attempt_epoch - 1,
+                .record = queued,
+            } });
+            const applied = store.listSplitTransitions(a, session.metadata_group_id) catch return error.MetadataMutationOutcomeUnknown;
+            defer store.freeSplitTransitions(a, applied);
+            for (applied) |record| {
+                if (record.transition_id == queued.transition_id and record.attempt_epoch == queued.attempt_epoch and record.source_group_id == intent.source_group_id and record.destination_group_id == intent.destination_group_id) return;
+            }
+            return error.MetadataMutationOutcomeUnknown;
+        }
+
         fn requestMerge(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, req: http.MergeRequest) !void {
             const group: *Group = @ptrCast(@alignCast(raw));
             if (!group.allow_online_merge_admissions) return error.UnsupportedOperation;
@@ -1705,6 +1754,16 @@ fn AdapterFor(comptime Group: type) type {
         fn mutateIndex(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, definition: ?[]const u8) !void {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return retryUnapplied(&session, request, http.AdminSource.mutateIndexOnService, .{ a, table_name, index_name, definition });
+        }
+
+        fn putArtifactEnrichment(raw: *anyopaque, a: std.mem.Allocator, table_name: []const u8, name: []const u8, definition: []const u8) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), .{});
+            return retryUnapplied(&session, session.request, http.AdminSource.mutateArtifactEnrichmentOnService, .{ a, table_name, name, @as(?[]const u8, definition) });
+        }
+
+        fn deleteArtifactEnrichment(raw: *anyopaque, a: std.mem.Allocator, table_name: []const u8, name: []const u8) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), .{});
+            return retryUnapplied(&session, session.request, http.AdminSource.mutateArtifactEnrichmentOnService, .{ a, table_name, name, @as(?[]const u8, null) });
         }
 
         fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {
@@ -2050,20 +2109,28 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .validate_publication = Adapter.validatePublication,
             .validate_table_publication = Adapter.validateTablePublication,
             .create_table_with_context = Adapter.createTable,
+            .request_split = Adapter.requestSplit,
             .request_merge = Adapter.requestMerge,
             .drop_table_exact_with_context = Adapter.dropTable,
             .replace_table_definition_stamped_with_context = Adapter.replaceTableDefinition,
             .update_schema = Adapter.updateSchema,
             .mutate_schema_with_context = Adapter.mutateSchema,
             .mutate_index_with_context = Adapter.mutateIndex,
+            .put_artifact_enrichment = Adapter.putArtifactEnrichment,
+            .delete_artifact_enrichment = Adapter.deleteArtifactEnrichment,
         };
     };
-    return .{ .ptr = group, .vtable = &Dispatch.methods, .changefeeds = .{
+    return .{
         .ptr = group,
-        .read_fn = Adapter.readChangefeed,
-        .mutate_fn = Adapter.mutateChangefeed,
-        .authority_fn = Adapter.changefeedAuthority,
-    } };
+        .vtable = &Dispatch.methods,
+        .source_scopes = .{ .ptr = group, .read_fn = Adapter.readSourceScope },
+        .changefeeds = .{
+            .ptr = group,
+            .read_fn = Adapter.readChangefeed,
+            .mutate_fn = Adapter.mutateChangefeed,
+            .authority_fn = Adapter.changefeedAuthority,
+        },
+    };
 }
 
 pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?changefeed_control.Id, request: operation.RequestContext) !?changefeed_control.Id {

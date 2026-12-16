@@ -260,7 +260,7 @@ fn MedianLookup(comptime Group: type) type {
     };
 }
 
-fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u64, reservation: ?placement.SplitReservation, intents: []const PlacementIntent) !?Assignment {
+pub fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u64, reservation: ?placement.SplitReservation, intents: []const PlacementIntent) !?Assignment {
     for (intents) |intent| {
         const record = intent.record;
         if (record.group_id != shard or record.metadata_version == 0 or record.bootstrap_mode != .quepaxa_genesis) continue;

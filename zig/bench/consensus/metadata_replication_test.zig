@@ -2804,6 +2804,21 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(leader_uri));
     try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
     try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
+    try client.putArtifactEnrichment(leader_uri, "signed", "turns",
+        \\{"name":"turns","kind":"group","source":{"group_by":"thread","order_by":"ordinal","segment_by":"turn","field":"text","max_bytes":8192,"max_members":16}}
+    );
+    try client.deleteArtifactEnrichment(follower_uri, "signed", "turns");
+    try std.testing.expectError(error.EnrichmentNotFound, client.deleteArtifactEnrichment(leader_uri, "signed", "turns"));
+    try std.testing.expectError(error.SourceBindingConflict, client.captureSourceScope(leader_uri, .{
+        .version = 1,
+        .query = .{
+            .metadata_group_id = group,
+            .metadata_incarnation = profile.incarnation,
+            .actor_table_id = 999,
+            .source_id = @splat(1),
+            .minimum_applied_index = 1,
+        },
+    }, .{}));
     const root_seed: [32]u8 = @splat(7);
     const root_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(root_seed);
     var registration: antfly.metadata.table_manager.StoreRecord = .{
