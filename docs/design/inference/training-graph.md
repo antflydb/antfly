@@ -1452,3 +1452,97 @@ grouped causal attention, embedding lookup and addition. The script
 cross-checks the sum against each runtime counter. These are synthetic
 inference workloads. They do not establish full capture of production
 decoders or removal of model-specific device kernels.
+
+### Single-GB10 training comparisons on 2026-12-16
+
+The control was `701697c54b`, the last physically qualified revision
+before the unified graph work. The candidate was `95f247563c`. Both
+used the repository's Nix Zig 0.17.0, ReleaseFast, CUDA 13.0 and driver
+580.178.04 on the same GB10. Metal was disabled. Only measurement code
+was backported to the detached control worktree. The Qwen4 and Gemma4
+head programs and GLiDE vision trainer use the same
+`cuda_training_window.zig` and the same calls immediately before and
+after their update loops on both revisions. Inkling already reported
+individual step times.
+
+The head comparisons used both launch orders (ABBA then BAAB, A is the
+control). GLiDE and Inkling used ABBA. Each measured launch required
+an idle host and an observed trainer PID via
+`ANTFLY_PLAN_REQUIRE_IDLE=1`. The client sampler cannot detect every
+short overlap. Qwen4 ran while other trainers compiled on the host.
+Each revision used its own executable built once per model.
+
+The table shows milliseconds per update. For heads and vision, each
+launch contributes one synchronized loop mean, including the first
+update. Inkling contributes the median after three warm-up updates.
+The comparison averages those per-launch values, with equal weight for
+both orders. Delta is candidate time divided by control time minus one.
+A positive delta or an increase in maximum tracked device bytes fails
+the strict gate. This measures update time. Setup, full-model loading,
+initial and final scoring, checkpoints and export are outside the timed
+comparison.
+
+| Workload | Updates | Launches | Control ms | Candidate ms | Delta | Control peak bytes | Candidate peak bytes | Gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen4 head | 32 | 8 | 13.2964 | 13.4210 | +0.936% | 2064633976 | 2064633976 | Fail |
+| Qwen4 head | 256 | 8 | 12.8973 | 12.8785 | -0.145% | 2064633976 | 2064633976 | Pass |
+| Gemma 4 head | 32 | 8 | 1.3277 | 1.3143 | -1.014% | 11956134340 | 11956134340 | Pass |
+| Gemma 4 head | 256 | 8 | 0.8989 | 0.8983 | -0.064% | 11956134340 | 11956134340 | Pass |
+| GLiDE vision | 10 | 4 | 1758.8846 | 1729.3502 | -1.679% | 54166252776 | 53275819880 | Pass |
+| Inkling all targets | 64 | 4 | 751.1105 | 751.2051 | +0.013% | 19105447600 | 19105447600 | Fail |
+
+**Inputs and correctness checks**
+
+* Qwen4-35B-A3B-NVFP4 used RadixArk revision
+  `b5e5f103d0413640b83981af5b9cb932fd0e6d53`. Two questions about
+  a blue square both had the answer "Cobalt". The eight supervised
+  tokens used batches of three with a short tail. The control built
+  the shared feature cache. Both revisions used cache hits for timing.
+  All printed losses and gradient norms, feature and head digests,
+  final NLLs, adapters and optimizer states matched. Restoring the
+  control's step 16 or 128 on the candidate reproduced the corresponding
+  uninterrupted 32- or 256-step result. The 256-step train NLL went
+  from 3.358641 to 0.000073.
+* Gemma 4 E4B used the Q4_0 GGUF checkpoint, two distinct next-token
+  examples (Paris and Tokyo) and cached logits. Both heads used rank
+  four and seed seven. Every printed update, final score and adapter file
+  matched. The head CLI does not export the AdamW state.
+* GLiDE-27B used a training image and a separate evaluation image, batch
+  one, the last vision block and merger, rank four, alpha eight, and
+  learning rate 0.001 for ten epochs. The targets were QKV, attention
+  output, both MLP projections and both merger projections. Trajectory
+  writes were disabled. The ten step losses, full report and adapter matched byte
+  for byte across all four runs. Load times ranged from 62.2 to 127.6 s,
+  compared with 17.3 to 17.7 s per update loop. Both candidate launches
+  saved 849.18 MiB of tracked device memory.
+* Inkling 2 Mini used the packed release, fast arithmetic, all 97 targets,
+  rank four, seed seven and the two-chat fixture `94c64ec017dce5bd`.
+  A read-only mapping retained the packed checkpoint across launches.
+  All 64 losses, the adapter and the complete optimizer state
+  matched the control.
+
+The short Qwen4 window was about 0.43 seconds. Its timing miss did
+not persist at 256 updates. The longer Gemma 4 pairs varied from 4.90%
+faster to 6.02% slower. Inkling was 0.461% slower in the first pair and
+0.431% faster in the second. The pooled 0.095 ms increase misses the
+strict threshold. These small samples cannot establish a repeatable
+slowdown or a speed advantage for either head or Inkling. GLiDE vision
+used less memory and ran faster in both pairs. This result covers one
+device with one image per split. Distributed vision training and
+generalization remain untested.
+
+**Reproduction**
+
+Use the comparison commands above with the same inputs and fresh
+output paths. Set `ANTFLY_HEAD_STEPS=256` to extend the 32-step head
+check. The script validates the count and resumes Qwen4 at half the
+requested budget. Set `INKLING_STEPS=64` for the all-target comparison.
+Use `ANTFLY_TRAIN_BOTH_ORDERS=1` for the heads and omit it for vision
+and Inkling. Enable `ANTFLY_TRAIN_WINDOW=1` for heads and vision only.
+
+| Program | Control SHA-256 prefix | Candidate SHA-256 prefix |
+| --- | --- | --- |
+| Qwen4 | `bbb22b5851a642d1` | `c424a795aff44810` |
+| Gemma 4 | `a3b6472f7f2e9b54` | `241a91a02440a386` |
+| GLiDE | `18f6dc6a8da19ffd` | `c585c7340194452b` |
+| Inkling 2 | `23eff2db81ebf4c8` | `7813d1fc6551c53c` |

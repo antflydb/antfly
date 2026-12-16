@@ -59,4 +59,12 @@ for candidate in "${good/8000000/8000001}" "${good/42/43}"; do
     fi
     jq -e '.pass==false and .launches==4' "$root/comparison.json" >/dev/null
 done
+# Reject invalid budgets before creating a run or invoking a trainer.
+echo '{"examples":[{}]}' > "$scratch/job.json"
+for steps in 0 30 33 040 10002 invalid; do
+    status=0
+    ANTFLY_HEAD_STEPS=$steps bash scripts/compare_frozen_heads.sh gemma4 \
+        /bin/false /bin/false "$scratch/job.json" "$scratch/invalid" 2>/dev/null || status=$?
+    [[ $status == 2 && ! -e $scratch/invalid ]]
+done
 echo "Training window parser and comparison checks passed"
