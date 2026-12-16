@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public authenticated Cypher through real metadata/data Raft owners."""
+"""Public authenticated Cypher through replicated metadata and data owners."""
 
 import base64
 import hashlib
@@ -57,6 +57,8 @@ def cypher_principal_authority(monkeypatch):
 
 def _policy_publication_diagnostics(cluster, endpoint):
     policy_diagnostics = []
+    if cluster.backend == "quepaxa":
+        endpoint = cluster.metadata_admin_urls[0]
     leader = urlsplit(endpoint)
     try:
         snapshot = cluster.metadata_snapshot(
@@ -123,12 +125,19 @@ def _policy_publication_diagnostics(cluster, endpoint):
     return policy_diagnostics
 
 
+def _cypher_public_endpoint(cluster):
+    if cluster.backend == "quepaxa":
+        return cluster.data_urls[0]
+    leader = urlsplit(cluster.metadata_leader_public_url())
+    return f"{leader.scheme}://{leader.hostname}:{leader.port}"
+
+
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_postimage_policy_on_replicated_owners(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    endpoint = f"{leader.scheme}://{leader.hostname}:{leader.port}"
+    endpoint = _cypher_public_endpoint(cluster)
     for name, expected in (
         (
             "verify_cypher_postimage_policy.py",
@@ -161,11 +170,11 @@ def test_authenticated_cypher_postimage_policy_on_replicated_owners(
         assert expected in result.stdout
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_storage_contract_on_replicated_owners(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    leader = urlsplit(cluster.metadata_leader_public_url())
     script = (
         Path(__file__).resolve().parents[2]
         / "scripts"
@@ -176,7 +185,7 @@ def test_authenticated_cypher_storage_contract_on_replicated_owners(
             sys.executable,
             str(script),
             "--url",
-            f"{leader.scheme}://{leader.hostname}:{leader.port}",
+            _cypher_public_endpoint(cluster),
         ],
         env={
             **os.environ,
@@ -193,6 +202,7 @@ def test_authenticated_cypher_storage_contract_on_replicated_owners(
     assert "Authenticated lossless Cypher storage contract passed" in result.stdout
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_mutations_on_replicated_owners(
     three_by_three_backup_cluster,  # noqa: F811
 ):
@@ -212,8 +222,7 @@ def test_authenticated_cypher_producer_postimages_on_replicated_owners(
 
 
 def _verify_cypher_mutations(cluster, *, contract, preexisting_producers=False):
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    endpoint = f"{leader.scheme}://{leader.hostname}:{leader.port}"
+    endpoint = _cypher_public_endpoint(cluster)
     script = (
         Path(__file__).resolve().parents[2] / "scripts" / "verify_cypher_mutations.py"
     )

@@ -19,7 +19,7 @@ def main():
     parser.add_argument(
         "--distributed",
         action="store_true",
-        help="Verify the metadata SQL endpoint, which has no interactive SQL sessions",
+        help="Also verify autocommit reads through the distributed SQL endpoint",
     )
     args = parser.parse_args()
     authorization = (
@@ -453,39 +453,28 @@ def main():
         assert strings(result) == [["1"]], result
         assert 1000 < result["stats"]["intermediate_states"] < 100000, result["stats"]
         checks += 2
+        predicate_sql = f"SELECT g.id FROM GRAPH_TABLE({filtered} MATCH (n IS D) COLUMNS(n.id AS id)) g"
         if args.distributed:
-            unsupported = call("/sql", {"statement": "BEGIN"}, status=501)
-            assert unsupported["code"] == "0A000", unsupported
-            result = call(
-                "/sql",
-                {
-                    "statement": f"SELECT g.id FROM GRAPH_TABLE({filtered} MATCH (n IS D) COLUMNS(n.id AS id)) g"
-                },
-                read_only=True,
-            )
+            result = call("/sql", {"statement": predicate_sql}, read_only=True)
             assert result["rows"] == [["predicate"]], result
             checks += 1
-        else:
-            session = call("/sql", {"statement": "BEGIN"})["session_id"]
-            try:
-                call(
-                    "/sql",
-                    {
-                        "statement": f"UPDATE {table} SET payload='{encoded}'::JSONB WHERE id='predicate'",
-                        "session_id": session,
-                    },
-                )
-                staged = call(
-                    "/sql",
-                    {
-                        "statement": f"SELECT g.id FROM GRAPH_TABLE({filtered} MATCH (n IS D) COLUMNS(n.id AS id)) g",
-                        "session_id": session,
-                    },
-                )
-                assert staged["rows"] == [["predicate"]], staged
-                checks += 1
-            finally:
-                call("/sql", {"statement": "ROLLBACK", "session_id": session})
+
+        started = call("/sql", {"statement": "BEGIN ISOLATION LEVEL READ COMMITTED"})
+        assert started["transaction_status"] == "in_transaction", started
+        session = started["session_id"]
+        try:
+            call(
+                "/sql",
+                {
+                    "statement": f"UPDATE {table} SET payload='{encoded}'::JSONB WHERE id='predicate'",
+                    "session_id": session,
+                },
+            )
+            staged = call("/sql", {"statement": predicate_sql, "session_id": session})
+            assert staged["rows"] == [["predicate"]], staged
+            checks += 1
+        finally:
+            call("/sql", {"statement": "ROLLBACK", "session_id": session})
         previous = 0
         for count in [100, 200, 400]:
             call(
