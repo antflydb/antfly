@@ -4723,8 +4723,17 @@ the combined ranking and count. The row policy remained effective after
 restart. An audience covering protected artifacts now pins ordinary ranked
 and membership indexes with generation metadata, even without traversal.
 Focused tests check changed generations. The same CLI passed the
-artifact source grant checks across standby promotion. Sparse list
-checks still have focused test coverage only.
+artifact source grant checks across standby promotion.
+
+Stripped Debug CLI `1e69d79bbc33` passed sparse artifact authorization
+with one and three shards in directories and on encrypted APFS. The fixture derives
+sparse vectors from chunks of a generated statement backed by a private
+source table. Authorized readers retrieved the chunk vector seeds,
+sparse hits and counts, combined public dense and protected sparse
+scores, and reranked results. Missing source access or a restrictive
+source row policy hid the seeds and denied the ranked requests before
+the test reranker received any input. The row policy survived restart
+and removing it restored access. This test uses local inference fixtures.
 [Graph and ranked access tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured

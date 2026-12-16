@@ -1764,6 +1764,7 @@ class InferenceRerankerServer:
         port = find_free_port()
         self.url = f"http://{host}:{port}"
 
+        self.requests_received = 0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1777,6 +1778,7 @@ class InferenceRerankerServer:
                     self.send_error(404)
                     return
 
+                outer.requests_received += 1
                 content_length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(content_length)
                 payload = json.loads(raw.decode("utf-8") or "{}")
@@ -3178,10 +3180,15 @@ def serverless_api(serverless_runtime):
 
 
 @pytest.fixture(scope="function")
-def inference_reranker():
+def inference_reranker_server():
     server = InferenceRerankerServer()
-    yield server.url
+    yield server
     server.stop()
+
+
+@pytest.fixture(scope="function")
+def inference_reranker(inference_reranker_server):
+    return inference_reranker_server.url
 
 
 @pytest.fixture(scope="function")

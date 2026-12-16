@@ -1415,15 +1415,19 @@ def test_hierarchy_member_hint_requires_source_access(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_artifact_vector_search_requires_source_access(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
     openai_embedder,
+    inference_embedder,
+    inference_reranker_server,
+    num_shards,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for table in ("vector_inputs", "vector_outputs"):
-        api.create_table(table, {"num_shards": 1})
+        api.create_table(table, {"num_shards": num_shards})
     api.batch_write(
         "vector_inputs",
         {"inserts": {"source": {"org": "private", "title": "Protected vector input"}}},
@@ -1487,6 +1491,23 @@ def test_artifact_vector_search_requires_source_access(
             f"/tables/vector_outputs/indexes/{index}",
             {"type": "embeddings", "sources": [{"artifact": name}]},
         )
+    api.put(
+        f"{artifacts}/terms/enrichment",
+        {
+            "kind": "embedding",
+            "field": "text",
+            "source_artifact_name": "chunks",
+            "producer": {
+                "provider": "antfly",
+                "model": "antfly-sparse-v1",
+                "api_url": inference_embedder,
+            },
+        },
+    )
+    api.post(
+        "/tables/vector_outputs/indexes/lexical",
+        {"type": "embeddings", "sparse": True, "sources": [{"artifact": "terms"}]},
+    )
     for reader in ("vector_reader", "vector_filtered"):
         _create_user(
             api, reader, [("vector_inputs", "read"), ("vector_outputs", "read")]
@@ -1520,6 +1541,28 @@ def test_artifact_vector_search_requires_source_access(
         "indexes": ["semantic"],
         "limit": 5,
     }
+    sparse = {
+        "embeddings": {"lexical": {"indices": [7, 42], "values": [1.0, 0.5]}},
+        "indexes": ["lexical"],
+        "limit": 5,
+    }
+    combined_vectors = {
+        "embeddings": {**sparse["embeddings"], "public_vectors": [1.0, 0.0, 0.0]},
+        "indexes": ["public_vectors", "lexical"],
+        "limit": 5,
+    }
+    reranked = {
+        **sparse,
+        "full_text_search": {"field": "body", "match": "public"},
+        "reranker": {
+            "provider": "antfly",
+            "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            "url": inference_reranker_server.url,
+            "field": "body",
+        },
+        "profile": True,
+    }
+    sparse_queries = (sparse, combined_vectors)
     count = {**search, "count": True}
     # Public text matches must not expose a restricted dense candidate
     # through the combined ranking, counts or highlighted snippets.
@@ -1582,16 +1625,21 @@ def test_artifact_vector_search_requires_source_access(
             "_embeddings": {"public_dense": combined["_embeddings"]["public_dense"]},
         }
         # Seed export includes the actual per-chunk vectors.
-        seed = api.get(path + "_chunks.chunks,_artifacts.dense&artifact_view=seed")
+        seed = api.get(
+            path + "_chunks.chunks,_artifacts.dense,_artifacts.terms&artifact_view=seed"
+        )
         if allowed:
             assert "Protected vector input" in json.dumps(seed["_chunks"]), seed
             assert seed["_artifacts"]["dense"]["value"][0]["vector"], seed
+            terms = seed["_artifacts"]["terms"]["value"][0]
+            assert terms["indices"] == [7, 42] and len(terms["values"]) == 2, seed
         else:
             assert seed == {"body": "public owner"}, seed
         for field, name in (
             ("_chunks", "chunks"),
             ("_artifacts", "chunks"),
             ("_artifacts", "dense"),
+            ("_artifacts", "terms"),
         ):
             named = api.get(f"{path}{field}.{name}")
             for result in (combined, named):
@@ -1603,6 +1651,7 @@ def test_artifact_vector_search_requires_source_access(
                 assert named == {"body": "public owner"}, named
 
     def assert_search_denied():
+        before = inference_reranker_server.requests_received
         assert_projections(allowed=False)
         similar = {
             "query": {
@@ -1621,12 +1670,25 @@ def test_artifact_vector_search_requires_source_access(
             "limit": 10,
         }
         assert vector_ready(ordinary), api.post(query_path, ordinary)
-        for query in (search, semantic, count, hybrid, hybrid_count, similar, *nested):
+        for query in (
+            search,
+            semantic,
+            count,
+            hybrid,
+            hybrid_count,
+            similar,
+            *nested,
+            reranked,
+            *sparse_queries,
+            *({**q, "count": True} for q in sparse_queries),
+        ):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
             assert '"generated"' not in response.text
             assert "Protected vector input" not in response.text
             assert '"hits"' not in response.text
+
+        assert inference_reranker_server.requests_received == before
 
     def assert_search_allowed():
         vector_hits = _wait_until(lambda: vector_ready(search), timeout=30)
@@ -1640,6 +1702,29 @@ def test_artifact_vector_search_requires_source_access(
         )
         assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
+        for query in sparse_queries:
+            ranked_sparse = _wait_until(lambda: vector_ready(query), timeout=20)
+            assert ranked_sparse, (
+                api.get("/tables/vector_outputs/indexes/lexical"),
+                api.post(query_path, query),
+            )
+            if query is combined_vectors:
+                scores = {
+                    index
+                    for hit in ranked_sparse["hits"]
+                    for index in hit.get("_index_scores", {})
+                }
+                assert {"lexical", "public_vectors"} <= scores, ranked_sparse
+            total = api.post(query_path, {**query, "count": True})["responses"][0][
+                "hits"
+            ]
+            assert total["hits"] == [] and total["total"]["value"] > 0, total
+        before = inference_reranker_server.requests_received
+        reranked_result = api.post(query_path, reranked)["responses"][0]
+        assert reranked_result["profile"]["reranker"]["documents_reranked"] > 0, (
+            reranked_result
+        )
+        assert inference_reranker_server.requests_received > before
         hybrid_hits = vector_ready(hybrid)
         assert hybrid_hits, api.post(query_path, hybrid)
         combined_count = api.post(query_path, hybrid_count)["responses"][0]["hits"]
