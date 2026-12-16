@@ -512,6 +512,22 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
         defer ambiguous.deinit(alloc);
         try std.testing.expectError(error.CatalogGenerationChanged, routes.executeRankedCohort(alloc, &ids, shard, &overlap, &ambiguous));
         try std.testing.expectEqual(0, ambiguous.shard_reads.len);
+        // Both owners still have the physical row. Narrowing the donor's
+        // range must remove it from statistics and scoring on a fresh cut.
+        try left.updateRange(.{ .start = "", .end = "x" });
+        try right.updateRange(.{ .start = "x", .end = "" });
+        // A reader acquired before the split still sees both copies.
+        try std.testing.expectError(error.CatalogGenerationChanged, routes.executeRankedCohort(alloc, &ids, shard, &overlap, &ambiguous));
+        var split = try Owner.acquire(&coordinator, alloc, shard, false);
+        defer split.deinit();
+        var after = query_api.QueryResponseMeta{};
+        defer after.deinit(alloc);
+        var moved = try routes.executeRankedCohort(alloc, &ids, reduce, &split, &after);
+        defer moved.deinit();
+        try std.testing.expectEqual(1, moved.total_hits);
+        try std.testing.expectEqual(1, moved.hits.len);
+        try std.testing.expectEqualStrings("x", moved.hits[0].id);
+        try std.testing.expectEqual(@as(f64, 107), try std.fmt.parseFloat(f64, after.aggregation_results[0].value_json.?));
     }
     {
         var lease = try left.beginQueryReadLease();

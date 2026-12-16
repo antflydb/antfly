@@ -1754,6 +1754,51 @@ pub fn visiblePrimaryDocSetIfCompleteFromStoreAllocControlled(
 
 pub const default_max_nonvisible_doc_set_entries: usize = 65536;
 
+/// A split can leave live copies on the old owner until cleanup. Seek only
+/// the two parts of the ordered identity mapping outside the pinned range.
+/// The ordinal domain applies before statistics, score selection and paging.
+pub fn outsideRangeFromTxnAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    control: ExecutionControl,
+) !doc_set.ResolvedDocSet {
+    if (bounds.start.len == 0 and bounds.end.len == 0) return .none;
+    try control.check();
+    const Scan = struct {
+        control: ExecutionControl,
+        ordinals: roaring.RoaringBitmap,
+        fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
+            const state: *@This() = @ptrCast(@alignCast(raw.?));
+            try state.control.check();
+            if (key.len < 4 or internal_keys.findComponentTerminator(key, 2) != key.len - 2 or value.len != @sizeOf(DocOrdinal))
+                return error.InvalidDocIdentity;
+            try state.ordinals.add(std.mem.readInt(DocOrdinal, value[0..4], .big));
+            return .@"continue";
+        }
+    };
+    var scan = Scan{ .control = control, .ordinals = roaring.RoaringBitmap.init(alloc) };
+    errdefer scan.ordinals.deinit();
+    const kind = internal_keys.identity_doc_to_ordinal_kind;
+    if (bounds.start.len != 0) {
+        const start = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.start);
+        defer alloc.free(start);
+        try store.scanReadTxnWithContext(txn, &.{ internal_keys.identity_namespace, kind }, start, .{}, &scan, Scan.visit);
+    }
+    if (bounds.end.len != 0) {
+        const end = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.end);
+        defer alloc.free(end);
+        try store.scanReadTxnWithContext(txn, end, &.{ internal_keys.identity_namespace, kind + 1 }, .{}, &scan, Scan.visit);
+    }
+    try control.check();
+    if (scan.ordinals.cardinality() == 0) {
+        scan.ordinals.deinit();
+        return .none;
+    }
+    return .{ .ordinal_bitmap = scan.ordinals };
+}
+
 /// Complement of the broad visible-doc derivation: ordinals for docs that a
 /// query must not return — every deleted doc (query results must resolve to
 /// currently stored docs, matching the include path that drives off primary
