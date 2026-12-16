@@ -91,6 +91,12 @@ Server input restore of a full native bundle inside AFE checks the shard trees
 directly from the authenticated archive and writes the files to that repository.
 Protect the repository with filesystem or object-store encryption.
 
+Lite promotion and server restore of an ordinary single-file portable AFB
+use encrypted temporary storage. Each attempt keeps its own key in memory.
+Use `--staging-dir` to choose a private directory with enough free space
+for the export plus a 16-byte tag per full 64 KiB page. The published AFB
+and table manifest still require encryption at the destination.
+
 For full native AFE bundles, inspection validates shard trees and reads
 ordinary and managed physical checkpoints and table definitions directly from
 the authenticated archive. It also reads legacy logical shard images directly from AFE and

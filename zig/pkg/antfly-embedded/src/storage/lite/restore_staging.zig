@@ -935,25 +935,59 @@ pub fn stageAfliteRestoreBackupWithOptions(
         try lite.backend.requireEmbeddedCatalogOwnership();
 
         const scratch_dir = options.staging_dir orelse if (options.file_key_provider != null) std.fs.path.dirname(path) orelse "." else null;
-        const scratch = try temporaryPreparationPathIn(allocator, io, "antfly-prepare-", ".afb", scratch_dir);
-        defer allocator.free(scratch);
-        defer std.Io.Dir.cwd().deleteFile(io, scratch) catch {};
-        var output = try fs_paths.createFilePortable(io, scratch, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
-        defer output.close(io);
-        var buffer: [64 * 1024]u8 = undefined;
-        var writer = output.writer(io, &buffer);
-        var limited = LimitedWriter.init(&writer.interface, options.max_prepared_bytes);
-        portable_backup.exportPortableToWriterWithOptions(allocator, lite.db.core.store, &limited.interface, .{ .require_single_embedded_table = true }) catch |err| {
-            if (limited.exceeded) return error.BackupExpansionLimitExceeded;
+        var scratch = try backup_codec.ArchiveScratch.create(allocator, io, preparationDirectory(scratch_dir));
+        defer scratch.deinit();
+        const pinned = exportPromotion(allocator, &lite, &scratch, options.max_prepared_bytes) catch |err| {
             if (err == error.ReadSnapshotReclaimed and attempt < max_attempts) continue;
             return err;
         };
-        try writer.end();
-        try output.sync(io);
-        // Read metadata from the exported snapshot, not a separate live DB read.
-        // Both metadata and records must describe the same pinned read transaction.
-        return stagePortableFile(allocator, io, backup_codec.FileReader.init(io, output, (try output.stat(io)).size), scratch, table_name, backup_id, location_uri, options.max_prepared_bytes, options.max_prepared_bytes, scratch_dir);
+        // Both the public definition and records come from this exact export.
+        return stagePinnedPortable(allocator, io, pinned, null, table_name, backup_id, location_uri, options.max_prepared_bytes, options.max_prepared_bytes);
     }
+}
+
+/// Publication only accepts authenticated generations. A path or a raw
+/// descriptor cannot stand in for a validated, immutable portable image.
+const PinnedPortable = union(enum) {
+    encrypted: *@import("../encrypted_backup.zig").IndexedFile,
+    scratch: struct { file: *backup_codec.ArchiveScratch, digest: [32]u8 },
+
+    fn reader(self: PinnedPortable, io: std.Io) backup_codec.FileReader {
+        return switch (self) {
+            .encrypted => |source| backup_codec.FileReader.initEncrypted(source),
+            .scratch => |source| backup_codec.FileReader.initScratch(io, source.file),
+        };
+    }
+
+    fn digest(self: PinnedPortable) [32]u8 {
+        return switch (self) {
+            .encrypted => |source| source.sha256.?,
+            .scratch => |source| source.digest,
+        };
+    }
+};
+
+fn exportPromotion(allocator: Allocator, lite: *LiteDb, scratch: *backup_codec.ArchiveScratch, limit: u64) !PinnedPortable {
+    var buffer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var writer = scratch.writer(&buffer);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var hash_buffer: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &hash_buffer);
+    var hashing = writer.interface.hashed(&hash, &hash_buffer);
+    var limited = LimitedWriter.init(&hashing.writer, backup_codec.ArchiveScratch.maxLogicalLength(limit));
+    portable_backup.exportPortableToWriterWithOptions(allocator, lite.db.core.store, &limited.interface, .{ .require_single_embedded_table = true }) catch |err| {
+        if (limited.exceeded) return error.BackupExpansionLimitExceeded;
+        return writer.failure orelse err;
+    };
+    hashing.writer.flush() catch |err| return writer.failure orelse err;
+    try writer.end();
+    return .{ .scratch = .{ .file = scratch, .digest = hash.finalResult() } };
+}
+
+fn preparationDirectory(directory: ?[]const u8) []const u8 {
+    const env = @import("antfly_platform").env;
+    return directory orelse env.getenv("TMPDIR") orelse env.getenv("TEMP") orelse "/tmp";
 }
 
 fn temporaryPortablePath(allocator: Allocator, io: std.Io) ![]u8 {
@@ -967,8 +1001,7 @@ fn temporaryPreparationPath(allocator: Allocator, io: std.Io, prefix: []const u8
 fn temporaryPreparationPathIn(allocator: Allocator, io: std.Io, prefix: []const u8, suffix: []const u8, scratch_dir: ?[]const u8) ![]u8 {
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
-    const env = @import("antfly_platform").env;
-    const directory = scratch_dir orelse env.getenv("TMPDIR") orelse env.getenv("TEMP") orelse "/tmp";
+    const directory = preparationDirectory(scratch_dir);
     const name = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, std.fmt.bytesToHex(nonce, .lower), suffix });
     defer allocator.free(name);
     return std.fs.path.join(allocator, &.{ directory, name });
@@ -1117,27 +1150,55 @@ fn stagePortableFile(
         }
     }
 
-    // Clear file callers validate and publish a private copy. Authenticated
-    // positional input already pins every byte across validation and upload.
-    const scratch = if (archive.encrypted == null) try temporaryPreparationPathIn(allocator, io, "antfly-prepare-", ".afb", scratch_dir) else null;
-    defer if (scratch) |copy| allocator.free(copy);
-    var pinned: ?std.Io.File = null;
-    var digest: [32]u8 = undefined;
-    var reader = archive;
-    if (scratch) |copy| {
-        const temporary = try fs_paths.createFilePortable(io, copy, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        temporary.close(io);
+    // AFE already pins authenticated frames. For clear input, preserve the
+    // opened generation in encrypted scratch before validating and uploading.
+    var pinned: ?backup_codec.ArchiveScratch = null;
+    defer if (pinned) |*scratch| scratch.deinit();
+    const generation: PinnedPortable = if (archive.encrypted) |encrypted| .{ .encrypted = encrypted } else blk: {
+        if (size > backup_codec.ArchiveScratch.maxLogicalLength(max_prepared_bytes))
+            return error.BackupExpansionLimitExceeded;
+        pinned = try backup_codec.ArchiveScratch.create(allocator, io, preparationDirectory(scratch_dir));
+        break :blk try pinPortableInput(archive, initial_stat, &pinned.?);
+    };
+    const companion = detached;
+    detached = null;
+    return stagePinnedPortable(allocator, io, generation, companion, table_name, portable_backup_id, location_uri, max_input_bytes, max_prepared_bytes);
+}
+
+fn pinPortableInput(archive: backup_codec.FileReader, initial_stat: std.Io.File.Stat, scratch: *backup_codec.ArchiveScratch) !PinnedPortable {
+    var buffer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var offset: u64 = 0;
+    while (offset < archive.size) {
+        const n: usize = @intCast(@min(archive.size - offset, buffer.len));
+        if (try archive.readAt(buffer[0..n], offset) != n) return error.SourceFileChanged;
+        hash.update(buffer[0..n]);
+        try scratch.append(buffer[0..n]);
+        offset += n;
     }
-    defer if (scratch) |copy| std.Io.Dir.cwd().deleteFile(io, copy) catch {};
-    defer if (pinned) |file| file.close(io);
-    if (scratch) |copy| {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        try backups_api.copyFileAndHashCancellable(io, path, copy, initial_stat, &hash, .none);
-        if (!backups_api.localArtifactStatsEqual(try archive.file.stat(io), initial_stat)) return error.SourceFileChanged;
-        digest = hash.finalResult();
-        pinned = try openInputFile(io, copy);
-        reader = backup_codec.FileReader.init(io, pinned.?, size);
-    } else digest = archive.encrypted.?.sha256.?;
+    try checkRestoreArchive(archive, initial_stat);
+    return .{ .scratch = .{ .file = scratch, .digest = hash.finalResult() } };
+}
+
+fn stagePinnedPortable(
+    allocator: Allocator,
+    io: std.Io,
+    generation: PinnedPortable,
+    companion: ?backups_api.TableBackupManifest,
+    table_name: []const u8,
+    portable_backup_id: []const u8,
+    location_uri: []const u8,
+    max_input_bytes: u64,
+    max_prepared_bytes: u64,
+) !StagedRestore {
+    const archive = generation.reader(io);
+    const digest = generation.digest();
+    var detached = companion;
+    defer if (detached) |*manifest| manifest.deinit(allocator);
+    try backups_api.validateBackupId(portable_backup_id);
+    const size = archive.size;
+    const initial_stat = try archive.file.stat(io);
     const integrity: backups_api.ArtifactIntegrity = .{ .size_bytes = size, .sha256 = try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) };
     var integrity_owned = true;
     defer if (integrity_owned) allocator.free(integrity.sha256);
@@ -1160,14 +1221,12 @@ fn stagePortableFile(
     // Validate exactly the bytes that will be published. A companion only
     // supplies the public table definition and cannot relax archive limits.
     const manifest = if (detached) |original| blk: {
-        if (reader.encrypted) |src|
-            try portable_backup.validateEncryptedPortableWithLimits(allocator, src, inspection_options)
-        else
-            try portable_backup.validatePortableFileWithLimits(allocator, io, reader.file, inspection_options);
+        var reader = archive;
+        _ = try portable_backup.inspectPortableReader(allocator, &reader, inspection_options, {}, null);
         detached = null;
         break :blk original;
     } else blk: {
-        const metadata = try portableFileMetadataAlloc(allocator, io, reader, inspection_options);
+        const metadata = try portableFileMetadataAlloc(allocator, archive, inspection_options);
         errdefer allocator.free(metadata.schema_json);
         errdefer allocator.free(metadata.indexes_json);
         const synthesized = try manifestFromParts(allocator, table_name, portable_backup_id, snapshot_path, integrity, metadata.schema_json, metadata.indexes_json, "Restored from portable Antfly backup");
@@ -1183,9 +1242,7 @@ fn stagePortableFile(
     errdefer allocator.free(owned_table);
     var location = try backups_api.openBackupLocation(allocator, location_uri);
     defer location.deinit(allocator);
-    if (archive.encrypted != null) {
-        try publishDirectPortableShard(allocator, io, &location, snapshot_path, &reader, archive, initial_stat, &manifest.shards[0]);
-    } else try publishPortableShard(allocator, io, &location, snapshot_path, scratch.?, &manifest.shards[0]);
+    try publishDirectPortableShard(allocator, io, &location, snapshot_path, &archive, archive, initial_stat, &manifest.shards[0]);
     try backups_api.writeManifestToLocation(allocator, &location, &manifest);
     return .{
         .backup_id = owned_id,
@@ -1220,7 +1277,7 @@ const ArchiveUpload = struct {
     }
 };
 
-fn publishDirectPortableShard(a: Allocator, io: std.Io, location: *backups_api.BackupLocation, snapshot_path: []const u8, src: *backup_codec.FileReader, archive: backup_codec.FileReader, initial_stat: std.Io.File.Stat, shard: *const backups_api.ShardSnapshot) !void {
+fn publishDirectPortableShard(a: Allocator, io: std.Io, location: *backups_api.BackupLocation, snapshot_path: []const u8, src: *const backup_codec.FileReader, archive: backup_codec.FileReader, initial_stat: std.Io.File.Stat, shard: *const backups_api.ShardSnapshot) !void {
     if (src.size != shard.artifact_size_bytes) return error.BackupArtifactIntegrityMismatch;
     var adapter: ArchiveUpload = .{ .reader = src, .archive = archive, .initial_stat = initial_stat };
     try checkRestoreArchive(archive, initial_stat);
@@ -1406,30 +1463,6 @@ fn renameNativeShard(a: Allocator, io: std.Io, source: []const u8, dest: []const
         },
         else => return err,
     };
-}
-
-fn publishPortableShard(allocator: std.mem.Allocator, io: std.Io, location: *backups_api.BackupLocation, snapshot_path: []const u8, scratch: []const u8, shard: *const backups_api.ShardSnapshot) !void {
-    switch (location.*) {
-        .file => |root| {
-            const destination = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, snapshot_path });
-            defer allocator.free(destination);
-            var staged = try @import("../../common/backup_files.zig").StagedOutput.create(allocator, io, destination);
-            defer staged.deinit(allocator, io);
-            const input = try openInputFile(io, scratch);
-            defer input.close(io);
-            var source = input.reader(io, &.{});
-            var buffer: [64 * 1024]u8 = undefined;
-            var writer = staged.file.writer(io, &buffer);
-            const copied = try writer.interface.sendFileAll(&source, .unlimited);
-            if (copied != shard.artifact_size_bytes) return error.SourceFileChanged;
-            try writer.end();
-            staged.publish(io) catch |err| switch (err) {
-                error.PathAlreadyExists => try backups_api.verifyShardArtifactIntegrity(allocator, io, .portable, destination, shard),
-                else => return err,
-            };
-        },
-        .remote => |*store| try store.writeFile(allocator, io, snapshot_path, scratch, "application/vnd.antfly.backup", .none),
-    }
 }
 
 /// Read a companion once. The caller must verify its declared artifact
@@ -1673,7 +1706,7 @@ fn stageFileBundleRestore(
     return .{ .backup_id = owned_id, .location = owned_location, .snapshot_path = owned_path, .table_name = owned_table };
 }
 
-fn portableFileMetadataAlloc(allocator: Allocator, io: std.Io, reader: backup_codec.FileReader, options: portable_backup.FileInspectionOptions) !PortableManifestMetadata {
+fn portableFileMetadataAlloc(allocator: Allocator, reader: backup_codec.FileReader, options: portable_backup.FileInspectionOptions) !PortableManifestMetadata {
     // A schema-less embedded owner is served with the public default contract.
     // Publish that exact contract so metadata readiness compares the same
     // definition that table creation installs.
@@ -1722,10 +1755,8 @@ fn portableFileMetadataAlloc(allocator: Allocator, io: std.Io, reader: backup_co
         .raw_indexes_json = &raw_indexes_json,
         .raw_enrichments_json = &raw_enrichments_json,
     };
-    _ = if (reader.encrypted) |src|
-        try portable_backup.inspectEncryptedPortableBlocks(allocator, src, options, &visitor, Visitor.visit)
-    else
-        try portable_backup.inspectPortableFileBlocks(allocator, io, reader.file, options, &visitor, Visitor.visit);
+    var view = reader;
+    _ = try portable_backup.inspectPortableReader(allocator, &view, options, &visitor, Visitor.visit);
 
     // A binary-only schema has no lossless public inverse. Do not replace it
     // with the schema-less default while publishing a server table definition.
@@ -3177,6 +3208,63 @@ test "lite restore staging rejects unreferenced native blob bytes before extract
         .{ .max_prepared_bytes = 1024 * 1024 },
     ));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-created", .{}));
+}
+
+test "lite restore staging authenticates promotion scratch before publishing the pinned export" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "source.aflite" });
+    defer a.free(path);
+    const keys = try std.fs.path.join(a, &.{ dir, "keyring" });
+    defer a.free(keys);
+    const location = try std.fmt.allocPrint(a, "file://{s}/repository", .{dir});
+    defer a.free(location);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"source","keys":[{"id":"source","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys };
+    {
+        var lite = try LiteDb.openOrCreateWithOptions(a, path, .{ .file_key_provider = ring.provider() });
+        defer lite.close();
+        // Keep multiple pages after compression.
+        const data = try a.alloc(u8, 256 * 1024);
+        defer a.free(data);
+        io.random(data);
+        for (data) |*b| b.* = 'a' + b.* % 26;
+        const json = try std.fmt.allocPrint(a, "{{\"body\":\"{s}\"}}", .{data});
+        defer a.free(json);
+        try lite.db.batch(.{ .writes = &.{.{ .key = "private", .value = json }} });
+    }
+    const opts: PreparationOptions = .{ .file_key_provider = ring.provider(), .staging_dir = dir };
+    var limited = opts;
+    limited.max_prepared_bytes = 128;
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, stageAfliteRestoreBackupWithOptions(a, path, "docs", "small", location, limited));
+    {
+        var lite = try LiteDb.openWithOptions(a, path, .query_readonly, .{ .file_key_provider = ring.provider() });
+        defer lite.close();
+        var scratch = try backup_codec.ArchiveScratch.create(a, io, dir);
+        defer scratch.deinit();
+        const pinned = try exportPromotion(a, &lite, &scratch, opts.max_prepared_bytes);
+        const raw = scratch.fileForTest();
+        try std.testing.expect(scratch.length > 128 * 1024);
+        try std.testing.expectEqual(backup_codec.ArchiveScratch.diskLength(scratch.length), try raw.length(io));
+        var header: [64]u8 = undefined;
+        try std.testing.expectEqual(header.len, try raw.readPositionalAll(io, &header, 0));
+        try std.testing.expect(!backup_codec.isAfbFormat(&header));
+        header[0] ^= 1;
+        try raw.writePositionalAll(io, &header, 0);
+        try std.testing.expectError(error.AuthenticationFailed, stagePinnedPortable(a, io, pinned, null, "docs", "damaged", location, opts.max_input_bytes, opts.max_prepared_bytes));
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "repository", .{}));
+    var staged = try stageAfliteRestoreBackupWithOptions(a, path, "docs", "accepted", location, opts);
+    defer staged.deinit(a);
+    const published = try tmp.dir.openFile(io, "repository/accepted.afb", .{});
+    defer published.close(io);
+    try portable_backup.validatePortableFileWithLimits(a, io, published, .{});
 }
 
 test "lite restore staging accepts aflite input for normal restore" {

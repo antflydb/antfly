@@ -591,6 +591,28 @@ class ScratchPolicy(unittest.TestCase):
             ],
         )
 
+    def test_lite_promotion_and_portable_input_use_pinned_scratch(self):
+        storage = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"
+        methods = WRITERS | {
+            "createFilePortable",
+            "copyFileAndHashCancellable",
+            "fileForTest",
+            "writer",
+            "initScratch",
+        }
+        self.assertCountEqual(
+            operations(storage.read_text(), methods),
+            [
+                ("reader", "initScratch"),
+                ("exportPromotion", "writer"),
+                # These writes belong to the configured destination repository.
+                ("publishDirectPortableShard", "writePositionalAll"),
+                ("publishIndexedNativeShard", "createFilePortable"),
+                ("publishIndexedNativeShard", "writePositionalAll"),
+                ("encryptPreflightFixture", "writeFile"),
+            ],
+        )
+
     def test_new_operator_writes_require_review(self):
         paths = {
             path

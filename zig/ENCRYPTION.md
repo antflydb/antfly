@@ -3063,7 +3063,25 @@ antfly lite --file-keyring db-keys.json rekey patients.aflite --out rekeyed.afli
 
 Both commands publish a new file containing a consistent snapshot. Rewrap keeps the file ID and data key. It can copy existing encrypted pages directly and verifies the redo prefix before copying it. If the snapshot requires reconstruction from redo, it materializes the pinned state under the same key. Rekey copies live documents, catalog records and indexes into a compact generation encrypted from its first data write with a fresh key and file ID. Budget disk space for the source and the new output. Verify the output with `antfly lite --file-keyring next-keys.json check FILE` before switching consumers. Other physical copies still require their own rotation, and writes committed after the captured snapshot belong to the source.
 
-A portable `.afb` export contains plaintext. For encrypted portable archives, server input restore and offline inspection read the AFB and its table manifest from authenticated frames. Plaintext multi-shard bundles also use direct reads from the open archive. Multi-shard restore validates all logical shards before copying them into the backup repository, which needs its own at-rest encryption. Server input restore of a full native AFE bundle verifies its shard trees directly from authenticated frames and writes files to the destination repository. Offline inspection reads ordinary and managed native checkpoints directly from full AFE bundles. Legacy logical AFE inspection reads the shard directly from authenticated frames and decodes it into a private database with a task-local data key. Plaintext native restore materializes component files under `--staging-dir`. The single-table Lite CLI authenticates the source once and reopens bounded groups of encrypted frames as the AFB reader seeks. Native tests recovered a Go-produced AFB1 fixture and a released server AFB2 fixture through this path. Promoting an encrypted Lite database stages an ordinary portable backup for the server. Put both the promotion scratch (`--staging-dir`, defaulting to the encrypted source file's directory when a file keyring is supplied) and the shared backup destination on encrypted storage. [Backup formats and keys](BACKUPS.md#encrypted-afb-exports)
+A portable `.afb` export contains plaintext. For encrypted portable archives, server input restore and offline inspection read the AFB and its table manifest from authenticated frames. Plaintext multi-shard bundles also use direct reads from the open archive. Multi-shard restore validates all logical shards before copying them into the backup repository, which needs its own at-rest encryption. Server input restore of a full native AFE bundle verifies its shard trees directly from authenticated frames and writes files to the destination repository. Offline inspection reads ordinary and managed native checkpoints directly from full AFE bundles. Legacy logical AFE inspection reads the shard directly from authenticated frames and decodes it into a private database with a task-local data key. Plaintext native restore materializes component files under `--staging-dir`. The single-table Lite CLI authenticates the source once and reopens bounded groups of encrypted frames as the AFB reader seeks. Native tests recovered a Go-produced AFB1 fixture and a released server AFB2 fixture through this path.
+
+Lite promotion and single-file portable AFB restore pin the prepared
+image in [authenticated scratch](lib/platform/src/scratch.zig). A fresh
+in-memory key protects each attempt. The exporter computes the digest
+as it writes, then validates and publishes through the same positional
+reader. Full 64 KiB pages carry authentication tags and the last partial
+page stays in memory. The preparation cap covers logical bytes and sealed
+scratch bytes. AFE input reuses its authenticated frames directly.
+The shared destination still receives ordinary AFB bytes and requires
+encrypted storage. [Backup formats and keys](BACKUPS.md#encrypted-afb-exports)
+
+Stripped Debug CLI `c562e003ab96` passed the three
+[Lite server round trips](e2e/antfly/test_data_transfer_regressions.py).
+The encrypted promotion case verified full-text, dense and sparse queries,
+the table schema and cleanup of the selected staging directory. The
+[staging test](pkg/antfly-embedded/src/storage/lite/restore_staging.zig)
+also modified a sealed page before publication. Authentication failed
+before the destination repository was created.
 
 ## Shared storage protection
 

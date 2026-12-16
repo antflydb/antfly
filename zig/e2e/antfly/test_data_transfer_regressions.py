@@ -562,6 +562,40 @@ def test_lite_server_backup_roundtrip_under_connection_root(
             (root / "promoted").as_uri(),
         )
         expect_docs("promoted")
+        if schema_version == 3:
+            protected = tmp_path / "encrypted.aflite"
+            scratch = tmp_path / "promotion-scratch"
+            scratch.mkdir(mode=0o700)
+            cli(
+                "lite",
+                "encrypt",
+                seed,
+                "--out",
+                protected,
+                "--new-keyring",
+                recovery,
+                "--cipher",
+                "aes256-gcm",
+            )
+            cli(
+                "lite",
+                "--file-keyring",
+                recovery,
+                "promote",
+                protected,
+                "--target",
+                server.url,
+                "--table",
+                "encrypted_promotion",
+                "--connection",
+                "bk",
+                "--location",
+                (root / "encrypted_promotion").as_uri(),
+                "--staging-dir",
+                scratch,
+            )
+            assert not list(scratch.iterdir())
+            expect_docs("encrypted_promotion")
         blocked_output = tmp_path / "occupied.afb"
         blocked_output.symlink_to(tmp_path / "missing-target")
         conflict = cli(
