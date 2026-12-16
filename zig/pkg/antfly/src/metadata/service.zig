@@ -12560,7 +12560,7 @@ pub const MetadataHttpService = struct {
             .issuer = self.internal_service_issuer,
             .provision_policy = true,
         };
-        return @import("native_source_stream.zig").prepareOnlineMergeSourceCheckpoints(self, a, merge, catalog, &hosted, context);
+        return @import("native_source_stream.zig").prepareOnlineMergeSourceCheckpoints(self, a, merge, catalog, &hosted, .transfer, context);
     }
 
     pub fn replicationSourceAuthorityCurrent(

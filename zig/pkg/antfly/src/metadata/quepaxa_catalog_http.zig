@@ -2238,6 +2238,40 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
 
 pub const NativeSourceRound = enum { snapshot, streaming };
 
+pub fn prepareNativeSourceCheckpointTransfer(
+    group: anytype,
+    owner: WorkToken,
+    a: std.mem.Allocator,
+    merge: @import("transition_state.zig").MergeTransitionRecord,
+    secret: ?[]const u8,
+    issuer: ?[]const u8,
+    action: @import("native_source_stream.zig").MergeCheckpointAction,
+    request: operation.RequestContext,
+) !bool {
+    if (action == .transfer and (try group.store.sourceCheckpointActorsFiltered(owner.group, merge.donor_group_id, null, true)).len == 0)
+        return true;
+    const Mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation;
+    var session = Mutation.init(group, request);
+    session.catalog_worker = owner;
+    const catalog = catalogSource(group);
+    var router = @import("../api/table_router.zig").CatalogBackedGroupRouter.init(catalog, 0);
+    var delivery: @import("../api/hosted_completion.zig").Hosted = .{
+        .catalog = catalog,
+        .router = router.router(),
+        .executor = group.peer.transport,
+        .secret = secret,
+        .issuer = issuer,
+        .provision_policy = true,
+        .policy_guard = .{ .ptr = &session, .check_fn = struct {
+            fn check(raw: *anyopaque, context: operation.RequestContext) anyerror!void {
+                const current: *Mutation = @ptrCast(@alignCast(raw));
+                try current.ensureLinearizableReadWithContext(context);
+            }
+        }.check },
+    };
+    return @import("native_source_stream.zig").prepareOnlineMergeSourceCheckpoints(&session, a, merge, catalog, &delivery, action, request);
+}
+
 pub fn runNativeSourceRound(
     group: anytype,
     owner: WorkToken,

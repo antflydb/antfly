@@ -207,12 +207,20 @@ pub fn Adapter(comptime Group: type) type {
             return if (cut.retirementReady()) .ready else .draining;
         }
 
-        fn publishAdmission(self: *Self, observed: driver.Context, next: online.State) !void {
+        fn publishAdmission(self: *Self, observed: driver.Context, next: online.State, request: operation.RequestContext) !void {
             const cut = switch (observed.authority) {
                 .raft => return error.NotLeader,
                 .quepaxa => |value| value,
             };
-            const digest = try command.onlineMergeAdmissionDigest(self.group.peer.alloc, observed.record);
+            var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
+            defer arena.deinit();
+            // The receiver may have an empty history root. Qualify its
+            // policy while ordinary ordered control writes can still apply.
+            if (!try catalog_http.prepareNativeSourceCheckpointTransfer(self.group, self.work, arena.allocator(), observed.record, self.internal_service_secret, self.internal_service_issuer, .provision_receiver, request))
+                return error.OnlineMergeRevisionChanged;
+            // Initial policy provisioning cannot advance the catalog cut.
+            // Keep the caller's exact merge record and work-token checks.
+            const digest = try command.onlineMergeAdmissionDigest(arena.allocator(), observed.record);
             try self.publish(cut, .{ .admit_online_merge = .{ .expected_record_digest = digest, .next = next, .work = self.work } });
             const actual = try self.readCurrent(next);
             if (!actual.state.eql(next) or actual.cancel) return error.OnlineMergeRevisionChanged;
@@ -220,10 +228,10 @@ pub fn Adapter(comptime Group: type) type {
 
         fn admit(ptr: *anyopaque, observed: driver.Context, next: online.State, request: operation.RequestContext) !void {
             const self = owner(ptr);
-            try catalog_http.runCatalogRequest(void, self.group, request, publishAdmission, .{ self, observed, next });
+            try catalog_http.runCatalogRequest(void, self.group, request, publishAdmission, .{ self, observed, next, request });
         }
 
-        fn commitUpdate(self: *Self, previous: online.State, next: online.State, cancel: bool, bounds: ?command.OnlineMergeCutoverBounds) !bool {
+        fn commitUpdate(self: *Self, previous: online.State, next: online.State, cancel: bool, bounds: ?command.OnlineMergeCutoverBounds, request: operation.RequestContext) !bool {
             if (!online.updateAllowed(previous, next)) return error.InvalidOnlineMergeState;
             var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
             defer arena.deinit();
@@ -232,6 +240,13 @@ pub fn Adapter(comptime Group: type) type {
             if (current_state.eql(next)) return true;
             if (!current_state.eql(previous) or (found.record.rollback_reason != null) != cancel) return false;
             try driver.validateContext(found, previous);
+            if (previous.phase == .tail and next.phase == .freeze) {
+                const prepared = catalog_http.prepareNativeSourceCheckpointTransfer(self.group, self.work, arena.allocator(), found.record, self.internal_service_secret, self.internal_service_issuer, .transfer, request) catch |err| {
+                    std.log.debug("QuePaxa merge checkpoint preparation deferred donor={d} err={s}", .{ found.record.donor_group_id, @errorName(err) });
+                    return err;
+                };
+                if (!prepared) return false;
+            }
             try self.publish(found.authority.quepaxa, .{ .compare_and_set_online_merge = .{
                 .expected = previous,
                 .next = next,
@@ -245,7 +260,8 @@ pub fn Adapter(comptime Group: type) type {
 
         fn compareAndSet(ptr: *anyopaque, previous: online.State, next: online.State, cancel: bool, bounds: ?command.OnlineMergeCutoverBounds) !bool {
             const self = owner(ptr);
-            return catalog_http.runCatalogRequest(bool, self.group, turnDeadline(), commitUpdate, .{ self, previous, next, cancel, bounds });
+            const request = turnDeadline();
+            return catalog_http.runCatalogRequest(bool, self.group, request, commitUpdate, .{ self, previous, next, cancel, bounds, request });
         }
 
         fn publish(self: *Self, cut: catalog.ReadCut, mutation: command.TransitionCommand) !void {

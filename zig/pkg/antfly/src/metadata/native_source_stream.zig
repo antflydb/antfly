@@ -200,9 +200,69 @@ fn retireNativeReplicationSourceRoots(
     }, context);
 }
 
-pub fn prepareOnlineMergeSourceCheckpoints(svc: anytype, a: std.mem.Allocator, merge: @import("transition_state.zig").MergeTransitionRecord, catalog: api_table_catalog.CatalogSource, hosted: *@import("../api/hosted_completion.zig").Hosted, context: api_operation.RequestContext) !bool {
+fn readCheckpointOwner(
+    hosted: *@import("../api/hosted_completion.zig").Hosted,
+    a: std.mem.Allocator,
+    fence: @import("api.zig").CatalogRouteFence,
+    table: []const u8,
+    binding: [32]u8,
+    context: api_operation.RequestContext,
+) !@import("../api/history_owner_operations.zig").Reply {
+    var observation = hosted.*;
+    observation.provision_policy = false;
+    const query: @import("../api/history_owner_operations.zig").Request = .{
+        .version = 1,
+        .expected_table_binding = binding,
+    };
+    // Use the current qualified policy on an established root. A merge can
+    // block new history control writes while the source actor is draining.
+    return observation.coordinator().owners.read(a, fence, table, query, context) catch |err| switch (err) {
+        error.ChangefeedCapabilityUnsupported => hosted.coordinator().owners.read(a, fence, table, query, context),
+        else => return err,
+    };
+}
+
+fn readMergeCheckpointReceiver(
+    catalog: api_table_catalog.CatalogSource,
+    hosted: *@import("../api/hosted_completion.zig").Hosted,
+    a: std.mem.Allocator,
+    receiver_group: u64,
+    table: []const u8,
+    binding: [32]u8,
+    context: api_operation.RequestContext,
+) !@import("source_control.zig").checkpoint_authority.Owner {
+    var routing = (try api_table_catalog.authoritativeTableRoutingSnapshot(a, catalog, table, context.deadline_ns)) orelse return error.TopologyChanged;
+    defer routing.deinit(a);
+    const receiver = for (routing.ranges) |range| {
+        if (range.group_id == receiver_group) break range;
+    } else return error.TopologyChanged;
+    const route = routing.resolveRouteForKey(receiver.start_key) orelse return error.TopologyChanged;
+    if (route.group_id != receiver_group) return error.TopologyChanged;
+    const qualified = try readCheckpointOwner(hosted, a, routing.fenceForRoute(route), table, binding, context);
+    return qualified.owner;
+}
+
+pub const MergeCheckpointAction = enum { provision_receiver, transfer };
+
+pub fn prepareOnlineMergeSourceCheckpoints(svc: anytype, a: std.mem.Allocator, merge: @import("transition_state.zig").MergeTransitionRecord, catalog: api_table_catalog.CatalogSource, hosted: *@import("../api/hosted_completion.zig").Hosted, action: MergeCheckpointAction, context: api_operation.RequestContext) !bool {
     const control = @import("source_control.zig");
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    if (action == .provision_receiver) {
+        const table = (try store.getTable(a, svc.metadata_group_id, merge.table_contract.table_id)) orelse return error.TopologyChanged;
+        defer metadata_table_manager.freeTable(a, table);
+        if (table.storage.engine != .local or table.replication_sources_json.len == 0) return true;
+        const sources = try std.json.parseFromSlice(std.json.Value, a, table.replication_sources_json, .{ .duplicate_field_behavior = .@"error" });
+        defer sources.deinit();
+        if (sources.value != .array) return error.InvalidReplicationSourceConfig;
+        if (sources.value.array.items.len == 0) return true;
+        var external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(a, table.schema_json);
+        defer if (external) |*binding| binding.deinit(a);
+        if (external != null) return true;
+        // A source can establish its checkpoint during merge admission or
+        // snapshot copy. Prepare the receiver from the configured sources.
+        _ = try readMergeCheckpointReceiver(catalog, hosted, a, merge.receiver_group_id, table.name, @import("changefeed_control.zig").tableBinding(table), context);
+        return true;
+    }
     var after: ?@import("source_legacy_intake.zig").CheckpointActor = null;
     while (true) {
         try context.ensureActive();
@@ -223,19 +283,7 @@ pub fn prepareOnlineMergeSourceCheckpoints(svc: anytype, a: std.mem.Allocator, m
             _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, metadata_topology_protocol.source_successor_retirement_guard_version);
             const binding = state.scope orelse return error.SourceBindingConflict;
             const table = (try store.getTable(temporary, svc.metadata_group_id, actor.table_id)) orelse return error.SourceBindingConflict;
-            var routing = (try api_table_catalog.authoritativeTableRoutingSnapshot(temporary, catalog, authority.table_name, context.deadline_ns)) orelse return error.TopologyChanged;
-            defer routing.deinit(temporary);
-            const receiver = for (routing.ranges) |range| {
-                if (range.group_id == merge.receiver_group_id) break range;
-            } else return error.TopologyChanged;
-            const route = routing.resolveRouteForKey(receiver.start_key) orelse return error.TopologyChanged;
-            const current = (try hosted.coordinator().owners.read(
-                temporary,
-                routing.fenceForRoute(route),
-                authority.table_name,
-                .{ .version = 1, .expected_table_binding = authority.owner.table_binding },
-                context,
-            )).owner;
+            const current = try readMergeCheckpointReceiver(catalog, hosted, temporary, merge.receiver_group_id, authority.table_name, authority.owner.table_binding, context);
             var target = authority;
             target.owner = current;
             try control.mutateOnService(svc, temporary, .{
@@ -253,7 +301,7 @@ pub fn prepareOnlineMergeSourceCheckpoints(svc: anytype, a: std.mem.Allocator, m
     }
 }
 
-fn advanceCheckpointOwnership(svc: anytype, a: std.mem.Allocator, state: @import("source_control.zig").State, catalog_digest: [32]u8, catalog: api_table_catalog.CatalogSource, admission: @import("../api/source_destination_admission.zig").Admission, context: api_operation.RequestContext) !void {
+fn advanceCheckpointOwnership(svc: anytype, a: std.mem.Allocator, state: @import("source_control.zig").State, catalog_digest: [32]u8, catalog: api_table_catalog.CatalogSource, hosted: *@import("../api/hosted_completion.zig").Hosted, admission: @import("../api/source_destination_admission.zig").Admission, context: api_operation.RequestContext) !void {
     const control = @import("source_control.zig");
     const native = @import("antfly_local_sources").storage_source_scope_control;
     const scope = state.scope orelse return error.SourceBindingConflict;
@@ -286,10 +334,7 @@ fn advanceCheckpointOwnership(svc: anytype, a: std.mem.Allocator, state: @import
     } else return error.TopologyChanged;
     const route = routing.resolveRouteForKey(owner_range.start_key) orelse return error.TopologyChanged;
     const fence = routing.fenceForRoute(route);
-    const owner = (admission.coordinator.owners.read(a, fence, authority.table_name, .{
-        .version = 1,
-        .expected_table_binding = authority.owner.table_binding,
-    }, context) catch |err| {
+    const owner = (readCheckpointOwner(hosted, a, fence, authority.table_name, authority.owner.table_binding, context) catch |err| {
         std.log.debug("source checkpoint owner observation failed table={s} group={d} installing={} err={s}", .{ authority.table_name, authority.owner.group_id, state.checkpoint_preparation != null, @errorName(err) });
         return err;
     }).owner;
@@ -362,7 +407,10 @@ pub fn advanceScopedReplicationSource(svc: anytype, a: std.mem.Allocator, runner
     }
     if (state.artifact_control.?.current) |record| {
         try svc.ensureNativeSourceWork(context);
-        try @import("../api/source_destination_completion.zig").recover(svc, admission, a, state, control.digest(table.replication_sources_json), context);
+        @import("../api/source_destination_completion.zig").recover(svc, admission, a, state, control.digest(table.replication_sources_json), context) catch |err| {
+            std.log.debug("source retained delivery recovery deferred phase={s} transferring={} err={s}", .{ @tagName(record.phase), state.checkpoint_transfer_target != null, @errorName(err) });
+            return err;
+        };
         if (record.phase != .reserved or state.closing or state.checkpoint_transfer_target != null) return;
         const after = try control.readOnService(svc, a, scope.table_id, scope.source_id, context);
         defer a.free(after);
@@ -379,7 +427,7 @@ pub fn advanceScopedReplicationSource(svc: anytype, a: std.mem.Allocator, runner
     }
     if (state.checkpoint_transfer_target != null) {
         try svc.ensureNativeSourceWork(context);
-        return advanceCheckpointOwnership(svc, a, state, control.digest(table.replication_sources_json), catalog, admission, context);
+        return advanceCheckpointOwnership(svc, a, state, control.digest(table.replication_sources_json), catalog, hosted, admission, context);
     }
     const source_status = (try store.getReplicationSourceStatus(a, svc.metadata_group_id, scope.table_id, ordinal)) orelse return;
     defer metadata_table_manager.freeReplicationSourceStatus(a, source_status);

@@ -1800,6 +1800,7 @@ def test_native_cdc_reseed_rotates_hosted_provider(
     ["cdc_begin", "cdc_chunk", "cdc_seal", "cdc_accepted"],
     indirect=True,
 )
+@backups.both_replication_backends
 def test_native_cdc_upload_survives_checkpoint_owner_merge(
     cdc_merge_cluster, pg_cdc_source, owner_link_fault
 ):
@@ -1826,9 +1827,21 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             lambda: cluster.fully_replicated_topology(table), timeout_s=90
         ), cluster.debug_logs()
 
+        def coordinator_index(timeout_s):
+            if cluster.backend == "quepaxa":
+                index = wait_until(
+                    cluster.quepaxa_metadata_work_owner_once,
+                    timeout_s=timeout_s,
+                    ready_when=lambda value: value is not None,
+                )
+                assert index is not None, cluster.debug_logs()
+                return index
+            leader = cluster.metadata_stable_leader_id(timeout_s=timeout_s)
+            assert leader is not None, cluster.debug_logs()
+            return leader - 1
+
         def snapshot():
-            leader = cluster.metadata_stable_leader_id(timeout_s=10)
-            return cluster.metadata_snapshot(leader - 1, request_timeout_s=3)
+            return cluster.metadata_snapshot(coordinator_index(10), request_timeout_s=3)
 
         def checkpoint():
             for status in snapshot().get("replication_source_statuses", []):
@@ -1885,7 +1898,7 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         physical = next(
             row["name"] for row in view["tables"] if int(row["table_id"]) == table_id
         )
-        next_route = cluster.metadata_stable_leader_id(timeout_s=30) - 1
+        next_route = coordinator_index(30)
 
         def submit_merge(remaining):
             nonlocal next_route
@@ -1916,20 +1929,30 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             )
 
         backups._admit_metadata_transition(submit_merge, observe_merge, timeout_s=45)
-        leader = cluster.metadata_stable_leader_id(timeout_s=20) - 1
-        cluster.metadata_procs[leader].kill()
-        cluster.metadata_procs[leader].wait(timeout=10)
-        cluster.restart_crashed_node(metadata=True, index=leader)
+        coordinator = coordinator_index(20)
+        cluster.metadata_procs[coordinator].kill()
+        cluster.metadata_procs[coordinator].wait(timeout=10)
+        cluster.restart_crashed_node(metadata=True, index=coordinator)
         with fault.lock:
             fault.merge_permitted = True
+
+        def topology_during_recovery():
+            try:
+                return snapshot()
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+
         if fault.window == "cdc_accepted":
 
             def draining():
+                view = topology_during_recovery()
+                if view is None:
+                    return False
                 return any(
                     int(merge["donor_group_id"]) == donor
                     and int(merge["receiver_group_id"]) == receiver
                     and (merge.get("online") or {}).get("phase") == "tail"
-                    for merge in snapshot()["merge_transitions"]
+                    for merge in view["merge_transitions"]
                 )
 
             assert wait_until(draining, timeout_s=90, interval_s=0.5), (
@@ -1938,9 +1961,12 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             fault.heal()
 
         def cutover():
+            view = topology_during_recovery()
+            if view is None:
+                return False
             routes = {
                 int(row["group_id"])
-                for row in snapshot()["ranges"]
+                for row in view["ranges"]
                 if int(row["table_id"]) == table_id
             }
             return donor not in routes and receiver in routes
@@ -1990,35 +2016,47 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             "X-Antfly-Catalog-Route-Deadline-Ms": "1000",
         }
 
+        merge_progress = {}
+        stale_reply = None
+
         def merge_finished():
             state = snapshot()
+            merge_progress["donor_placements"] = [
+                (placement["record"]["local_node_id"], placement["serving_state"])
+                for placement in state["placement_intents"]
+                if int(placement["record"]["group_id"]) == donor
+            ]
             for merge in state["merge_transitions"]:
                 if (
                     int(merge["donor_group_id"]) == donor
                     and int(merge["receiver_group_id"]) == receiver
                 ):
+                    merge_progress["phase"] = merge["phase"]
                     return merge["phase"] == "finalized"
             # Metadata can collect the terminal transition before this poll.
             # Cutover and reclamation have already been observed, so require
             # the retired donor's placement to be gone as well.
-            return all(
-                int(placement["record"]["group_id"]) != donor
-                for placement in state["placement_intents"]
-            )
+            merge_progress["phase"] = None
+            return not merge_progress["donor_placements"]
 
         def stale_worker_rejected():
+            nonlocal stale_reply
             response = session.post(
                 cluster.data_urls[donor_index] + fault.original["_fault_path"],
                 headers=stale_headers,
                 json=stale_request,
                 timeout=3,
             )
+            stale_reply = response.status_code
             assert response.status_code in (409, 503), response.text
             # The owner can already be retired by the time this replay
             # arrives. Its durable reclamation receipt was observed above.
             return response.status_code == 409 or merge_finished()
 
-        assert wait_until(stale_worker_rejected, timeout_s=20), cluster.debug_logs()
+        assert wait_until(stale_worker_rejected, timeout_s=20), (
+            f"stale replay status={stale_reply}, merge={merge_progress}\n"
+            f"{cluster.debug_logs()}"
+        )
         assert checkpoint() == after
         with fault.lock:
             original_token = fault.upload_token(fault.original)

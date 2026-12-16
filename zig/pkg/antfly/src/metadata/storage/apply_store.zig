@@ -38916,7 +38916,11 @@ pub const ApplyStore = struct {
                 metadataSnapshotProjectionBit(.catalog_revision),
             .remove_split_transition => metadataSnapshotProjectionBit(.split_transition) |
                 metadataSnapshotProjectionBit(.table_transition_fence),
-            .compare_and_set_online_merge => metadataSnapshotProjectionBit(.quepaxa_merge_donor) | metadataSnapshotProjectionBit(.merge_transition) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.catalog_revision),
+            .compare_and_set_online_merge => metadataSnapshotProjectionBit(.quepaxa_merge_donor) |
+                metadataSnapshotProjectionBit(.merge_transition) | metadataSnapshotProjectionBit(.range) |
+                metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.catalog_revision) |
+                metadataSnapshotProjectionBit(.placement) | metadataSnapshotProjectionBit(.placement_version) |
+                metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count),
             .admit_online_merge => metadataSnapshotProjectionBit(.merge_transition) | metadataSnapshotProjectionBit(.table_transition_fence),
             .upsert_merge_transition, .remove_merge_transition => metadataSnapshotProjectionBit(.merge_transition) |
                 metadataSnapshotProjectionBit(.table_transition_fence),
@@ -54883,9 +54887,37 @@ pub const ApplyStore = struct {
         if (update.next.phase == .complete) {
             var retained_buf: [192]u8 = undefined;
             const retained = try quepaxaMergeDonorKey(&retained_buf, group_id, current.transition_id);
-            if (try stagingGet(txn, retained) != null) try txn.delete(retained);
+            if (try stagingGet(txn, retained) != null) {
+                var donor_buf: [192]u8 = undefined;
+                if (try stagingGet(txn, try rangeKeyForGroup(&donor_buf, group_id, current.donor_group_id)) != null) return;
+                try self.retireMergedQuePaxaPlacementsTxn(txn, group_id, current.donor_group_id);
+                try txn.delete(retained);
+            }
         }
         try self.applyMergeTransitionUpsertAuthorizedTxn(txn, group_id, replacement, true);
+    }
+
+    fn retireMergedQuePaxaPlacementsTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, shard: u64) !void {
+        var key: [192]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, shard });
+        var placements: std.ArrayList(struct { node: u64, version: u64 }) = .empty;
+        defer placements.deinit(self.alloc);
+        {
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            var row = try cursor.seekAtOrAfter(prefix);
+            while (row) |entry| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+                const intent = try decodePlacementIntent(self.alloc, entry.value);
+                defer freePlacementIntent(self.alloc, intent);
+                if (intent.record.bootstrap_mode != .quepaxa_genesis) continue;
+                try placements.append(self.alloc, .{ .node = intent.record.local_node_id, .version = intent.record.metadata_version });
+            }
+        }
+        // Keep genesis and per-replica fences. The normal removal guard
+        // still requires a proof for any unpublished hosted reservation.
+        for (placements.items) |placement|
+            try self.applyPlacementRemoveIfVersionTxn(txn, group, shard, placement.node, placement.version, null);
     }
 
     fn applyMergeTransitionUpsertAuthorizedTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, record: metadata.MergeTransitionRecord, allow_online_change: bool) !void {

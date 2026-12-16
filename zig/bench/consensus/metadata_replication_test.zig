@@ -2331,6 +2331,7 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
         const response = try survivor_store.quepaxaReplicaAdmissionJson(temp, group, request);
         if (phase == .release) {
             try std.testing.expect((try survivor_store.getRange(temp, group, donor)) == null);
+            try std.testing.expectEqual(fixture.members.len, (try survivor_store.listShardPlacementIntents(temp, group, donor)).len);
             try std.testing.expectEqualStrings("null", try survivor_store.quepaxaReplicaAdmissionJson(temp, group, public_request));
             const placement = (try std.json.parseFromSliceLeaky(?metadata.QuePaxaReplicaAdmission, temp, response, .{})).?;
             const retained = placement.retained_range.?;
@@ -2353,6 +2354,13 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
             try std.testing.expectEqualStrings("null", response);
         }
     }
+    try std.testing.expectEqual(@as(usize, 0), (try survivor_store.listShardPlacementIntents(temp, group, donor)).len);
+    try std.testing.expectEqual(fixture.members.len, (try survivor_store.listShardPlacementIntents(temp, group, record.receiver_group_id)).len);
+    var fenced_members: usize = 0;
+    for (try survivor_store.listPlacementVersionFences(temp, group)) |fence| {
+        if (fence.group_id == donor and fence.version > 0) fenced_members += 1;
+    }
+    try std.testing.expectEqual(fixture.members.len, fenced_members);
     var reconciler: metadata.quepaxa_online_merge.Reconciler = .{};
     try std.testing.expectError(error.NotLeader, reconciler.step(&first, original_work, .{ .secret = "test-merge-service", .issuer = "antfly-test" }, false));
     try std.testing.expect(try reconciler.step(&survivor, successor_work, .{ .secret = "test-merge-service", .issuer = "antfly-test" }, false));
