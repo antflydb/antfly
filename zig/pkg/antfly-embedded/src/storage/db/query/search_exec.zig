@@ -223,6 +223,99 @@ pub const NativeTieOrder = struct {
 };
 pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?LogicalSourceReader;
 
+/// A published read owns both the text postings and the primary document
+/// transaction. Capture them under the same owner fence, while the applied
+/// sequence equals the primary sequence. Do not substitute a newer transaction
+/// when the requested generation is unavailable.
+pub const PublishedText = struct {
+    source: PinnedTextSource,
+    primary: docstore_mod.DocStore.Txn,
+    text_revision: u64,
+    primary_revision: u64,
+
+    pub const Pool = @import("published_view.zig").PublishedViews(PublishedText, 16);
+
+    pub fn compatible(self: *const PublishedText, rev: u64) bool {
+        return self.source.shared_owner != null and self.text_revision == rev and self.primary_revision == rev;
+    }
+    pub fn deinit(self: *PublishedText) void {
+        self.primary.abort();
+        self.source.deinit();
+    }
+
+    /// Capture under the primary commit fence. The replay producer supplies
+    /// its own revision when publishing. A mismatch leaves the old view intact.
+    pub const Pending = struct {
+        reservation: Pool.Reservation,
+        primary: docstore_mod.DocStore.Txn,
+        revision: u64,
+
+        pub fn capture(pool: *Pool, store: *docstore_mod.DocStore, revision: u64, bytes: usize) !Pending {
+            const epoch = pool.publicationEpoch();
+            pool.advance(revision);
+            var reservation = try pool.reserve(epoch, bytes);
+            errdefer reservation.cancel();
+            return .{ .reservation = reservation, .primary = try store.beginReadTxn(), .revision = revision };
+        }
+        pub fn close(self: *Pending) void {
+            if (self.reservation.bytes == 0) return;
+            self.primary.abort();
+            self.reservation.cancel();
+        }
+        /// Consumes the shared source on success only.
+        pub fn publish(self: *Pending, source: PinnedTextSource, replay_revision: u64) !void {
+            try self.reservation.commit(self.revision, .{ .primary = self.primary, .source = source, .primary_revision = self.revision, .text_revision = replay_revision });
+        }
+    };
+
+    pub const Result = struct {
+        result: types.SearchResult,
+        consistency: @import("published_view.zig").Revision,
+    };
+
+    /// The owner supplies the schema, projection, visibility and filter
+    /// callbacks for this read. They may only consult the supplied reader.
+    /// Complete ranking and projection before releasing either component.
+    pub fn query(pool: *Pool, alloc: Allocator, req: types.SearchRequest, text: types.TextQuery, requirement: @import("published_view.zig").Requirement, timeout: std.Io.Timeout, owner: anytype) !Result {
+        try checkSearchRequestDeadline(req);
+        var reader = try Reader.open(pool, requirement, timeout);
+        defer reader.close();
+        try checkSearchRequestDeadline(req);
+        if (req.index_name) |index| if (!std.mem.eql(u8, index, reader.pin.view().source.name)) return error.IndexNotFound;
+        const executor: SearchTextQueryExecutor = try owner.bind(&reader);
+        defer owner.unbind();
+        if (executor.acquire_text_source == null or req.defer_stored_projection) return error.UnsupportedQueryRequest;
+        var result = try searchTextQuery(alloc, req, text, executor);
+        errdefer result.deinit();
+        try checkSearchRequestDeadline(req);
+        try reader.pin.validate();
+        return .{ .result = result, .consistency = reader.pin.observation };
+    }
+
+    pub const Reader = struct {
+        pin: Pool.Lease,
+        txn: docstore_mod.DocStore.Txn,
+
+        pub fn open(pool: *Pool, requirement: @import("published_view.zig").Requirement, timeout: std.Io.Timeout) !Reader {
+            var pin = try pool.acquire(requirement, timeout);
+            errdefer pin.release();
+            // forkRead retains the immutable backend snapshot, but never
+            // shares its mutable cursor or scratch buffers with another reader.
+            var parent = pin.view().primary;
+            return .{ .pin = pin, .txn = try parent.forkRead() };
+        }
+        pub fn acquireSource(self: *const Reader, name: ?[]const u8) !PinnedTextSource {
+            const source = self.pin.view().source;
+            if (name) |n| if (!std.mem.eql(u8, n, source.name)) return error.IndexNotFound;
+            return source.clone();
+        }
+        pub fn close(self: *Reader) void {
+            self.txn.abort();
+            self.pin.release();
+        }
+    };
+};
+
 pub const SearchTextQueryExecutor = struct {
     worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
@@ -34766,6 +34859,178 @@ test "text score query exposes score top k sort profile" {
     try std.testing.expectEqual(@as(usize, 1), source_result.hits.len);
     try std.testing.expectEqual(@as(usize, 1), harness.load_count);
     try std.testing.expectEqualStrings("{\"body\":\"primary:doc:a\"}", source_result.hits[0].stored_data.?);
+}
+
+test "published text query pins documents during concurrent replacement" {
+    try testPublishedText(false);
+    try testPublishedText(true);
+}
+fn testPublishedText(comptime use_lite: bool) !void {
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/text-generation", .{tmp.sub_path});
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var persistent = try persistent_mod.PersistentIndex.open(alloc, .{
+        .path = path_z.ptr,
+        .main_backend = .lsm_memory,
+    });
+    var persistent_owned = true;
+    errdefer if (persistent_owned) persistent.close();
+
+    const text_fields_alpha = [_]introducer_mod.TextField{.{ .field_name = "body", .text = "alpha" }};
+    const docs = [_]introducer_mod.TextDocument{
+        .{
+            .id = "doc:a",
+            .stored_data = "{\"body\":\"alpha\"}",
+            .text_fields = &text_fields_alpha,
+            .doc_ordinal = 101,
+        },
+        .{
+            .id = "doc:b",
+            .stored_data = "{\"body\":\"alpha\"}",
+            .text_fields = &text_fields_alpha,
+            .doc_ordinal = 102,
+        },
+    };
+    const segment = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(alloc, &docs, &analysis_mod.default_analyzer, .{}, .{});
+    defer alloc.free(segment);
+    try persistent.writer.addSegment(segment);
+
+    var apply_mutex = std.atomic.Mutex.unlocked;
+    var text_entry = index_manager_mod.IndexManager.TextIndex{
+        .io = std.Options.debug_io,
+        .apply_mutex = &apply_mutex,
+        .config = .{ .name = "ft", .kind = .full_text, .config_json = "{}" },
+        .chunk_name = null,
+        .text_analysis = .{},
+        .runtime_schema = .{},
+        .rebuild_root_path = "",
+        .persistent = persistent,
+    };
+    persistent_owned = false;
+    defer text_entry.persistent.close();
+
+    const Harness = struct {
+        reader: *PublishedText.Reader = undefined,
+        store: *docstore_mod.DocStore,
+        persistent: *persistent_mod.PersistentIndex,
+        pool: *PublishedText.Pool,
+        advanced: bool = false,
+
+        fn bind(self: *@This(), reader: *PublishedText.Reader) !SearchTextQueryExecutor {
+            self.reader = reader;
+            return .{
+                .ctx = self,
+                .acquire_text_source = @This().acquireSource,
+                .text_index_entry = @This().noLocalEntry,
+                .text_index_is_chunk_backed = @This().textIndexIsChunkBacked,
+                .search_match_all = @This().searchMatchAll,
+                .project_stored_search = @This().projectStoredSearch,
+                .load_stored = @This().loadStored,
+                .postprocess = @This().postprocess,
+            };
+        }
+        fn unbind(self: *@This()) void {
+            self.reader = undefined;
+        }
+        fn acquireSource(ctx: ?*anyopaque, name: ?[]const u8) !?PinnedTextSource {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            return try h.reader.acquireSource(name);
+        }
+        fn noLocalEntry(_: ?*anyopaque, _: ?[]const u8) !?*index_manager_mod.IndexManager.TextIndex {
+            return null;
+        }
+
+        fn textIndexIsChunkBacked(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: ?[]const u8,
+        ) anyerror!bool {
+            return false;
+        }
+
+        fn searchMatchAll(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: types.SearchRequest,
+        ) anyerror!types.SearchResult {
+            return error.UnexpectedTestCall;
+        }
+
+        fn projectStoredSearch(
+            _: ?*anyopaque,
+            project_alloc: Allocator,
+            _: types.SearchRequest,
+            _: []const u8,
+            raw: []const u8,
+        ) anyerror![]u8 {
+            return try project_alloc.dupe(u8, raw);
+        }
+
+        fn loadStored(ctx: ?*anyopaque, a: Allocator, key: []const u8) !?[]u8 {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (!h.advanced) {
+                h.advanced = true;
+                h.pool.advance(2);
+                try h.store.putBatch(&.{.{ .key = "doc:a", .value = "changed" }}, &.{"doc:b"});
+                var pending = try PublishedText.Pending.capture(h.pool, h.store, 2, 1);
+                defer pending.close();
+                _ = try h.persistent.writer.deleteById("doc:b");
+                var source = try (PinnedTextSource{ .snapshot = h.persistent.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
+                errdefer source.deinit();
+                try std.testing.expectError(error.IncompatibleReadRevision, pending.publish(source, 1));
+                try pending.publish(source, 2);
+            }
+            return try a.dupe(u8, try h.reader.txn.get(key));
+        }
+
+        fn postprocess(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: types.SearchRequest,
+            result: types.SearchResult,
+            _: bool,
+        ) anyerror!types.SearchResult {
+            return result;
+        }
+    };
+
+    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/primary", .{tmp.sub_path});
+    defer alloc.free(dir);
+    var backend = if (use_lite) try @import("../../lite/docstore.zig").Store.createWithOptions(alloc, dir, .{ .io = std.testing.io, .no_sync = true }) else try @import("../../lsm_backend.zig").Backend.open(alloc, dir, .{ .flush_threshold_bytes = 4096 });
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, if (use_lite) try backend.runtimeStore(alloc) else try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    try store.put("doc:a", "original");
+    try store.put("doc:b", "original");
+    var pool: PublishedText.Pool = .{ .io = std.testing.io, .budget = 4 };
+    defer pool.drain();
+    try pool.publish(0, 1, .{ .source = try (PinnedTextSource{ .snapshot = text_entry.persistent.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc), .primary = try store.beginReadTxn(), .text_revision = 1, .primary_revision = 1 }, 1);
+    var harness = Harness{ .pool = &pool, .persistent = &text_entry.persistent, .store = &store };
+    var read = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, .published, .none, &harness);
+    defer read.result.deinit();
+    try std.testing.expectEqual(@as(u64, 1), read.consistency.read_revision);
+    const remote = read.result;
+
+    try std.testing.expect(harness.advanced);
+
+    try std.testing.expectEqual(@as(usize, 2), remote.hits.len);
+    for (remote.hits) |hit| try std.testing.expectEqualStrings("original", hit.stored_data.?);
+    var refreshed = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, .{ .at_least = 2 }, .none, &harness);
+    defer refreshed.result.deinit();
+    try std.testing.expectEqual(@as(u64, 2), refreshed.consistency.read_revision);
+    try std.testing.expect(refreshed.consistency.caught_up);
+    try std.testing.expectEqual(@as(usize, 1), refreshed.result.hits.len);
+    try std.testing.expectEqualStrings("changed", refreshed.result.hits[0].stored_data.?);
+    var next = try PublishedText.Reader.open(&pool, .{ .at_least = 2 }, .none);
+    defer next.close();
+    try std.testing.expectEqualStrings("changed", try next.txn.get("doc:a"));
+    try std.testing.expectError(error.NotFound, next.txn.get("doc:b"));
 }
 
 test "text query drops hits with missing stored documents and lowers total_hits" {

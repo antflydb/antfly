@@ -948,6 +948,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "text late visibility",
             "text query drops hits",
+            "published text query pins",
+            "published view survives",
+            "concurrent writes between ranking",
             "text live visibility",
         },
         .test_runner = .{
