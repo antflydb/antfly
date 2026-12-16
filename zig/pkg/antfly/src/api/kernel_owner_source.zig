@@ -4620,7 +4620,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         if (proof.quepaxa != null) {
             switch (kind) {
-                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication, .artifact_history => {},
+                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication, .artifact_history, .split_cut => {},
                 else => return error.ChangefeedCapabilityUnsupported,
             }
         } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;
@@ -4647,7 +4647,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             .split_cut => blk: {
                 if (request.root_generation != lease.entry.generation) return error.HistoryResynchronizationRequired;
                 const cut = try lease.owner().splitHistoryCut(alloc, table_name, request, 1);
-                if (cut) |value| if (value.index > proof.applied_index or value.term > proof.term) return error.StorageReadTemporarilyUnavailable;
+                if (cut) |value| {
+                    // The native marker carries the log's ordering epoch.
+                    const epoch = if (proof.quepaxa) |prefix| prefix.configuration else proof.term;
+                    if (value.index > proof.applied_index or value.term > epoch) return error.StorageReadTemporarilyUnavailable;
+                }
                 break :blk cut;
             },
             .merge_cut => blk: {

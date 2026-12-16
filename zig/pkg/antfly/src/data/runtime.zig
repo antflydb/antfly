@@ -10256,7 +10256,7 @@ pub const DataServer = struct {
         api_server_cfg.native_history_control = if (has_replicated_source_controls) .{ .ptr = self, .execute_fn = historyControlOperation } else null;
         api_server_cfg.native_history_bootstrap_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyBootstrapPageOperation } else null;
         api_server_cfg.native_artifact_history = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = artifactHistoryLocalOperation } else null;
-        api_server_cfg.native_split_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
+        api_server_cfg.native_split_cut = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
         api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
         api_server_cfg.native_history_grant = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyGrantOperation } else null;
@@ -22549,7 +22549,7 @@ pub const DataServer = struct {
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
         const quepaxa_history = switch (kind) {
-            .split_cut, .merge_cut => false,
+            .merge_cut => false,
             else => true,
         };
         const observed = try self.observeHistoryRouteOwner(group, quepaxa_history, context);

@@ -640,6 +640,88 @@ def test_initial_fk_child_changefeed_streams_cascade(
 
 
 @backups.both_replication_backends
+def test_changefeed_continues_after_manual_shard_split(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"split_feed_{time.time_ns()}"
+    base = cluster.data_api_urls[0]
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1}
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        table_id, _ = topology
+        admitted = _changefeed_call(
+            client,
+            "POST",
+            f"{base}/changefeeds",
+            headers={"Idempotency-Key": table},
+            json={"tables": [table], "include": "rows"},
+        ).json()
+        feed = f"{base}/changefeeds/{admitted['id']}"
+        before = {"doc:z": {"rank": 1}}
+        backups._batch_cluster_docs_when_writable(
+            cluster, client, table, inserts=before
+        )
+        page = _next_feed_page(cluster, client, feed, admitted["cursor"])
+        assert {
+            event["key"]["value"]: event["after"] for event in page.json()["events"]
+        } == before
+        cursor = page.headers["Antfly-Changefeed-Cursor"]
+        _changefeed_call(client, "POST", f"{feed}/ack", json={"cursor": cursor})
+
+        coordinator = (
+            1
+            if cluster.backend == "quepaxa"
+            else cluster.metadata_stable_leader_id(timeout_s=20)
+        )
+        assert coordinator is not None, cluster.debug_logs()
+        snapshot = cluster.metadata_snapshot(coordinator - 1, request_timeout_s=5)
+        physical = next(
+            record["name"]
+            for record in snapshot["tables"]
+            if int(record["table_id"]) == table_id
+        )
+        split = client.post(
+            f"{cluster.metadata_admin_urls[coordinator - 1]}/internal/v1/tables/{quote(physical, safe='')}/split",
+            headers=internal_service_headers(),
+            json={"split_key": "doc:m"},
+            timeout=10,
+        )
+        assert split.ok, (split.text, cluster.debug_logs())
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        ), cluster.debug_logs()
+
+        after = {"doc:b": {"rank": 2}, "doc:y": {"rank": 3}}
+        for key, value in after.items():
+            backups._batch_cluster_docs_when_writable(
+                cluster, client, table, inserts={key: value}
+            )
+        observed = {}
+        for _ in after:
+            page = _next_feed_page(cluster, client, feed, cursor)
+            for event in page.json()["events"]:
+                key = event["key"]["value"]
+                assert key not in observed
+                observed[key] = event["after"]
+            cursor = page.headers["Antfly-Changefeed-Cursor"]
+            _changefeed_call(client, "POST", f"{feed}/ack", json={"cursor": cursor})
+            if len(observed) >= len(after):
+                break
+        assert observed == after
+        assert _feed_page(client, feed, cursor).json()["events"] == []
+        _changefeed_call(client, "DELETE", feed)
+
+
+@backups.both_replication_backends
 def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
