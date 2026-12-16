@@ -5454,6 +5454,8 @@ pub const ProvisionedTableReadSource = struct {
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
+        if (prepared.full_ranked_span and req.native_query_cut == null and queryNeedsDistributedTextStats(req))
+            try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
         if (group_ids.len > 1 and prepared.full_ranked_span) {
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
@@ -8143,6 +8145,8 @@ pub const HostedProvisionedTableReadSource = struct {
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
         // resolve the same carrier once here and again for that retrieval.
+        if (!isDocumentLookupBatch(req) and req.native_query_cut == null and queryNeedsDistributedTextStats(req))
+            try routing_session.requireFullRoute(table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, req, consistency, start_ns, delivery)) |page| return page;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
@@ -32391,6 +32395,36 @@ fn implementationTests() type {
             var parsed_background = try parseTextStatsRequest(alloc, "docs", background_body);
             defer parsed_background.deinit(alloc);
             try std.testing.expectError(error.IdentityReadGenerationChanged, collectBackgroundTextStatsFromDbForRequest(alloc, &db, parsed_background));
+        }
+
+        test "aggregation completeness preserves global ranked cover before owner capture" {
+            const a = std.testing.allocator;
+            var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs" }};
+            var ranges = [_]metadata_table_manager.RangeRecord{
+                .{ .table_id = 1, .group_id = 32, .range_id = 32, .start_key = "", .end_key = "m" },
+                .{ .table_id = 1, .group_id = 33, .range_id = 33, .start_key = "m" },
+            };
+            for ([_][]const u8{ "m", "l", "z", "" }, 0..) |end, i| {
+                ranges[0].end_key = end;
+                const generation = try table_catalog.RoutingGeneration.create(a, .{ .tables = &tables, .ranges = &ranges }, .{});
+                var session = generation.session(a, table_catalog.emptyCatalogSource(), true);
+                defer session.deinit();
+                var span = try table_catalog.routedSpanSnapshotUntil(a, session.catalog(), "docs", "", "", null);
+                defer span.deinit(a);
+                if (i != 0) {
+                    try std.testing.expectError(error.CatalogGenerationChanged, session.requireFullRoute("docs", &span, .{}));
+                    continue;
+                }
+                try session.requireFullRoute("docs", &span, .{});
+                try std.testing.expectEqual(2, span.routes.len);
+                var incomplete = span;
+                incomplete.routes = span.routes[0..1];
+                incomplete.group_ids = span.group_ids[0..1];
+                try std.testing.expectError(error.CatalogGenerationChanged, session.requireFullRoute("docs", &incomplete, .{}));
+                span.routes[1].identity_namespace.shard_id += 1;
+                try std.testing.expectError(error.CatalogGenerationChanged, session.requireFullRoute("docs", &span, .{}));
+                try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, session.requireFullRoute("docs", &span, .{ .deadline_ns = 0 }));
+            }
         }
 
         test "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" {

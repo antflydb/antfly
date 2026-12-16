@@ -615,6 +615,25 @@ pub const RoutingSession = struct {
         return .{ .table_id = id, .topology_epoch = self.topology_epochs.get(id).?, .covers_keyspace = if (self.table_range_refs.get(id)) |entry| entry.covers_keyspace else false };
     }
 
+    /// Verify a full-table plan against the pinned generation before fanout.
+    /// The compact routes have no key boundaries. The session retained those
+    /// boundaries and checked adjacency when it indexed this table.
+    pub fn requireFullRoute(self: *const RoutingSession, table_name: []const u8, span: anytype, budget: RoutingBudget) !void {
+        const view = try self.tableRoutingView(table_name, budget);
+        if (!view.covers_keyspace or view.table_id != span.table_id or view.topology_epoch != span.topology_epoch)
+            return error.CatalogGenerationChanged;
+        const records = (self.table_range_refs.get(view.table_id) orelse return error.CatalogGenerationChanged).ranges;
+        if (records.len != span.routes.len or records.len != span.group_ids.len) return error.CatalogGenerationChanged;
+        for (records, span.routes, span.group_ids, 0..) |record, route, group, i| {
+            try budget.checkpointIndex(i);
+            const range = metadata_table_manager.rangeDocIdentityRangeId(record.*);
+            const ns = route.identity_namespace;
+            if (group != record.group_id or route.group_id != group or route.range_id != range or
+                ns.table_id != view.table_id or ns.range_id != range or ns.shard_id != metadata_table_manager.rangeDocIdentityShardId(record.*))
+                return error.CatalogGenerationChanged;
+        }
+    }
+
     const RepairRoutingView = struct { table_id: u64, fence: u64 };
 
     /// Full-span repair fence, calculated once with the same ordered group
