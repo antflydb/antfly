@@ -1576,7 +1576,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     const request: qp.WindowedKey = .{
                         .group = replica.log.config.group,
                         .incarnation = replica.log.config.incarnation.?,
-                        .request = @TypeOf(replica.log.*).windowedRequest(before, 41),
+                        .request = @TypeOf(replica.log).windowedRequest(before, 41),
                     };
                     const batch: app.db.types.BatchRequest = .{ .deletes = &.{"z-windowed-absent"}, .sync_level = .write };
                     try shard_host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
@@ -1609,7 +1609,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         .id = stale.request,
                         .windowed_scope = .{ .group = stale.group, .incarnation = stale.incarnation },
                     }));
-                    const future = @TypeOf(replica.log.*).windowedRequest(before + 10, 42);
+                    const future = @TypeOf(replica.log).windowedRequest(before + 10, 42);
                     try std.testing.expectError(error.RequestFromFuture, client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
                         .id = future,
                         .windowed_scope = .{ .group = request.group, .incarnation = request.incarnation },
