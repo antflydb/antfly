@@ -9,9 +9,10 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Compute primary text buckets and nested metrics over the complete scoped domain on Lite and LSM. Preserve the original page and projection during replacement. See the primary aggregation section for embedded and bound API checks.
 - [x] Union primary text matches with one dense window on Lite and LSM. Deduplicate overlaps and preserve filters and freshness through replay lag.
 - [ ] Check hybrid bucket scores and index replacement during reduction.
-- [ ] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
+- [x] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
 - [ ] Cover multiple vector lists, multiple text indexes, grouped members, background statistics and joins with compatible readers.
-- [ ] Verify empty domains, count-only queries, candidate limits, cancellation, and cleanup of partially built results.
+- [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
+- [ ] Verify candidate limits, allocation failures and cleanup of partially built results. Extend count-only coverage to vector and hybrid requests.
 - [ ] Verify implicit and explicit public responses across the Lite C API, bound, hosted and provisioned routes. Prove shard and Lake reductions use compatible frontiers.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
@@ -20,7 +21,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Exercise single primary text, single dense and one text plus one dense reader on Lite and LSM independently of Cloud. Check projected documents and writer progress during paused reads.
 - [x] Verify primary highlights, omitted source fields and cancellation on both engines.
 - [ ] Finish consistent defaults across all ranked shapes, including derived highlights, deferred projection and scoped predicates. Bind schema, identity, primary and all index readers once. Release apply before execution.
-- [ ] Verify shared copy-on-write deletion masks and immutable segment lifetimes across updates, deletes, replacement, compaction and cancellation.
+- [x] Share deletion masks by immutable revision. Preserve mapping lifetime across composed reader retirement and cancelled capture.
+- [ ] Verify sustained compaction, replacement, deletion and resource accounting under pressure.
 - [ ] Close missed publication windows during ingestion and index replacement. Coalesce replay work, preserve the last compatible view and account for retained pages, segments and obsolete files without per-commit pins or database copies.
 - [ ] Verify bounded minimum waits, optional retained snapshots, and separate consistency and freshness diagnostics across supported routes.
 - [ ] Coordinate distributed shard frontiers and Lake manifest, segment and WAL boundaries. Test incompatible frontiers and partial acquisition cleanup.
@@ -127,6 +129,16 @@ The dense executor records the selected document keys before fusion. The aggrega
 On both branches the initial embedded regression returned `UnsupportedQueryRequest` on Lite and LSM. The first repeat after adding hybrid reduction found a second failure on Lite, `DenseSnapshotNeedsPrimary`. Text publication can precede vector mapping writes at the same document revision. Lite now pairs the immutable text index with the primary transaction checked after vector replay. A retained reader continues to own its original pair.
 
 The regression forces text publication before vector replay. It checks a one-hit projected page, a sum of 12 for the complete union, 5 under the tenant filter, 12 during replay lag and 10 after the new nearest neighbor overlaps a text match. A paused reader still sees 12. The bound API fixture checks implicit and explicit reads with reciprocal rank fusion. These are local reproductions. They do not identify the cause of a specific production 503.
+
+### Vector windows and count-only text
+
+At `76de4f930c` on main and `966550c033` on v0.3.x, both engines returned a null read revision for a published standalone vector aggregation. The regression uses a named dense query. Readers now reduce the original candidate window under the captured primary transaction and apply the page offset afterwards. Omitted and projected hits load metric inputs independently of the response fields. Complete stored rows are reused. During a paused replay the old sum remains 2 and a minimum revision of 2 times out. After convergence the top hit contributes 7 and both neighbors contribute 84 even on the second page.
+
+Primary text count-only requests collect one bounded full result, verify completeness, reduce it and discard the hit page. The fixture checks an empty match, a scoped two-document bucket and cancellation after ranking. Both branches passed 31 embedded tests with `zig build antfly-storage-db-text-query-test -Dstrip=true -j2 --summary all` from `zig`. Repeating the two aggregation rows and two standalone vector cases 30 times per branch added 240 passes. The forced hybrid ordering added 200 passes across the branches.
+
+### Segment visibility and ownership
+
+The focused index tests at `3d947f0fb6` and `5fd66579db` cover deletion revision retention, interrupted capture and a composed reader surviving physical segment retirement. Both tests passed 100 repetitions on each branch. The mask is shared after the first capture for a revision. The first capture still copies it. Physical residency and heap storage are distinct resource costs.
 
 ## Source-scoped scalar assets
 

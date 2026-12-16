@@ -60806,23 +60806,27 @@ pub const DB = struct {
                 if (req.dense_queries.len == 0) return db_query_search.searchTextQuery(a, req, self.term, self.text);
                 if (req.dense_queries.len != 1 or self.keys.len > req.limit) return error.UnsupportedQueryRequest;
                 const rows = try many(self.reader, a, req, self.keys);
-                defer freeOptionalOwnedBytes(a, rows);
-                const hits = try a.alloc(types.SearchHit, self.keys.len);
-                var initialized: usize = 0;
-                errdefer {
-                    for (hits[0..initialized]) |*hit| hit.deinit(a);
-                    a.free(hits);
-                }
-                for (self.keys, rows, hits) |key, *row, *hit| {
-                    try db_query_search.checkSearchRequestDeadline(req);
-                    const body = row.* orelse return error.IndexRebuilding;
-                    hit.* = .{ .id = try a.dupe(u8, key), .stored_data = body };
-                    row.* = null;
-                    initialized += 1;
-                }
-                return .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len), .identity_read_generation = self.reader.generation };
+                return windowRows(a, req, self.keys, rows, self.reader.generation);
             }
         };
+
+        fn windowRows(a: Allocator, req: types.SearchRequest, keys: []const []const u8, rows: []?[]u8, generation: u64) !types.SearchResult {
+            defer freeOptionalOwnedBytes(a, rows);
+            const hits = try a.alloc(types.SearchHit, keys.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (hits[0..initialized]) |*hit| hit.deinit(a);
+                a.free(hits);
+            }
+            for (keys, rows, hits) |key, *row, *hit| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                const body = row.* orelse return error.IndexRebuilding;
+                hit.* = .{ .id = try a.dupe(u8, key), .stored_data = body };
+                row.* = null;
+                initialized += 1;
+            }
+            return .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len), .identity_read_generation = generation };
+        }
 
         fn aggregate(self: *TextStatement, requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor, window: ?*const VectorAggregationWindow, result: *types.SearchResult) !void {
             const plan = @import("../../api/aggregation_plan.zig");
@@ -60851,12 +60855,18 @@ pub const DB = struct {
                 result.total_hits = collected.?.total_hits;
                 result.total_hits_relation = collected.?.total_hits_relation;
             }
-            try db_query_search.checkSearchRequestDeadline(scoped);
-            const buckets = try aggregations_mod.computeSearchAggregations(a, requests, collected orelse result.*, .{
-                .control = .{ .cancellation = scoped.cancellation, .deadline_ns = scoped.execution_deadline_ns },
+            try reduce(requests, scoped, collected orelse result.*, .{
                 .identity_read_generation = self.generation,
                 .text_analysis = &self.source.text_analysis,
-            });
+            }, result);
+        }
+
+        fn reduce(requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, rows: types.SearchResult, context: aggregations_mod.Context, result: *types.SearchResult) !void {
+            const a = result.alloc;
+            try db_query_search.checkSearchRequestDeadline(scoped);
+            var options = context;
+            options.control = .{ .cancellation = scoped.cancellation, .deadline_ns = scoped.execution_deadline_ns };
+            const buckets = try aggregations_mod.computeSearchAggregations(a, requests, rows, options);
             errdefer aggregations_mod.deinitResults(a, buckets);
             for (buckets) |*bucket| try aggregations_mod.cloneSearchAggregationResultLabelsDeep(a, bucket);
             try db_query_search.checkSearchRequestDeadline(scoped);
@@ -61015,6 +61025,7 @@ pub const DB = struct {
             // after resolving the index below.
             if ((req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches) return error.UnsupportedQueryRequest;
             shape.aggregations_json = "";
+            if (req.dense_queries.len == 0) shape.count_only = false;
         }
         const hybrid = req.dense_queries.len == 1;
         if (hybrid) {
@@ -61158,7 +61169,15 @@ pub const DB = struct {
             .postprocess = TextStatement.finish,
             .all_docs_visible = TextStatement.all,
         };
-        const selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
+        const metrics_only = aggregates.len != 0 and !hybrid and (request.count_only or request.limit == 0);
+        var selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
+        if (metrics_only) {
+            const plan = @import("../../api/aggregation_plan.zig");
+            selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
+            selection.include_all_fields = true;
+            selection.fields = &.{};
+            selection.defer_stored_projection = false;
+        }
         var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
         const window = if (hybrid and aggregates.len != 0) &neighbors else null;
         var result = if (vector_snapshot) |*dense_pin| blk: {
@@ -61172,7 +61191,15 @@ pub const DB = struct {
         try db_query_search.checkSearchRequestDeadline(request);
         if (aggregates.len != 0) {
             if (builtin.is_test) if (test_before_aggregation) |hook| hook.pause(hook.ctx);
-            try reader.aggregate(aggregates, scoped, term, execution, window, &result);
+            if (metrics_only) {
+                const plan = @import("../../api/aggregation_plan.zig");
+                try plan.requireCompleteAggregationFullResult(selection, result, "count");
+                try TextStatement.reduce(aggregates, scoped, result, .{
+                    .identity_read_generation = reader.generation,
+                    .text_analysis = &reader.source.text_analysis,
+                }, &result);
+                try db_query_search.pageCapturedWindow(&result, 0, 0);
+            } else try reader.aggregate(aggregates, scoped, term, execution, window, &result);
         }
         if (request.highlight != null and result.hits.len != 0) {
             if (builtin.is_test) if (test_before_highlight) |hook| hook.pause(hook.ctx);
@@ -61352,7 +61379,7 @@ pub const DB = struct {
             analysis.field_analyzers = copies;
             if (entry.runtime_schema) |runtime| if (schema == null or runtime.version != schema.?.version()) return error.UnsupportedQueryRequest;
             const field = if (entry.selected_field) |field| try arena.allocator().dupe(u8, field) else null;
-            var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = if (previous) |cut| cut.snapshot.?.retain() else try entry.persistent.writer.acquireStatementSnapshot(), .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
+            var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = if (previous) |cut| cut.snapshot.?.retain() else try entry.persistent.writer.acquireStatementSnapshotControlled(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }), .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
             errdefer pin.deinit();
             break :blk try pin.share(a);
         };
@@ -61415,6 +61442,31 @@ pub const DB = struct {
         identity_generation: u64,
         db: *DB,
         schema_view: ?schema_registry_mod.SchemaView,
+
+        fn aggregate(self: *@This(), req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *types.SearchResult) !void {
+            if (requests.len == 0) return;
+            const a = result.alloc;
+            try db_query_search.checkSearchRequestDeadline(req);
+            if (req.include_stored and req.include_all_fields and req.fields.len == 0) {
+                for (result.hits) |hit| if (hit.stored_data == null) return error.IndexRebuilding;
+                try TextStatement.reduce(requests, req, result.*, .{ .identity_read_generation = self.identity_generation }, result);
+            } else {
+                const keys = try a.alloc([]const u8, result.hits.len);
+                defer a.free(keys);
+                for (result.hits, keys) |hit, *doc_key| {
+                    if (internal_keys.isInternalUserKey(hit.id)) return error.UnsupportedQueryRequest;
+                    doc_key.* = hit.id;
+                }
+                const bodies = try loadStoredSearchDocumentsManyAt(self.db, a, keys, null, .{
+                    .txn = try self.snapshot.documentReadTxn(),
+                    .schema = self.schema_view,
+                });
+                var rows = try TextStatement.windowRows(a, req, keys, bodies, self.identity_generation);
+                defer rows.deinit();
+                try TextStatement.reduce(requests, req, rows, .{ .identity_read_generation = self.identity_generation }, result);
+            }
+            if (req.offset != 0) try db_query_search.pageCapturedWindow(result, @min(req.offset, result.hits.len), result.hits.len);
+        }
 
         fn from(ctx: ?*anyopaque) *@This() {
             return @ptrCast(@alignCast(ctx.?));
@@ -61543,6 +61595,21 @@ pub const DB = struct {
             shape.read_mode = .published;
             shape.minimum_revision = null;
         }
+        const reducing = req.aggregations_json.len != 0;
+        if (reducing) {
+            if (!native or req.limit == 0 or req.dense == null or
+                (req.return_mode != .parent and req.return_mode != .member)) return declineDenseSnapshot("aggregation_shape");
+            const plan = @import("../../api/aggregation_plan.zig");
+            switch (try plan.aggregationDomainPlan(req, req, plan.aggregationFullResultBudget())) {
+                .unchanged => return declineDenseSnapshot("aggregation_domain"),
+                .decomposed => |domain| if (domain.vector_window != req.limit +| req.offset) return declineDenseSnapshot("aggregation_window"),
+            }
+            shape.aggregations_json = "";
+            if (req.include_all_fields and req.fields.len == 0) shape.include_stored = false;
+            shape.return_mode = .parent;
+            if (req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and req.graph_query_transport == null)
+                shape.graph_index_complete_snapshot = false;
+        }
         if (snapshotDenseRequestBlocker(shape)) |field| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot blocking_field={s}", .{field});
             return declineDenseSnapshot("request");
@@ -61574,6 +61641,7 @@ pub const DB = struct {
         if (target < minimum) return error.IndexRebuilding;
         const catalog = self.core.index_manager;
         const standalone = native and (lite or catalog.vectorBlockProjectionRequiredForDenseIndex(entry.config.name)) and req.document_authority_mode == .none;
+        if (reducing and !standalone) return declineDenseSnapshot("aggregation_primary");
         if (standalone) try self.failIfIndexQuarantined(entry.config.name);
         const pin_primary = standalone or req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
         var predicate_reader: ?TextStatement = null;
@@ -61650,12 +61718,19 @@ pub const DB = struct {
                 return declineDenseSnapshot("filter_residual");
         }
         try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
-        var schema_view = if (req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
+        var schema_view = if (reducing or req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (schema_view) |*view| view.release();
         // Every mutable input is now captured; index lifetime remains protected
         // by the catalog lease until result metadata is fully materialized.
         self.core.unlockApplyShared();
         apply_held = false;
+        const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(privacy_arena.allocator(), req.aggregations_json);
+        if (reducing and (aggregates.len == 0 or !TextStatement.supportsAggregations(aggregates))) return declineDenseSnapshot("aggregation_kind");
+        scope.req.aggregations_json = "";
+        if (reducing) {
+            scope.req.limit = req.limit +| req.offset;
+            scope.req.offset = 0;
+        }
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         var filter: doc_set.ResolvedDocFilter = .{};
         defer filter.deinit(alloc);
@@ -61695,6 +61770,7 @@ pub const DB = struct {
                     else => return err,
                 };
             }
+            try context.aggregate(snapshot_req, aggregates, &result.result);
             result.profile.db_access_wait_ns = admitted -| admission_started;
             result.profile.request_prepare_ns = started -| admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
@@ -61711,6 +61787,7 @@ pub const DB = struct {
             else => return err,
         };
         errdefer result.deinit();
+        try context.aggregate(snapshot_req, aggregates, &result);
         db_query_metrics.observeSortProfile(metric_name, .vector, platform_time.monotonicNs() -| started, result.sort_profile);
         try externalizeSearchResultArtifactIds(alloc, &result);
         if (snapshot_req.document_authority_mode != .none)
@@ -137909,6 +137986,47 @@ fn checkStatementAggregates(comptime lite: bool) !void {
         .{ .key = "b", .value = "{\"page\":\"second\",\"body\":\"archive\",\"tag\":\"red\",\"n\":3}" },
         .{ .key = "excluded", .value = "{\"page\":\"other\",\"body\":\"archive\",\"tag\":\"blue\",\"n\":100}" },
     }, .sync_level = .full_index });
+    {
+        var cancel = std.atomic.Value(bool).init(false);
+        const abort = struct {
+            fn stop(ptr: *anyopaque) void {
+                const signal: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+                signal.store(true, .release);
+            }
+        };
+        var req = types.SearchRequest{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .filter_doc_ids_positive = true,
+            .filter_doc_ids = &.{ "a", "b" },
+            .include_stored = false,
+            .count_only = true,
+            .limit = 0,
+            .read_mode = .published,
+            .cancellation = types.CancellationToken.fromAtomic(&cancel),
+            .aggregations_json =
+            \\{"tags":{"type":"terms","field":"tag"}}
+            ,
+        };
+        {
+            DB.test_before_aggregation = .{ .ctx = &cancel, .pause = abort.stop };
+            defer DB.test_before_aggregation = null;
+            try std.testing.expectError(error.Cancelled, db.search(a, req));
+        }
+        cancel.store(false, .release);
+        for ([_]bool{ false, true }) |empty| {
+            if (empty) req.full_text = .{ .match = .{ .field = "body", .text = "missing" } };
+            var counts = try db.search(a, req);
+            defer counts.deinit();
+            try std.testing.expectEqual(@as(?u64, 1), counts.read_revision);
+            try std.testing.expectEqual(@as(usize, 0), counts.hits.len);
+            try std.testing.expectEqual(@as(u32, if (empty) 0 else 2), counts.total_hits);
+            try std.testing.expectEqual(@as(usize, 1), counts.statement_aggregations.len);
+            const buckets = counts.statement_aggregations[0].buckets;
+            try std.testing.expectEqual(@as(usize, if (empty) 0 else 1), buckets.len);
+            if (!empty) try std.testing.expectEqual(@as(i64, 2), buckets[0].count);
+        }
+    }
     try scoped.check(&db, 1, .published);
     var reader: scoped = .{ .db = &db };
     {
@@ -138474,7 +138592,19 @@ fn checkStandaloneVector(comptime lite: bool) !void {
         fn read(self: *@This()) void {
             DB.test_snapshot_before_scoring = .{ .ctx = self, .pause = pause };
             defer DB.test_snapshot_before_scoring = null;
-            self.outcome = check(self.db, request(), "old", 1, 1);
+            self.outcome = check(self.db, aggregateRequest(true), "old", 1, 1);
+        }
+        fn aggregateRequest(stored: bool) types.SearchRequest {
+            return .{
+                .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+                .limit = 1,
+                .include_stored = stored,
+                .include_all_fields = false,
+                .fields = if (stored) &.{"page"} else &.{},
+                .aggregations_json =
+                \\{"total":{"type":"sum","field":"n"}}
+                ,
+            };
         }
         fn check(database: *DB, req: types.SearchRequest, key: []const u8, rev: u64, target: u64) !void {
             var page = try database.search(a, req);
@@ -138483,13 +138613,21 @@ fn checkStandaloneVector(comptime lite: bool) !void {
             try std.testing.expectEqual(@as(?u64, target), page.target_revision);
             try std.testing.expectEqual(@as(usize, 1), page.hits.len);
             try std.testing.expectEqualStrings(key, page.hits[0].id);
+            if (req.aggregations_json.len != 0) {
+                try std.testing.expectEqual(@as(usize, 1), page.statement_aggregations.len);
+                try std.testing.expectEqual(@as(f64, if (rev == 1) 2 else 7), try std.fmt.parseFloat(f64, page.statement_aggregations[0].value_json.?));
+                if (!req.include_stored) return std.testing.expect(page.hits[0].stored_data == null);
+            }
             const parsed = try std.json.parseFromSlice(std.json.Value, a, page.hits[0].stored_data.?, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings(key, parsed.value.object.get("page").?.string);
         }
     };
-    try db.batch(.{ .writes = &.{.{ .key = "old", .value = "{\"page\":\"old\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .full_index });
+    try db.batch(.{ .writes = &.{.{ .key = "old", .value = "{\"n\":2,\"page\":\"old\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .full_index });
     try scoped.check(&db, scoped.request(), "old", 1, 1);
+    var first = scoped.aggregateRequest(false);
+    first.read_mode = .published;
+    try scoped.check(&db, first, "old", 1, 1);
     var reader: scoped = .{ .db = &db };
     {
         const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
@@ -138499,10 +138637,13 @@ fn checkStandaloneVector(comptime lite: bool) !void {
         try std.testing.expect(try db.executor.pauseWorker("vec"));
         defer db.executor.resumeWorker("vec");
         try db.batch(.{ .writes = &.{
-            .{ .key = "old", .value = "{\"page\":\"changed\",\"_embeddings\":{\"vec\":[1,0]}}" },
-            .{ .key = "new", .value = "{\"page\":\"new\",\"_embeddings\":{\"vec\":[0,1]}}" },
+            .{ .key = "old", .value = "{\"n\":77,\"page\":\"changed\",\"_embeddings\":{\"vec\":[1,0]}}" },
+            .{ .key = "new", .value = "{\"n\":7,\"page\":\"new\",\"_embeddings\":{\"vec\":[0,1]}}" },
         }, .sync_level = .write });
         var req = scoped.request();
+        req.read_mode = .published;
+        try scoped.check(&db, req, "old", 1, 2);
+        req = scoped.aggregateRequest(false);
         req.read_mode = .published;
         try scoped.check(&db, req, "old", 1, 2);
         req.read_mode = .at_least;
@@ -138517,6 +138658,20 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     req.read_mode = .at_least;
     req.minimum_revision = 2;
     try scoped.check(&db, req, "new", 2, 2);
+    var aggregate = scoped.aggregateRequest(false);
+    aggregate.read_mode = .at_least;
+    aggregate.minimum_revision = 2;
+    try scoped.check(&db, aggregate, "new", 2, 2);
+    aggregate.include_stored = true;
+    aggregate.include_all_fields = true;
+    aggregate.dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 2 } }};
+    aggregate.offset = 1;
+    var second = try db.search(a, aggregate);
+    defer second.deinit();
+    try std.testing.expectEqual(@as(usize, 1), second.hits.len);
+    try std.testing.expectEqualStrings("old", second.hits[0].id);
+    try std.testing.expectEqual(@as(usize, 1), second.statement_aggregations.len);
+    try std.testing.expectEqual(@as(f64, 84), try std.fmt.parseFloat(f64, second.statement_aggregations[0].value_json.?));
 }
 
 test "published text query pins Lite hybrid ranking and hydration during replacement" {
