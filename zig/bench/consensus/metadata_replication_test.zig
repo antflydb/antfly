@@ -574,6 +574,57 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
     }
 }
 
+test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('7'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/agent-first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/agent-second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+    const owner = try first.claimWork(0);
+    const key = "documents/agents:research:rsj_0123456789abcdef0123456789abcdef";
+    const value = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const command: antfly.metadata.TransitionCommand = .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = value } };
+    try std.testing.expectError(error.NotLeader, first.propose(6, command));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, first.publishWork(owner, 7, command));
+    for (&cluster.peers) |*peer| {
+        try peer.mutex.lock(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = antfly.metadata.topology_protocol.job_state_delete_version;
+    }
+    try first.ensureJobStateReady();
+    const paused = try first.readWorkCut(owner);
+    const successor = try second.claimWork(owner.generation);
+    const live_cut = try second.readWorkCut(successor);
+    const Jobs = antfly.metadata.quepaxa_restore_jobs.Store(Catalog);
+    const old_worker = (try Jobs.persistence(&first).workAuthority()).?;
+    const new_worker = (try Jobs.persistence(&second).workAuthority()).?;
+    try std.testing.expectError(error.NotLeader, first.publishWorkAfter(owner, paused, 7, command));
+    try std.testing.expectError(error.NotLeader, old_worker.publish(owner, key, null, value));
+    try std.testing.expectEqualDeep(live_cut, try second.readWorkCut(successor));
+    try std.testing.expectEqual(null, try second_store.getJobState(tmp, group, key));
+    try std.testing.expect(try new_worker.publish(successor, key, null, value));
+    const published = try second.readWorkCut(successor);
+    try std.testing.expect(!try new_worker.publish(successor, key, null, value));
+    try std.testing.expectEqualDeep(published, try second.readWorkCut(successor));
+    _ = try first.readBarrier();
+    try std.testing.expectEqualStrings(value, (try first_store.getJobState(tmp, group, key)).?);
+    try std.testing.expectEqualStrings(value, (try second_store.getJobState(tmp, group, key)).?);
+}
+
 test "QuePaxa HTTP fences abandoned temporary namespace retirement after a catalog owner handoff" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
