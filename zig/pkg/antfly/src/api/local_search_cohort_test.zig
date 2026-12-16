@@ -86,6 +86,9 @@ pub fn rankedAggregation() !void {
     try groupedParents(true, .unit);
     try groupedParents(true, .all_units);
     try groupedParents(true, .overlap);
+    try groupedParents(true, .split);
+    try groupedParents(true, .unit_rows);
+    try groupedParents(true, .unit_keys);
     try checkOwnerPair(false);
     try checkOwnerPair(true);
 }
@@ -424,12 +427,13 @@ fn namedTextLists() !void {
     try std.testing.expectEqualStrings("5", no_page.aggregation_results[0].value_json.?);
 }
 
-const ParentReduction = enum { none, labels, sum, unit, all_units, overlap };
+const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_rows, unit_keys };
 
 fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     errdefer std.debug.print("groupedParents chunks={} mode={s}\n", .{ chunks, @tagName(mode) });
     const aggregate = mode == .labels or mode == .sum;
-    const unit = mode == .unit or mode == .all_units or mode == .overlap;
+    const bare = mode == .unit_rows or mode == .unit_keys;
+    const unit = mode == .split or bare or mode == .unit or mode == .all_units or mode == .overlap;
     const last = if (mode == .overlap) @as([]const u8, "a") else "z";
     const a = std.testing.allocator;
     var left_dir = try TestDirectory.init("grouped-left");
@@ -460,16 +464,37 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         }, .sync_level = .enrichments });
         try db.runUntilIdle();
     }
+    const keys = @import("antfly_local_sources").storage_internal_keys;
+    const left_unit = try keys.documentUnitArtifactKeyAlloc(a, "a", "units", "document:000001");
+    defer a.free(left_unit);
+    const right_unit = try keys.documentUnitArtifactKeyAlloc(a, "z", "units", "document:000001");
+    defer a.free(right_unit);
+    if (mode == .split) {
+        // Model disjoint ranges by swapping only the extracted payloads.
+        // The posting lists and source ordinals stay on the original DBs.
+        const first = try left.core.store.get(a, left_unit);
+        defer a.free(first);
+        const second = try right.core.store.get(a, right_unit);
+        defer a.free(second);
+        try right.core.store.put(left_unit, first);
+        try left.core.store.put(right_unit, second);
+        try left.core.store.delete(left_unit);
+        try right.core.store.delete(right_unit);
+    }
     const routes = @import("table_reads.zig");
     const contract = @import("antfly_local_sources").api_query_contract;
-    var parsed = try contract.parsePublicQueryRequest(a, null, "docs", if (unit)
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs", if (mode == .unit_rows)
+        \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["text"],"limit":3,"hierarchy":{"group_by":{"level":"unit"}}}
+    else if (mode == .unit_keys)
+        \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":[],"limit":3,"hierarchy":{"group_by":{"level":"unit"}}}
+    else if (unit)
         \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["text"],"filter_query":{"term":{"path":"/source_id","value":"wanted"}},"limit":1,"hierarchy":{"group_by":{"level":"unit","matches":{"limit":2,"fields":["text"]}}},"consistency":{"mode":"published"}}
     else
         \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["label"],"filter_query":{"term":{"path":"/source_id","value":"wanted"}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":2,"fields":["text"]}}},"consistency":{"mode":"published"}}
     );
     defer parsed.deinit(a);
     var req = parsed.req;
-    if (mode == .all_units or mode == .overlap) req.limit = 3;
+    if (mode == .split or mode == .all_units or mode == .overlap) req.limit = 3;
     if (mode == .sum) req.aggregations_json =
         \\{"total":{"type":"sum","field":"n"}}
     ;
@@ -482,10 +507,15 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     var r = Group{ .db = &right, .request = &shard, .group_id = 34, .table_id = 7, .topology_epoch = 5 };
     var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
     defer pins.deinit();
-    try left.batch(.{ .deletes = &.{"a"}, .sync_level = .enrichments });
-    try right.batch(.{ .writes = &.{.{ .key = last, .value = if (unit) "{\"body\":\"data:text/plain;base64,Y2hhbmdlZA==\",\"source_id\":\"wanted\"}" else "{\"body\":\"archive changed\",\"source_id\":\"wanted\",\"label\":\"cobalt\"}" }}, .sync_level = .enrichments });
-    try left.runUntilIdle();
-    try right.runUntilIdle();
+    if (mode == .split) {
+        try left.core.store.delete(right_unit);
+        try right.core.store.delete(left_unit);
+    } else {
+        try left.batch(.{ .deletes = &.{"a"}, .sync_level = .enrichments });
+        try right.batch(.{ .writes = &.{.{ .key = last, .value = if (unit) "{\"body\":\"data:text/plain;base64,Y2hhbmdlZA==\",\"source_id\":\"wanted\"}" else "{\"body\":\"archive changed\",\"source_id\":\"wanted\",\"label\":\"cobalt\"}" }}, .sync_level = .enrichments });
+        try left.runUntilIdle();
+        try right.runUntilIdle();
+    }
     var meta: query_api.QueryResponseMeta = .{};
     defer meta.deinit(a);
     if (aggregate) {
@@ -499,7 +529,7 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         // The bounded distinct merge only proves an exact count after
         // exhausting the union. The one-row page proves a lower bound.
         try std.testing.expectEqual(if (mode == .unit) @as(db_mod.types.TotalHitsRelation, .gte) else .exact, result.total_hits_relation);
-        try std.testing.expectEqual(if (mode == .all_units) @as(u32, 2) else 1, result.total_hits);
+        try std.testing.expectEqual(if (bare or mode == .split or mode == .all_units) @as(u32, 2) else 1, result.total_hits);
     } else try std.testing.expectEqual(if (aggregate) @as(usize, 3) else 2, result.total_hits);
     if (mode == .sum) try std.testing.expectEqualStrings("9", meta.aggregation_results[0].value_json.?);
     if (mode == .labels) {
@@ -510,7 +540,25 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         try std.testing.expectEqual(@as(i64, 3), metadata.value.object.get("fg_doc_count").?.integer);
         try std.testing.expectEqual(@as(i64, 3), metadata.value.object.get("bg_doc_count").?.integer);
     }
-    try std.testing.expectEqual(if (mode == .all_units) @as(usize, 2) else 1, result.hits.len);
+    try std.testing.expectEqual(if (bare or mode == .split or mode == .all_units) @as(usize, 2) else 1, result.hits.len);
+    if (mode == .split) {
+        for (result.hits) |row| {
+            try std.testing.expectEqual(2, row.chunk_hits.len);
+            try std.testing.expect(std.mem.indexOf(u8, row.stored_data.?, "launch") != null);
+            for (row.chunk_hits) |child| try std.testing.expectEqualStrings(row.artifact_ref.?.document_id, child.artifact_ref.?.document_id);
+        }
+        return;
+    }
+    if (bare) {
+        for (result.hits) |row| try expectUnitRow(row, mode);
+        for (try pins.orderedReaders(&ids)) |*entry| {
+            var local = try entry.value.search(a, &.{});
+            defer local.result.deinit();
+            try std.testing.expectEqual(1, local.result.hits.len);
+            try expectUnitRow(local.result.hits[0], mode);
+        }
+        return;
+    }
     const winner = result.hits[0];
     try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, if (unit) "launch" else "amber") != null);
     if (unit and winner.chunk_hits.len != 2) return error.UnexpectedPassageCount;
@@ -542,5 +590,17 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         if (unit) try std.testing.expect(std.mem.indexOf(u8, child.stored_data.?, "_artifact_unit_fingerprint") == null);
         try std.testing.expectEqualStrings(if (unit) winner.artifact_ref.?.document_id else winner.id, child.artifact_ref.?.document_id);
         if (std.mem.indexOf(u8, child.stored_data.?, "launch") == null) return error.MissingOriginalPassage;
+    }
+}
+
+fn expectUnitRow(row: db_mod.types.SearchHit, mode: ParentReduction) !void {
+    try std.testing.expect(row.artifact_ref.?.unit_id != null);
+    try std.testing.expectEqual(0, row.chunk_hits.len);
+    if (mode == .unit_keys) {
+        try std.testing.expect(row.stored_data == null);
+    } else {
+        const data = row.stored_data orelse return error.MissingUnitPayload;
+        try std.testing.expect(std.mem.indexOf(u8, data, "launch") != null);
+        try std.testing.expect(std.mem.indexOf(u8, data, "_hierarchy_unit_revision_token") == null);
     }
 }

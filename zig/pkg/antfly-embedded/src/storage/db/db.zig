@@ -60946,14 +60946,19 @@ pub const DB = struct {
         }
 
         fn hydrateUnit(self: *@This(), a: Allocator, hit: *types.SearchHit, req: types.SearchRequest) !bool {
-            if (hit.chunk_hits.len == 0) return error.IndexRebuilding;
+            if (req.hierarchy_grouped_matches and hit.chunk_hits.len == 0) return error.IndexRebuilding;
             const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
             const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, ref.document_id, ref.name, ref.unit_id orelse return error.InvalidChunkArtifact);
             defer a.free(unit);
             try db_query_search.checkSearchRequestDeadline(req);
-            const raw = try @import("artifact_chunk_generation.zig").readMember(a, &self.txn, unit) orelse return false;
             const fingerprint = try db_query_result_shape.groupedUnitRevisionEnvelopeFingerprint(a, hit.stored_data orelse return error.InvalidChunkArtifact);
             defer a.free(fingerprint);
+            if (!req.include_stored) {
+                a.free(hit.stored_data.?);
+                hit.stored_data = null;
+                return true;
+            }
+            const raw = try @import("artifact_chunk_generation.zig").readMember(a, &self.txn, unit) orelse return false;
             var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidChunkArtifact;
@@ -61631,7 +61636,7 @@ pub const DB = struct {
         /// the reader that selected its ordinal.
         pub fn searchShard(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
             const reader = &statement.reader;
-            if (!reader.request.hierarchy_grouped_matches) return statement.searchComponents(a, per_list);
+            if (!reader.request.hierarchy_grouped_matches and reader.request.hierarchy_group_level != .unit) return statement.searchComponents(a, per_list);
             if (per_list.len != 1 or reader.peers.len != 0) return error.UnsupportedQueryRequest;
             try db_query_search.checkSearchRequestDeadline(reader.request);
             try reader.db.enforcePortableRuntimeGate();
@@ -61965,11 +61970,14 @@ pub const DB = struct {
         if (req.include_all_fields and req.fields.len == 0) shape.include_stored = false;
         // A primary hit is already one group. Derived members are loaded
         // separately from the same statement transaction after group selection.
-        const grouped_unit = req.hierarchy_group_level == .unit and req.return_mode == .unit_with_chunks and
+        const grouped_unit = req.hierarchy_group_level == .unit and
+            (if (req.hierarchy_grouped_matches) req.return_mode == .unit_with_chunks else req.return_mode == .unit) and
             req.aggregations_json.len == 0 and !req.hierarchy_omit_implicit_source_ancestor_document and RankedStatement.supportsReductionPage(req);
-        if (((req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and req.return_mode == .parent_with_chunks) or grouped_unit) and
-            req.hierarchy_grouped_matches and !req.hierarchy_match_include_all_fields)
-        {
+        const grouped_source = req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and
+            req.return_mode == .parent_with_chunks and req.hierarchy_grouped_matches;
+        // The parser only sets the match projection when "matches" is
+        // present. Its default is irrelevant to a unit-only request.
+        if ((grouped_source or grouped_unit) and (!req.hierarchy_grouped_matches or !req.hierarchy_match_include_all_fields)) {
             const defaults = types.SearchRequest{};
             inline for (.{ "return_mode", "hierarchy_group_level", "hierarchy_omit_implicit_source_ancestor_document", "hierarchy_grouped_matches", "hierarchy_match_include_all_fields", "hierarchy_match_fields", "max_chunks_per_parent" }) |field| {
                 @field(shape, field) = @field(defaults, field);
@@ -62077,7 +62085,10 @@ pub const DB = struct {
         const zero_vector_window = hybrid and vector_window == 0;
         const metrics_only = aggregates.len != 0 and (!hybrid or zero_vector_window) and (request.count_only or request.limit == 0);
         var selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
-        if (selection.return_mode == .unit) selection.defer_hierarchy_child_hydration = true;
+        if (selection.return_mode == .unit) {
+            selection.defer_hierarchy_child_hydration = true;
+            selection.include_stored = true;
+        }
         if (collect_parents or metrics_only) {
             const plan = @import("../../api/aggregation_plan.zig");
             selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
@@ -62162,7 +62173,9 @@ pub const DB = struct {
             if (!defer_matches) {
                 for (result.hits) |*hit| {
                     try db_query_search.checkSearchRequestDeadline(request);
-                    if (reader.passages) try reader.expandPassages(a, hit, scoped, term, execution) else try reader.attachAsset(a, hit, name);
+                    if (request.hierarchy_grouped_matches) {
+                        if (reader.passages) try reader.expandPassages(a, hit, scoped, term, execution) else try reader.attachAsset(a, hit, name);
+                    }
                     if (request.hierarchy_group_level == .unit and !try reader.hydrateUnit(a, hit, request)) return error.IndexRebuilding;
                 }
             }
@@ -62203,8 +62216,10 @@ pub const DB = struct {
         }
         // Parent ordinals are shared with the selected artifact index.
         // Document numbers remain local to each index.
-        if (!req.hierarchy_grouped_matches or (if (unit) req.return_mode != .unit_with_chunks else req.return_mode != .parent_with_chunks) or req.max_chunks_per_parent == 0 or
-            !req.include_stored or
+        const select_unit = unit and !req.hierarchy_grouped_matches and req.return_mode == .unit;
+        if ((!select_unit and (!req.hierarchy_grouped_matches or req.max_chunks_per_parent == 0 or
+            (if (unit) req.return_mode != .unit_with_chunks else req.return_mode != .parent_with_chunks))) or
+            (!unit and !req.include_stored) or
             ranked.source_artifact_names.len != 1 or ranked.source_selected_fields.len != 1 or
             !std.mem.eql(u8, ranked.source_selected_fields[0] orelse "", "text") or ranked.isPrivacyProjection()) return error.UnsupportedQueryRequest;
         const asset = ranked.source_artifact_names[0];
