@@ -36,7 +36,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Cover nonresident local text owners with stable storage for statement readers.
 - [x] Rank source groups across locally routed shards. Expand scalar assets and passages for global winners on the captured reader. Verify scoped population counts and numeric sums after concurrent deletes and updates.
 - [x] Select document-extraction unit groups across local owners and merge their pinned child evidence. Cover exact counts, lower bounds, overlapping owners, stale fingerprints and local hydration.
-- [ ] Qualify disjoint posting and payload placement and unit aggregations. Cover joins and remote readers.
+- [x] Verify unit-only rows and identity-only results, including omission of internal metadata, and split posting versus payload placement on local databases.
+- [ ] Qualify disjoint primary placement and unit aggregations. Cover joins and remote readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
@@ -1178,3 +1179,17 @@ capture and exercise both single-owner and merged reads. They also
 reject mismatched unit fingerprints. The fixtures use local readers
 with overlapping or separate documents. They do not prove correct
 routing when different ranges own the primary, unit and passage keys.
+
+A request with no `matches` block leaves the parser's default match
+projection untouched. Checking that projection in the unit-only path
+caused `UnsupportedQueryRequest` on both branches. Admission now checks
+the match projection only when the caller asks for descendants.
+
+The split-payload regression moves each extracted record to the opposite
+database before capture and removes both live records before retrieval.
+The source and postings stay together. Both rows must retain their
+payloads and two correctly attributed excerpts. This models physical
+placement in two local databases without a network or topology change.
+For unit-only queries, readers skip passage expansion. An ID-only
+response also consumes the internal revision envelope without fetching
+the unit body.

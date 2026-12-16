@@ -9772,8 +9772,10 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
-        (req.hierarchy_grouped_matches and ((if (req.hierarchy_group_level == .unit) req.return_mode != .unit_with_chunks or req.aggregations_json.len != 0 else req.return_mode != .parent_with_chunks) or
-            req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
+        (req.hierarchy_group_level == .unit and (req.aggregations_json.len != 0 or req.full_text_queries.len > 1 or req.highlight != null or
+            (if (req.hierarchy_grouped_matches) req.return_mode != .unit_with_chunks else req.return_mode != .unit))) or
+        (req.hierarchy_group_level == .source and req.hierarchy_grouped_matches and
+            (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
         req.hierarchy_children != null or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
         req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense_queries.len != 0 or req.dense != null)
@@ -9921,11 +9923,12 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
         try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
     }
-    if (req.hierarchy_grouped_matches and req.hierarchy_group_level == .unit) {
+    if (req.hierarchy_group_level == .unit) {
         // Posting ranges can split one unit. Ask every pinned owner for
         // its local top matches and keep a bounded global evidence list.
         for (merged.hits) |*hit| {
             for (readers) |*entry| {
+                if (!req.hierarchy_grouped_matches) break;
                 try checkQueryDeadline(req);
                 var header = hit.*;
                 header.chunk_hits = &.{};
