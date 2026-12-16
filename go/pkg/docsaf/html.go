@@ -343,22 +343,35 @@ func transformHTMLPath(path string) string {
 }
 
 // slugCounter tracks slug usage to handle duplicate heading slugs.
+// It records every slug it has returned so an appended suffix such as
+// "setup-1" never collides with a literal "setup-1" heading.
 type slugCounter struct {
 	counts map[string]int
+	used   map[string]struct{}
 }
 
 func newSlugCounter() *slugCounter {
-	return &slugCounter{counts: make(map[string]int)}
+	return &slugCounter{
+		counts: make(map[string]int),
+		used:   make(map[string]struct{}),
+	}
 }
 
 func (sc *slugCounter) unique(slug string) string {
-	count, exists := sc.counts[slug]
-	sc.counts[slug] = count + 1
-
-	if !exists {
+	if _, taken := sc.used[slug]; !taken {
+		sc.used[slug] = struct{}{}
 		return slug
 	}
-	return fmt.Sprintf("%s-%d", slug, count)
+	n := sc.counts[slug]
+	for {
+		n++
+		candidate := fmt.Sprintf("%s-%d", slug, n)
+		if _, taken := sc.used[candidate]; !taken {
+			sc.counts[slug] = n
+			sc.used[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 // ExtractQuestions extracts questions from HTML content.

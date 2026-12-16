@@ -279,6 +279,58 @@ func TestSlugCounter_Unique(t *testing.T) {
 	}
 }
 
+func TestSlugCounter_Unique_Collisions(t *testing.T) {
+	tests := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"forward collision", []string{"setup", "setup", "setup-1"}, []string{"setup", "setup-1", "setup-1-1"}},
+		{"reverse collision", []string{"setup-1", "setup", "setup"}, []string{"setup-1", "setup", "setup-2"}},
+		{"plain duplicates", []string{"setup", "setup", "setup"}, []string{"setup", "setup-1", "setup-2"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := newSlugCounter()
+			seen := map[string]bool{}
+			for i, in := range tt.in {
+				got := sc.unique(in)
+				if got != tt.want[i] {
+					t.Errorf("unique(%q) #%d = %q, want %q", in, i, got, tt.want[i])
+				}
+				if seen[got] {
+					t.Errorf("unique(%q) #%d returned duplicate %q", in, i, got)
+				}
+				seen[got] = true
+			}
+		})
+	}
+}
+
+func TestHTMLProcessor_Process_SlugSuffixCollision(t *testing.T) {
+	hp := &HTMLProcessor{}
+	htmlContent := []byte(`<html><body>
+<h2>Setup</h2><p>a</p>
+<h2>Setup</h2><p>b</p>
+<h2 id="setup-1">Other</h2><p>c</p>
+</body></html>`)
+
+	sections, err := hp.Process("c.html", "", "https://example.com", htmlContent)
+	if err != nil {
+		t.Fatalf("Process failed: %v", err)
+	}
+	if len(sections) != 3 {
+		t.Fatalf("Expected 3 sections, got %d", len(sections))
+	}
+	seen := map[string]bool{}
+	for i, s := range sections {
+		if seen[s.URL] {
+			t.Errorf("section %d has duplicate URL %q", i, s.URL)
+		}
+		seen[s.URL] = true
+	}
+}
+
 func TestTransformHTMLPath(t *testing.T) {
 	tests := []struct {
 		input string
