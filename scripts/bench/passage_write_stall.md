@@ -7980,3 +7980,24 @@ Two synthetic Linux trials on v0.3.x `28ddd8cec0` used four CPUs, 2 GiB and unca
 All eight arms preserved their source's rankings. All four requested idle rewrites published during idle, with completed waits of 93–407 ms. Retained posting storage fell from 335.1 to 171.6 MB and from 328.2 to 170.7 MB. Both source runs recovered 262,144 rows and served all 193 scheduled build arrivals in aggregate. Their respective write p95 values were 55.8 and 56.7 ms at 2,983 and 2,803 inserts/s. These source runs had both experimental switches off.
 
 The reverse run added pressure accounting. Before idle, the control recorded 1,828,907 file refaults and 7.41 GB of repeated-wave reads. After idle, the windows-only arm recorded 138,333 refaults and 503 MB of reads. Pressure varies across arms, including the control. When both reclaimed arms recorded zero repeated-wave reads in the reverse run, windows reduced scan queue p95 from 72.9 to 17.7 ms. The forward run shows why that isolated comparison cannot establish a dependable warm latency bound. Both switches remain experimental.
+
+### Protecting native posting rows during scoring
+
+Run the paired experiment above with `--profile --hot-row-chunks --rounds 8` in place of the scan-window comparison. Repeat with `--reverse` and a new source. Both pairs hold scan windows on. For the two resident arms, `ANTFLY_EXPERIMENT_HOT_ROW_CHUNKS=1` admits repeated immutable row scans under the same process budget as classic directories (`ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256` here). The first scan stays mapped. Images preserve the original scoring runs, including deletion gaps. Busy, oversized or unbudgeted images fall back to the source. The checker requires resident scans in enabled arms and zero resident scans in controls.
+
+The following runs used v0.3.x runtime `203cd7dfc1` in the same four-CPU, 2 GiB synthetic environment as above. Rows follow execution order. Latency, throughput and process reads cover repeated waves after idle. Resident percentage counts native row scans across the entire arm, including promotion and restart. Each pair of switches used a copy of the same stopped database within its trial.
+
+| Order | Reclaim | Protect rows | Resident % | Single p95 ms | Eight p95 ms | Eight queries/s | Read MB |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forward | No | No | 0 | 21.7 | 64.5 | 139.3 | 5.1 |
+| Forward | Yes | No | 0 | 14.5 | 49.2 | 199.3 | 0 |
+| Forward | Yes | Yes | 98.8 | 16.0 | 56.0 | 179.0 | 0 |
+| Forward | No | Yes | 97.8 | 22.1 | 79.5 | 131.1 | 2.0 |
+| Reverse | No | Yes | 99.4 | 19.1 | 57.9 | 151.4 | 0.5 |
+| Reverse | Yes | Yes | 99.5 | 15.8 | 58.7 | 170.5 | 0 |
+| Reverse | Yes | No | 0 | 539.2 | 164.7 | 119.3 | 2243.8 |
+| Reverse | No | No | 0 | 19.1 | 63.9 | 151.7 | 6.2 |
+
+All eight arms matched ordered results within their trial, including after restart. The reverse reclaimed arm with mapped rows recorded 995,360 file refaults after idle versus 478 with protected rows. Refault counts cover the whole cgroup and include the first pass. The mapped arm already had 308.2 ms eight-caller p95 before idle. This comparison cannot isolate the cause of its memory pressure. In the forward trial both reclaimed arms read zero bytes during repetitions and protection increased p95 by 14%. Keep this setting experimental. The warm regression gate remains open.
+
+Both source builds ran with row protection off. They served all 191 scheduled arrivals, acknowledged 1,024 batches each, reached rank one for the last insert in the same process and verified all 262,144 rows after restart. Forward and reverse throughput was 2,935 and 2,939 rows/s, write p95 was 52.9 and 55.2 ms, and catch-up took 3.79 and 2.28 s. First successful document reads took 110 and 119 ms after restart. Filtered exhaustive recall@10 was 200/320 and 218/320. These build measurements establish the source workload only. They do not measure ingestion overhead with protection on or replace authenticated qualification on the capped device.
