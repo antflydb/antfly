@@ -1389,3 +1389,19 @@ throughput and ranking p99 in all eight pairs. End-to-end p99 rose
 in two v0.3.x workloads, mixed LSM and read-only Lite. The workload
 and machine contention limit generalization. These Debug runs qualify
 the regression on this fixture only.
+
+The benchmark runner now accepts a previous executable and alternates
+order within one sequential process. Use an even number of rounds to
+give each build the same number of first runs.
+
+```sh
+python3 ../scripts/bench/statement_reads.py "$after" paired --baseline "$before" --rate 100 --rounds 2 --buckets
+```
+
+On v0.3.x, mixed LSM median admission wait p99 rose from 1,126.5 to
+1,515.5 µs while ranking fell from 895 to 716.5 µs. Read-only Lite
+median cleanup p99 rose from 388 to 684.5 µs. In round C the particular
+Lite query at p99 spent 2,560 µs in capture, while independent capture
+p99 across that round was 109 µs. The separate stage distributions help
+identify follow-up experiments. They cannot establish the cause of
+an individual tail event or be summed to estimate end-to-end p99.
