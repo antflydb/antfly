@@ -3107,6 +3107,15 @@ pub fn mergeDistributedTextStats(
     alloc: std.mem.Allocator,
     groups: []const []const distributed_stats_mod.TextFieldStats,
 ) ![]const distributed_stats_mod.TextFieldStats {
+    return mergeDistributedTextStatsForRequest(alloc, groups, null);
+}
+
+pub fn mergeDistributedTextStatsForRequest(
+    alloc: std.mem.Allocator,
+    groups: []const []const distributed_stats_mod.TextFieldStats,
+    req: ?*const db_mod.types.SearchRequest,
+) ![]const distributed_stats_mod.TextFieldStats {
+    if (req) |request| try checkQueryDeadline(request.*);
     var fields = std.StringHashMapUnmanaged(struct {
         doc_count: u32 = 0,
         total_field_len: u64 = 0,
@@ -3115,29 +3124,24 @@ pub fn mergeDistributedTextStats(
     defer {
         var it = fields.iterator();
         while (it.next()) |entry| {
-            var term_it = entry.value_ptr.terms.keyIterator();
-            while (term_it.next()) |term| alloc.free(term.*);
+            // Map keys borrow the shard inputs until the owned output is
+            // constructed. Only the result outlives this call.
             entry.value_ptr.terms.deinit(alloc);
-            alloc.free(entry.key_ptr.*);
         }
         fields.deinit(alloc);
     }
 
     for (groups) |items| {
         for (items) |item| {
+            if (req) |request| try checkQueryDeadline(request.*);
             const gop = try fields.getOrPut(alloc, item.field);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try alloc.dupe(u8, item.field);
-                gop.value_ptr.* = .{};
-            }
+            if (!gop.found_existing) gop.value_ptr.* = .{};
             gop.value_ptr.doc_count +|= item.global_doc_count;
             gop.value_ptr.total_field_len +|= item.global_total_field_len;
-            for (item.term_doc_freqs) |term| {
+            for (item.term_doc_freqs, 0..) |term, i| {
+                if (i % 64 == 0) if (req) |request| try checkQueryDeadline(request.*);
                 const term_gop = try gop.value_ptr.terms.getOrPut(alloc, term.term);
-                if (!term_gop.found_existing) {
-                    term_gop.key_ptr.* = try alloc.dupe(u8, term.term);
-                    term_gop.value_ptr.* = 0;
-                }
+                if (!term_gop.found_existing) term_gop.value_ptr.* = 0;
                 term_gop.value_ptr.* +|= term.doc_freq;
             }
         }
@@ -3151,6 +3155,7 @@ pub fn mergeDistributedTextStats(
     }
     var it = fields.iterator();
     while (it.next()) |entry| {
+        if (req) |request| try checkQueryDeadline(request.*);
         const term_doc_freqs = try alloc.alloc(distributed_stats_mod.TermDocFreq, entry.value_ptr.terms.count());
         var initialized_terms: usize = 0;
         errdefer {
@@ -3159,6 +3164,7 @@ pub fn mergeDistributedTextStats(
         }
         var term_it = entry.value_ptr.terms.iterator();
         while (term_it.next()) |term_entry| {
+            if (initialized_terms % 64 == 0) if (req) |request| try checkQueryDeadline(request.*);
             term_doc_freqs[initialized_terms] = .{
                 .term = try alloc.dupe(u8, term_entry.key_ptr.*),
                 .doc_freq = term_entry.value_ptr.*,
@@ -3173,6 +3179,7 @@ pub fn mergeDistributedTextStats(
         };
         initialized += 1;
     }
+    if (req) |request| try checkQueryDeadline(request.*);
     return out;
 }
 
