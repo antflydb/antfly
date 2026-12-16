@@ -13,15 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from vdb_compare import ARMS, MATCH, compare
+from vdb_compare import ARMS, MATCH, compare, source_progress
 
 
 def fixture(arm):
     r = dict.fromkeys(MATCH, "matched")
     r.update(rows=2000000, batch=128, arm=arm, complete=True)
     m = {
+        "source_progress": {
+            "probe_errors": 0,
+            "active_unready_samples": 0,
+            "frontier_regressions": 0,
+            "unknown_source_gap": 0,
+            "samples_with_serving_and_searchable_progress": 1,
+            "final_target": 129,
+            "final_text_applied": 129,
+            "final_searchable": 129,
+        },
         "rows_per_s": 100,
         "tail_rows_per_s": 100,
         "tail_rows": 250112,
@@ -71,3 +84,32 @@ class CompareTests(unittest.TestCase):
             arms["shipping"]["review"], ["serving", "no_precheckpoint_witness"]
         )
         self.assertEqual(arms["candidate"]["review"], ["ranking_changed"])
+
+    def test_primary_target_can_lead_synced_postings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "progress.jsonl"
+            records = []
+            for target, seq in ((116, 0), (129, None), (129, 129)):
+                records.append(
+                    {
+                        "phase": "drain",
+                        "table": "replacement",
+                        "dense": {
+                            "dense_replay_target_sequence": target,
+                            "dense_posting_frontier": {
+                                "searchable": seq,
+                                "durable": seq,
+                            },
+                        },
+                        "serving_completed": {"slots": 10, "errors": 0, "skips": 0},
+                        "text": {"replay_applied_sequence": seq},
+                        "serving": {},
+                    }
+                )
+            path.write_text("".join(json.dumps(r) + "\n" for r in records))
+            result = source_progress(path, 4096)
+            self.assertEqual(result["peak_target_searchable_gap"], 116)
+            self.assertEqual(result["unknown_source_gap"], 1)
+            self.assertEqual(result["final_searchable"], 129)
+            self.assertEqual(result["active_unready_samples"], 3)
+            self.assertEqual(result["samples_with_serving_and_searchable_progress"], 0)
