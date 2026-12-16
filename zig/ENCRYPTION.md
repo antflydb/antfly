@@ -4366,25 +4366,31 @@ source titles. This check cannot establish protection for every encoded
 representation, temporary file or transferred snapshot. Encrypted host
 volumes remain required.
 
-For a single ranked full-text match on a named primary-field index,
-the query host binds the physical index incarnation to the read. The
+A producer can inherit table permissions from multiple ranked searches.
+Each search must name a physical full-text index on a simple primary
+field. The host pins its incarnation for the read. For supported term
+filters and Boolean combinations on primary fields, it also pins the
+schema's published filter index. The
 [context resolver](pkg/antfly-embedded/src/storage/db/enrichment/context_resolution.zig)
-checks that the returned corpus identity matches the declared source.
-After inherited audiences activate, the publication fingerprint and
-manifest include that table identity. Descendants can then inherit its
-table permission. A top-k result never proves the entire corpus satisfies
-a reader's row filter. The query still records incomplete membership
-even when every returned hit is visible.
+checks each returned corpus identity against the declared source.
+Once inherited audiences activate, the resolver records the sorted,
+distinct table identities in the publication fingerprint and manifest.
+If any search lacks evidence, the producer cannot pass a partial set of
+permissions to a descendant. Mixed source kinds, generated indexes and
+additional query stages still require independent evidence.
 
-The stripped Debug CLI passed the directory case and two encrypted Raft
-cases. On the protected replica, the source and its descendant both
-recorded the same corpus before and after restart. The unrestricted
-reader saw the descendant, lost access when a filter was added and
-regained access after removal. The second encrypted case added a
-predicate outside the supported proof. Its descendant was withheld even
-from the administrator. Mixed producers, generated indexes and requests
-with additional stages still require independent source evidence.
+A top-k result never proves the entire corpus satisfies a reader's row
+filter. The query records incomplete membership even when every returned
+hit is visible. A descendant requires unfiltered access to every corpus.
 Earlier manifests without that evidence cannot be upgraded by a read.
+
+The stripped Debug CLI passed one directory and six encrypted Raft
+ranked snapshot cases. The encrypted runs covered an unfiltered match,
+term and Boolean filters, an unsupported predicate, two proven sources,
+and one proven plus one unproven source. Tests checked access after
+restart and grant changes. A reader missing the second table grant
+could still read public descendant fields, but could neither retrieve
+the digest nor query its generated index through an alias.
 
 Ranked search checks generated fields requested for highlights, grouped
 matches and source and unit ancestors independently of the top-level

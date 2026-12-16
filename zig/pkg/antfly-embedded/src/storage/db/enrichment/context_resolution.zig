@@ -360,6 +360,16 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             }
         }
     }
+    // Negotiate once per producer. Only a complete set of ranked sources
+    // can establish a corpus-only audience without generated input captures.
+    const attest_ranked = blk: {
+        if (bindings.items.len == 0 or host.artifact_inputs_fn == null) break :blk false;
+        const ready = host.artifact_inputs_ready_fn orelse break :blk false;
+        for (bindings.items) |bound| {
+            if (bound.source.kind != .search or bound.source.artifact_names.len != 0 or bound.unsatisfiable) break :blk false;
+        }
+        break :blk try ready(host.ptr, a);
+    };
     var resolved = try a.alloc(ctx.ResolvedSource, bindings.items.len);
     var inputs = std.ArrayListUnmanaged(store.ManifestInput).empty;
     var queries = std.ArrayListUnmanaged(store.ManifestQuery).empty;
@@ -446,13 +456,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                 resolved[i] = .{ .bound = bound, .members = members, .ordered = true };
             },
             .search => {
-                // Only a single primary-field retrieval can establish its entire
-                // input set this way. Keep mixed producers on the conservative path.
-                const attest = bindings.items.len == 1 and source.artifact_names.len == 0 and
-                    host.artifact_inputs_fn != null and host.artifact_inputs_ready_fn != null and
-                    !bound.unsatisfiable and try host.artifact_inputs_ready_fn.?(host.ptr, a);
-                const members = try resolveSearch(a, alloc, reader, bound, &audience, capture_row_images, attest);
-                if (attest and audience.complete) reader.artifact_inputs_fn = host.artifact_inputs_fn;
+                const members = try resolveSearch(a, alloc, reader, bound, &audience, capture_row_images, attest_ranked);
                 for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision(), .row_digest = m.row_digest });
                 try queries.append(a, .{
                     .source = source_name,
@@ -467,6 +471,10 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             },
         }
     }
+    // A partial list would make an unproven search look qualified to a
+    // downstream producer. Preserve the legacy absence of evidence instead.
+    if (attest_ranked and !audience.complete) audience.identities.clearRetainingCapacity();
+    const record_audience = reader.artifact_inputs_fn != null or (attest_ranked and audience.complete);
     var rendered = try ctx.renderAlloc(alloc, resolved);
     errdefer {
         var r = rendered;
@@ -496,7 +504,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             return std.mem.lessThan(u8, lhs, rhs);
         }
     }.lessThan);
-    if (reader.artifact_inputs_fn != null and (inherited.len != 0 or !audience.complete)) {
+    if (record_audience and (inherited.len != 0 or !audience.complete)) {
         // The generation digest must change even when a new source has
         // reproduced exactly the same bytes. Otherwise reuse would keep
         // the previous output's weaker publication audience.
@@ -547,7 +555,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         .queries = queries.items,
         .absent = absent.items,
         .frontier = frontier.items,
-        .inherited_source_table_ids = if (reader.artifact_inputs_fn != null and !audience.complete)
+        .inherited_source_table_ids = if (record_audience and !audience.complete)
             try std.mem.concat(a, []const u8, &.{ inherited, &.{store.incomplete_inherited_audience} })
         else
             inherited,

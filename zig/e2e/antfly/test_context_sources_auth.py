@@ -1169,18 +1169,22 @@ def test_artifact_row_filter_checks_bound_source_image(
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    ("derived_artifact_auth_api", "additional_predicate"),
+    ("derived_artifact_auth_api", "predicate"),
     [
-        ("directory", False),
-        ("encrypted-volume", False),
-        ("encrypted-raft", False),
-        ("encrypted-raft", True),
+        ("directory", "none"),
+        ("encrypted-volume", "none"),
+        ("encrypted-raft", "none"),
+        ("encrypted-raft", "term"),
+        ("encrypted-raft", "boolean"),
+        ("encrypted-raft", "unproven"),
+        ("encrypted-raft", "multiple"),
+        ("encrypted-raft", "partial"),
     ],
     indirect=["derived_artifact_auth_api"],
 )
 def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     derived_artifact_auth_api: AuthApi,
-    additional_predicate: bool,
+    predicate: str,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
     api = derived_artifact_auth_api
@@ -1200,12 +1204,21 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             "indexes": {"public_search": {"type": "full_text", "field": "statement"}},
         },
     )
+    # When filtering, a higher-scoring hit from another organization must
+    # be removed before the limit. The reader still needs the whole corpus.
+    other_title = (
+        "unrelated corpus member" if predicate == "none" else "horizon horizon"
+    )
     api.batch_write(
         "ranked_inputs",
         {
             "inserts": {
-                "visible": {"org": "one", "title": "horizon visible member"},
-                "other": {"org": "two", "title": "unrelated corpus member"},
+                "visible": {
+                    "org": "one",
+                    "org-id": "one",
+                    "title": "horizon visible member",
+                },
+                "other": {"org": "two", "org-id": "two", "title": other_title},
             },
             "sync_level": "full_index",
         },
@@ -1216,19 +1229,48 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         "full_text_search": {"field": "title", "match": "horizon"},
         "limit": 1,
     }
-    if additional_predicate:
+    if predicate in ("term", "multiple", "partial"):
         ranking["filter_query"] = {"term": {"org": "one"}}
+    elif predicate == "boolean":
+        ranking["filter_query"] = {
+            "conjuncts": [
+                {"field": "org", "term": "one"},
+                {"term": {"org": "one"}},
+            ],
+        }
+    elif predicate == "unproven":
+        ranking["filter_query"] = {"term": {"org-id": "one"}}
+    sources = {"ranked": {"query": ranking, "fields": ["title"]}}
+    multiple = predicate in ("multiple", "partial")
+    if multiple:
+        api.create_table(
+            "ranked_articles",
+            {
+                "num_shards": 1,
+                "indexes": {"titles": {"type": "full_text", "field": "title"}},
+            },
+        )
+        api.batch_write(
+            "ranked_articles",
+            {
+                "inserts": {
+                    "article": {"org-id": "one", "title": "moon reference article"}
+                },
+                "sync_level": "full_index",
+            },
+        )
+        second = {
+            "table": "ranked_articles",
+            "full_text_index": "titles",
+            "full_text_search": {"field": "title", "match": "moon"},
+            "limit": 1,
+        }
+        if predicate == "partial":
+            second["filter_query"] = {"term": {"org-id": "one"}}
+        sources["articles"] = {"query": second, "fields": ["title"]}
     registered = api.put(
         "/tables/ranked_outputs/artifacts/brief/enrichment",
-        _enrichment(
-            echo_generator,
-            {
-                "ranked": {
-                    "query": ranking,
-                    "fields": ["title"],
-                }
-            },
-        ),
+        _enrichment(echo_generator, sources),
     )
     assert registered["context_sources"]["ranked"]["tracking"] == "snapshot"
     api.batch_write(
@@ -1280,6 +1322,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         (table, "read")
         for table in ("ranked_inputs", "ranked_outputs", "ranked_descendants")
     ]
+    if multiple:
+        missing = "ranked_missing_reader"
+        _create_user(api, missing, grants)
+        grants = [*grants, ("ranked_articles", "read")]
     _create_user(api, reader, grants)
     _create_user(api, unfiltered, grants)
     api.put(
@@ -1367,23 +1413,24 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         previous="public_search",
     )
 
-    def assert_digest_hidden():
+    def assert_digest_hidden(expected_status=404):
         visible = api.get(base + "?fields=body,_artifacts")
         assert visible["body"] == "public descendant"
         assert "digest" not in visible.get("_artifacts", {})
         assert (
             api.request_raw("GET", base + "/artifacts/digest/dependencies").status_code
-            == 404
+            == expected_status
         )
 
-    # The extra predicate is outside the primary-index proof. Under
-    # inherited audiences a missing proof must deny even an administrator.
-    check_unfiltered = (
-        assert_ranked_denied if additional_predicate else assert_ranked_allowed
-    )
+    # A non-simple field name cannot establish a primary-only proof.
+    # Inherited audiences must then deny even an administrator.
+    unproven = predicate in ("unproven", "partial")
+    check_unfiltered = assert_ranked_denied if unproven else assert_ranked_allowed
     assert _wait_until(
         lambda: any(
-            "public descendant" in prompt and "horizon visible member" in prompt
+            "public descendant" in prompt
+            and "horizon visible member" in prompt
+            and (not multiple or "moon reference article" in prompt)
             for prompt in echo_generator.inputs
         ),
         timeout=30,
@@ -1395,22 +1442,26 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             api._server.restart()
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
         if isinstance(api, _EncryptedArtifactApi):
-            corpus = f"srv:{api.get('/tables/ranked_inputs')['table_id']}"
+            corpora = [f"srv:{api.get('/tables/ranked_inputs')['table_id']}"]
+            if multiple:
+                corpora.append(f"srv:{api.get('/tables/ranked_articles')['table_id']}")
+                corpora.sort()
             output = f"srv:{api.get('/tables/ranked_outputs')['table_id']}"
             publication = api.get(origin_report)["versions"][-1]
             assert not publication.get("inherited_rows")
-            assert not publication["queries"][0]["complete"]
-            if additional_predicate:
+            assert len(publication["queries"]) == len(corpora)
+            assert not any(q["complete"] for q in publication["queries"])
+            if unproven:
                 assert not publication.get("inherited_source_table_ids")
             else:
-                assert publication["inherited_source_table_ids"] == [corpus]
+                assert publication["inherited_source_table_ids"] == corpora
                 descendant = api.get(base + "/artifacts/digest/dependencies")[
                     "versions"
                 ][-1]
-                assert descendant["inherited_source_table_ids"] == [corpus]
+                assert descendant["inherited_source_table_ids"] == corpora
                 assert descendant["inputs"][0]["table_id"] == output
                 assert not descendant.get("inherited_rows")
-        if additional_predicate:
+        if unproven:
             assert_ranked_denied()
             assert_digest_hidden()
         else:
@@ -1422,6 +1473,13 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 timeout=30,
             ), api._server.debug_logs()
             assert api.get(base + "/artifacts/digest/dependencies")["versions"]
+        if multiple:
+            _as(api, missing, missing)
+            assert_ranked_denied()
+            # Explicit source grants are checked before returning a report.
+            # Without an attested audience the digest itself is withheld.
+            assert_digest_hidden(expected_status=404 if unproven else 403)
+            assert api.request_raw("GET", origin_report).status_code == 403
         _as(api, unfiltered, unfiltered)
         if not restart:
             check_unfiltered()

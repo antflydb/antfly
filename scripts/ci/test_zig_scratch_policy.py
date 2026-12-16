@@ -104,7 +104,9 @@ REVIEWED = [
 ]
 
 
-def operations(source, methods=WRITERS, *, receiver=None, check_binding=False):
+def operations(
+    source, methods=WRITERS, *, receiver=None, check_binding=False, writes_only=()
+):
     if not any(name in source for name in methods | {"protect_pages"}):
         return
     ts = tokens(source)
@@ -130,6 +132,8 @@ def operations(source, methods=WRITERS, *, receiver=None, check_binding=False):
             if token.value == "writer" and (
                 i + 1 >= len(ts) or ts[i + 1].value != "(" or pairs[i + 1] == i + 2
             ):
+                continue
+            if token.value in writes_only and ts[i + 1].value != "=":
                 continue
             if receiver and (i < 2 or ts[i - 2].value != receiver):
                 continue
@@ -957,6 +961,36 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         self.assertEqual(attempt.count("returnresults"), 1)
         self.assertTrue(attempt.endswith("trygrants.revalidate(alloc);returnresults;"))
+
+    def test_ranked_source_evidence_stays_on_the_trusted_host_path(self):
+        # Only the routed host can attest to the physical index generations.
+        # The wire decoder may carry this evidence into resolution. Other
+        # page sources (including ordinary graph hydration) must omit it.
+        evidence = "ranked_primary_table_id"
+        encode = "encodeRankedPageAlloc"
+        fields = {evidence, encode}
+        observed = []
+        for tree in ("antfly/src", "antfly-embedded/src"):
+            for path in (ROOT / tree).rglob("*.zig"):
+                source = path.read_text()
+                if not any(field in source for field in fields):
+                    continue
+                for owner, name in operations(source, fields, writes_only={evidence}):
+                    if name in fields:
+                        observed.append(
+                            (path.relative_to(ROOT).as_posix(), owner, name)
+                        )
+        self.assertCountEqual(
+            observed,
+            [
+                ("antfly/src/api/context_host.zig", "hitsPageAlloc", encode),
+                (
+                    "antfly-embedded/src/storage/db/context_host_json.zig",
+                    "pageFrom",
+                    evidence,
+                ),
+            ],
+        )
 
     def test_new_distributed_requests_require_authorization_review(self):
         api = ROOT / "antfly/src/api"

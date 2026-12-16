@@ -12571,6 +12571,23 @@ pub const DataServer = struct {
         return out;
     }
 
+    fn contextQueryTable(ptr: *anyopaque, a: std.mem.Allocator, id: u64, filtered: bool) !antfly.public_api.context_host.TableInfo {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var snapshot = try self.write_source.catalog.adminSnapshot();
+        defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
+        for (snapshot.tables) |t| {
+            if (t.table_id != id) continue;
+            const indexes = @import("antfly_local_sources").api_full_text_indexes;
+            return .{
+                .table_id = id,
+                .name = try a.dupe(u8, t.name),
+                .indexes_json = try a.dupe(u8, t.indexes_json),
+                .primary_text_index = if (filtered) try indexes.selectPublishedFullTextIndexNameAlloc(a, t.schema_json, t.read_schema_json, t.indexes_json, t.full_text_read_index) else null,
+            };
+        }
+        return error.ContextSourceTableUnavailable;
+    }
+
     fn contextReads(ptr: *anyopaque) antfly.public_api.TableReadSource {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         return self.read_source.source();
@@ -14723,6 +14740,7 @@ pub const DataServer = struct {
             .groups_fn = contextGroups,
             .group_for_key_fn = contextGroupForKey,
             .tables_fn = contextTables,
+            .query_table_fn = contextQueryTable,
             .reads_fn = contextReads,
             .collect = .{ .collect_fn = contextCollect },
             .parse_query_fn = contextParseQuery,
