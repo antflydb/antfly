@@ -1675,6 +1675,13 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     else
         null;
     host.voter.catalog.allow_reallocation = options.profile.repair_placements;
+    var cdc_payload = try @import("cdc_payload_store.zig").Binding.open(alloc, options.api, null);
+    defer cdc_payload.deinit(alloc);
+    if (cdc_payload.store != null) host.voter.catalog.source_reseed_authorizer = .{
+        .manager = options.api.user_manager,
+        .auth_enabled = options.api.auth_enabled,
+    };
+
     const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
     const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api);
     defer restore.close();
@@ -1685,13 +1692,11 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const admin_uri = try server.baseUri(alloc);
     defer alloc.free(admin_uri);
     std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-    return runCatalog(server, io, supervisor, signals, options);
+    return runCatalog(server, io, supervisor, signals, options, cdc_payload.store);
 }
 
-fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions) !void {
+fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions, cdc_payload: ?@import("../api/source_payload_retention.zig").Store) !void {
     const Runtime = @TypeOf(server.*);
-    var cdc_payload = try @import("cdc_payload_store.zig").Binding.open(server.alloc, options.api, null);
-    defer cdc_payload.deinit(server.alloc);
     var active = false;
     var relation_at_ns: u64 = 0;
     var prefer_relation_gc = false;
@@ -1714,7 +1719,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
             try workers.concurrent(io, Runtime.runRelationalIndexPublication, .{ server, io });
             try workers.concurrent(io, Runtime.runLogicalPublication, .{ server, io });
-            if (cdc_payload.store) |store|
+            if (cdc_payload) |store|
                 try workers.concurrent(io, Runtime.runNativeReplicationSources, .{ server, io, options.root, options.api, store });
             try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
             if (server.host.profile.runsSuccessorWorker())

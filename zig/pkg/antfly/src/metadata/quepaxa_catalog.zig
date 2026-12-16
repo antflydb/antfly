@@ -223,6 +223,7 @@ pub fn Group(comptime Peer: type) type {
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
+        source_reseed_authorizer: ?@import("antfly_local_sources").api_stored_destination_authorization.Authorizer = null,
         allow_five_voter_shards: bool = false,
         initial_placement_backend: ?placement.Backend = null,
         allow_reallocation: bool = false,

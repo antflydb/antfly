@@ -12505,50 +12505,8 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn awaitNativeReplicationSourceReseed(self: *MetadataHttpService, a: std.mem.Allocator, table: metadata_table_manager.TableRecord, ordinal: u32) !void {
-        const control = @import("source_control.zig");
         const context: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 24 * std.time.ns_per_s };
-        try self.ensureLinearizableReadWithContext(context);
-        const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const source_status = (try store.getReplicationSourceStatus(a, self.metadata_group_id, table.table_id, ordinal)) orelse return;
-        defer metadata_table_manager.freeReplicationSourceStatus(a, source_status);
-        const handover = std.mem.eql(u8, source_status.phase, control.legacy_handover_phase);
-        if (handover)
-            _ = try self.ensureTableTopologyProtocolReadyWithContext(context, control.scoped_stream_lifecycle_protocol_version);
-        if (!handover and !control.isNativeBootstrapPhase(source_status.phase)) return;
-        if ((!handover and !std.mem.eql(u8, source_status.phase, control.native_bootstrap_prepared_phase)) or
-            !std.meta.eql(source_status.native_bootstrap_catalog_digest, control.nativeBootstrapCatalogDigest(table)))
-            return error.TableTransitionActive;
-
-        const definition = try control.definitionDigest(a, table.replication_sources_json, ordinal);
-        const id = control.nativeBootstrapSourceId(table.table_id, ordinal, definition);
-        const catalog_digest = control.digest(table.replication_sources_json);
-        const provider = try control.nativeSourceProviderBinding(source_status);
-        while (platform_time.monotonicNs() < context.deadline_ns.?) {
-            const raw = try control.readOnService(self, a, table.table_id, id, context);
-            defer a.free(raw);
-            var parsed = try control.parse(a, raw);
-            defer parsed.deinit();
-            const state = parsed.value;
-            const scope = state.scope orelse return error.TableTransitionActive;
-            if (!std.meta.eql(scope.definition, definition) or !std.meta.eql(scope.provider, provider) or
-                state.native_bootstrap_checkpoint == null) return error.TableTransitionActive;
-            if (state.retired and !control.hasWork(state)) return;
-            if (!state.closing and state.pending == null and state.outstanding.len == 0 and state.artifact_control.?.current == null) {
-                control.mutateOnService(self, a, .{
-                    .table_id = scope.table_id,
-                    .source_id = scope.source_id,
-                    .expected_revision = state.revision,
-                    .expected_binding = scope.identity(),
-                    .expected_catalog_digest = catalog_digest,
-                    .mutation = .{ .close = {} },
-                }, context) catch |err| switch (err) {
-                    error.SourceControlConflict, error.MetadataMutationOutcomeUnknown => {},
-                    else => return err,
-                };
-            }
-            platform_time.sleepNs(100 * std.time.ns_per_ms);
-        }
-        return error.TableTransitionActive;
+        return @import("native_source_stream.zig").awaitReseedRetirement(self, a, table, ordinal, context);
     }
 
     pub fn ensureNativeSourceWork(self: *MetadataHttpService, context: api_operation.RequestContext) !void {

@@ -2237,7 +2237,6 @@ pub const MetadataHttpServer = struct {
         try self.registerTableLifecycleMutations(server);
         try self.registerTableDefinitionMutations(server);
         try server.post(table_path ++ routes.Routes.internal_table_restore_suffix, httpx.Handler.bind(self, metadataRestoreTable));
-        try server.post(table_path ++ routes.Routes.internal_table_replication_sources_infix ++ ":source_ordinal" ++ routes.Routes.internal_table_reseed_exact_cutover_suffix, httpx.Handler.bind(self, metadataReseedReplicationSourceExactCutover));
         try self.registerTableTopologyMutations(server);
     }
 
@@ -4082,6 +4081,10 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerTableDefinitionMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
         const path = routes.Routes.internal_tables_prefix ++ ":table_name";
+        try server.post(
+            path ++ routes.Routes.internal_table_replication_sources_infix ++ ":source_ordinal" ++ routes.Routes.internal_table_reseed_exact_cutover_suffix,
+            httpx.Handler.bind(self, metadataReseedReplicationSourceExactCutover),
+        );
         try server.put(path ++ routes.Routes.internal_table_definition_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinition));
         try server.put(path ++ routes.Routes.internal_table_definition_stamped_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinitionStamped));
         try server.put(path ++ routes.Routes.internal_table_schema_suffix, httpx.Handler.bind(self, metadataUpdateTableSchema));
@@ -4599,7 +4602,9 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataReseedReplicationSourceExactCutover(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
+        const raw_table = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
+        const table_name = http_route_helpers.decodePercentEncodedPathComponentAlloc(ctx.allocator, raw_table) catch return ctx.status(400).text("invalid table name");
+        defer ctx.allocator.free(table_name);
         const raw_source_ordinal = requiredParam(ctx, "source_ordinal") catch return ctx.status(400).text("invalid replication source");
         const source_ordinal = std.fmt.parseInt(u32, raw_source_ordinal, 10) catch return ctx.status(400).text("invalid replication source");
         var result = self.tableOperations().reseedExactCutover(ctx.allocator, requestContext(ctx), table_name, source_ordinal) catch |err| return switch (err) {
@@ -4608,7 +4613,8 @@ pub const MetadataHttpServer = struct {
             error.TableGenerationChanged => ctx.status(409).text("table generation changed"),
             error.TableTransitionActive => ctx.status(409).text("table transition active"),
             error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
-            else => metadataReadError(ctx, err),
+            error.SourcePayloadStorageUnavailable => ctx.status(503).text("source payload storage unavailable"),
+            else => metadataMutationError(ctx, err),
         };
         defer result.deinit(ctx.allocator);
         _ = ctx.status(202);
@@ -5473,23 +5479,12 @@ fn reseedReplicationSourceExactCutoverForService(
     var snapshot = try svc.adminSnapshot();
     defer svc.freeAdminSnapshot(&snapshot);
     const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    var updated = try cloneTableWithReseededExactCutoverSource(alloc, table.*, source_ordinal);
-    const unsealed = updated.table.replication_sources_json;
-    defer alloc.free(unsealed);
+    const updated = try prepareReseededTable(alloc, table.*, source_ordinal, svc.destination_authorizer);
+    defer alloc.free(updated.table.replication_sources_json);
     errdefer {
         alloc.free(updated.slot_name);
         alloc.free(updated.publication_name);
     }
-    const authorization = @import("antfly_local_sources").api_stored_destination_authorization;
-    updated.table.replication_sources_json = try authorization.resealReplicationSourceReplacementAlloc(
-        alloc,
-        table.replication_sources_json,
-        unsealed,
-        source_ordinal,
-        table.name,
-        svc.destination_authorizer,
-    );
-    defer alloc.free(updated.table.replication_sources_json);
     // The hosted worker must be able to advance retirement while the
     // request waits. Hold its mutex only for the catalog publication.
     if (comptime ServiceType == service.MetadataHttpService) {
@@ -5509,11 +5504,36 @@ fn reseedReplicationSourceExactCutoverForService(
     };
 }
 
-const ReseededTable = struct {
+pub const ReseededTable = struct {
     table: metadata_table_manager.TableRecord,
     slot_name: []u8,
     publication_name: []u8,
 };
+
+pub fn prepareReseededTable(
+    a: std.mem.Allocator,
+    table: metadata_table_manager.TableRecord,
+    ordinal: u32,
+    authorizer: ?@import("antfly_local_sources").api_stored_destination_authorization.Authorizer,
+) !ReseededTable {
+    const updated = try cloneTableWithReseededExactCutoverSource(a, table, ordinal);
+    const unsealed = updated.table.replication_sources_json;
+    defer a.free(unsealed);
+    errdefer {
+        a.free(updated.slot_name);
+        a.free(updated.publication_name);
+    }
+    var sealed = updated;
+    sealed.table.replication_sources_json = try @import("antfly_local_sources").api_stored_destination_authorization.resealReplicationSourceReplacementAlloc(
+        a,
+        table.replication_sources_json,
+        unsealed,
+        ordinal,
+        table.name,
+        authorizer,
+    );
+    return sealed;
+}
 
 fn cloneTableWithReseededExactCutoverSource(
     alloc: std.mem.Allocator,
@@ -9500,13 +9520,13 @@ test "metadata http server accepts reseed exact cutover route" {
     var source = FakeSource{};
     var server = MetadataHttpServer.init(std.testing.allocator, .{}, source.iface());
     const reseed_params = [_]httpx.RouteParam{
-        .{ .name = "table_name", .value = "docs" },
+        .{ .name = "table_name", .value = "table%3Adocs" },
         .{ .name = "source_ordinal", .value = "1" },
     };
-    var resp = try server.executeTypedHandlerForTest(.POST, "/internal/v1/tables/docs/replication-sources/1/reseed-exact-cutover", &reseed_params, MetadataHttpServer.metadataReseedReplicationSourceExactCutover);
+    var resp = try server.executeTypedHandlerForTest(.POST, "/internal/v1/tables/table%3Adocs/replication-sources/1/reseed-exact-cutover", &reseed_params, MetadataHttpServer.metadataReseedReplicationSourceExactCutover);
     defer resp.deinit();
     try std.testing.expectEqual(@as(u16, 202), resp.status.code);
-    try std.testing.expectEqualStrings("docs", source.reseed_table_name.?);
+    try std.testing.expectEqualStrings("table:docs", source.reseed_table_name.?);
     try std.testing.expectEqual(@as(u32, 1), source.reseed_source_ordinal.?);
     try std.testing.expect(std.mem.indexOf(u8, resp.body.?, "\"slot_name\":\"fresh_slot\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp.body.?, "\"publication_name\":\"fresh_pub\"") != null);

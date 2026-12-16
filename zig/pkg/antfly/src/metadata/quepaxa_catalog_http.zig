@@ -1662,6 +1662,25 @@ fn AdapterFor(comptime Group: type) type {
             return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
         }
 
+        fn reseedReplicationSource(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, ordinal: u32) !http.ReseedExactCutoverResult {
+            const group: *Group = @ptrCast(@alignCast(raw));
+            // A mounted worker is required to finish destination retirement.
+            const authorizer = group.source_reseed_authorizer orelse return error.SourcePayloadStorageUnavailable;
+            const request: operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 24 * std.time.ns_per_s };
+            var session = CatalogMutation.init(group, request);
+            const table = (try session.tableRecord(a, name)) orelse return error.TableNotFound;
+            defer manager.freeTable(a, table);
+            const updated = try http.prepareReseededTable(a, table, ordinal, authorizer);
+            defer a.free(updated.table.replication_sources_json);
+            errdefer {
+                a.free(updated.slot_name);
+                a.free(updated.publication_name);
+            }
+            try @import("native_source_stream.zig").awaitReseedRetirement(&session, a, table, ordinal, request);
+            try retryUnapplied(&session, request, CatalogMutation.replaceTableDefinition, .{ table, updated.table });
+            return .{ .slot_name = updated.slot_name, .publication_name = updated.publication_name };
+        }
+
         fn createTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, definition: tables.CreateTableRequest) !void {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return retryUnapplied(&session, request, topology.create, .{ a, request, name, definition });
@@ -2177,6 +2196,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .update_schema = Adapter.updateSchema,
             .mutate_schema_with_context = Adapter.mutateSchema,
             .mutate_index_with_context = Adapter.mutateIndex,
+            .reseed_replication_source_exact_cutover = Adapter.reseedReplicationSource,
             .put_artifact_enrichment = Adapter.putArtifactEnrichment,
             .delete_artifact_enrichment = Adapter.deleteArtifactEnrichment,
         };

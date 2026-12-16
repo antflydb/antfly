@@ -1692,6 +1692,109 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
         assert has_name("user-1", "Alice")
 
 
+@backups.both_replication_backends
+def test_native_cdc_reseed_rotates_hosted_provider(
+    cdc_replication_spool, pg_cdc_source, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"native_cdc_reseed_{time.time_ns()}"
+    provider = pg_cdc_source["table_name"]
+    source = {
+        "type": "postgres",
+        "dsn": cdc._pg_dsn(),
+        "postgres_table": provider,
+        "key_template": "id",
+        "slot_name": pg_cdc_source["slot_name"],
+        "publication_name": pg_cdc_source["publication_name"],
+        "require_exact_cutover": True,
+    }
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "replication_sources": [source]}
+        )
+        table_id = cluster.table_ids[table]
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+
+        def catalog_view():
+            for index in range(len(cluster.metadata_admin_urls)):
+                try:
+                    return index, cluster.metadata_snapshot(index, request_timeout_s=3)
+                except (requests.ConnectionError, requests.Timeout, AssertionError):
+                    continue
+            return None
+
+        def checkpoint():
+            view = catalog_view()
+            if view is None:
+                return None
+            index, snapshot = view
+            for row in snapshot.get("replication_source_statuses", []):
+                if int(row["table_id"]) == table_id and row.get(
+                    "accepted_stream_checkpoint"
+                ):
+                    physical = next(
+                        item["name"]
+                        for item in snapshot["tables"]
+                        if int(item["table_id"]) == table_id
+                    )
+                    return index, physical, row
+            return None
+
+        before = wait_until(checkpoint, timeout_s=120)
+        assert before, cluster.debug_logs()
+        index, physical, status = before
+        if cluster.backend == "raft":
+            leader = cluster.metadata_stable_leader_id(timeout_s=20)
+            assert leader is not None, cluster.debug_logs()
+            index = leader - 1
+        reply = session.post(
+            f"{cluster.metadata_admin_urls[index]}/internal/v1/tables/"
+            f"{quote(physical, safe='')}/replication-sources/0/reseed-exact-cutover",
+            headers=backups.internal_service_headers(),
+            timeout=30,
+        )
+        assert reply.status_code == 202, (
+            reply.status_code,
+            reply.text[:160],
+            cluster.debug_logs(),
+        )
+        replacement = reply.json()
+        assert replacement["slot_name"] != status["slot_name"]
+        assert replacement["publication_name"] != status["publication_name"]
+        pg_cdc_source["cleanup_slot_names"].append(replacement["slot_name"])
+        pg_cdc_source["cleanup_publication_names"].append(
+            replacement["publication_name"]
+        )
+
+        def rotated():
+            current = checkpoint()
+            return (
+                current is not None
+                and current[2]["cutover_authority_id"] != status["cutover_authority_id"]
+            )
+
+        assert wait_until(rotated, timeout_s=120), cluster.debug_logs()
+        cdc._run_psql(f"update {provider} set name = 'Alicia' where id = 'user-1';")
+
+        def streamed():
+            for url in cluster.data_api_urls[:2]:
+                try:
+                    row = backups._lookup_doc_from_url(
+                        session, url, table, "user-1", timeout_s=3
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if row and row.get("name") == "Alicia":
+                    return True
+            return False
+
+        assert wait_until(streamed, timeout_s=75), cluster.debug_logs()
+
+
 @pytest.mark.parametrize(
     "owner_link_fault",
     ["cdc_begin", "cdc_chunk", "cdc_seal", "cdc_accepted"],
