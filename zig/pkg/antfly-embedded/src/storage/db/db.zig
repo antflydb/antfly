@@ -25842,7 +25842,8 @@ pub const DB = struct {
             matched = true;
             break;
         };
-        if (!matched and query.action != .retirement and query.action != .retirement_page and query.action != .activation) return error.InvalidGroupedSourceQuery;
+        if (!matched and query.action != .retirement and query.action != .retirement_page and
+            query.action != .activation and query.action != .activation_catalog) return error.InvalidGroupedSourceQuery;
         var overlay = @import("group_source_mutations.zig").Overlay{ .completion_root = self.root_incarnation, .allocator = owned, .reader = @import("group_source_mutations.zig").Reader.fromStore(self.core.store) };
         if (query.definition.table_incarnation != try @import("group_source_mutations.zig").tableIdentity(&overlay, self.core.identity_namespace.table_id, self.root_incarnation)) return error.InvalidGroupedSourceQuery;
         var read = try self.core.store.beginReadTxn();
@@ -25859,8 +25860,10 @@ pub const DB = struct {
         doc_identity.encodeNamespace(&command_namespace, self.core.identity_namespace);
         const output = switch (query.action) {
             .definitions => unreachable,
-            .activation => blk: {
-                if (!try self.maintenanceRequiresOrderedApply()) break :blk try a.dupe(u8, "true");
+            .activation, .activation_catalog => blk: {
+                const plan_catalog = query.action == .activation_catalog;
+                if (!try self.maintenanceRequiresOrderedApply())
+                    break :blk try a.dupe(u8, if (plan_catalog) "null" else "true");
                 const active = try @import("artifact_publication.zig").authority(&read);
                 const catalogs = try @import("artifact_inventory.zig").catalogs(&read);
                 const inventory = @import("artifact_inventory.zig");
@@ -25869,7 +25872,18 @@ pub const DB = struct {
                 // still lack the protocol needed by a newly admitted producer.
                 const required_protocol = try self.core.index_manager.artifact_semantic_cache.effectProtocolFor(owned, catalogs, status.ordered, 16);
                 const ready = if (active) |value| status.ready and status.ordered != null and status.ordered.?.effect_protocol >= required_protocol and value.epoch == status.ordered.?.epoch and std.mem.eql(u8, &value.catalog_digest, &catalogs.digest()) else false;
-                break :blk try std.json.Stringify.valueAlloc(a, ready, .{});
+                if (!plan_catalog) break :blk try std.json.Stringify.valueAlloc(a, ready, .{});
+                // An ordered DAG or catalog reconciliation owns its captured
+                // declaration until the matching physical projection is ready.
+                if (ready or try inventory.awaitingDagProjection(&read) or
+                    try @import("../../graph/dag_authority.zig").SourceFence.read(&read) != null)
+                    break :blk try a.dupe(u8, "null");
+                if (try @import("artifact_reconcile_intent.zig").load(owned, &read)) |intent| {
+                    intent.deinit();
+                    break :blk try a.dupe(u8, "null");
+                }
+                const command = try inventory.desiredCommand(owned, &read, command_namespace, catalogs, status, 16);
+                break :blk try std.json.Stringify.valueAlloc(a, command, .{});
             },
             .retirement => try std.json.Stringify.valueAlloc(a, try @import("group_source_retirement.zig").load(owned, &read, baseline.retirementGeneration(baseline.sourceGeneration(self.core.index_manager.activeSchemaVersion() orelse 0, command_namespace, self.core.byteRange().start, self.core.byteRange().end, self.root_incarnation), try self.core.index_manager.artifact_semantic_cache.get(owned, try @import("artifact_inventory.zig").catalogs(&read)))), .{}),
             .retirement_page => try std.json.Stringify.valueAlloc(a, try @import("group_source_retirement.zig").preparePage(owned, &read, baseline.retirementGeneration(baseline.sourceGeneration(self.core.index_manager.activeSchemaVersion() orelse 0, command_namespace, self.core.byteRange().start, self.core.byteRange().end, self.root_incarnation), try self.core.index_manager.artifact_semantic_cache.get(owned, try @import("artifact_inventory.zig").catalogs(&read)))), .{}),

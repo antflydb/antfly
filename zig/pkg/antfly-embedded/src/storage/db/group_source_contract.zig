@@ -143,7 +143,7 @@ pub const Command = struct {
 fn validatePartition(partition: index.Partition) !void {
     if (partition.group.len == 0 or partition.group.len > 4096 or partition.segment.len == 0 or partition.segment.len > 4096) return error.InvalidGroupedSourceCommand;
 }
-pub const QueryAction = enum { definitions, settled, readiness, partition, pending, prior, status, outbox, backfill, retirement, activation, backfill_page, retirement_page };
+pub const QueryAction = enum { definitions, settled, readiness, partition, pending, prior, status, outbox, backfill, retirement, activation, activation_catalog, backfill_page, retirement_page };
 pub const Query = struct {
     action: QueryAction,
     artifact: []const u8 = "",

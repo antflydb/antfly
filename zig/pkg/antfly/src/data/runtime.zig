@@ -7723,9 +7723,7 @@ pub const DataServer = struct {
         if (!std.mem.eql(u8, &namespace, &command.namespace) or command.definition.table_incarnation != selected.identity_namespace.table_id) return error.TopologyChanged;
         if (command.publish) |publication| if (publication.topology_epoch != route.topology_epoch) return error.TopologyChanged;
         const server = job.server;
-        const req: antfly.db.types.BatchRequest = .{ .group_source = command, .sync_level = .write };
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
-        const remaining_ns = job.budget.deadline_ns.? -| job.budget.nowNs();
         // The remote coordinator deduplicates invalidations by source and revision.
         // All source acknowledgements and coordinator state transitions are local.
         const authority: ?ShardWork = if (selected.group_id == job.group_id)
@@ -7734,6 +7732,21 @@ pub const DataServer = struct {
             null
         else
             return error.TopologyChanged;
+        const req: antfly.db.types.BatchRequest = if (command.action == .activate_catalog and authority.? != .standalone) activation: {
+            // Apply one captured catalog on every replica. Local physical
+            // index materialization can be at a different stage on each.
+            const fence = route.fence() orelse return error.TopologyChanged;
+            const query = try std.json.Stringify.valueAlloc(a, @import("antfly_local_sources").storage_db_group_source_contract.Query{
+                .action = .activation_catalog,
+                .artifact = command.artifact,
+                .definition = command.definition,
+            }, .{});
+            const raw = try readGroupSource(job, a, fence, logical, query, .read_index);
+            const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+            const planned = try std.json.parseFromSliceLeaky(?inventory.Command, a, raw, .{ .allocate = .alloc_always }) orelse return;
+            break :activation .{ .artifact_catalog = planned, .sync_level = .write };
+        } else .{ .group_source = command, .sync_level = .write };
+        const remaining_ns = job.budget.deadline_ns.? -| job.budget.nowNs();
         if (server.quepaxa_shards) |host| {
             const target = host.route(selected.group_id);
             if (target != .raft) {
