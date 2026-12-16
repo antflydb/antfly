@@ -2505,8 +2505,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn submitHistoryControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: HistoryCommand, receipt: *?types.OrderedApplyReceipt) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
-            if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null or
-                self.binding.fk_reservation != null) return error.ChangefeedCapabilityUnsupported;
+            if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null)
+                return error.ChangefeedCapabilityUnsupported;
             try fence.validate();
             if (fence.route.execution != .replicated or fence.protocol == metadata.CatalogRouteFence.decision_protocol or
                 fence.route.group_id != self.peer.log.config.group or fence.table_id != self.binding.table_id or

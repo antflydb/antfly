@@ -31,6 +31,7 @@ from test_cdc import (
     _exercise_changefeed_pressure,
     _exercise_partitioned_changefeed,
 )
+from test_relational_integrity_recovery import _schema
 from test_standalone_trusted_principal import _token
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -470,6 +471,82 @@ def _assert_completion_transaction(
     assert seen == documents
     tail = _feed_page(client, url, cursor)
     assert tail.json()["events"] == [], tail.text
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("include_parent", [False, True], ids=["child", "family"])
+def test_initial_fk_child_changefeed_streams_cascade(
+    distributed_feed_principal, three_by_three_backup_cluster, include_parent
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "feed_parent", "feed_initial_child"
+    schema = _schema(parent)
+    schema["foreign_keys"][0]["not_valid"] = True
+    base = cluster.data_api_urls[0]
+    with requests.Session() as writer, requests.Session() as reader:
+        writer.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        reader.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        for table, definition in ((parent, _schema()), (child, schema)):
+            backups._create_cluster_table_when_admitted(
+                cluster, writer, table, {"num_shards": 1, "schema": definition}
+            )
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology, cluster.debug_logs()
+            if cluster.backend == "raft":
+                cluster.wait_for_group_leader(next(iter(topology[1])))
+            assert backups._wait_for_constraints_enforced(writer, base, table), (
+                cluster.debug_logs()
+            )
+        backups._batch_cluster_docs_when_writable(
+            cluster, writer, parent, inserts={"parent": {"id": 17}}
+        )
+        admission = _changefeed_call(
+            reader,
+            "POST",
+            f"{base}/changefeeds",
+            headers={"Idempotency-Key": child},
+            json={
+                "tables": [parent, child] if include_parent else [child],
+                "start": "now",
+                "include": "rows",
+            },
+        ).json()
+        url = f"{base}/changefeeds/{admission['id']}"
+        backups._batch_cluster_docs_when_writable(
+            cluster, writer, child, inserts={"child": {"id": 17}}
+        )
+        inserted = _next_feed_page(cluster, reader, url, admission["cursor"])
+        assert [
+            (event["key"]["value"], event["after"])
+            for event in inserted.json()["events"]
+        ] == [("child", {"id": 17})]
+        cursor = inserted.headers["Antfly-Changefeed-Cursor"]
+        _changefeed_call(reader, "POST", f"{url}/ack", json={"cursor": cursor})
+
+        backups._batch_cluster_docs_when_writable(
+            cluster, writer, parent, deletes=("parent",)
+        )
+        removed = {}
+        expected = (
+            {"parent": None, "child": None} if include_parent else {"child": None}
+        )
+        for _ in expected:
+            page = _next_feed_page(cluster, reader, url, cursor)
+            removed.update(
+                (event["key"]["value"], event["after"])
+                for event in page.json()["events"]
+            )
+            cursor = page.headers["Antfly-Changefeed-Cursor"]
+            _changefeed_call(reader, "POST", f"{url}/ack", json={"cursor": cursor})
+            if removed == expected:
+                break
+        assert removed == expected
+        _changefeed_call(reader, "DELETE", url)
 
 
 @backups.both_replication_backends
