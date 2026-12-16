@@ -57,7 +57,8 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [x] Recompile distributed, API kernel, storage adapter and storage engine at `96bf09d415` and `42878d0e05`. All eight production units passed.
 - [x] Run `zig build opaque-read-session-abi-integration-test -Dstrip=true -j1 --summary all`. All seven cases passed on each branch. The separately compiled client captured revision 1, released its fence, replaced the matching row with full-index synchronization and scored the old term with the retained document. The client saw cancellation across the boundary. After release, a fresh search found the replacement. The Darwin linker warned about duplicate sanitizer symbols. Both executables completed without reported leaks.
 - [ ] Measure retained bytes for hydrated candidate rows under sustained ingestion.
-- [ ] Integrate remote readers into routed ranking. Enforce compatible projections, document ownership, per-shard identity and candidate budgets before returning results.
+- [x] Route full-text ranking through local and remote pins. Check projection, per-shard identity, candidate counts and duplicate returned keys. Bound reduction allocations and release remote statistics before advancing to the next owner.
+- [ ] Certify disjoint ranges across the full domain, including keys outside the returned page.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
@@ -1459,7 +1460,8 @@ The coordinator resolves an ordered group cover, releases operation admission
 and prepares the immutable query inputs before entering the capture phase.
 Remote owners parse the query once in the existing retained-read registry.
 Each prepared query has a distinct connection identifier, cancellation flag,
-lease deadline and 16 MiB allocation budget for request ownership. The
+lease deadline and 16 MiB allocation budget shared by the request and
+its native reader. The
 short capture owns separate controls and can be released as soon as every
 participant has pinned its local statement and validated its route. An
 abandoned response consumes registry capacity only until cleanup or expiry.
@@ -1494,3 +1496,41 @@ the remote validation operation reject the prior policy. Each participant
 must pass a final authority check after post-processing. This covers the
 storage policy transition and registry scope change. End-user access
 revocation in the provider remains a separate requirement.
+
+### Routed reduction workspace and writer progress
+
+- [x] Bound temporary allocations during row-domain reduction and verify
+  rollback on admission failure for hosted and provisioned coordinators.
+- [x] Interleave remote full-index writes with a two-owner reduction and
+  compare the old statement and the next statement.
+- [ ] Measure aggregate process residency under concurrent requests,
+  including retained owner pins and encoded responses.
+
+A row limit alone allows large projected documents to occupy the entire
+coordinator. The coordinator charges allocations for statistics, shard
+results, merging, reduction and post-processing against a 64 MiB limit per
+aggregation. Output uses the original response allocator because its
+lifetime can exceed the statement. The limit covers logical live allocations.
+Backing arenas can retain freed storage. Remote request admission and
+returned response size have separate controls. A denial by the local
+workspace returns QueryCandidateBudgetExceeded. A backing allocator
+failure propagates independently.
+
+Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`
+from zig/ on each branch. A one-byte allowance forces denial before
+delivery. The same pins must succeed with the normal allowance and
+workspace usage must return to zero with the response still readable.
+The mixed-owner fixture also pauses the second shard request after
+local scoring while a writer thread replaces the peer row eight times
+with 2 KiB of padding and waits for each full-index publication. Both
+the aggregate and hydrated row must retain 80 and then advance to 107
+on a fresh cut. This deterministic interleaving checks writer progress
+during an open statement. It does not measure throughput.
+
+Both branches passed five focused cases. Repeat the compiled
+`api-ranked-cohort-tests` binary ten times in sequence under Darwin
+`/usr/bin/time -l` with `--suite-filter 'aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners'`.
+All twenty runs passed without skips or leaks. Process peak RSS ranged
+from 105,103,360 to 107,610,112 bytes on main and 96,124,928 to
+98,631,680 bytes on v0.3.x. These measurements include two databases,
+the test runtime, read-only reopen and other checks in the same case.

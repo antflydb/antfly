@@ -104,6 +104,7 @@ const WirePeer = struct {
     const reads = @import("antfly_local_sources").api_table_read_source;
     const rpc = @import("retained_read_rpc.zig");
     const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 5, .route = .{ .group_id = 34, .range_id = 34, .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
+    publish_before_score: bool = false,
     revoke_at_delivery: bool = false,
     reject_pin: bool = false,
     db: *db_mod.DB,
@@ -137,6 +138,32 @@ const WirePeer = struct {
         var packet = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
         defer packet.deinit();
         const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = if (self.revoke_at_delivery and packet.value.operation == .ranked_validate) 2 else 1, .table_id = 7, .group_id = 34, .topology_revision = 5, .schema_version = 0 };
+        if (self.publish_before_score and packet.value.operation == .ranked_search) {
+            self.publish_before_score = false;
+            // The coordinator has already scored its local rows. Publish a
+            // series of remote replacements before the peer scores its rows.
+            const Writer = struct {
+                db: *db_mod.DB,
+                failure: ?anyerror = null,
+
+                fn run(w: *@This()) void {
+                    var buf: [4096]u8 = undefined;
+                    var padding: [2048]u8 = undefined;
+                    @memset(&padding, 'p');
+                    for (0..8) |i| {
+                        const value = std.fmt.bufPrint(&buf, "{{\"body\":\"archive\",\"n\":{d},\"pad\":\"{s}\"}}", .{ 100 + i, &padding }) catch unreachable;
+                        w.db.batch(.{ .writes = &.{.{ .key = "x", .value = value }}, .sync_level = .full_index }) catch |err| {
+                            w.failure = err;
+                            return;
+                        };
+                    }
+                }
+            };
+            var writer = Writer{ .db = self.db };
+            const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+            thread.join();
+            if (writer.failure) |err| return err;
+        }
         const bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
         errdefer a.free(bytes);
         const headers = try a.alloc(http.Header, 1);
@@ -446,6 +473,36 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
     }
 
     if (!reopen) {
+        // The old peer row has n=80. The writer reaches n=107 while
+        // both statements are still live. A fresh cut must see its final row.
+        var reduce = shard;
+        reduce.aggregations_json =
+            \\{"total":{"type":"sum","field":"n"}}
+        ;
+        peer.publish_before_score = true;
+        for ([_]i64{ 80, 107 }) |expected| {
+            var cut = try Owner.acquire(&coordinator, alloc, shard, false);
+            defer cut.deinit();
+            var budget = @import("antfly_local_sources").sql_memory_budget{ .backing = alloc, .limit = 64 << 20 };
+            const scratch = budget.allocator();
+            {
+                var info = query_api.QueryResponseMeta{};
+                defer info.deinit(scratch);
+                var rows = try routes.executeRankedCohort(scratch, &ids, reduce, &cut, &info);
+                defer rows.deinit();
+                try std.testing.expect(!peer.publish_before_score);
+                try std.testing.expectEqual(1, rows.hits.len);
+                try std.testing.expectEqualStrings("x", rows.hits[0].id);
+                const row = try std.json.parseFromSlice(std.json.Value, scratch, rows.hits[0].stored_data.?, .{});
+                defer row.deinit();
+                try std.testing.expectEqual(expected, row.value.object.get("n").?.integer);
+                try std.testing.expectEqual(1, info.aggregation_results.len);
+                try std.testing.expectEqual(@as(f64, @floatFromInt(expected)), try std.fmt.parseFloat(f64, info.aggregation_results[0].value_json.?));
+            }
+            try std.testing.expectEqual(0, budget.live);
+            try std.testing.expect(budget.peak > 0 and budget.peak <= budget.limit);
+        }
+
         // Model overlapping range placement during replacement. An owner
         // must never resolve a duplicate key by score or arrival order.
         try left.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":12}" }}, .sync_level = .full_index });
