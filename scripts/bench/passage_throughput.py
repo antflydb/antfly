@@ -370,6 +370,103 @@ def diagnostic_prefix(root, rows):
     )
 
 
+def compare_row_residency(control, candidate):
+    """Report one matched synthetic ingestion pair, never a release verdict."""
+    for field in (
+        "binary_sha256",
+        "preload_sha256",
+        "preload_manifest_sha256",
+        "preload_experiment_settings",
+        "rankings_sha256",
+        "batch",
+        "rows",
+        "preload_per_table",
+        "read_burst",
+        "read_rate_hz",
+        "payload_distribution",
+    ):
+        if not control.get(field) or control[field] != candidate.get(field):
+            raise ValueError(f"unmatched {field}")
+    for field in (
+        "read_start_after_batches",
+        "filtered",
+        "source_sharing",
+        "vector_metadata",
+    ):
+        if control[field] != candidate[field]:
+            raise ValueError(f"unmatched {field}")
+    settings = dict(control["experiment_settings"])
+    if (
+        settings.get("HOT_ROW_CHUNKS") not in (None, "0")
+        or settings.get("POSTING_ROW_DELTAS") != "1"
+        or control["preload_experiment_settings"].get("POSTING_ROW_DELTAS") != "1"
+        or not 1 <= int(settings.get("HOT_POSTING_MIB") or 0) <= 256
+    ):
+        raise ValueError("expected mapped row control with a shared posting budget")
+    settings["HOT_ROW_CHUNKS"] = "1"
+    if settings != candidate["experiment_settings"]:
+        raise ValueError("expected only row residency to change")
+    out = {}
+    for name, arm in (("control", control), ("candidate", candidate)):
+        if (
+            not arm["complete"]
+            or arm.get("error")
+            or any(arm["runtime_wire_failures"].values())
+        ):
+            raise ValueError("incomplete replacement run")
+        if (
+            arm["verified_rows"] != arm["rows"] + 2 * arm["preload_per_table"]
+            or arm["acknowledged_batches"] * arm["batch"] != arm["rows"]
+        ):
+            raise ValueError("incomplete write or restart verification")
+        if len(arm["shutdown_events"]) != 2 or any(
+            e["code"] != 0 for e in arm["shutdown_events"]
+        ):
+            raise ValueError("unclean shutdown")
+        witness = arm["continued_read_replacement"]
+        if (
+            witness["last_ack_rank"] != 1
+            or witness["reads"] < 1
+            or arm["shutdown_events"][0]["pid"] != witness["pid"]
+        ):
+            raise ValueError("missing same-process replacement witness")
+        for phase in ("serving_only", "during_build"):
+            read = arm[phase]
+            if read["arrivals"] <= 0 or read["skipped"] or read["errors"]:
+                raise ValueError("invalid scheduled reads")
+        scans = arm["build_row_cache"]
+        hits = scans["resident"]
+        if (
+            not 0 <= hits <= scans["leaves"]
+            or scans["leaves"] <= 0
+            or bool(hits) != (name == "candidate")
+        ):
+            raise ValueError("row scoring path not exercised")
+        posting = arm["checkpoint_profile"]["posting"]
+        if posting["incomplete"] or posting["failures"] or posting["canceled"]:
+            raise ValueError("incomplete posting checkpoint profile")
+        out[name] = dict(
+            resident_fraction=hits / scans["leaves"],
+            rows_s=arm["ingest_rows_per_s"],
+            write_p95_ms=arm["write_ms"]["p95"],
+            build_read_p95_ms=arm["during_build"]["success_ms"]["p95"],
+            control_read_p95_ms=arm["serving_only"]["success_ms"]["p95"],
+            catchup_s=arm["catchup_after_last_ack_s"],
+            restart_document_ms=arm["restart_probes"]["document"]["first_success_ms"],
+            published_bytes=posting["published_bytes"],
+            peak_rss_bytes=arm["peak_server_rss_bytes"],
+            arrivals=arm["during_build"]["arrivals"],
+            process_io=arm["replacement_process_io"],
+        )
+    out["candidate_over_control"] = {}
+    for key in ("rows_s", "write_p95_ms", "build_read_p95_ms", "control_read_p95_ms"):
+        values = [out[n][key] for n in ("control", "candidate")]
+        if any(not math.isfinite(v) or v <= 0 for v in values):
+            raise ValueError(f"invalid {key}")
+        out["candidate_over_control"][key] = values[1] / values[0]
+    return out
+
+
 def compare_idle(control, candidate):
     """Compare matched synthetic replacements. One pair cannot qualify defaults."""
     for field in (
@@ -473,6 +570,11 @@ def main():
     args.add_argument("incremental", type=Path)
     modes = args.add_mutually_exclusive_group()
     modes.add_argument(
+        "--row-residency",
+        action="store_true",
+        help="Compare verified synthetic native-row ingestion summaries",
+    )
+    modes.add_argument(
         "--idle-reclamation",
         action="store_true",
         help="Compare control and candidate synthetic summary JSON files",
@@ -484,8 +586,9 @@ def main():
         help="compare an equal row prefix without qualifying either run",
     )
     paths = args.parse_args()
-    if paths.idle_reclamation:
-        result = compare_idle(
+    if paths.idle_reclamation or paths.row_residency:
+        compare = compare_idle if paths.idle_reclamation else compare_row_residency
+        result = compare(
             json.loads(paths.control.read_text()),
             json.loads(paths.incremental.read_text()),
         )
