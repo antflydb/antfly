@@ -16,6 +16,27 @@ The first target covers Lite and LSM. The second exercises one and two
 resident owners and validates scalar and per-shard metadata. The third
 exercises the owner registry, transport and cancellation lifetime.
 
+### Routed ranked query validation
+
+Use the ranked cohort target above to exercise the coordinator with two
+physical databases and one loopback peer. The test resolves both leader
+orders from a prepared span and verifies cleanup after partial acquisition.
+It also checks single-field and ID-only pages, caller-specified candidate
+limits and overlapping primary keys. The ownership check detects duplicates
+among returned candidates. Compact catalog routes omit the key boundaries
+needed to certify the entire domain. Lagging multi-owner cuts remain
+unavailable pending a shared transaction frontier.
+
+The native ranked read callback requires rebuilding the storage engine,
+adapter and consumers together. Check the production units sequentially.
+
+```sh
+zig build runtime-unit-storage-engine -Dstrip=true -j1 --summary all
+zig build runtime-unit-storage-adapter -Dstrip=true -j1 --summary all
+zig build runtime-unit-api_kernel -Dstrip=true -j1 --summary all
+zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
+```
+
 ### Ranked owner handoff
 
 - [x] Capture a ranked reader at a short physical fence, reject incompatible schema, release the fence and finish a write before scoring. Both branches passed the five ranked cohort cases, including cancellation after a successful page.
@@ -25,7 +46,11 @@ exercises the owner registry, transport and cancellation lifetime.
 - [x] Check revocation during ordinary scoring and on a reused transaction. Both branches passed all five ranked cohort tests with no leaks.
 - [ ] Compile the storage engine and coordinator boundary for each branch.
 - [x] Exercise production participant callbacks against two databases. Both branches passed six consecutive failures after remote pin transfer against four registry slots, followed by successful scoring. The fixture supplies resolved routes and uses stale admission.
-- [ ] Check narrow and ID-only projection, candidate accounting and metadata rollback before delivery on both branches.
+- [x] Check single-field and ID-only projection on both owners. Both branches rejected two hits with a one-candidate limit, exposed no partial shard metadata and returned the original results with a two-candidate limit.
+- [x] Exercise acquisition from a prepared full span with local and remote group leader resolution. Both branches passed with the production encoder and router, a fixture leader map and an in-process transport.
+- [x] Reject overlapping owner candidates before merging ranked results. Two owners returning different values for the same key fail without shard metadata on both branches.
+- [x] Verify that dispatch rejects process-local filters and tie ordering before capturing any owner. Each branch passed five ranked cases and the Apache source boundary check.
+- [ ] Compile storage descriptor 47 with its adapter and consumers.
 - [ ] Integrate remote readers into routed ranking. Enforce compatible projections, document ownership, per-shard identity and candidate budgets before returning results.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 

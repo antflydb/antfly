@@ -3367,7 +3367,10 @@ pub fn encodeQueryRequestWithGraphWireMode(
     include_aggregations: bool,
     preserve_projection: bool,
 ) ![]u8 {
-    if (searchRequestHasUnserializableResolvedDocFilter(req)) return error.UnsupportedQueryRequest;
+    // Native key visibility and tie ordering are caller-owned callbacks.
+    // A remote owner cannot reconstruct either from a JSON request.
+    if (req.native_key_predicate != null or req.native_text_tie_rank != null or
+        searchRequestHasUnserializableResolvedDocFilter(req)) return error.UnsupportedQueryRequest;
     if (req.dense != null and req.dense_queries.len > 0) return error.UnsupportedQueryRequest;
     if (req.sparse != null and req.sparse_queries.len > 0) return error.UnsupportedQueryRequest;
     // Cross-table authorization is a request-local callback and has no trusted

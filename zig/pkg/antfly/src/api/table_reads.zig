@@ -3420,11 +3420,11 @@ pub const ProvisionedTableReadSource = struct {
             return @ptrCast(@alignCast(raw));
         }
 
-        pub fn participant(self: *@This()) sc.Participant(RoutedRankedPin) {
+        fn participant(self: *@This()) sc.Participant(RoutedRankedPin) {
             return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin };
         }
 
-        pub fn deinit(self: *@This()) void {
+        fn deinit(self: *@This()) void {
             std.debug.assert(self.held == null);
             if (self.prepared_remote) |*remote| remote.deinit();
             self.route.deinit(self.alloc);
@@ -5369,12 +5369,17 @@ pub const ProvisionedTableReadSource = struct {
             if (routed.local_read_source != null and
                 routed.local_read_source.?.remote_statement_fences_safe and req.aggregations_json.len == 0 and
                 !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
-                req.field_projection_json.len == 0 and req.include_stored and req.include_all_fields)
+                req.field_projection_json.len == 0 and req.include_stored == (req.include_all_fields or req.fields.len != 0))
             {
                 if (try rankedShardRequest(alloc, req)) |shard| {
                     var pins = try routed.acquireOwnerRankedCohort(alloc, table_name, &prepared, shard, consistency);
                     defer pins.deinit();
-                    return try routed.finishRankedQuery(alloc, table_name, req, group_ids, &pins, start_ns, delivery);
+                    // Local execution projects at hydration. The remote
+                    // owner projects at the wire boundary. Never apply a
+                    // positional path a second time on the merged page.
+                    var output = req;
+                    output.defer_stored_projection = false;
+                    return try routed.finishRankedQuery(alloc, table_name, output, group_ids, &pins, start_ns, delivery);
                 }
             }
             if (comptime !control_only_storage_sources) {
@@ -10042,14 +10047,14 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
     return executeRankedCohortBounded(alloc, group_ids, req, ranked, meta, std.math.maxInt(u32));
 }
 
-/// A coordinator may admit a smaller aggregate domain than the shard
-/// collection window. Charge every owner before reducing any rows.
+/// A coordinator may admit fewer candidates than the combined shard
+/// windows. Charge every owner before merging or reducing any rows.
 pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
     // Winner expansion, projection and cancellation can still fail after
     // reduction. Publish the owned metadata only with a complete page.
     var meta = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
     errdefer meta.deinit(alloc);
-    const candidate_limit = @min(requested_limit, aggregationFullResultBudget(), if (req.hierarchy_group_level == .unit) db_mod.types.max_canonical_hierarchy_total_matches else std.math.maxInt(u32));
+    const candidate_limit = @min(requested_limit, if (req.aggregations_json.len != 0) aggregationFullResultBudget() else std.math.maxInt(u32), if (req.hierarchy_group_level == .unit) db_mod.types.max_canonical_hierarchy_total_matches else std.math.maxInt(u32));
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
@@ -10089,6 +10094,10 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const aggregate = req.aggregations_json.len != 0;
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
+    // Disjoint source ranges cannot both own the same primary key.
+    // Reject ambiguous ownership before deduplication, even off page.
+    var owners: std.StringHashMapUnmanaged(void) = .empty;
+    defer owners.deinit(alloc);
     const supports_numeric = if (comptime routed_pins) false else db_mod.aggregations.NumericMetric.supports(requests);
     var numeric = false;
     var total: usize = 0;
@@ -10105,11 +10114,14 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         if (results[i].read_revision != pin.revision() or results[i].target_revision != pin.revision()) return error.CatalogGenerationChanged;
         if (!std.mem.eql(u8, results[0].read_projection orelse "", results[i].read_projection orelse ""))
             return error.CatalogGenerationChanged;
-        if (aggregate) {
-            try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
-            if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
-            total += results[i].hits.len;
-        }
+        if (aggregate) try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
+        if (routed_pins and results[i].hits.len > page.request.limit) return error.InvalidRemoteResponse;
+        if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
+        if (routed_pins) for (results[i].hits) |hit| {
+            try checkQueryDeadline(req);
+            if ((try owners.getOrPut(alloc, hit.id)).found_existing) return error.CatalogGenerationChanged;
+        };
+        total += results[i].hits.len;
     }
     try checkQueryDeadline(req);
     const full_rows = aggregate and !numeric;
@@ -32263,7 +32275,27 @@ fn implementationTests() type {
         }
 
         test "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" {
-            try @import("local_search_cohort_test.zig").rankedAggregation(RoutedRankedPin, ProvisionedTableReadSource.RankedGroup);
+            const Owner = struct {
+                pub fn acquire(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest, remote_first: bool) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
+                    var ids = if (remote_first) [_]u64{ 34, 21 } else [_]u64{ 21, 34 };
+                    var routes: [2]table_catalog.CatalogGroupRoute = undefined;
+                    for (&routes, ids) |*route, id| route.* = .{ .group_id = id, .range_id = id, .identity_namespace = .{ .table_id = 7, .shard_id = id, .range_id = id } };
+                    var span = ProvisionedTableReadSource.PreparedSpanRead{
+                        .alloc = a,
+                        .routes = &routes,
+                        .group_ids = &ids,
+                        .metadata_group_id = 1,
+                        .metadata_incarnation = null,
+                        .table_id = 7,
+                        .catalog_revision = 1,
+                        .topology_epoch = 5,
+                        .activity = null,
+                        .full_ranked_span = true,
+                    };
+                    return source.acquireOwnerRankedCohort(a, "docs", &span, shard, .stale);
+                }
+            };
+            try @import("local_search_cohort_test.zig").rankedAggregation(Owner);
         }
 
         test "aggregation completeness over pinned ranked rows reaches the bound response" {
