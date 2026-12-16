@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compare native and locked reads from repeated embedded statement tests."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import sys
+
+
+def parse(log, rate):
+    cases = {}
+    if "1 passed; 0 skipped; 0 failed; 0 leaked" not in log or "[err]" in log:
+        raise ValueError("expected one clean statement test")
+    for line in log.splitlines():
+        if "statement lite=" not in line:
+            continue
+        fields = dict(re.findall(r"(\w+)=(\w+)", line))
+        labels = tuple(fields[k] for k in ("lite", "mixed", "locked"))
+        if any(value not in ("true", "false") for value in labels):
+            raise ValueError(f"bad workload labels {labels}")
+        key = tuple(value == "true" for value in labels)
+        _, mixed, locked = key
+        if key in cases or int(fields["rate"]) != rate:
+            raise ValueError(f"duplicate case or unexpected pacing {labels}")
+        row = {
+            k: int(fields[k])
+            for k in (
+                "qps",
+                "p99_ns",
+                "writes",
+                "actual_wps",
+                "catchup_us",
+                "mismatches",
+                "peak_lag",
+                "wait_p99_us",
+                "gate_p99_us",
+                "rank_p99_us",
+            )
+        }
+        if not locked and row["mismatches"]:
+            raise ValueError(f"native mismatch {labels}")
+        if mixed != (row["writes"] > 0):
+            raise ValueError(f"unexpected writer progress {labels}")
+        cases[key] = row
+    if len(cases) != 8:
+        raise ValueError(f"expected eight workloads, got {len(cases)}")
+    return cases
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="built storage test executable")
+    parser.add_argument("directory", type=Path, help="new directory for raw logs")
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--rate", type=int, default=200)
+    args = parser.parse_args()
+    if args.rounds < 1 or args.rate < 1:
+        parser.error("rounds and rate must be positive")
+    args.directory.mkdir(parents=True)
+    env = dict(
+        os.environ,
+        ANTFLY_BENCH_STATEMENT="1",
+        ANTFLY_STATEMENT_WRITES_PER_SECOND=str(args.rate),
+    )
+    datasets = []
+    for index in range(args.rounds):
+        path = args.directory / f"round-{index + 1}.log"
+        print(path, file=sys.stderr, flush=True)
+        with path.open("w") as log:
+            subprocess.run(
+                [
+                    args.binary.resolve(),
+                    "--suite-filter",
+                    "published text query pins one document generation",
+                ],
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+        datasets.append(parse(path.read_text(), args.rate))
+
+    print(
+        "engine workload executor qps p99_ms actual_wps wait_p99_us "
+        "rank_p99_us max_lag max_catchup_us total_mismatches"
+    )
+    for key in sorted(datasets[0]):
+        lite, mixed, locked = key
+        rows = [data[key] for data in datasets]
+        values = {k: median(r[k] for r in rows) for k in rows[0]}
+        print(
+            "Lite" if lite else "LSM",
+            "mixed" if mixed else "read",
+            "locked" if locked else "native",
+            values["qps"],
+            values["p99_ns"] / 1e6,
+            values["actual_wps"],
+            values["wait_p99_us"],
+            values["rank_p99_us"],
+            max(r["peak_lag"] for r in rows),
+            max(r["catchup_us"] for r in rows),
+            sum(r["mismatches"] for r in rows),
+        )
+
+
+if __name__ == "__main__":
+    main()
