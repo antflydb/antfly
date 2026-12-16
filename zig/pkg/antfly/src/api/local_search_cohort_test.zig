@@ -554,7 +554,15 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             var warm = try Owner.acquireAt(&coordinator, alloc, shard, false, earlier.rankedFrontier(7));
             warm.deinit();
         }
-        const frontier = session.rankedFrontier(7) orelse return error.MissingFrontier;
+        try std.testing.expect(routes.publishedRankedFrontier(&session, 7, shard, .read_index) == null);
+        var published = shard;
+        published.read_mode = .published;
+        const frontier = routes.publishedRankedFrontier(&session, 7, published, .read_index) orelse return error.MissingFrontier;
+        try std.testing.expect(frontier == routes.publishedRankedFrontier(&session, 7, shard, .stale).?);
+        var barrier = published;
+        barrier.read_mode = .at_least;
+        barrier.minimum_revision = 2;
+        try std.testing.expect(routes.publishedRankedFrontier(&session, 7, barrier, .stale) == null);
         {
             try std.testing.expect(try right.executor.pauseWorker("text"));
             defer right.executor.resumeWorker("text");
@@ -563,7 +571,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, &cold));
             try std.testing.expectError(error.IndexRebuilding, Owner.acquire(&coordinator, alloc, shard, false));
             {
-                var previous = try Owner.acquireAt(&coordinator, alloc, shard, false, frontier);
+                var previous = try Owner.acquireAt(&coordinator, alloc, published, false, frontier);
                 defer previous.deinit();
                 var info = query_api.QueryResponseMeta{};
                 defer info.deinit(alloc);

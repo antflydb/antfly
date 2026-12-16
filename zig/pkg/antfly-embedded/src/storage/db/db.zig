@@ -55119,7 +55119,13 @@ pub const DB = struct {
 
     /// Raw graph artifacts have no principal-proof filtering. Keep their
     /// admission in the physical owner; policy activation drains these leases.
-    pub const RawGraphReadLease = @import("../raw_graph_read_lease.zig").Lease;
+    pub const SearchPolicyLease = @import("../raw_graph_read_lease.zig").Lease;
+    pub const RawGraphReadLease = SearchPolicyLease;
+    // The existing physical operation only admits unfiltered reads and
+    // tracks policy publication. It retains no graph or database lock.
+    pub fn beginSearchPolicyLease(self: *DB) !SearchPolicyLease {
+        return self.beginRawGraphReadLease();
+    }
     pub fn beginRawGraphReadLease(self: *DB) !RawGraphReadLease {
         const handle = if (comptime storage_engine.enabled)
             try storage_engine.call("beginRawGraphReadLease", .{self})

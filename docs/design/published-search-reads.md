@@ -194,7 +194,8 @@ Cross-process acquisition and Lake background readers remain open.
 - [ ] Coordinate ordinary distributed reads across shards. Prove rank, reduction and hydration share a compatible frontier, including partial acquisition cleanup and replacement.
 - [x] Exercise catalog revocation during a valid two-shard result through the shared grepaf client. Main `94599f91f2` suppressed hits and shard diagnostics in both output modes. Three runs also passed the inference tests for revocation before and during generation.
 - [x] Recheck distributed ranked leases at handoff after spill preparation, before typed consumption and before returning buffered JSON. Revalidate the physical policy on remote stats and search replies.
-- [ ] Cover single-owner, Lake and provider revocation during slow reads, including authorization of historical data by the current policy owner.
+- [x] Keep a live policy lease for single-owner delivery, including a separate current authority for retained data. Reject changes during spill before sending headers. Drop aggregation and database references before transport backpressure.
+- [ ] Verify Lake, public user and provider revocation during slow reads.
 
 ### Qualification and consumers
 
@@ -1633,7 +1634,10 @@ payload, reader or token is retained by the coordinator. Sessions borrow
 the digest from the generation and retirement frees it with the route.
 The physical storage descriptor is now 91 on main and 49 on v0.3.x.
 
-Only routes permitting stale reads may use the digest. Every request
+A stale route or an explicit published read may use the digest. Public
+ReadIndex admission still applies before selecting a published cut.
+Implicit strict reads, minimum revisions and retained snapshots bypass
+this optimization. Every request
 still acquires fresh leases and checks current policy, owner fences and
 the catalog cover. An advanced target changes freshness without changing
 the identity of an old publication. If any owner is behind, all members
@@ -1698,3 +1702,16 @@ Both budgets returned to zero after each page. The counters measure
 allocations through the supplied budgets. Storage snapshots, pinned
 segments, registry slots, process RSS and compaction require independent
 measurement. These are local debug runs with stripping enabled.
+
+### Single-owner delivery checks
+
+The database owning the current policy issues a short-lived authorization
+lease without taking the apply lock. Data may come from a historical
+owner. Validate the live lease and deadline at handoff, including after
+spill hydration. The compiled client exercises this lease across a write.
+Both branches passed six ranked cases and seven compiled-client cases
+with `-Dstrip=true -j1` on `antfly-api-ranked-cohort-test` and
+`opaque-read-session-abi-integration-test`. The preceding ranked fixture
+also passed ten additional serial executions per branch, each with the
+same allocation peaks and sums of 246 before and 245 after advancement.
+These repeat counts cover the two-owner workload only.

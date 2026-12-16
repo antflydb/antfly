@@ -298,9 +298,12 @@ fn verifyRankedReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeRes
     const expected_range = @TypeOf(read).rangeDigest("a", "z");
     if (!std.mem.eql(u8, &expected_range, &read.range_digest)) return error.UnexpectedRankedRange;
     if (read.publication == null) return error.MissingRankedPublication;
+    var policy = try db.beginSearchPolicyLease();
+    defer policy.release();
     mark(out, "ranked_replace");
     try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"current\"}" }}, .sync_level = .full_index });
     mark(out, "ranked_score");
+    try policy.check();
     try read.validate();
     const stats = try read.componentStats(alloc, 0);
     defer local.search_distributed_stats.deinitTextFieldStats(alloc, stats);
