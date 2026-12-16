@@ -60793,13 +60793,51 @@ pub const DB = struct {
             return true;
         }
 
-        fn aggregate(self: *TextStatement, requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor, result: *types.SearchResult) !void {
+        // The ordinary aggregation planner owns domain limits, completeness
+        // and deduplication. Its vector component reuses the exact neighbors
+        // seen during fusion instead of performing another approximate search.
+        const PinnedDomain = struct {
+            reader: *TextStatement,
+            text: db_query_search.SearchTextQueryExecutor,
+            term: types.TextQuery,
+            keys: []const []const u8,
+
+            pub fn search(self: *@This(), a: Allocator, req: types.SearchRequest) !types.SearchResult {
+                if (req.dense_queries.len == 0) return db_query_search.searchTextQuery(a, req, self.term, self.text);
+                if (req.dense_queries.len != 1 or self.keys.len > req.limit) return error.UnsupportedQueryRequest;
+                const rows = try many(self.reader, a, req, self.keys);
+                defer freeOptionalOwnedBytes(a, rows);
+                const hits = try a.alloc(types.SearchHit, self.keys.len);
+                var initialized: usize = 0;
+                errdefer {
+                    for (hits[0..initialized]) |*hit| hit.deinit(a);
+                    a.free(hits);
+                }
+                for (self.keys, rows, hits) |key, *row, *hit| {
+                    try db_query_search.checkSearchRequestDeadline(req);
+                    const body = row.* orelse return error.IndexRebuilding;
+                    hit.* = .{ .id = try a.dupe(u8, key), .stored_data = body };
+                    row.* = null;
+                    initialized += 1;
+                }
+                return .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len), .identity_read_generation = self.reader.generation };
+            }
+        };
+
+        fn aggregate(self: *TextStatement, requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor, window: ?*const VectorAggregationWindow, result: *types.SearchResult) !void {
             const plan = @import("../../api/aggregation_plan.zig");
             const a = result.alloc;
             const complete = result.hits.len < scoped.limit and plan.aggregationCanUseCurrentResult(scoped, result.*) and scoped.include_stored and (scoped.include_all_fields or scoped.defer_stored_projection);
             var collected: ?types.SearchResult = null;
             defer if (collected) |*rows| rows.deinit();
-            if (!complete) {
+            if (window) |vector| {
+                var full = plan.aggregationCollectionRequest(scoped, plan.aggregationFullResultBudget(), self.generation);
+                full.include_all_fields = true;
+                full.fields = &.{};
+                full.defer_stored_projection = false;
+                const domain = PinnedDomain{ .reader = self, .text = execution, .term = term, .keys = vector.keys orelse return error.IndexRebuilding };
+                collected = try plan.collectAggregationFullResult(a, scoped, full, domain, "hybrid statement");
+            } else if (!complete) {
                 // Expand the domain without reacquiring the catalog. All key
                 // scopes, exclusions and identity bindings survive the pass.
                 var full = try plan.aggregationFullResultRequestAtGeneration(scoped, result.*, "statement", self.generation);
@@ -60886,7 +60924,21 @@ pub const DB = struct {
     // may consult mutable index state after releasing the acquisition fence.
     // Composition owns no additional readers. Both component executors
     // borrow the same statement lifetime and fusion hydrates from its primary.
+    const VectorAggregationWindow = struct {
+        arena: Allocator,
+        keys: ?[]const []const u8 = null,
+
+        fn capture(self: *@This(), hits: []const types.SearchHit) !void {
+            if (self.keys != null) return error.UnsupportedQueryRequest;
+            if (hits.len > @import("../../api/aggregation_plan.zig").aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
+            const keys = try self.arena.alloc([]const u8, hits.len);
+            for (hits, keys) |hit, *key| key.* = try self.arena.dupe(u8, hit.id);
+            self.keys = keys;
+        }
+    };
+
     const HybridStatement = struct {
+        window: ?*VectorAggregationWindow = null,
         text_execution: db_query_search.SearchTextQueryExecutor,
         vector_execution: DenseSnapshotExecutor,
 
@@ -60900,7 +60952,11 @@ pub const DB = struct {
             return textQuery(ctx, a, req, db_query_search.simpleTextQuery(req.query) orelse return error.UnsupportedQueryRequest);
         }
         fn vector(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, knn: types.DenseKnnQuery) anyerror!types.SearchResult {
-            return db_query_search.searchDense(a, req, knn, from(ctx).vector_execution.executor());
+            const statement = from(ctx);
+            var ranked = try db_query_search.searchDense(a, req, knn, statement.vector_execution.executor());
+            errdefer ranked.deinit();
+            if (statement.window) |window| try window.capture(ranked.hits);
+            return ranked;
         }
         fn sparse(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: types.SparseKnnQuery) anyerror!types.SearchResult {
             return error.UnsupportedQueryRequest;
@@ -60957,14 +61013,16 @@ pub const DB = struct {
         if (req.aggregations_json.len != 0) {
             // A primary row is its own member. Derived members are rejected
             // after resolving the index below.
-            if (req.dense_queries.len != 0 or (req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches) return error.UnsupportedQueryRequest;
+            if ((req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches) return error.UnsupportedQueryRequest;
             shape.aggregations_json = "";
         }
         const hybrid = req.dense_queries.len == 1;
         if (hybrid) {
-            if (req.dense_queries[0].index_name.len == 0 or req.return_mode != .parent or req.profile or
+            if (req.dense_queries[0].index_name.len == 0 or (req.return_mode != .parent and req.return_mode != .member) or req.profile or
                 req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0) return error.UnsupportedQueryRequest;
             shape.dense_queries = &.{};
+            // Fusion runs entirely on the two pinned components.
+            shape.merge_config = null;
         }
         // These are parse caches only. The resolver validates their source
         // strings. Keep the original request and authorization predicate.
@@ -61101,18 +61159,20 @@ pub const DB = struct {
             .all_docs_visible = TextStatement.all,
         };
         const selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
+        var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
+        const window = if (hybrid and aggregates.len != 0) &neighbors else null;
         var result = if (vector_snapshot) |*dense_pin| blk: {
             try dense_pin.prepareReader();
             dense_pin.activate();
             defer dense_pin.deactivate();
-            var composition: HybridStatement = .{ .text_execution = execution, .vector_execution = .{ .db = self, .schema_view = reader.schema, .snapshot = dense_pin, .identity_generation = reader.generation } };
+            var composition: HybridStatement = .{ .window = window, .text_execution = execution, .vector_execution = .{ .db = self, .schema_view = reader.schema, .snapshot = dense_pin, .identity_generation = reader.generation } };
             break :blk try composition.run(a, combined);
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(request);
         if (aggregates.len != 0) {
             if (builtin.is_test) if (test_before_aggregation) |hook| hook.pause(hook.ctx);
-            try reader.aggregate(aggregates, scoped, term, execution, &result);
+            try reader.aggregate(aggregates, scoped, term, execution, window, &result);
         }
         if (request.highlight != null and result.hits.len != 0) {
             if (builtin.is_test) if (test_before_highlight) |hook| hook.pause(hook.ctx);
@@ -137633,6 +137693,126 @@ test "published text query pins public source projection across worker transport
             }
         }
     }
+}
+
+test "published text query pins hybrid aggregation on Lite" {
+    try checkHybridAggregation(true);
+}
+test "published text query pins hybrid aggregation on LSM" {
+    try checkHybridAggregation(false);
+}
+fn checkHybridAggregation(comptime lite: bool) !void {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init(if (lite) "hybrid-aggregation.aflite" else "hybrid-aggregation");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .resource_manager = &resources, .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts) else opts.table_storage = .{ .dense_embeddings = .vector_store };
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    const scoped = struct {
+        db: *DB,
+        captured: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        outcome: anyerror!void = undefined,
+        timed_out: bool = false,
+
+        fn pause(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captured.set(std.testing.io);
+            self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } }) catch {
+                self.timed_out = true;
+            };
+        }
+        fn read(self: *@This()) void {
+            DB.test_before_aggregation = .{ .ctx = self, .pause = pause };
+            defer DB.test_before_aggregation = null;
+            self.outcome = check(self.db, 1, 1, .published, false, 12);
+        }
+        fn check(database: *DB, revision: u64, target: u64, mode: @FieldType(types.SearchRequest, "read_mode"), filtered: bool, sum: f64) !void {
+            const req = types.SearchRequest{
+                .index_name = "text",
+                .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+                .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+                .read_mode = mode,
+                .minimum_revision = if (mode == .at_least) revision else null,
+                .filter_query_json = if (filtered) "{\"term\":{\"tenant\":\"allowed\"}}" else "",
+                .limit = 1,
+                .include_stored = true,
+                .include_all_fields = false,
+                .fields = &.{"page"},
+                .aggregations_json =
+                \\{"total":{"type":"sum","field":"n"}}
+                ,
+            };
+            var result = try database.search(a, req);
+            defer result.deinit();
+            try std.testing.expectEqual(@as(?u64, revision), result.read_revision);
+            try std.testing.expectEqual(@as(?u64, target), result.target_revision);
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            const row = try std.json.parseFromSlice(std.json.Value, a, result.hits[0].stored_data.?, .{});
+            defer row.deinit();
+            try std.testing.expect(row.value.object.get("n") == null);
+            try std.testing.expectEqual(@as(usize, 1), result.statement_aggregations.len);
+            try std.testing.expectEqual(sum, try std.fmt.parseFloat(f64, result.statement_aggregations[0].value_json.?));
+        }
+    };
+    // Force the text transaction to open before vector replay writes
+    // the document mappings required by the scoped vector predicate.
+    {
+        try std.testing.expect(try db.executor.pauseWorker("vec"));
+        defer db.executor.resumeWorker("vec");
+        try db.batch(.{ .writes = &.{
+            .{ .key = "a", .value = "{\"page\":\"one\",\"tenant\":\"allowed\",\"body\":\"archive\",\"n\":2,\"_embeddings\":{\"vec\":[1,0]}}" },
+            .{ .key = "b", .value = "{\"page\":\"two\",\"tenant\":\"allowed\",\"body\":\"archive\",\"n\":3,\"_embeddings\":{\"vec\":[1,0.5]}}" },
+            .{ .key = "c", .value = "{\"page\":\"three\",\"tenant\":\"other\",\"body\":\"else\",\"n\":7,\"_embeddings\":{\"vec\":[0,1]}}" },
+            .{ .key = "d", .value = "{\"page\":\"four\",\"tenant\":\"other\",\"body\":\"else\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.7]}}" },
+        }, .sync_level = .write });
+        try db.executor.waitForIndexes(1, &.{"text"});
+        const text = db.core.textIndexEntry("text").?;
+        const deadline = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+        while (true) {
+            if (text.acquireCut()) |cut| {
+                defer cut.release();
+                if (cut.revision == 1) break;
+            }
+            if (platform_time.monotonicNs() >= deadline) return error.NoAutomaticTextPublication;
+            sleepNs(std.time.ns_per_ms);
+        }
+    }
+    try db.executor.waitForIndexes(1, &.{"vec"});
+    try scoped.check(&db, 1, 1, .published, false, 12);
+    try scoped.check(&db, 1, 1, null, true, 5);
+    var held: scoped = .{ .db = &db };
+    {
+        const thread = try std.Thread.spawn(.{}, scoped.read, .{&held});
+        defer thread.join();
+        defer held.release.set(std.testing.io);
+        {
+            try held.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            try std.testing.expect(try db.executor.pauseWorker("vec"));
+            defer db.executor.resumeWorker("vec");
+            try db.batch(.{ .writes = &.{
+                .{ .key = "b", .value = "{\"page\":\"two\",\"tenant\":\"allowed\",\"body\":\"archive\",\"n\":8,\"_embeddings\":{\"vec\":[0,1]}}" },
+                .{ .key = "c", .value = "{\"page\":\"three\",\"tenant\":\"other\",\"body\":\"else\",\"n\":77,\"_embeddings\":{\"vec\":[1,0]}}" },
+            }, .sync_level = .write });
+            try db.executor.waitForIndexes(2, &.{"text"});
+            try scoped.check(&db, 1, 2, null, false, 12);
+        }
+        try db.executor.waitForIndexes(2, &.{"vec"});
+        try scoped.check(&db, 2, 2, .at_least, false, 10);
+    }
+    try held.outcome;
+    try std.testing.expect(!held.timed_out);
 }
 
 test "published text query pins aggregation rows on Lite" {

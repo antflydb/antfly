@@ -2902,8 +2902,38 @@ pub const IndexManager = struct {
             self.publishHybrid(candidate, dense);
         }
 
-        pub fn publishHybrid(self: *DenseIndex, text: *TextCut, dense: *const DenseReadSnapshot) void {
+        pub fn publishHybrid(self: *DenseIndex, text: *TextCut, dense: *DenseReadSnapshot) void {
             if (text.revision != dense.ann.sourceSequence()) return;
+            // Lite writes vector ID mappings during replay. The text cut can
+            // predate those writes even with an identical document sequence.
+            // Reuse the cut validated by captureLiteDense after replay.
+            if (dense.ann == .lite and text.snapshot != null) {
+                if (self.acquireHybrid(text.binding.instance)) |retained| {
+                    var old = retained;
+                    defer old.release(self);
+                    if (old.text.revision >= text.revision and std.meta.eql(old.text.binding, text.binding)) return;
+                }
+                const txn = dense.documentReadTxn() catch return;
+                const a = text.alloc;
+                const pair = a.create(StatementCut) catch return;
+                pair.* = .{
+                    .alloc = a,
+                    .primary = txn.forkStatementRead() catch {
+                        a.destroy(pair);
+                        return;
+                    },
+                    .snapshot = text.snapshot.?.retain(),
+                    .revision = text.revision,
+                    .identity = text.identity,
+                    .binding = text.binding,
+                };
+                defer pair.release();
+                return self.installHybrid(pair, dense);
+            }
+            self.installHybrid(text, dense);
+        }
+
+        fn installHybrid(self: *DenseIndex, text: *TextCut, dense: *const DenseReadSnapshot) void {
             const blocks = dense.source.snapshot_generation;
             while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
             var old = self.hybrid_cut;
