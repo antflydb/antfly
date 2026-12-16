@@ -19,7 +19,7 @@
 const std = @import("std");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 
-pub const Attestation = @import("owner_root_attestation.zig").Proof("antfly/initial-child-root-receipt/v1");
+pub const Attestation = @import("owner_root_attestation.zig").Proof(.initial_child);
 pub const pq_required_marker = "mldsa87";
 const pq_key_prefix = "metadata:";
 const pq_key_suffix = ":initial-child-mldsa87";

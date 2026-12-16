@@ -25,12 +25,12 @@ const identity = local.storage_db_doc_identity_namespace;
 const signing = local.storage_db_root_signing_identity;
 const enrollment = @import("store_root_enrollment.zig");
 const Digest = [32]u8;
-const pq_context = "antfly/native-restore-acceptance/mldsa87/v1";
-const pq_base64 = std.base64.standard_no_pad;
+const pq_context = detached.Family.restore.context();
+const detached = @import("hybrid_proof.zig").detached;
 const Sha384 = std.crypto.hash.sha2.Sha384;
 
 const PqProof = struct {
-    signature: [pq_base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8,
+    signature: detached.EncodedSignature,
 
     pub fn nativeJsonStringify(self: PqProof, writer: anytype) @TypeOf(writer.*).Error!void {
         try writer.beginObject();
@@ -42,9 +42,7 @@ const PqProof = struct {
     pub const jsonStringify = nativeJsonStringify;
 
     fn decode(self: *const PqProof) !signing.PqSignature {
-        var raw: signing.PqSignature = undefined;
-        pq_base64.Decoder.decode(&raw, &self.signature) catch return error.InvalidRestoreStaging;
-        return raw;
+        return detached.decodeSignature(&self.signature) catch return error.InvalidRestoreStaging;
     }
 };
 
@@ -148,10 +146,7 @@ pub const Acceptance = struct {
         try self.verify();
         if (root.root_incarnation != self.proof.identity.root_incarnation or
             !std.crypto.timing_safe.eql(Digest, root.key_id, enrolled_key_id)) return error.InvalidGenerationPublication;
-        const raw = try root.sign(&(try self.pqTranscript(enrolled_key_id)), pq_context);
-        var proof: PqProof = undefined;
-        _ = pq_base64.Encoder.encode(&proof.signature, &raw);
-        self.native_restore_mldsa87 = proof;
+        self.native_restore_mldsa87 = .{ .signature = try detached.Family.restore.sign(root, &try self.pqTranscript(enrolled_key_id)) };
     }
 
     /// The verifier must come from the enrollment for this receipt's physical root.
@@ -160,7 +155,7 @@ pub const Acceptance = struct {
         const pq = &(self.native_restore_mldsa87 orelse return error.InvalidGenerationPublication);
         const key_id = signing.pqKeyId(public);
         const raw = try pq.decode();
-        signing.verifyPq(public, &(try self.pqTranscript(key_id)), pq_context, &raw) catch
+        detached.Family.restore.verifyRaw(public, &try self.pqTranscript(key_id), &raw) catch
             return error.InvalidGenerationPublication;
     }
 

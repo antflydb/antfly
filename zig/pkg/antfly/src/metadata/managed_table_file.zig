@@ -45,17 +45,13 @@ pub const Placement = struct {
     }
 };
 
-const proofs = @import("managed_attestation.zig");
+const proofs = @import("hybrid_proof.zig").detached;
 const EncodedSignature = proofs.EncodedSignature;
-const encodeSignature = proofs.encodeSignature;
-const verifySignature = proofs.verifySignature;
 
 pub const Acknowledgment = struct {
     file: keys.ManagedFileProof,
     root: RootProof,
     mldsa87: ?EncodedSignature = null,
-
-    const context = "antfly/managed-table/accepted-install/mldsa87/v1";
 
     pub fn nativeJsonSkipField(self: *const Acknowledgment, comptime field: []const u8) bool {
         return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
@@ -71,8 +67,7 @@ pub const Acknowledgment = struct {
         if (pq.root_incarnation != self.root.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
         const digest = self.file.installedDigest();
         try self.root.verify(digest);
-        const signature = try pq.sign(&try self.root.commitment(digest), context);
-        self.mldsa87 = encodeSignature(&signature);
+        self.mldsa87 = try proofs.Family.install.sign(pq, &try self.root.commitment(digest));
     }
 
     pub fn verifyEnrollment(self: *const Acknowledgment, public: ?*const signing.PqPublicKey, mode: enum { fresh, retained }) !void {
@@ -82,7 +77,7 @@ pub const Acknowledgment = struct {
             if (mode == .fresh and public != null) return error.Forbidden;
             return;
         });
-        try verifySignature(encoded, public orelse return error.Forbidden, &try self.root.commitment(digest), context);
+        try proofs.Family.install.verify(public orelse return error.Forbidden, &try self.root.commitment(digest), encoded);
     }
 
     /// Read the selected native file and field wrappers through their mounted
@@ -246,7 +241,7 @@ pub const OfferRequest = struct {
         var result: ReservationOffer = .{ .plan = plan, .signature = try root.sign(&digest) };
         if (pq) |signer| {
             const message = countersignatureMessage(digest, result.signature, signer.key_id);
-            result.mldsa87 = encodeSignature(&try signer.sign(&message, ReservationOffer.context));
+            result.mldsa87 = try proofs.Family.offer.sign(signer, &message);
         }
         return result;
     }
@@ -256,8 +251,6 @@ pub const ReservationOffer = struct {
     plan: Plan,
     signature: [64]u8,
     mldsa87: ?EncodedSignature = null,
-
-    const context = "antfly/managed-table/file-reservation-offer/mldsa87/v1";
 
     pub fn nativeJsonSkipField(self: *const ReservationOffer, comptime name: []const u8) bool {
         return std.mem.eql(u8, name, "mldsa87") and self.mldsa87 == null;
@@ -279,7 +272,7 @@ pub const ReservationOffer = struct {
             return;
         };
         const message = countersignatureMessage(hash, self.signature, signing.pqKeyId(key));
-        try verifySignature(&(self.mldsa87 orelse return error.Forbidden), key, &message, context);
+        try proofs.Family.offer.verify(key, &message, &(self.mldsa87 orelse return error.Forbidden));
     }
 
     fn digest(a: std.mem.Allocator, plan: Plan) ![32]u8 {
@@ -330,7 +323,6 @@ pub const OfferPort = struct {
 
 // Read proofs are never journaled. Their classical digest already binds
 // the endpoint, enrolled identity, reporter and all pagination/rotation fields.
-const read_context = "antfly/managed-table/catalog-read/mldsa87/v1";
 
 fn countersignatureMessage(digest: [32]u8, signature: [64]u8, key: [32]u8) [128]u8 {
     return digest ++ signature ++ key;
@@ -339,8 +331,7 @@ fn countersignatureMessage(digest: [32]u8, signature: [64]u8, key: [32]u8) [128]
 fn countersignRead(request: anytype, digest: [32]u8, root: *const signing.PqIdentity) !void {
     if (request.identity.root_incarnation != root.root_incarnation) return error.StoreRootEnrollmentChanged;
     signing.verify(request.identity.public_key, &digest, request.signature) catch return error.Forbidden;
-    const signature = try root.sign(&countersignatureMessage(digest, request.signature, root.key_id), read_context);
-    request.mldsa87 = encodeSignature(&signature);
+    request.mldsa87 = try proofs.Family.read.sign(root, &countersignatureMessage(digest, request.signature, root.key_id));
 }
 
 fn verifyRead(request: anytype, digest: [32]u8, public: ?*const signing.PqPublicKey) !void {
@@ -349,7 +340,7 @@ fn verifyRead(request: anytype, digest: [32]u8, public: ?*const signing.PqPublic
         return;
     };
     const encoded = &(request.mldsa87 orelse return error.Forbidden);
-    try verifySignature(encoded, key, &countersignatureMessage(digest, request.signature, signing.pqKeyId(key)), read_context);
+    try proofs.Family.read.verify(key, &countersignatureMessage(digest, request.signature, signing.pqKeyId(key)), encoded);
 }
 
 pub const TicketPurpose = enum { provision, bootstrap, attest_cohort, offer_file };
@@ -810,12 +801,12 @@ pub const RotationDecision = union(enum) {
     superseded,
 };
 const signing = local.storage_db_root_signing_identity;
-pub const RotationCutover = RotationProof("antfly/managed-table/rotation-cutover/v1", "antfly/managed-table/rotation-cutover/v2");
-pub const RotationSelection = RotationProof("antfly/managed-table/rotation-selection/v1", "antfly/managed-table/rotation-selection/v2");
-pub const RotationCancellation = RotationProof("antfly/managed-table/rotation-cancellation/v1", "antfly/managed-table/rotation-cancellation/v2");
+pub const RotationCutover = RotationProof("antfly/managed-table/rotation-cutover/v1", .cutover);
+pub const RotationSelection = RotationProof("antfly/managed-table/rotation-selection/v1", .selection);
+pub const RotationCancellation = RotationProof("antfly/managed-table/rotation-cancellation/v1", .cancellation);
 
-fn RotationProof(comptime legacy_domain: []const u8, comptime hybrid_domain: []const u8) type {
-    const HybridProof = @import("owner_root_attestation.zig").Proof(hybrid_domain);
+fn RotationProof(comptime legacy_domain: []const u8, comptime family: proofs.Family) type {
+    const HybridProof = @import("owner_root_attestation.zig").Proof(family);
     return struct {
         const Self = @This();
 

@@ -22,12 +22,7 @@ const placement = @import("managed_primary_placement.zig");
 const enrollment = @import("store_root_enrollment.zig");
 const signing = local.storage_db_root_signing_identity;
 const Sha384 = std.crypto.hash.sha2.Sha384;
-const Base64 = std.base64.standard_no_pad;
-const proof_context = "antfly/native-primary-readiness/receipt/v1";
-const mount_context = "antfly/native-primary-readiness/mount/v1";
-const retirement_support_context = "antfly/native-primary-retirement/support/v1";
-const retirement_applied_context = "antfly/native-primary-retirement/applied/v1";
-const restore_completion_context = "antfly/native-primary-restore/completion/v1";
+const detached = @import("hybrid_proof.zig").detached;
 
 const Purpose = union(enum) {
     prepare,
@@ -36,13 +31,13 @@ const Purpose = union(enum) {
     retirement_applied: RetirementAppliedBinding,
     restore_completion: RestoreCompletionBinding,
 
-    fn signatureContext(self: Purpose) []const u8 {
+    fn signatureFamily(self: Purpose) detached.Family {
         return switch (self) {
-            .prepare => proof_context,
-            .mount => mount_context,
-            .retirement_support => retirement_support_context,
-            .retirement_applied => retirement_applied_context,
-            .restore_completion => restore_completion_context,
+            .prepare => .native_proof,
+            .mount => .native_mount,
+            .retirement_support => .native_retirement_support,
+            .retirement_applied => .native_retirement_applied,
+            .restore_completion => .native_restore_completion,
         };
     }
 };
@@ -189,7 +184,7 @@ pub const Plan = struct {
         if (store_id != member.store_id or root.root_incarnation != member.root_incarnation or pq.root_incarnation != member.root_incarnation or
             !std.crypto.timing_safe.eql([32]u8, root.public_key, member.public_key)) return error.InvalidNativePrimaryReadiness;
         const msg = self.message(node_id, pq.key_id, purpose);
-        return Receipt.sign(node_id, root, pq, msg, purpose.signatureContext());
+        return Receipt.sign(node_id, root, pq, msg, purpose.signatureFamily());
     }
 
     /// Use an authoritative metadata transaction that reads both the current
@@ -267,12 +262,12 @@ pub const Plan = struct {
     fn verifyMember(self: *const Plan, a: std.mem.Allocator, reader: anytype, member: *const Member, receipt: *const Receipt, purpose: Purpose) !void {
         const msg = self.message(receipt.node_id, receipt.pq_key_id, purpose);
         const identity = member.claim(self.authority, receipt.pq_key_id);
-        try receipt.verifyEnrolled(a, reader, self.authority.metadata_group_id, identity, msg, purpose.signatureContext());
+        try receipt.verifyEnrolled(a, reader, self.authority.metadata_group_id, identity, msg, purpose.signatureFamily());
     }
 
     fn message(self: *const Plan, node_id: u64, pq_key_id: [32]u8, purpose: Purpose) Digest {
         var hash = Sha384.init(.{});
-        hash.update(purpose.signatureContext());
+        hash.update(purpose.signatureFamily().context());
         hash.update("\x00");
         hash.update(&self.digest);
         hashInt(&hash, u64, node_id);
@@ -573,24 +568,24 @@ pub const Receipt = struct {
     node_id: u64,
     pq_key_id: [32]u8,
     ed25519: [64]u8,
-    mldsa87: [Base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8,
+    mldsa87: detached.EncodedSignature,
 
-    pub fn sign(node_id: u64, root: signing.State, pq: *const signing.PqIdentity, msg: Digest, context: []const u8) !Receipt {
+    pub fn sign(node_id: u64, root: signing.State, pq: *const signing.PqIdentity, msg: Digest, family: detached.Family) !Receipt {
         if (node_id == 0 or root.root_incarnation != pq.root_incarnation) return error.InvalidNativePrimaryReadiness;
-        const raw = try pq.sign(&msg, context);
-        var receipt: Receipt = .{ .node_id = node_id, .pq_key_id = pq.key_id, .ed25519 = try root.sign(&msg), .mldsa87 = undefined };
-        _ = Base64.Encoder.encode(&receipt.mldsa87, &raw);
-        return receipt;
+        return .{
+            .node_id = node_id,
+            .pq_key_id = pq.key_id,
+            .ed25519 = try root.sign(&msg),
+            .mldsa87 = try family.sign(pq, &msg),
+        };
     }
 
-    pub fn verifyEnrolled(self: *const Receipt, a: std.mem.Allocator, reader: anytype, group: u64, identity: enrollment.Identity, msg: Digest, context: []const u8) !void {
+    pub fn verifyEnrolled(self: *const Receipt, a: std.mem.Allocator, reader: anytype, group: u64, identity: enrollment.Identity, msg: Digest, family: detached.Family) !void {
         if (self.node_id != identity.node_id or !std.meta.eql(identity.pq_key_id, @as(?[32]u8, self.pq_key_id)))
             return error.InvalidNativePrimaryReadiness;
         const verifier = (try confirmedVerifier(a, reader, group, identity)).public;
-        var signature: signing.PqSignature = undefined;
-        Base64.Decoder.decode(&signature, &self.mldsa87) catch return error.InvalidNativePrimaryReadiness;
         signing.verify(identity.public_key, &msg, self.ed25519) catch return error.InvalidNativePrimaryReadiness;
-        signing.verifyPq(verifier, &msg, context, &signature) catch return error.InvalidNativePrimaryReadiness;
+        family.verify(verifier, &msg, &self.mldsa87) catch return error.InvalidNativePrimaryReadiness;
     }
 };
 

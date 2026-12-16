@@ -20,9 +20,8 @@
 const std = @import("std");
 const auth = @import("fk_initial_retirement_auth.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-const base64 = std.base64.standard_no_pad;
-const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
-const page_context = "antfly/initial-fk-retirement-page/mldsa87/v1";
+const detached = @import("hybrid_proof.zig").detached;
+const EncodedSignature = detached.EncodedSignature;
 const contract = @import("fk_initial_retirement_contract.zig");
 const retirement = @import("fk_initial_retirement.zig");
 
@@ -98,10 +97,7 @@ pub const SignedPageRequest = struct {
     pub fn countersign(self: *@This(), group: u64, pq: *const signing.PqIdentity) !void {
         if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
         try self.verify();
-        const signature = try pq.sign(&try self.pqMessage(group, pq.key_id), page_context);
-        var encoded: EncodedSignature = undefined;
-        _ = base64.Encoder.encode(&encoded, &signature);
-        self.mldsa87 = encoded;
+        self.mldsa87 = try detached.Family.fk_page.sign(pq, &try self.pqMessage(group, pq.key_id));
     }
 
     pub fn verifyEnrolled(self: *const @This(), group: u64, public: ?*const signing.PqPublicKey) !void {
@@ -112,10 +108,7 @@ pub const SignedPageRequest = struct {
             return;
         };
         const encoded = &(self.mldsa87 orelse return error.Forbidden);
-        var signature: signing.PqSignature = undefined;
-        base64.Decoder.decode(&signature, encoded) catch return error.Forbidden;
-        const binding = try self.pqMessage(group, signing.pqKeyId(verifier));
-        signing.verifyPq(verifier, &binding, page_context, &signature) catch return error.Forbidden;
+        detached.Family.fk_page.verify(verifier, &try self.pqMessage(group, signing.pqKeyId(verifier)), encoded) catch return error.Forbidden;
     }
 
     pub fn sign(identity: @import("store_root_enrollment.zig").Identity, reporter_incarnation: u64, page: PageRequest, seed: [32]u8) !@This() {

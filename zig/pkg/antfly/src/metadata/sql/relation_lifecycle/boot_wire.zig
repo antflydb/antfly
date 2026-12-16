@@ -107,8 +107,8 @@ pub const Command = union(enum) {
     }
 };
 
-const base64 = std.base64.standard_no_pad;
-const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
+const detached = @import("../../hybrid_proof.zig").detached;
+const EncodedSignature = detached.EncodedSignature;
 pub const Request = struct {
     version: u8 = 1,
     metadata_group_id: u64,
@@ -128,8 +128,6 @@ pub const Request = struct {
     // lifetimes. Sign the action even when there is no image to retain.
     boot_mldsa87: ?EncodedSignature = null,
 
-    const boot_context = "antfly/sql-relation-boot/mldsa87/v1";
-
     fn bootMessage(self: *const Request, key_id: [32]u8) ![128]u8 {
         return (try self.digest()) ++ self.signature ++ key_id;
     }
@@ -137,10 +135,7 @@ pub const Request = struct {
     pub fn countersignBoot(self: *Request, pq: *const signing.PqIdentity) !void {
         if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
         try self.verify();
-        const signature = try pq.sign(&try self.bootMessage(pq.key_id), boot_context);
-        var encoded: EncodedSignature = undefined;
-        _ = base64.Encoder.encode(&encoded, &signature);
-        self.boot_mldsa87 = encoded;
+        self.boot_mldsa87 = try detached.Family.boot.sign(pq, &try self.bootMessage(pq.key_id));
     }
 
     /// Called after parse has verified the classical signature. Only the
@@ -151,10 +146,7 @@ pub const Request = struct {
             return;
         };
         const encoded = &(self.boot_mldsa87 orelse return error.InvalidSqlRelationPersistence);
-        var raw: signing.PqSignature = undefined;
-        base64.Decoder.decode(&raw, encoded) catch return error.InvalidSqlRelationPersistence;
-        const message = try self.bootMessage(signing.pqKeyId(verifier));
-        signing.verifyPq(verifier, &message, boot_context, &raw) catch return error.InvalidSqlRelationPersistence;
+        detached.Family.boot.verify(verifier, &try self.bootMessage(signing.pqKeyId(verifier)), encoded) catch return error.InvalidSqlRelationPersistence;
     }
 
     pub fn nativeJsonSkipField(self: *const Request, comptime name: []const u8) bool {
@@ -183,16 +175,12 @@ pub const Request = struct {
             else => return error.InvalidSqlRelationPersistence,
         };
         const raw = try proof.signHybrid(root, pq);
-        var encoded: EncodedSignature = undefined;
-        _ = base64.Encoder.encode(&encoded, &raw);
-        self.sql_binding_mldsa87 = encoded;
+        self.sql_binding_mldsa87 = detached.encodeSignature(&raw);
     }
 
     pub fn decodeBindingSignature(self: *const Request) !signing.PqSignature {
         const encoded = &(self.sql_binding_mldsa87 orelse return error.InvalidSqlRelationPersistence);
-        var raw: signing.PqSignature = undefined;
-        base64.Decoder.decode(&raw, encoded) catch return error.InvalidSqlRelationPersistence;
-        return raw;
+        return detached.decodeSignature(encoded) catch return error.InvalidSqlRelationPersistence;
     }
 
     pub fn digest(self: Request) ![32]u8 {

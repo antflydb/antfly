@@ -612,7 +612,7 @@ pub const CanceledRestoreRange = struct {
     intent: [32]u8,
 
     pub const max_encoded_bytes = 32 * 1024;
-    pub const drain_context = "antfly/native-primary-canceled-restore/drained-v1";
+    pub const drain_context = @import("hybrid_proof.zig").detached.Family.native_canceled_drain;
 
     pub const DrainRequest = struct {
         group_id: u64,
@@ -791,7 +791,7 @@ pub const CanceledRestoreRange = struct {
         } else if (self.fenced != null) return error.CatalogGenerationChanged;
 
         var hash = Sha384.init(.{});
-        hash.update(drain_context ++ "\x00");
+        hash.update(comptime drain_context.context() ++ "\x00");
         hash.update(&request.intent);
         var identity: [32]u8 = undefined;
         std.mem.writeInt(u64, identity[0..8], request.target.node_id, .big);
@@ -909,7 +909,7 @@ pub const Retirement = struct {
         }
     };
 
-    pub const drain_context = "antfly/native-primary-retirement/drain/v1";
+    pub const drain_context = @import("hybrid_proof.zig").detached.Family.native_retirement_drain;
 
     pub const ReclaimRequest = struct {
         data_group: u64,
@@ -1059,7 +1059,7 @@ pub const Retirement = struct {
         /// of durable fence records selected by metadata for that root.
         pub fn message(self: DrainScope, pq_key_id: [32]u8) readiness.Digest {
             var hash = Sha384.init(.{});
-            hash.update(drain_context ++ "\x00");
+            hash.update(comptime drain_context.context() ++ "\x00");
             hash.update(&Retirement.intent(self.authority, self.request.publication));
             const target = self.request.target;
             var fixed: [40]u8 = undefined;

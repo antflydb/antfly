@@ -22,10 +22,10 @@ const contract = @import("fk_initial_retirement_contract.zig");
 const root_signing_identity = @import("antfly_local_sources").storage_db_root_signing_identity;
 
 const domain = "antfly/initial-fk-retirement-ack/v1\x00";
-const pq_context = "antfly/initial-fk-retirement-ack/mldsa87/v1";
-const base64 = std.base64.standard_no_pad;
+const pq_context = detached.Family.fk_ack.context();
+const detached = @import("hybrid_proof.zig").detached;
 pub const PqPublicKey = root_signing_identity.PqPublicKey;
-const EncodedPqSignature = [base64.Encoder.calcSize(@sizeOf(root_signing_identity.PqSignature))]u8;
+const EncodedPqSignature = detached.EncodedSignature;
 pub const message_len = domain.len + contract.receipt_encoded_len;
 
 fn message(receipt: contract.Receipt) ![message_len]u8 {
@@ -70,10 +70,7 @@ pub const SignedReceipt = struct {
     pub fn signHybrid(root: root_signing_identity.State, pq: *const root_signing_identity.PqIdentity, receipt: contract.Receipt) !@This() {
         if (pq.root_incarnation != root.root_incarnation) return error.InitialFkRetirementRootChanged;
         var result = try sign(root, receipt);
-        const signature = try pq.sign(&try result.pqMessage(root.public_key, pq.key_id), pq_context);
-        var encoded: EncodedPqSignature = undefined;
-        _ = base64.Encoder.encode(&encoded, &signature);
-        result.mldsa87 = encoded;
+        result.mldsa87 = try detached.Family.fk_ack.sign(pq, &try result.pqMessage(root.public_key, pq.key_id));
         return result;
     }
 
@@ -94,11 +91,7 @@ pub const SignedReceipt = struct {
             return;
         };
         const encoded = &(self.mldsa87 orelse return error.InvalidInitialFkRetirementSignature);
-        var signature: root_signing_identity.PqSignature = undefined;
-        base64.Decoder.decode(&signature, encoded) catch return error.InvalidInitialFkRetirementSignature;
-        const binding = try self.pqMessage(registered_public_key, root_signing_identity.pqKeyId(public));
-        root_signing_identity.verifyPq(public, &binding, pq_context, &signature) catch
-            return error.InvalidInitialFkRetirementSignature;
+        detached.Family.fk_ack.verify(public, &try self.pqMessage(registered_public_key, root_signing_identity.pqKeyId(public)), encoded) catch return error.InvalidInitialFkRetirementSignature;
     }
 };
 

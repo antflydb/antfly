@@ -57,7 +57,8 @@ pub const CreationScope = struct {
 // Keep the signature outside the 4 KiB lifetime row and every copy of an
 // image in the recovery ledger. Version 2 commits to the additional proof
 // in the classical digest and in all dependent image and adoption digests.
-const pq_context = "antfly/sql-relation-native-durable-binding/mldsa87/v1";
+const binding_proof = @import("../../hybrid_proof.zig").detached.Family.binding;
+const pq_context = binding_proof.context();
 pub const pq_prefix = "\x00\x00__metadata__:system_catalog:";
 pub fn proofPrefix(buf: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, pq_prefix ++ "{d}:sql_binding_pq:", .{group});
@@ -164,14 +165,14 @@ pub const SignedBinding = struct {
         var next = self.*;
         next.version = 2;
         next = try next.sign(root);
-        const signature = try pq.sign(&try next.transcript(pq.key_id), pq_context);
+        const signature = try binding_proof.signRaw(pq, &try next.transcript(pq.key_id));
         self.* = next;
         return signature;
     }
 
     pub fn verifyPq(self: *const SignedBinding, public: *const signing.PqPublicKey, signature_bytes: *const signing.PqSignature) !void {
         try self.verify();
-        signing.verifyPq(public, &try self.transcript(signing.pqKeyId(public)), pq_context, signature_bytes) catch return error.InvalidSqlRelationPersistence;
+        binding_proof.verifyRaw(public, &try self.transcript(signing.pqKeyId(public)), signature_bytes) catch return error.InvalidSqlRelationPersistence;
     }
 
     /// Compare two already authenticated observations of a retained image.

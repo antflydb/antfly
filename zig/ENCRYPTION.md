@@ -78,9 +78,27 @@ check the identity row for each voter before including the key fingerprint.
 This adds one catalog read per voter when deriving a mount digest. The digest
 format and the enrolled keys stay unchanged.
 
+Use the [detached proof registry](pkg/antfly/src/metadata/detached_proof.zig)
+through `hybrid_proof.detached` for metadata receipts that carry a separate
+ML-DSA-87 signature. Its 21 domains cover managed files, cohorts, rotation,
+initial child roots, foreign key retirement, SQL boot and binding, CDC
+initialization, native restore, readiness and drain receipts. The seven
+native readiness and drain domains retain their original spelling. Other
+detached domains append `/mldsa87/v1`. The registry handles signing,
+verification and canonical unpadded Base64. SQL also retains raw signatures
+in the catalog. Index proofs keep their combined verifier, signature and
+evidence framing.
+
+Each adapter still verifies the classical receipt and constructs the
+transcript. It must select the family from the operation, resolve enrollment
+from trusted metadata and enforce the applicable activation or historical
+policy. Registering a domain alone does not enforce those decisions.
+
 The [architecture checks](../scripts/ci/test_zig_scratch_policy.py) cover
 these storage and query adapters, direct index signature operations and
-metadata access to physical verifier rows.
+metadata access to physical verifier rows. They also flag new direct
+ML-DSA primitive calls and inline ML-DSA domains in metadata adapters.
+Root enrollment verifies the initial key binding separately.
 The [candidate CLI checks](../scripts/test_key_dependency.py) exercise
 the reporting contract. These checks cover specific integrations.
 Broader backend and operator coverage remains open.

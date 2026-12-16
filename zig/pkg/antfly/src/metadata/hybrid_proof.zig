@@ -20,6 +20,7 @@ const std = @import("std");
 const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
 const enrollment = @import("store_root_enrollment.zig");
 const Digest = [32]u8;
+pub const detached = @import("detached_proof.zig");
 pub const Binding = struct { key_id: Digest, evidence: Digest };
 /// A policy groups proofs that share a signing grant and therefore must
 /// activate together. Enrollment comes from the catalog, never the wire.

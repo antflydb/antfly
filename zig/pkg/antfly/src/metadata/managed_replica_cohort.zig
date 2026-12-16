@@ -23,7 +23,7 @@ const birth = @import("managed_table_birth.zig");
 const protocol = @import("topology_protocol.zig");
 const A = std.mem.Allocator;
 
-const proofs = @import("managed_attestation.zig");
+const proofs = @import("hybrid_proof.zig").detached;
 
 pub const max_attestation_bytes = 10 * 1024;
 
@@ -182,8 +182,6 @@ pub const Replica = struct {
     // each voter independently of subsequent changes in live registration.
     activation_key_id: ?[32]u8 = null,
 
-    const context = "antfly/managed-table/initial-cohort/mldsa87/v1";
-
     pub fn nativeJsonSkipField(self: *const Replica, comptime field: []const u8) bool {
         return (std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null) or
             (std.mem.eql(u8, field, "activation_key_id") and self.activation_key_id == null);
@@ -201,7 +199,7 @@ pub const Replica = struct {
     pub fn countersign(self: *Replica, scope: Scope, pq: *const signing.PqIdentity) !void {
         if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
         try self.verify(try scope.digest(), scope.range.metadata_incarnation);
-        self.mldsa87 = proofs.encodeSignature(&try pq.sign(&try self.pqMessage(scope, pq.key_id), context));
+        self.mldsa87 = try proofs.Family.cohort.sign(pq, &try self.pqMessage(scope, pq.key_id));
         self.activation_key_id = pq.key_id;
     }
 
@@ -216,7 +214,7 @@ pub const Replica = struct {
         const id = self.activation_key_id orelse return error.StoreRootEnrollmentChanged;
         if (!std.crypto.timing_safe.eql([32]u8, id, signing.pqKeyId(verifier))) return error.StoreRootEnrollmentChanged;
         const message = try self.pqMessage(scope, id);
-        proofs.verifySignature(encoded, verifier, &message, context) catch return error.StoreRootEnrollmentChanged;
+        proofs.Family.cohort.verify(verifier, &message, encoded) catch return error.StoreRootEnrollmentChanged;
     }
 
     /// Opening the local keyring precedes signing. Field-key installation is

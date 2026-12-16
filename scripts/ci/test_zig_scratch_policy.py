@@ -211,7 +211,71 @@ def fresh_search_requests(source):
                 yield name
 
 
+def raw_proof_operations(source):
+    """Distinguish the four-argument primitive from receipt.verifyPq methods."""
+    methods = {"verifyPq", "signWithContext", "verifyWithContext"}
+    if not any(name in source for name in methods | {"/mldsa87/"}):
+        return
+    ts = tokens(source)
+    pairs = delimiter_pairs(ts)
+    skip = -1
+    for i, token in enumerate(ts):
+        if i <= skip:
+            continue
+        if token.kind == "identifier" and token.value == "test":
+            body = i + 1
+            if ts[body].kind == "string":
+                body += 1
+            if ts[body].value == "{":
+                skip = pairs[body]
+            continue
+        if token.kind == "string" and "/mldsa87/" in token.value:
+            yield "domain"
+        if token.value not in methods or not i or ts[i - 1].value != ".":
+            continue
+        if token.value == "verifyPq" and ts[i + 1].value == "(":
+            end = pairs[i + 1]
+            j = i + 2
+            commas = 0
+            while j < end:
+                if ts[j].value in ("(", "[", "{"):
+                    j = pairs[j]
+                elif ts[j].value == "," and j + 1 < end:
+                    commas += 1
+                j += 1
+            if commas < 3:
+                continue
+        yield token.value
+
+
 class HybridProofPolicy(unittest.TestCase):
+    def test_new_metadata_proofs_use_shared_codecs(self):
+        root = ROOT / "antfly/src/metadata"
+        direct = []
+        for path in root.rglob("*.zig"):
+            name = path.relative_to(root).as_posix()
+            if name in {"hybrid_proof.zig", "detached_proof.zig"}:
+                continue
+            direct.extend((name, op) for op in raw_proof_operations(path.read_text()))
+        # Enrollment authenticates the verifier itself before it can be used.
+        self.assertEqual(direct, [("store_root_enrollment.zig", "verifyPq")])
+
+    def test_proof_guard_handles_nested_transcripts_aliases_and_fixtures(self):
+        source = """
+            test "fixture" { try pair.signWithContext(msg, null, ctx); }
+            fn accept() !void {
+                try receipt.verifyPq(lookup(a, b, c, d), sig,);
+                const verify = keys.verifyPq;
+                try keys.verifyPq(key, digest(a, b), ctx, sig,);
+                const ctx = "antfly/new/mldsa87/v1";
+                try pair.signWithContext(msg, null, ctx);
+            }
+        """
+        self.assertEqual(
+            list(raw_proof_operations(source)),
+            ["verifyPq", "verifyPq", "domain", "signWithContext"],
+        )
+
     def test_metadata_verifier_rows_are_owned_by_enrollment_and_proof_readers(self):
         # Only enrollment writes, optional-row consistency checks and the
         # shared verifier reader should address the physical key directly.

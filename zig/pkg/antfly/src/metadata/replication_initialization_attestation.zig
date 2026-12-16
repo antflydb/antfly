@@ -19,10 +19,10 @@ const std = @import("std");
 const enrollment = @import("store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
-const pq_context = "antfly/cdc-source-initialization-ready/mldsa87/v1";
-const pq_base64 = std.base64.standard_no_pad;
+const pq_context = detached.Family.cdc.context();
+const detached = @import("hybrid_proof.zig").detached;
 const Sha384 = std.crypto.hash.sha2.Sha384;
-const EncodedPqSignature = [pq_base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
+const EncodedPqSignature = detached.EncodedSignature;
 
 pub const route = "/internal/v1/replication-snapshot-attestation";
 pub const max_request_bytes = 4096;
@@ -179,19 +179,13 @@ pub const Proof = struct {
         if (root.root_incarnation != self.identity.root_incarnation)
             return error.InvalidReplicationPayloadAdmission;
         try signing.verify(self.identity.public_key, &(try self.message()), self.signature);
-        const signature = try root.sign(&(try self.pqMessage(root.key_id)), pq_context);
-        var encoded: EncodedPqSignature = undefined;
-        _ = pq_base64.Encoder.encode(&encoded, &signature);
-        self.mldsa87 = encoded;
+        self.mldsa87 = try detached.Family.cdc.sign(root, &try self.pqMessage(root.key_id));
     }
 
     /// Call after verify, with the public key from the exact root's enrollment.
     pub fn verifyPq(self: *const @This(), public: *const signing.PqPublicKey) !void {
         const encoded = &(self.mldsa87 orelse return error.InvalidReplicationPayloadAdmission);
-        var signature: signing.PqSignature = undefined;
-        pq_base64.Decoder.decode(&signature, encoded) catch return error.InvalidReplicationPayloadAdmission;
-        signing.verifyPq(public, &(try self.pqMessage(signing.pqKeyId(public))), pq_context, &signature) catch
-            return error.InvalidReplicationPayloadAdmission;
+        detached.Family.cdc.verify(public, &try self.pqMessage(signing.pqKeyId(public)), encoded) catch return error.InvalidReplicationPayloadAdmission;
     }
 
     /// The caller must first verify actual bytes, ordered target headers, and

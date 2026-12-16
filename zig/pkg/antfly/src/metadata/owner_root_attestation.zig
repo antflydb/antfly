@@ -19,14 +19,15 @@ const std = @import("std");
 const enrollment = @import("store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const Sha384 = std.crypto.hash.sha2.Sha384;
-const base64 = std.base64.standard_no_pad;
-const EncodedPqSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
+const detached = @import("hybrid_proof.zig").detached;
+const EncodedPqSignature = detached.EncodedSignature;
 
 /// Separate signature domains prevent one lifecycle operation from borrowing
 /// another operation's physical-root receipt. The domain is never wire input.
-pub fn Proof(comptime domain: []const u8) type {
+pub fn Proof(comptime family: detached.Family) type {
+    const domain = family.domain();
     return struct {
-        const pq_context = domain ++ "/mldsa87/v1";
+        const pq_context = family.context();
 
         identity: enrollment.Identity,
         reporter_incarnation: u64,
@@ -98,22 +99,14 @@ pub fn Proof(comptime domain: []const u8) type {
         pub fn countersign(self: *@This(), root: *const signing.PqIdentity, logical_digest: [32]u8) !void {
             if (root.root_incarnation != self.identity.root_incarnation) return error.InvalidGenerationPublication;
             try self.verify(logical_digest);
-            const signature = try root.sign(&(try self.pqMessage(logical_digest, root.key_id)), pq_context);
-            var encoded: EncodedPqSignature = undefined;
-            _ = base64.Encoder.encode(&encoded, &signature);
-            self.mldsa87 = encoded;
+            self.mldsa87 = try family.sign(root, &try self.pqMessage(logical_digest, root.key_id));
         }
 
         /// Use the key from metadata enrollment for the exact physical root.
         pub fn verifyPq(self: *const @This(), public: *const signing.PqPublicKey, logical_digest: [32]u8) !void {
             try self.verify(logical_digest);
             const encoded = &(self.mldsa87 orelse return error.InvalidGenerationPublication);
-            var signature: signing.PqSignature = undefined;
-            base64.Decoder.decode(&signature, encoded) catch return error.InvalidGenerationPublication;
-            var canonical: EncodedPqSignature = undefined;
-            if (!std.mem.eql(u8, encoded, base64.Encoder.encode(&canonical, &signature))) return error.InvalidGenerationPublication;
-            signing.verifyPq(public, &(try self.pqMessage(logical_digest, signing.pqKeyId(public))), pq_context, &signature) catch
-                return error.InvalidGenerationPublication;
+            family.verify(public, &try self.pqMessage(logical_digest, signing.pqKeyId(public)), encoded) catch return error.InvalidGenerationPublication;
         }
     };
 }
