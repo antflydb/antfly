@@ -507,6 +507,20 @@ fn decodeState(a: A, store: *stores.ArtifactStore, ref: StateRef, expected_domai
         try readParts(a, store, &state, expected_domain, expiry, cancellation, if (store.providerStore()) |object| object.cloud_io else null);
         break :uncached null;
     };
+    // Validate once per decoded image, including its transitive change
+    // blocks. A retained query must not consult newer Iceberg metadata.
+    if (state.catalog_metadata) |metadata| {
+        try cancellation.check();
+        var scratch = std.heap.ArenaAllocator.init(if (groups) |owner| owner.item.budget.allocator() else a);
+        defer scratch.deinit();
+        const root = try local.serverless_external_source_mod.lake_catalog.metadata.parse(scratch.allocator(), metadata.metadata_json);
+        const snapshot_id = switch (state.publication.base_source) {
+            .external_iceberg => |base| base.snapshot_id,
+            else => return error.ExternalLakeSnapshotMismatch,
+        };
+        const wal = @import("lake_search_overlay.zig");
+        try wal.requireFrontier(try wal.snapshotCoverage(root, snapshot_id), state.pending, state.published_only);
+    }
     const overlay: ?@import("lake_search_overlay.zig").Overlay = if (image) |view| .{ .pending = state.pending, .rows = .{ .image = view }, .key_filter = "" } else if (state.pending.count() != 0) try @import("lake_search_overlay.zig").Overlay.init(a, state.pending) else null;
     return .{ .state = state, .overlay = overlay };
 }

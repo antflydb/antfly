@@ -384,9 +384,9 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
             }
         };
     }
-    // Graph and search aggregation execution require their own native ports;
+    // Graph queries require their own native port;
     // reject them before selecting a publication rather than dropping clauses.
-    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.aggregations_json.len != 0) return error.UnsupportedQueryRequest;
+    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0) return error.UnsupportedQueryRequest;
     if (req.full_text != null and req.query != .match_all) return error.UnsupportedQueryRequest;
     // Reject unavailable serving authority before resolving storage or credentials.
     const authority = server.source.lakeIndexLifecycleAuthority(request) orelse return error.ExternalLakeIndexUnavailable;
@@ -457,6 +457,8 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     }
     if (retained) |cut| {
         if (cut.published_only != published_only) return error.CatalogGenerationChanged;
+        if (schema.binding.write_policy == .iceberg_writer and server.cfg.node_config != null and cut.catalog_metadata == null)
+            return error.CatalogGenerationChanged;
         retained_pending = cut.pending;
         overlay = retained_pin.?.overlay;
     }
@@ -490,7 +492,8 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
             std.crypto.hash.Blake3.hash(authority_bytes, &identity, .{});
             wal_cut = try server.lake_wal_cuts.acquire(identity, .{ .client = queue.client, .bucket = queue.bucket, .prefix = queue_prefix, .context = context }, cut, context);
             break :shared wal_cut.?.overlay().pending;
-        } else @import("../serverless/lake_ingestion.zig").Pending{ .lsn = cut, .key_fields = &.{}, .changes = &.{} };
+        } else @import("../serverless/lake_ingestion.zig").Pending{ .base_lsn = cut, .lsn = cut, .key_fields = &.{}, .changes = &.{} };
+        try overlay_api.requireFrontier(cut, pending, published_only);
         retained_pending = pending;
         if (req.lake_read) |read| if (read.through) |receipt| if (pending.lsn < receipt.wal_lsn) return error.IndexRebuilding;
         if (pending.count() != 0) {
@@ -757,7 +760,7 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     const reused = if (shared) |owner| try owner.find(current_table, req) else null;
     if (reused != null) {
         is_lake = true;
-        if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.aggregations_json.len != 0) return error.UnsupportedQueryRequest;
+        if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0) return error.UnsupportedQueryRequest;
         if (req.full_text != null and req.query != .match_all) return error.UnsupportedQueryRequest;
     }
     const cache = shared != null and reused == null and shared.?.reserveSlot();
@@ -932,12 +935,15 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     const started = @import("antfly_platform").time.monotonicNs();
     var result = blk: {
         defer request_profile.record(&server.lake_query_metrics, .ranking, started);
-        break :blk if (execution_req.full_text_queries.len != 0 or execution_req.sparse_queries.len != 0 or execution_req.dense_queries.len != 0)
-            try search.searchComposed(a, execution_req, .{ .ctx = &owner, .search_components = Execution.searchComponents, .search_text_query = Execution.searchText, .search_text = Execution.dispatchText, .search_dense = Execution.searchDense, .search_sparse = Execution.searchSparse, .clone_named_set = Execution.cloneSet, .fuse_named_sets = Execution.fuseSets, .attach_graph_results = Execution.attachGraph })
-        else if (execution_req.dense) |dense| try Execution.searchDense(&owner, a, execution_req, dense) else if (execution_req.sparse) |sparse| try Execution.searchSparse(&owner, a, execution_req, sparse) else if (execution_req.full_text) |text| try Execution.searchText(&owner, a, execution_req, text) else try Execution.dispatchText(&owner, a, execution_req);
+        execution_req.aggregations_json = "";
+        break :blk try owner.rankPinned(a, execution_req);
     };
     defer result.deinit();
     const search_finished = @import("antfly_platform").time.monotonicNs();
+    var meta: local.api_query.QueryResponseMeta = .{ .shard_count = 1 };
+    defer meta.deinit(a);
+    if (effective.aggregations_json.len != 0)
+        try aggregatePinned(a, effective, &meta, AggregationRows{ .owner = &owner });
     if (!owner.typed_delivery) try owner.attachHighlights(a, effective, &result);
     try context.ensureActive();
     // Retain only immutable serving metadata and recent row images. The archive
@@ -958,8 +964,7 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
         };
     };
     if (prepared.serving_token == null) prepared.serving_token = try prepared.arena.allocator().dupe(u8, serving_token);
-    var meta: local.api_query.QueryResponseMeta = .{ .remote_snapshot = serving_token, .shard_count = 1, .took_ms = @intCast((@import("antfly_platform").time.monotonicNs() -| total_started) / std.time.ns_per_ms) };
-    defer meta.deinit(a);
+    meta.remote_snapshot = serving_token;
     // Source-dependent transforms consume the globally selected candidate pool,
     // never every admitted segment's local pool. Preserve hidden input fields.
     const candidate_sources_loaded = owner.typed_delivery and needsCandidateSource(effective);
@@ -1002,7 +1007,78 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     });
     return response;
 }
+const AggregationRows = struct {
+    owner: *Execution,
+
+    pub fn search(self: *@This(), a: A, req: types.SearchRequest) !types.SearchResult {
+        // A paged text pass records locations and may retain a delivery
+        // pin. Its scratch must not overwrite the ranked page's readers.
+        const owner = self.owner;
+        const pin = owner.delivery_pin;
+        const locations = owner.delivery_locations;
+        const index = owner.delivery_index;
+        const highlights = owner.use_stored_highlights;
+        owner.delivery_pin = null;
+        owner.delivery_locations = .empty;
+        owner.delivery_index = null;
+        owner.use_stored_highlights = false;
+        defer {
+            if (owner.delivery_pin) |*temporary| temporary.deinit();
+            owner.delivery_locations.deinit(owner.arena);
+            owner.delivery_pin = pin;
+            owner.delivery_locations = locations;
+            owner.delivery_index = index;
+            owner.use_stored_highlights = highlights;
+        }
+        var ids = req;
+        ids.include_stored = false;
+        return self.owner.rankPinned(a, ids);
+    }
+
+    fn hydrate(self: @This(), a: A, req: types.SearchRequest, hits: []types.SearchHit) !void {
+        // Batch only the unique keys after domain union. No page projection
+        // or early transform may hide a metric field from the reduction.
+        try self.owner.hydrateTransformCandidates(a, req, null, hits);
+    }
+};
+
+fn validateAggregations(requests: []const local.storage_db_aggregations_contract.SearchAggregationRequest) !void {
+    for (requests) |item| {
+        if (item.background_query != null or item.algebraic_join != null or std.mem.eql(u8, item.type, "significant_terms")) return error.UnsupportedQueryRequest;
+        try validateAggregations(item.aggregations);
+    }
+}
+
+fn aggregatePinned(a: A, req: types.SearchRequest, meta: *local.api_query.QueryResponseMeta, reader: anytype) !void {
+    const plan = local.api_aggregation_plan;
+    const aggs = local.storage_db_aggregations;
+    try search.checkSearchRequestDeadline(req);
+    const requests = try local.api_query.parseAggregationRequestsJson(a, req.aggregations_json);
+    defer local.api_query.freeAggregationRequests(a, requests);
+    try validateAggregations(requests);
+    var full = plan.aggregationCollectionRequest(retrievalRequest(req), plan.aggregationFullResultBudget(), req.identity_read_generation);
+    full.include_all_fields = true;
+    full.fields = &.{};
+    full.highlight = null;
+    full.aggregations_json = "";
+    var rows = try plan.collectAggregationFullResult(a, req, full, reader, "lake");
+    defer rows.deinit();
+    try search.checkSearchRequestDeadline(req);
+    try reader.hydrate(a, full, rows.hits);
+    const results = try aggs.computeSearchAggregations(a, requests, rows, .{ .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns } });
+    errdefer aggs.deinitResults(a, results);
+    for (results) |*item| try aggs.cloneSearchAggregationResultLabelsDeep(a, item);
+    try search.checkSearchRequestDeadline(req);
+    meta.aggregation_results = results;
+}
+
 const Execution = struct {
+    fn rankPinned(self: *Execution, a: A, execution_req: types.SearchRequest) !types.SearchResult {
+        return if (execution_req.full_text_queries.len != 0 or execution_req.sparse_queries.len != 0 or execution_req.dense_queries.len != 0)
+            try search.searchComposed(a, execution_req, .{ .ctx = self, .search_components = Execution.searchComponents, .search_text_query = Execution.searchText, .search_text = Execution.dispatchText, .search_dense = Execution.searchDense, .search_sparse = Execution.searchSparse, .clone_named_set = Execution.cloneSet, .fuse_named_sets = Execution.fuseSets, .attach_graph_results = Execution.attachGraph })
+        else if (execution_req.dense) |dense| try Execution.searchDense(self, a, execution_req, dense) else if (execution_req.sparse) |sparse| try Execution.searchSparse(self, a, execution_req, sparse) else if (execution_req.full_text) |text| try Execution.searchText(self, a, execution_req, text) else try Execution.dispatchText(self, a, execution_req);
+    }
+
     prepared_reader: ?*Prepared = null,
     scheduled_component: bool = false,
     server: *server_api.ApiHttpServer,
@@ -7001,4 +7077,98 @@ test "external lake provider clients use one isolated server-owned transport" {
     try std.testing.expectEqual(@as(u32, 8), first.requests.?.capacity);
     server.index_installation_closing.store(true, .release);
     try std.testing.expectError(error.Canceled, server.lakeProviderTransport());
+}
+
+test "external lake global frontier reduces the complete pinned domain before page projection" {
+    const Reader = struct {
+        hydrated: *usize,
+
+        pub fn search(_: *@This(), a: A, req: types.SearchRequest) !types.SearchResult {
+            try std.testing.expectEqual(@as(u32, 0), req.offset);
+            try std.testing.expect(req.include_all_fields and req.fields.len == 0);
+            try std.testing.expectEqualStrings("selected", req.filter_prefix);
+            const vector = req.dense_queries.len != 0;
+            if (vector) try std.testing.expectEqual(@as(u32, 1), req.limit) else try std.testing.expect(req.limit > 1);
+            const hits = try a.alloc(types.SearchHit, if (vector) 1 else 2);
+            for (hits, 0..) |*hit, i| hit.* = .{ .id = try a.dupe(u8, if (vector or i == 1) "b" else "a") };
+            return .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len) };
+        }
+        fn hydrate(self: @This(), a: A, _: types.SearchRequest, hits: []types.SearchHit) !void {
+            self.hydrated.* += hits.len;
+            for (hits) |*hit| hit.stored_data = try a.dupe(u8, if (std.mem.eql(u8, hit.id, "a")) "{\"n\":2}" else "{\"n\":3}");
+        }
+    };
+    const a = std.testing.allocator;
+    var meta: local.api_query.QueryResponseMeta = .{};
+    defer meta.deinit(a);
+    var req: types.SearchRequest = .{
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+        .filter_prefix = "selected",
+        .limit = 1,
+        .include_all_fields = false,
+        .fields = &.{"title"},
+        .aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+        ,
+    };
+    var hydrated: usize = 0;
+    const reader = Reader{ .hydrated = &hydrated };
+    try aggregatePinned(a, req, &meta, reader);
+    try std.testing.expectEqual(@as(usize, 2), hydrated);
+    try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+    req.execution_deadline_ns = 1;
+    try std.testing.expectError(error.Timeout, aggregatePinned(a, req, &meta, reader));
+    try std.testing.expectEqual(@as(usize, 2), hydrated);
+}
+
+test "external lake global frontier hydrates metrics on the pinned WAL reader" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var overlay: overlay_api.Overlay = .{ .pending = .{ .lsn = 2, .key_fields = &.{"id"} }, .key_filter = "" };
+    try overlay.rows.put(scratch, "wal1:first", try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"body\":\"needle\",\"n\":2}", .{}));
+    try overlay.rows.put(scratch, "wal1:second", try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"body\":\"needle needle\",\"n\":3}", .{}));
+    try overlay.rows.put(scratch, "wal1:third", try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"body\":\"other\",\"n\":101}", .{}));
+    var pin = try (try overlay.recent(a, "text", .{}, null, "body", .{ .io = std.testing.io })).share(a);
+    defer pin.deinit();
+    var server: server_api.ApiHttpServer = undefined;
+    server.lake_query_metrics = .{};
+    var owner: Execution = .{
+        .server = &server,
+        .table = .{ .id = 7, .physical_name = "lake", .schema_version = 1, .columns = &.{.{ .name = "body", .path = "body", .type = .string }} },
+        .source = undefined,
+        .store = undefined,
+        .domain = @splat(0),
+        .declarations = &.{},
+        .request = .{},
+        .schema_json = "{}",
+        .arena = scratch,
+        .context = .{ .io = std.testing.io },
+        .hydration_fields = &.{"body"},
+        .result_allocator = a,
+        .forced_pin = &pin,
+        .overlay = &overlay,
+    };
+    defer owner.deinit();
+    const req: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+        .limit = 1,
+        .include_stored = false,
+    };
+    var page = try owner.rankPinned(a, req);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.hits.len);
+    try std.testing.expect(page.hits[0].stored_data == null);
+    var metrics = req;
+    metrics.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    var meta: local.api_query.QueryResponseMeta = .{};
+    defer meta.deinit(a);
+    try aggregatePinned(a, metrics, &meta, AggregationRows{ .owner = &owner });
+    try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+    try std.testing.expect(page.hits[0].stored_data == null);
 }
