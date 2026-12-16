@@ -60904,40 +60904,99 @@ pub const DB = struct {
                     if (list != &req.dense_queries[0]) continue;
                     const keys = self.windows.lists.items[i];
                     if (keys.len > req.limit) return error.QueryCandidateBudgetExceeded;
-                    const rows = try many(self.reader, a, req, keys);
+                    const rows = if (req.include_stored) try many(self.reader, a, req, keys) else null;
                     return windowRows(a, req, keys, rows, self.reader.generation);
                 }
                 return error.UnsupportedQueryRequest;
             }
         };
 
-        fn windowRows(a: Allocator, req: types.SearchRequest, keys: []const []const u8, rows: []?[]u8, generation: u64) !types.SearchResult {
-            defer freeOptionalOwnedBytes(a, rows);
+        fn windowRows(a: Allocator, req: types.SearchRequest, keys: []const []const u8, rows: ?[]?[]u8, generation: u64) !types.SearchResult {
+            defer if (rows) |values| freeOptionalOwnedBytes(a, values);
             const hits = try a.alloc(types.SearchHit, keys.len);
             var initialized: usize = 0;
             errdefer {
                 for (hits[0..initialized]) |*hit| hit.deinit(a);
                 a.free(hits);
             }
-            for (keys, rows, hits) |key, *row, *hit| {
+            for (keys, hits, 0..) |key, *hit, i| {
                 try db_query_search.checkSearchRequestDeadline(req);
-                const body = row.* orelse return error.IndexRebuilding;
+                const body = if (rows) |values| values[i] orelse return error.IndexRebuilding else null;
                 hit.* = .{ .id = try a.dupe(u8, key), .stored_data = body };
-                row.* = null;
+                if (rows) |values| values[i] = null;
                 initialized += 1;
             }
             return .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len), .identity_read_generation = generation };
         }
 
+        // Ranking and fusion still own the bounded candidate keys. Only a
+        // small batch of primary bodies is live while reducing scalar metrics.
+        fn reduceNumeric(db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult) !void {
+            const Budget = resource_manager_mod.BudgetedAllocator;
+            // Reuse a caller's admission, including through an arena. A
+            // nested budget would charge the same scratch pages twice.
+            var budget: ?Budget = if (Budget.fromAllocator(result.alloc) == null)
+                if (db.core.index_manager.resource_manager) |manager|
+                    Budget.init(manager, .search_aggregation_working_set, result.alloc, 1)
+                else
+                    null
+            else
+                null;
+            defer if (budget) |*owner| owner.deinit();
+            const working = if (budget) |*owner| owner.allocator() else result.alloc;
+            reduceNumericBatches(working, db, pinned, req, requests, candidates, result) catch |err| {
+                if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return error.ResourceBudgetExceeded;
+                return err;
+            };
+        }
+
+        fn reduceNumericBatches(a: Allocator, db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult) !void {
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            try db_query_search.checkSearchRequestDeadline(req);
+            const metrics = try a.alloc(aggregations_mod.NumericMetric, requests.len);
+            defer a.free(metrics);
+            @memset(metrics, .{});
+            var keys: [32][]const u8 = undefined;
+            var offset: usize = 0;
+            while (offset < candidates.len) {
+                try db_query_search.checkSearchRequestDeadline(req);
+                const group = candidates[offset..][0..@min(keys.len, candidates.len - offset)];
+                for (group, 0..) |candidate, i| {
+                    keys[i] = if (@TypeOf(candidate) == types.SearchHit) candidate.id else candidate;
+                    if (internal_keys.isInternalUserKey(keys[i])) return error.UnsupportedQueryRequest;
+                }
+                const body_alloc = scratch.allocator();
+                defer _ = scratch.reset(.retain_capacity);
+                const rows = try loadStoredSearchDocumentsManyAt(db, body_alloc, keys[0..group.len], null, pinned);
+
+                if (builtin.is_test) {
+                    if (test_numeric_batches) |*count| count.* += 1;
+                }
+                for (rows) |row| {
+                    try db_query_search.checkSearchRequestDeadline(req);
+                    const stored = row orelse return error.IndexRebuilding;
+                    for (metrics, requests) |*metric, request| try metric.add(body_alloc, request.field, stored);
+                }
+                offset += group.len;
+            }
+            const buckets = try aggregations_mod.NumericMetric.results(result.alloc, requests, metrics);
+            errdefer aggregations_mod.deinitResults(result.alloc, buckets);
+            try db_query_search.checkSearchRequestDeadline(req);
+            result.statement_aggregations = buckets;
+        }
+
         fn aggregate(self: *TextStatement, requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor, window: ?*const VectorAggregationWindow, result: *types.SearchResult) !void {
             const plan = @import("../../api/aggregation_plan.zig");
             const a = result.alloc;
+            const numeric = self.asset == null and aggregations_mod.NumericMetric.supports(requests);
             const complete = self.asset == null and result.hits.len < scoped.limit and plan.aggregationCanUseCurrentResult(scoped, result.*) and scoped.include_stored and (scoped.include_all_fields or scoped.defer_stored_projection);
             var collected: ?types.SearchResult = null;
             defer if (collected) |*rows| rows.deinit();
             if (window) |vector| {
                 var full = plan.aggregationCollectionRequest(scoped, plan.aggregationFullResultBudget(), self.generation);
-                full.include_all_fields = true;
+                full.include_stored = !numeric;
+                full.include_all_fields = !numeric;
                 full.fields = &.{};
                 full.defer_stored_projection = false;
                 if (vector.lists.items.len != scoped.dense_queries.len) return error.IndexRebuilding;
@@ -60951,7 +61010,8 @@ pub const DB = struct {
                 // Expand the domain without reacquiring the catalog. All key
                 // scopes, exclusions and identity bindings survive the pass.
                 var full = try plan.aggregationFullResultRequestAtGeneration(scoped, result.*, "statement", self.generation);
-                full.include_all_fields = true;
+                full.include_stored = !numeric;
+                full.include_all_fields = !numeric;
                 full.fields = &.{};
                 full.defer_stored_projection = false;
                 full.aggregations_json = "";
@@ -60961,6 +61021,7 @@ pub const DB = struct {
                 result.total_hits = collected.?.total_hits;
                 result.total_hits_relation = collected.?.total_hits_relation;
             }
+            if (numeric and collected != null) return reduceNumeric(self.db, .{ .txn = &self.txn, .schema = self.schema }, scoped, requests, collected.?.hits, result);
             const domain = [_]aggregations_mod.StatementText{self.backgroundReader(scoped)};
             try reduce(requests, scoped, collected orelse result.*, self.aggregationContext(&domain), result);
         }
@@ -61742,7 +61803,8 @@ pub const DB = struct {
             selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
             selection.dense_queries = &.{};
             selection.merge_config = null;
-            selection.include_all_fields = true;
+            selection.include_stored = reader.asset != null or !aggregations_mod.NumericMetric.supports(aggregates);
+            selection.include_all_fields = selection.include_stored;
             selection.fields = &.{};
             selection.defer_stored_projection = false;
         }
@@ -61769,14 +61831,16 @@ pub const DB = struct {
                 const plan = @import("../../api/aggregation_plan.zig");
                 var full = try plan.aggregationFullResultRequestAtGeneration(combined, result, "named text", reader.generation);
                 full.include_stored = true;
-                full.include_all_fields = true;
+                const numeric = aggregations_mod.NumericMetric.supports(aggregates);
+                full.include_stored = !numeric;
+                full.include_all_fields = !numeric;
                 full.defer_stored_projection = false;
                 full.fields = &.{};
                 var composition = HybridStatement{ .text_execution = execution, .vectors = &.{} };
                 var rows = try composition.run(a, full);
                 defer rows.deinit();
                 try plan.requireCompleteAggregationFullResult(full, rows, "named text");
-                try TextStatement.reduce(aggregates, combined, rows, .{ .identity_read_generation = reader.generation }, &result);
+                if (numeric) try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, combined, aggregates, rows.hits, &result) else try TextStatement.reduce(aggregates, combined, rows, .{ .identity_read_generation = reader.generation }, &result);
                 result.total_hits = rows.total_hits;
                 result.total_hits_relation = rows.total_hits_relation;
                 if (request.count_only or request.limit == 0) try db_query_search.pageCapturedWindow(&result, 0, 0);
@@ -61784,7 +61848,7 @@ pub const DB = struct {
                 const plan = @import("../../api/aggregation_plan.zig");
                 try plan.requireCompleteAggregationFullResult(selection, result, "count");
                 const domain = [_]aggregations_mod.StatementText{reader.backgroundReader(scoped)};
-                try TextStatement.reduce(aggregates, scoped, result, reader.aggregationContext(&domain), &result);
+                if (!selection.include_stored) try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, scoped, aggregates, result.hits, &result) else try TextStatement.reduce(aggregates, scoped, result, reader.aggregationContext(&domain), &result);
                 try db_query_search.pageCapturedWindow(&result, 0, 0);
             } else {
                 try reader.aggregate(aggregates, if (multi_text) combined else scoped, term, execution, window, &result);
@@ -62059,6 +62123,8 @@ pub const DB = struct {
             if (req.include_stored and req.include_all_fields and req.fields.len == 0) {
                 for (result.hits) |hit| if (hit.stored_data == null) return error.IndexRebuilding;
                 try TextStatement.reduce(requests, req, result.*, .{ .identity_read_generation = self.identity_generation }, result);
+            } else if (aggregations_mod.NumericMetric.supports(requests)) {
+                try TextStatement.reduceNumeric(self.db, .{ .txn = try self.snapshot.documentReadTxn(), .schema = self.schema_view }, req, requests, result.hits, result);
             } else {
                 const keys = try a.alloc([]const u8, result.hits.len);
                 defer a.free(keys);
@@ -62167,6 +62233,7 @@ pub const DB = struct {
 
     pub threadlocal var test_statement_reduction_error: ?error{ UnsupportedQueryRequest, IndexRebuilding } = null;
     threadlocal var test_before_aggregation: @TypeOf(test_snapshot_before_scoring) = null;
+    threadlocal var test_numeric_batches: ?usize = null;
     threadlocal var test_before_highlight: @TypeOf(test_snapshot_before_scoring) = null;
     pub threadlocal var test_snapshot_before_scoring: ?struct { ctx: *anyopaque, pause: *const fn (*anyopaque) void } = null;
 
@@ -62274,10 +62341,14 @@ pub const DB = struct {
                 try db_query_search.checkSearchRequestDeadline(req);
                 try keys.put(scratch, key, {});
             };
-            const bodies = try loadStoredSearchDocumentsManyAt(self, a, keys.keys(), null, .{ .txn = txn, .schema = schema });
-            var rows = try TextStatement.windowRows(a, stamped, keys.keys(), bodies, generation);
-            defer rows.deinit();
-            try TextStatement.reduce(aggregates, stamped, rows, .{ .identity_read_generation = generation }, &result);
+            if (aggregations_mod.NumericMetric.supports(aggregates)) {
+                try TextStatement.reduceNumeric(self, .{ .txn = txn, .schema = schema }, stamped, aggregates, keys.keys(), &result);
+            } else {
+                const bodies = try loadStoredSearchDocumentsManyAt(self, a, keys.keys(), null, .{ .txn = txn, .schema = schema });
+                var rows = try TextStatement.windowRows(a, stamped, keys.keys(), bodies, generation);
+                defer rows.deinit();
+                try TextStatement.reduce(aggregates, stamped, rows, .{ .identity_read_generation = generation }, &result);
+            }
         }
         if (req.count_only or req.limit == 0) {
             try db_query_search.pageCapturedWindow(&result, 0, 0);
@@ -139458,6 +139529,69 @@ fn checkStatementAggregates(comptime lite: bool) !void {
     try std.testing.expectEqualStrings("a", subset.hits[0].id);
     try std.testing.expectEqual(@as(usize, 1), subset.statement_aggregations.len);
     try std.testing.expectEqual(@as(f64, 2), try std.fmt.parseFloat(f64, subset.statement_aggregations[0].value_json.?));
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var writes: [67]types.BatchWrite = undefined;
+    for (&writes, 0..) |*write, i| {
+        write.* = .{ .key = try std.fmt.allocPrint(scratch.allocator(), "numeric-{d}", .{i}), .value = "{\"body\":\"telescope\",\"n\":[2,3]}" };
+    }
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    var metrics = req;
+    metrics.full_text = .{ .match = .{ .field = "body", .text = "telescope" } };
+    metrics.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"},"bounds":{"type":"stats","field":"n"},"empty":{"type":"min","field":"absent"}}
+    ;
+    metrics.include_stored = false;
+    metrics.include_all_fields = false;
+    metrics.limit = 1;
+    metrics.read_mode = .published;
+    DB.test_numeric_batches = 0;
+    defer DB.test_numeric_batches = null;
+    var summary = try db.search(a, metrics);
+    defer summary.deinit();
+    try std.testing.expectEqual(67, summary.total_hits);
+    try std.testing.expectEqual(1, summary.hits.len);
+    try std.testing.expect(summary.hits[0].stored_data == null);
+    try std.testing.expectEqual(3, summary.statement_aggregations.len);
+    try std.testing.expectEqualStrings("335", summary.statement_aggregations[0].value_json.?);
+    const bounds = try std.json.parseFromSlice(std.json.Value, a, summary.statement_aggregations[1].value_json.?, .{});
+    defer bounds.deinit();
+    try std.testing.expectEqual(134, bounds.value.object.get("count").?.integer);
+    try std.testing.expectEqualStrings("null", summary.statement_aggregations[2].value_json.?);
+    try std.testing.expectEqual(@as(?usize, 3), DB.test_numeric_batches);
+    metrics.limit = 0;
+    metrics.count_only = true;
+    DB.test_numeric_batches = 0;
+    var reduced = try db.search(a, metrics);
+    defer reduced.deinit();
+    try std.testing.expectEqual(0, reduced.hits.len);
+    try std.testing.expectEqual(67, reduced.total_hits);
+    try std.testing.expectEqual(@as(?usize, 3), DB.test_numeric_batches);
+    for (summary.statement_aggregations, reduced.statement_aggregations) |x, y|
+        try std.testing.expectEqualStrings(x.value_json.?, y.value_json.?);
+    const Stop = struct {
+        fn check(_: *const anyopaque) bool {
+            return (DB.test_numeric_batches orelse 0) >= 2;
+        }
+    };
+    DB.test_numeric_batches = 0;
+    metrics.cancellation = .{ .ptr = &metrics, .is_cancelled_fn = Stop.check };
+    try std.testing.expectError(error.Cancelled, db.search(a, metrics));
+    try std.testing.expectEqual(@as(?usize, 2), DB.test_numeric_batches);
+    metrics.cancellation = null;
+    const charge = resources.sliceStats(.search_aggregation_working_set);
+    try std.testing.expectEqual(0, charge.used_bytes);
+    try std.testing.expect(charge.peak_bytes > 0);
+    {
+        var occupied = try resources.reserve(.search_aggregation_working_set, charge.hard_limit_bytes);
+        defer occupied.release();
+        try std.testing.expectError(error.ResourceBudgetExceeded, db.search(a, metrics));
+    }
+    try std.testing.expectEqual(0, resources.sliceStats(.search_aggregation_working_set).used_bytes);
+    var recovered = try db.search(a, metrics);
+    defer recovered.deinit();
+    try std.testing.expectEqualStrings("335", recovered.statement_aggregations[0].value_json.?);
+    try std.testing.expectEqual(0, resources.sliceStats(.search_aggregation_working_set).used_bytes);
 }
 
 test "published text query pins highlight source on Lite" {

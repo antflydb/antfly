@@ -47,6 +47,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Combine scoped significant-term populations and scores on fenced resident text owners. Both branches passed 35 storage tests, the stripped ranked cohort target and ten additional two-owner runs with no leaks or logged errors.
 - [x] Recheck Lake frontiers with `zig build lake-text-frontier-test -Dstrip=true -j1`. Main `1c3b38c083` and v0.3.x `985b61bb6b` passed 39 local and 136 API cases each. The hybrid reduction fixture simulates its component hits.
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
+- [x] Bound numeric reduction body batches on primary, vector and composed statement paths. Verify page output, metrics-only requests, cancellation and missing values.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
 ### Scoped background regression
@@ -882,3 +883,38 @@ The runner records independent peaks of statement visibility, segment
 residency, Lite snapshot cache, WAL and compaction work. Zero cache or
 compaction charges cannot establish zero pinned pages or obsolete bytes.
 Physical disk and RSS measurements and optimized comparisons remain open.
+
+### Bounded numeric aggregation
+
+An ungrouped primary statement can collect keys and scores without
+retaining the complete set of stored bodies. The reducer loads at most
+32 bodies at a time through the pinned transaction and schema. A vector
+window supplies its original keys, and a fused request deduplicates the
+original component windows before any metric consumes a row. This does
+not rerun approximate vector search. When a complete page already has
+all its fields, the reducer can use those documents directly.
+
+Sum, minimum, maximum, average, stats and sumsquares use the same
+accumulator for materialized and batched reads. The branch-specific
+stored field parser still defines array and missing-field semantics.
+The temporary arena is reset after each batch. If a caller already
+has an allocator budget it remains authoritative. Otherwise a configured
+resource manager accounts for scratch allocations against
+`search.aggregation_working_set` (48 MiB soft and 64 MiB hard). Only
+the final results and labels use the response allocator. Candidate
+keys, ranking buffers and the requested page have separate lifetimes.
+
+This bounds extra numeric hydration on the supported embedded paths.
+It does not remove the full candidate budget, stream bucket aggregations
+or bound complete distributed or Lake row collections. A document can
+be large enough to exhaust the scratch allowance by itself.
+
+At main `364766bbc5` and v0.3.x `b71f867dce`, adding the batch counter
+produced 43 passes and two failures. Both engines returned the expected
+metrics but never used bounded hydration. After the change, the 67-row
+fixture takes three batches, counts 134 array elements and returns 335
+for their sum. It checks null for an absent field, metrics without hits,
+cancellation in the second batch, rejection under a full reservation,
+zero outstanding scratch charges and successful recovery. Both branches
+passed 45 storage cases, four ranked API cases and ten repetitions of
+12 numeric, vector and hybrid storage cases per branch.
