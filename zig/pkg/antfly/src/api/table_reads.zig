@@ -9921,7 +9921,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
             try checkQueryDeadline(req);
             domain.* = try readers[i].value.backgroundDomain();
         }
-        meta.aggregation_results = try db_mod.aggregations.reduceStatementRows(alloc, requests, merged, .{
+        meta.aggregation_results = try readers[0].value.reduceShardRows(alloc, requests, merged, .{
             .statement_texts = domains,
             .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
         });

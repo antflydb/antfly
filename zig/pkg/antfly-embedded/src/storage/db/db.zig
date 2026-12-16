@@ -50774,14 +50774,22 @@ pub const DB = struct {
             return Budget.init(manager, .search_aggregation_working_set, a, 1);
         }
 
-        fn foldNumeric(db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult, page: ?*RankedStatement.NumericPage) !void {
-            var budget = aggregationBudget(db, result.alloc);
+        // BudgetedAllocator passes through backing allocations unchanged.
+        // Completed aggregation results own only slices, never allocator
+        // handles. Charge construction through the last label copy and
+        // transfer the surviving slices to the caller on success.
+        fn withAggregationBudget(comptime Result: type, db: *DB, a: Allocator, comptime operation: anytype, args: anytype) anyerror!Result {
+            var budget = aggregationBudget(db, a);
             defer if (budget) |*owner| owner.deinit();
-            const working = if (budget) |*owner| owner.allocator() else result.alloc;
-            reduceNumericBatches(working, db, pinned, req, requests, candidates, result, page) catch |err| {
+            const working = if (budget) |*owner| owner.allocator() else a;
+            return @call(.auto, operation, .{working} ++ args) catch |err| {
                 if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return error.ResourceBudgetExceeded;
                 return err;
             };
+        }
+
+        fn foldNumeric(db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult, page: ?*RankedStatement.NumericPage) !void {
+            return withAggregationBudget(void, db, result.alloc, reduceNumericBatches, .{ db, pinned, req, requests, candidates, result, page });
         }
 
         fn reduceNumericBatches(a: Allocator, db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult, page: ?*RankedStatement.NumericPage) !void {
@@ -50816,8 +50824,8 @@ pub const DB = struct {
                 offset += group.len;
             }
             if (page != null) return;
-            const buckets = try aggregations_mod.NumericMetric.results(result.alloc, requests, metrics);
-            errdefer aggregations_mod.deinitResults(result.alloc, buckets);
+            const buckets = try aggregations_mod.NumericMetric.results(a, requests, metrics);
+            errdefer aggregations_mod.deinitResults(a, buckets);
             try db_query_search.checkSearchRequestDeadline(req);
             result.statement_aggregations = buckets;
         }
@@ -50859,7 +50867,7 @@ pub const DB = struct {
             }
             if (numeric and collected != null) return reduceNumeric(self.db, .{ .txn = &self.txn, .schema = self.schema }, scoped, requests, collected.?.hits, result);
             const domain = [_]aggregations_mod.StatementText{self.backgroundReader(scoped)};
-            try reduce(requests, scoped, collected orelse result.*, self.aggregationContext(&domain), result);
+            try reduce(self.db, requests, scoped, collected orelse result.*, self.aggregationContext(&domain), result);
         }
 
         fn primaryReader(self: *TextStatement) *TextStatement {
@@ -50887,12 +50895,16 @@ pub const DB = struct {
             };
         }
 
-        fn reduce(requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, rows: types.SearchResult, context: aggregations_mod.Context, result: *types.SearchResult) !void {
+        fn reduceRows(db: *DB, a: Allocator, requests: []const aggregations_mod.SearchAggregationRequest, rows: types.SearchResult, context: aggregations_mod.Context) ![]aggregations_mod.SearchAggregationResult {
+            return withAggregationBudget([]aggregations_mod.SearchAggregationResult, db, a, aggregations_mod.reduceStatementRows, .{ requests, rows, context });
+        }
+
+        fn reduce(db: *DB, requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, rows: types.SearchResult, context: aggregations_mod.Context, result: *types.SearchResult) !void {
             const a = result.alloc;
             try db_query_search.checkSearchRequestDeadline(scoped);
             var options = context;
             options.control = .{ .cancellation = scoped.cancellation, .deadline_ns = scoped.execution_deadline_ns };
-            const buckets = aggregations_mod.reduceStatementRows(a, requests, rows, options) catch |err| switch (err) {
+            const buckets = reduceRows(db, a, requests, rows, options) catch |err| switch (err) {
                 error.Canceled => return error.Cancelled,
                 else => return err,
             };
@@ -51360,16 +51372,10 @@ pub const DB = struct {
             if (result.total_hits_relation != .exact or result.hits.len != result.total_hits or
                 result.hits.len > types.max_canonical_hierarchy_total_matches) return error.QueryCandidateBudgetExceeded;
             if (owners.len == 0) return error.CatalogGenerationChanged;
-            var budget = TextStatement.aggregationBudget(owners[0].value.reader.db, a);
-            defer if (budget) |*owner| owner.deinit();
-            const working = if (budget) |*owner| owner.allocator() else a;
-            return collectUnitRows(working, a, req, requests, result, owners) catch |err| {
-                if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return error.ResourceBudgetExceeded;
-                return err;
-            };
+            return TextStatement.withAggregationBudget([]aggregations_mod.SearchAggregationResult, owners[0].value.reader.db, a, collectUnitRows, .{ req, requests, result, owners });
         }
 
-        fn collectUnitRows(a: Allocator, output: Allocator, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *const types.SearchResult, owners: anytype) ![]aggregations_mod.SearchAggregationResult {
+        fn collectUnitRows(a: Allocator, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *const types.SearchResult, owners: anytype) ![]aggregations_mod.SearchAggregationResult {
             const Metric = aggregations_mod.NumericMetric;
             const numeric = Metric.supports(requests);
             const metrics = try a.alloc(Metric, if (numeric) requests.len else 0);
@@ -51402,10 +51408,14 @@ pub const DB = struct {
                 }
             }
             try db_query_search.checkSearchRequestDeadline(req);
-            if (numeric) return Metric.results(output, requests, metrics);
-            return aggregations_mod.reduceStatementRows(output, requests, .{ .alloc = a, .hits = rows, .total_hits = result.total_hits }, .{
+            if (numeric) return Metric.results(a, requests, metrics);
+            return aggregations_mod.reduceStatementRows(a, requests, .{ .alloc = a, .hits = rows, .total_hits = result.total_hits }, .{
                 .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
             });
+        }
+
+        pub fn reduceShardRows(statement: *@This(), a: Allocator, requests: []const aggregations_mod.SearchAggregationRequest, rows: types.SearchResult, context: aggregations_mod.Context) ![]aggregations_mod.SearchAggregationResult {
+            return TextStatement.reduceRows(statement.reader.db, a, requests, rows, context);
         }
 
         pub fn hydrateShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, req: types.SearchRequest) !bool {
@@ -51882,7 +51892,7 @@ pub const DB = struct {
                     try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, combined, aggregates, rows.hits, &result);
                 } else {
                     const domain = [_]aggregations_mod.StatementText{reader.backgroundReader(scoped)};
-                    try TextStatement.reduce(aggregates, combined, rows, reader.aggregationContext(&domain), &result);
+                    try TextStatement.reduce(reader.db, aggregates, combined, rows, reader.aggregationContext(&domain), &result);
                 }
                 result.total_hits = rows.total_hits;
                 result.total_hits_relation = rows.total_hits_relation;
@@ -51891,7 +51901,7 @@ pub const DB = struct {
                 const plan = @import("../../api/aggregation_plan.zig");
                 try plan.requireCompleteAggregationFullResult(selection, result, "count");
                 const domain = [_]aggregations_mod.StatementText{reader.backgroundReader(scoped)};
-                if (!selection.include_stored) try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, scoped, aggregates, result.hits, &result) else try TextStatement.reduce(aggregates, scoped, result, reader.aggregationContext(&domain), &result);
+                if (!selection.include_stored) try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, scoped, aggregates, result.hits, &result) else try TextStatement.reduce(reader.db, aggregates, scoped, result, reader.aggregationContext(&domain), &result);
                 try db_query_search.pageCapturedWindow(&result, 0, 0);
             } else {
                 try reader.aggregate(aggregates, if (multi_text) combined else scoped, term, execution, window, &result);
@@ -52175,7 +52185,7 @@ pub const DB = struct {
             try db_query_search.checkSearchRequestDeadline(req);
             if (req.include_stored and req.include_all_fields and req.fields.len == 0) {
                 for (result.hits) |hit| if (hit.stored_data == null) return error.IndexRebuilding;
-                try TextStatement.reduce(requests, req, result.*, .{ .identity_read_generation = self.identity_generation }, result);
+                try TextStatement.reduce(self.db, requests, req, result.*, .{ .identity_read_generation = self.identity_generation }, result);
             } else if (aggregations_mod.NumericMetric.supports(requests)) {
                 try TextStatement.reduceNumeric(self.db, .{ .txn = try self.snapshot.documentReadTxn(), .schema = self.schema_view }, req, requests, result.hits, result);
             } else {
@@ -52191,7 +52201,7 @@ pub const DB = struct {
                 });
                 var rows = try TextStatement.windowRows(a, req, keys, bodies, self.identity_generation);
                 defer rows.deinit();
-                try TextStatement.reduce(requests, req, rows, .{ .identity_read_generation = self.identity_generation }, result);
+                try TextStatement.reduce(self.db, requests, req, rows, .{ .identity_read_generation = self.identity_generation }, result);
             }
             if (req.count_only or req.limit == 0) {
                 result.total_hits = @intCast(result.hits.len);
@@ -52401,7 +52411,7 @@ pub const DB = struct {
                 const bodies = try loadStoredSearchDocumentsManyAt(self, a, keys.keys(), null, .{ .txn = txn, .schema = schema });
                 var rows = try TextStatement.windowRows(a, stamped, keys.keys(), bodies, generation);
                 defer rows.deinit();
-                try TextStatement.reduce(aggregates, stamped, rows, .{ .identity_read_generation = generation }, &result);
+                try TextStatement.reduce(self, aggregates, stamped, rows, .{ .identity_read_generation = generation }, &result);
             }
         }
         if (req.count_only or req.limit == 0) {
@@ -52628,7 +52638,7 @@ pub const DB = struct {
                 .target_revision = target,
             };
             errdefer empty.deinit();
-            try TextStatement.reduce(aggregates, snapshot_req, empty, .{ .identity_read_generation = context.identity_generation }, &empty);
+            try TextStatement.reduce(self, aggregates, snapshot_req, empty, .{ .identity_read_generation = context.identity_generation }, &empty);
             return .{ .request = snapshot_req, .result = empty, .dense_profile = if (include_profile) .{ .search_route = "empty_window" } else null };
         }
         const metric_name = entry.config.name;
