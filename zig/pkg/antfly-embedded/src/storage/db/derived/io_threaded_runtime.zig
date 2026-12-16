@@ -1897,7 +1897,7 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
     // Capture may admit foreground writes. Freeze the dispatch fence before
     // opening either the source session or its matching cursor.
-    const window: WorkerReplayWindow = blk: {
+    var window: WorkerReplayWindow = blk: {
         const io = runtime.ioContext();
         runtime.mutex.lockUncancelable(io);
         defer runtime.mutex.unlock(io);
@@ -1910,6 +1910,15 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
             .max_windows = if (runtime.force_catch_up_sequence >= worker.target_sequence) 0 else policy.max_windows_per_publish,
         };
     };
+    // Consult storage outside the scheduler mutex. Leave the real target
+    // intact so the next dispatch continues through the rest of the backlog.
+    if (worker.kind.kind == .full_text) {
+        if (runtime.replay_source.publication_boundary) |boundary| {
+            if (boundary(runtime.ctx, worker.name)) |seq| {
+                if (seq > window.applied) window.target = @min(window.target, seq);
+            }
+        }
+    }
     try ensureWorkerCatchUpState(runtime, worker, window.applied);
     return window;
 }

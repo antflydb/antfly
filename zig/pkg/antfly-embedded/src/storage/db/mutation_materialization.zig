@@ -4708,6 +4708,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     ctx.index_manager.byte_range,
                     .{
                         .prefer_inline_when_store_tip_matches_sequence = batch.sequence,
+                        .replay_sequence = batch.sequence,
                         .relational_base_rows = ctx.relational_base_rows,
                     },
                 );

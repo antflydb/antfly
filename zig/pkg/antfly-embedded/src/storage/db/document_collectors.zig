@@ -56,6 +56,7 @@ pub const CollectDocumentWritesProfile = struct {
 };
 
 pub const CollectTextDocumentWritesOptions = struct {
+    replay_sequence: ?u64 = null,
     prefer_inline_when_store_tip_matches_sequence: ?u64 = null,
     relational_base_rows: bool = false,
 };
@@ -360,7 +361,12 @@ pub fn collectTextDocumentWritesForIndex(
 
     if (pending.items.len == 0) return result;
 
-    var txn = try store.beginProbeTxn();
+    // Collection and statement hydration must use the same afterimages.
+    // A live probe here could index an update beyond the replay boundary.
+    var txn = if (opts.replay_sequence) |sequence|
+        try index_manager.beginTextReplayRead(store, index_name, sequence)
+    else
+        try store.beginProbeTxn();
     defer txn.abort();
     const SortContext = struct {};
     std.mem.sort(PendingTextWrite, pending.items, SortContext{}, struct {

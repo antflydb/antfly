@@ -6222,10 +6222,12 @@ pub const DB = struct {
         // The async context outlives every index and tracks the attached
         // enrichment runtime, so it is the re-embedder's stable context.
         self.core.index_manager.dense_reembedder = .{ .ctx = self.async_context, .embed_fn = reembedDenseForIndexManager, .embed_session_fn = reembedDenseForIndexManagerSession };
+        var replay_source = self.core.replaySource();
+        replay_source.publication_boundary = textPublicationBoundary;
         self.executor.* = try derived_executor_mod.init(
             self.runtime_alloc,
             executor_config,
-            self.core.replaySource(),
+            replay_source,
             self.async_context,
             applyDerivedBatchToIndexAsync,
             persistAppliedSequenceAsync,
@@ -6321,35 +6323,35 @@ pub const DB = struct {
         notifyQueryVisibilityHook(ctx, .activity);
     }
 
-    // This notification is advisory. Never block a worker behind a writer
-    // waiting for replay. A foreground read can also publish a matching tip.
+    fn textPublicationBoundary(ptr: *anyopaque, name: []const u8) ?u64 {
+        const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
+        const manager = ctx.index_manager;
+        if (!manager.catalog_mutex.tryLockShared()) return null;
+        defer manager.catalog_mutex.unlockShared();
+        const entry = manager.textIndexEntry(name) orelse return null;
+        return entry.pendingRevision();
+    }
+
+    // A worker may be satisfying a synchronous writer. Do not reacquire
+    // database apply admission here. The requested primary is already pinned.
     fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) void {
         const manager = ctx.index_manager;
-        if (!ctx.apply_mutex.tryLockShared()) return;
-        defer ctx.apply_mutex.unlockShared();
         if (!manager.catalog_mutex.tryLockShared()) return;
         defer manager.catalog_mutex.unlockShared();
         const entry = manager.textIndexEntry(name) orelse return;
-        const binding = entry.pendingCut() orelse return;
-        // Only capture after an actual lagging read. Coalesce all intermediate
-        // replay positions until both owners are at the same committed tip.
-        if (ctx.store.lastReplaySequence(0) != revision) return;
-        if (entry.backfill_active.load(.acquire) != 0 or !entry.apply_mutex.tryLock()) return;
+        const pin = entry.takePendingThrough(revision) orelse return;
+        defer pin.release();
+        // Never combine a skipped primary boundary with later postings.
+        if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or !entry.apply_mutex.tryLock()) return;
         defer entry.apply_mutex.unlock();
         if (!entry.analysis_mutex.tryLockShared()) return;
         defer entry.analysis_mutex.unlockShared();
-        if (entry.projection_revision != binding.projection or entry.instance_id != binding.instance or manager.activeSchemaVersion() != binding.version) return;
-        if (manager.schema_registry) |registry| if (registry.namespace_generation.load(.acquire) != binding.schema) return;
+        if (entry.projection_revision != pin.binding.projection or entry.instance_id != pin.binding.instance) return;
         if (manager.textCutPressure()) return;
-        var primary = ctx.store.beginReadTxn() catch return;
-        defer primary.abort();
-        const summary = (doc_identity.readVisibilitySummaryTxn(&primary) catch return) orelse return;
-        const identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
-        if (!doc_identity.allVisibleFromSummary(summary, identity)) return;
         const view = entry.persistent.writer.acquireStatementSnapshot() catch return;
         defer view.release();
-        if (ctx.store.lastReplaySequence(0) != revision) return;
-        entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
+        // The consuming statement checks schema, root and current visibility.
+        entry.publishCut(manager.alloc, &pin.primary, view, revision, pin.identity, pin.binding);
     }
 
     fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64) void {
@@ -60701,8 +60703,12 @@ pub const DB = struct {
         try self.failIfIndexQuarantined(name);
         if (entry.source_artifact_names.len != 0 or entry.chunk_name != null or try self.core.textIndexIsChunkBacked(a, name)) return error.UnsupportedQueryRequest;
         try self.proveTextQueryAccessPaths(a, name, term);
-        const seq = self.core.nextDerivedSequence();
-        const applied = try self.managedIndexAppliedSequence(a, name);
+        var seq = self.core.nextDerivedSequence();
+        // Pin first. The worker advances its watermark before publishing
+        // the pair. Reading these in reverse can reject a newer valid pair.
+        const cached = entry.acquireCut();
+        defer if (cached) |cut| cut.release();
+        const applied = self.executor.appliedSequence(name) orelse try self.managedIndexAppliedSequence(a, name);
         if (entry.backfill_active.load(.acquire) != 0 or seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
         var schema = self.core.acquireSchemaView();
         errdefer if (schema) |*v| v.release();
@@ -60715,21 +60721,42 @@ pub const DB = struct {
             .projection = entry.projection_revision,
             .instance = entry.instance_id,
         };
-        if (applied < seq) entry.requestCut(binding);
-        const previous = if (applied < seq) entry.acquireCut() orelse return error.IndexRebuilding else null;
-        defer if (previous) |cut| cut.release();
+        const pressured = self.core.index_manager.textCutPressure();
+        if (applied < seq and !pressured)
+            entry.requestCut(self.core.index_manager.alloc, self.core.store, binding, seq, request.identity_read_generation.?, applied);
+        const reuse = if (cached) |cut| !pressured and cut.revision == seq and
+            cut.identity == request.identity_read_generation.? and std.meta.eql(binding, cut.binding) and
+            cut.snapshot.epoch == entry.persistent.writer.snapshotEpoch() else false;
+        // Primary staging is serialized by apply admission but group commit
+        // can finish after that lock is released. Pair a fresh native read
+        // only with its own journal sequence and an unchanged text writer.
+        var fresh: ?docstore_mod.DocStore.Txn = null;
+        defer if (fresh) |*read| read.abort();
+        const acquired = !reuse and applied == seq and entry.apply_mutex.tryLock();
+        defer if (acquired) entry.apply_mutex.unlock();
+        if (acquired) {
+            fresh = try self.core.store.beginReadTxn();
+            const actual = try self.core.store.lastReplaySequenceFromTxn(&fresh.?, 0);
+            if (actual != seq) {
+                seq = @max(seq, actual);
+                fresh.?.abort();
+                fresh = null;
+            }
+        }
+        const previous = if (fresh == null) cached orelse return error.IndexRebuilding else null;
         var resolved = request;
         if (previous) |cut| {
-            if (seq -| cut.revision > index_manager_mod.IndexManager.max_text_cut_lag or self.core.index_manager.textCutPressure()) {
+            if (seq -| cut.revision > index_manager_mod.IndexManager.max_text_cut_lag or pressured) {
                 entry.retireCutBefore(cut.revision +| 1);
                 return error.IndexRebuilding;
             }
-            if (cut.revision > applied or cut.revision < (req.minimum_revision orelse 0) or
+            if (cut.revision > seq or cut.revision > applied or cut.revision < (req.minimum_revision orelse 0) or
                 !std.meta.eql(binding, cut.binding) or
                 (req.identity_read_generation != null and req.identity_read_generation.? != cut.identity)) return error.IndexRebuilding;
             resolved.identity_read_generation = cut.identity;
         }
-        var txn = if (previous) |cut| try cut.primary.forkStatementRead() else try self.core.store.beginReadTxn();
+        var txn = if (previous) |cut| try cut.primary.forkStatementRead() else fresh.?;
+        fresh = null;
         errdefer txn.abort();
         const source: db_query_search.PinnedTextSource = blk: {
             var analysis = entry.text_analysis;
@@ -60746,7 +60773,7 @@ pub const DB = struct {
             errdefer pin.deinit();
             break :blk try pin.share(a);
         };
-        if (previous == null and seq != 0 and !self.core.index_manager.textCutPressure())
+        if (previous == null and seq != 0 and !pressured)
             entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding);
         return .{ .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
     }
@@ -136462,6 +136489,145 @@ test "db removing one repair pin preserves pressure gate for another index" {
     try std.testing.expect(!db.async_context.index_repair_replay_pinned.load(.acquire));
 }
 
+test "published text query pins one document generation under continuous replay" {
+    const a = std.testing.allocator;
+    const Harness = struct {
+        database: *DB,
+        stop: std.atomic.Value(bool) = .init(false),
+        commits: std.atomic.Value(usize) = .init(0),
+        outcome: anyerror!void = undefined,
+
+        fn write(database: *DB, swap: bool, sync: bool) !void {
+            const yes = "{\"state\":\"selected\",\"payload\":\"selected\"}";
+            const no = "{\"state\":\"hidden\",\"payload\":\"hidden\"}";
+            try database.batch(.{ .writes = &.{
+                .{ .key = "one", .value = if (swap) no else yes },
+                .{ .key = "two", .value = if (swap) yes else no },
+            }, .sync_level = if (sync) .full_index else .write });
+        }
+
+        fn run(self: *@This()) void {
+            self.outcome = self.ingest();
+        }
+
+        fn ingest(self: *@This()) !void {
+            var i: usize = 0;
+            while (!self.stop.load(.acquire)) {
+                try write(self.database, i % 2 == 0, false);
+                i += 1;
+                self.commits.store(i, .release);
+            }
+        }
+
+        fn query(database: *DB, locked: bool) !types.SearchResult {
+            const req: types.SearchRequest = .{
+                .index_name = "text",
+                .full_text = .{ .match = .{ .field = "state", .text = "selected" } },
+                .include_stored = true,
+                .include_all_fields = false,
+                .fields = &.{"payload"},
+                .limit = 2,
+            };
+            if (!locked) return database.search(a, req);
+            try database.lockApplySharedForPortableRuntime();
+            defer database.core.unlockApplyShared();
+            return database.searchLockedWithExecutionContext(a, try database.searchRequestAtCurrentIdentityGeneration(req), .{});
+        }
+    };
+    const bench = platform.env.getenv("ANTFLY_BENCH_STATEMENT") != null;
+    inline for (.{ false, true }) |lite| {
+        var tmp = try TestDirectory.init("statement-mixed");
+        defer tmp.cleanup();
+        var primary_dir = try TestDirectory.init("statement-primary");
+        defer primary_dir.cleanup();
+        var resources = resource_manager_mod.ResourceManager.init(.{});
+        defer resources.deinit(a);
+        var opts = OpenOptions{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } };
+        var primary = if (lite) try @import("../lite/docstore.zig").Store.createWithOptions(a, primary_dir.path(), .{ .io = std.testing.io, .no_sync = true }) else {};
+        defer if (lite) primary.close();
+        var runtime_store = if (lite) try primary.runtimeStore(a) else {};
+        defer if (lite) runtime_store.deinit();
+        if (lite) {
+            opts.table_storage = null;
+            opts.primary_backend = .{ .mem = .{} };
+            opts.primary_runtime_store = &runtime_store;
+            opts.physical_root_mode = .external_backend;
+        }
+        var database = try DB.open(a, tmp.path(), opts);
+        defer database.close();
+        try database.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+        );
+        try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        for ([_]bool{ false, true }) |mixed| {
+            for ([_]bool{ true, false }) |locked| {
+                if (!bench and (locked or !mixed)) continue;
+                try Harness.write(&database, false, true);
+                var seed = try Harness.query(&database, locked);
+                const initial = seed.read_revision;
+                seed.deinit();
+                var writer = Harness{ .database = &database };
+                var timings: [512]u64 = undefined;
+                const samples = timings[0..if (bench) @as(usize, 512) else 48];
+                var stale: usize = 0;
+                var mismatches: usize = 0;
+                var observed: u64 = 0;
+                var max_lag: u64 = 0;
+                const start = platform_time.monotonicNs();
+                {
+                    const t = if (mixed) try std.Thread.spawn(.{}, Harness.run, .{&writer}) else null;
+                    defer if (t) |thread| {
+                        writer.stop.store(true, .release);
+                        thread.join();
+                    };
+                    for (samples) |*ns| {
+                        const before = platform_time.monotonicNs();
+                        var result = Harness.query(&database, locked) catch |err| {
+                            std.debug.print("statement failed lite={} locked={} writes={d} observed={d} peak_lag={d} err={s}\n", .{ lite, locked, writer.commits.load(.acquire), observed, max_lag, @errorName(err) });
+                            return err;
+                        };
+                        ns.* = platform_time.monotonicNs() - before;
+                        defer result.deinit();
+                        if (!locked) {
+                            const revision = result.read_revision orelse return error.NoReadRevision;
+                            const target = result.target_revision orelse return error.NoTargetRevision;
+                            try std.testing.expect(revision <= target);
+                            try std.testing.expect(revision >= observed);
+                            observed = revision;
+                            max_lag = @max(max_lag, target - revision);
+                            if (revision < target) stale += 1;
+                        }
+                        if (result.hits.len != 1) {
+                            if (!locked and mismatches < 3) std.debug.print("unexpected count lite={} read={d} initial={?d} target={?d} count={d}\n", .{ lite, observed, initial, result.target_revision, result.hits.len });
+                            mismatches += 1;
+                            continue;
+                        }
+                        const obj = try std.json.parseFromSlice(std.json.Value, a, result.hits[0].stored_data.?, .{});
+                        defer obj.deinit();
+                        const expected: []const u8 = if (locked or (observed - initial.?) % 2 == 0) "one" else "two";
+                        const payload = obj.value.object.get("payload").?.string;
+                        if (!std.mem.eql(u8, "selected", payload) or (!locked and !std.mem.eql(u8, expected, result.hits[0].id))) {
+                            if (!locked and mismatches < 3) std.debug.print("mixed statement lite={} read={d} initial={?d} target={?d} expected={s} got={s} body={s}\n", .{ lite, observed, initial, result.target_revision, expected, result.hits[0].id, payload });
+                            mismatches += 1;
+                        }
+                    }
+                }
+                const elapsed = platform_time.monotonicNs() - start;
+                if (mixed) {
+                    try writer.outcome;
+                    try std.testing.expect(writer.commits.load(.acquire) > 0);
+                    try database.executor.waitForIndexes(database.core.nextDerivedSequence(), &.{"text"});
+                }
+                if (bench) {
+                    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+                    std.debug.print("statement lite={} mixed={} locked={} qps={d} p99_ns={d} writes={d} behind={d} peak_lag={d} mismatches={d}\n", .{ lite, mixed, locked, samples.len * std.time.ns_per_s / @max(1, elapsed), samples[(samples.len * 99 - 1) / 100], writer.commits.load(.acquire), stale, max_lag, mismatches });
+                }
+                if (!locked) try std.testing.expectEqual(@as(usize, 0), mismatches);
+            }
+        }
+    }
+}
+
 test "published text query pins primary while a writer replaces it" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("published-pinned-text");
@@ -136559,8 +136725,8 @@ test "published text query pins primary while a writer replaces it" {
     {
         try std.testing.expect(try db.executor.pauseWorker("text"));
         defer db.executor.resumeWorker("text");
-        for (0..3) |_| {
-            try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"new\",\"tenant\":\"archive\"}" }}, .sync_level = .write });
+        for (0..3) |iteration| {
+            try db.batch(.{ .writes = &.{.{ .key = "ready", .value = if (iteration == 0) "{\"page\":\"mid\",\"tenant\":\"archive\"}" else "{\"page\":\"new\",\"tenant\":\"archive\"}" }}, .sync_level = .write });
             const target = db.core.nextDerivedSequence();
             try std.testing.expect(target > published);
             for ([_]?types.ReadMode{ null, .published, .at_least }) |mode| {
@@ -136584,7 +136750,7 @@ test "published text query pins primary while a writer replaces it" {
         const cut = db.core.textIndexEntry("text").?.acquireCut() orelse return error.MissingReplayCut;
         const current = cut.revision;
         cut.release();
-        if (current == replayed) break;
+        if (current == published + 1) break;
         if (platform_time.monotonicNs() >= deadline) return error.ReplayDidNotPublish;
         sleepNs(std.time.ns_per_ms);
     }
@@ -136598,24 +136764,51 @@ test "published text query pins primary while a writer replaces it" {
         var child = try leased.primary.forkStatementRead();
         child.abort();
     }
+    // Reproduce a group commit that has already moved the native primary
+    // past the caller's sampled target. A stale pin must never be queued.
+    {
+        const entry = db.core.textIndexEntry("text").?;
+        entry.requestCut(a, db.core.store, .{
+            .root = db.core.root_generation,
+            .schema = db.core.schemaNamespaceGeneration(),
+            .version = db.core.index_manager.activeSchemaVersion(),
+            .projection = entry.projection_revision,
+            .instance = entry.instance_id,
+        }, replayed - 1, replayed - 1, 0);
+        try std.testing.expect(entry.pendingRevision() == null);
+    }
+    var requested: u64 = undefined;
     {
         try std.testing.expect(try db.executor.pauseWorker("text"));
         defer db.executor.resumeWorker("text");
         try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"last\",\"tenant\":\"archive\"}" }}, .sync_level = .write });
         try std.testing.expectError(error.IndexRebuilding, db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1 }));
+        requested = db.core.nextDerivedSequence();
+        // Move the primary past the requested boundary before the worker
+        // even opens its cursor. No reader can seed an intermediate view.
+        try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"later\",\"tenant\":\"changed\"}" }}, .sync_level = .write });
     }
     try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
     const cold_deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
     while (true) {
         if (db.core.textIndexEntry("text").?.acquireCut()) |cut| {
             defer cut.release();
-            try std.testing.expectEqual(db.core.nextDerivedSequence(), cut.revision);
+            try std.testing.expectEqual(requested, cut.revision);
             break;
         }
         if (platform_time.monotonicNs() >= cold_deadline) return error.ColdReplayDidNotPublish;
         sleepNs(std.time.ns_per_ms);
     }
-    try scoped.verify(&db, "last");
+    {
+        try std.testing.expect(try db.executor.pauseWorker("text"));
+        defer db.executor.resumeWorker("text");
+        try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"final\",\"tenant\":\"archive\"}" }}, .sync_level = .write });
+        // Search the retained revision after replay has already replaced
+        // both its indexed term and its projected field.
+        try scoped.verify(&db, "last");
+    }
+    try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
+    try scoped.verify(&db, "final");
     try std.testing.expectError(error.Timeout, db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1, .read_mode = .at_least, .minimum_revision = std.math.maxInt(u64), .execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_ms }));
 }
 
