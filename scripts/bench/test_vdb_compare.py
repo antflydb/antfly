@@ -35,6 +35,7 @@ def fixture(arm):
             "final_text_applied": 129,
             "final_searchable": 129,
         },
+        "replacement_rankings": {"checked": 1000, "changed": 0},
         "rows_per_s": 100,
         "tail_rows_per_s": 100,
         "tail_rows": 250112,
@@ -84,6 +85,15 @@ class CompareTests(unittest.TestCase):
         self.inputs["candidate"][1]["effort_sweep"] = {}
         with self.assertRaisesRegex(ValueError, "unmatched effort"):
             compare(self.inputs)
+
+    def test_restart_requires_ordered_replacement_proof(self):
+        del self.inputs["candidate"][1]["replacement_rankings"]
+        self.inputs["incremental"][1]["replacement_rankings"]["changed"] = 1
+        arms = compare(self.inputs)["arms"]
+        self.assertIn("missing_restart_rankings", arms["candidate"]["review"])
+        self.assertIn(
+            "replacement_restart_ranking_changed", arms["incremental"]["review"]
+        )
 
     def test_threshold(self):
         m = self.inputs["incremental"][1]

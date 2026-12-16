@@ -28,6 +28,7 @@ from vdb_scale import (
     effort_summary,
     device_difference,
     progress_summary,
+    restart_rankings,
     serving_counts,
     serving_phases,
     summary,
@@ -218,6 +219,10 @@ def read(root, device):
         )
         check(metrics["effort_sweep"] == r["effort_sweep"], "effort mismatch")
         metrics["paired_effort"] = paired_effort(raw)
+    if "replacement_rankings" in r:
+        ranking = restart_rankings(**load("restart-rankings.json"), count=1000)
+        check(ranking == r["replacement_rankings"], "replacement rankings mismatch")
+        metrics["replacement_rankings"] = ranking
     return r, metrics
 
 
@@ -287,6 +292,10 @@ def review(r, m, control):
     }.items():
         if failed:
             flags.append(issue)
+    if "replacement_rankings" not in m:
+        flags.append("missing_restart_rankings")
+    elif m["replacement_rankings"]["changed"]:
+        flags.append("replacement_restart_ranking_changed")
     progress = m["source_progress"]
     for field in (
         "probe_errors",

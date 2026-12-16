@@ -50,6 +50,24 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(result["0.60"]["recall_at_100"], 1)
         self.assertEqual(result["0.60"]["query_ms"]["p95"], 1000)
 
+    def test_restart_detects_reordering_at_identical_recall(self):
+        from vdb_scale import effort_sweep, ranking_digest, restart_rankings
+
+        def search(table, i, *, effort):
+            ids = list(range(i, i + 100))
+            if effort != 0.50 or i == 1:
+                ids[:2] = ids[1::-1]
+            return ids
+
+        questions = [(i, list(range(i, i + 100))) for i in range(4)]
+        before = [ranking_digest(truth) for _, truth in questions]
+        recovered = []
+        scores = effort_sweep(questions, search, recovered=recovered)
+        self.assertEqual(scores["0.50"]["recall_at_100"], 1)
+        self.assertEqual(restart_rankings(before, recovered, 4)["changed"], 1)
+        with self.assertRaises(ValueError):
+            restart_rankings(before, recovered[:-1], 4)
+
     def test_effort_receipt_integrity(self):
         from vdb_scale import EFFORTS, effort_summary
 

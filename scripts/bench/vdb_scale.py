@@ -418,10 +418,32 @@ def available_loopback_port():
 EFFORTS = (0.50, 0.55, 0.60)
 
 
-def effort_sweep(questions, search, timer=clock, *, output=None):
+def ranking_digest(ids):
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+
+def restart_rankings(before, after, count):
+    if (
+        count <= 0
+        or len(before) != count
+        or len(after) != count
+        or any(not re.fullmatch("[0-9a-f]{64}", h) for h in before + after)
+    ):
+        raise ValueError("incomplete replacement rankings")
+    return {
+        "checked": count,
+        "changed": sum(x != y for x, y in zip(before, after, strict=True)),
+        "before_sha256": ranking_digest(before),
+        "after_sha256": ranking_digest(after),
+    }
+
+
+def effort_sweep(questions, search, timer=clock, *, output=None, recovered=None):
     """Rotate effort across three passes, with a full pass between repeats."""
     if not questions:
         raise ValueError("empty query plan")
+    if recovered is not None:
+        recovered.extend([""] * len(questions))
     samples = {e: [] for e in EFFORTS}
     for turn in range(len(EFFORTS)):
         for i, (vec, truth) in enumerate(questions):
@@ -436,6 +458,8 @@ def effort_sweep(questions, search, timer=clock, *, output=None):
                 or ms <= 0
             ):
                 raise ValueError("invalid effort probe")
+            if recovered is not None and effort == 0.50:
+                recovered[i] = ranking_digest(ids)
             samples[effort].append(
                 (
                     ms,
@@ -968,10 +992,12 @@ def run(a):
         if a.rows == N or oracle:
             lat = []
             total = 0
+            before = []
             for vec, truth in q:
                 t = clock()
                 ids = search("replacement", vec)
                 lat.append(1000 * (clock() - t))
+                before.append(ranking_digest(ids))
                 total += len(set(ids) & set(truth[:100]))
             receipt.update(
                 recall_at_100=total / (len(q) * 100),
@@ -1003,14 +1029,24 @@ def run(a):
         if (a.rows == N or oracle) and not a.skip_effort_sweep:
             # Only start after the original restart and ranking measurements.
             save()
+            recovered = []
             receipt["effort_sweep"] = effort_sweep(
-                q, search, output=root / "effort.json"
+                q, search, output=root / "effort.json", recovered=recovered
+            )
+            (root / "restart-rankings.json").write_text(
+                json.dumps({"before": before, "after": recovered})
+            )
+            receipt["replacement_rankings"] = restart_rankings(
+                before, recovered, len(q)
             )
             if not ready("replacement", a.rows):
                 raise ValueError("index became unavailable during effort sweep")
         stop()
         receipt["verified"] = (
-            not receipt["errors"] and not receipt["skips"] and receipt["arrivals"] > 0
+            not receipt["errors"]
+            and not receipt["skips"]
+            and receipt["arrivals"] > 0
+            and not receipt.get("replacement_rankings", {}).get("changed")
         )
     finally:
         if client:
