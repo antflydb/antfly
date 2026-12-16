@@ -1191,9 +1191,17 @@ On host backends the gain is memory:
   second at 128 tokens against 125.1 and 124.9 for the opt-in graph replay,
   and at 121.8 and 120.6 at 512 against 123.4. At a 14.4k-token prompt the
   planned step is ahead (54.7 against 51.6), at 28.8k level (33.4 against
-  33.7). `planned_decode` stays off for CUDA until the step is at least as
-  fast as the replay at every length. A greedy step picks its token on the
-  backend and reads back one id.
+  33.7). A greedy step picks its token on the backend and reads back one
+  id. Later rounds closed the gap: on the same host, Qwen3-0.6B (same tokens
+  at every length) decodes on the planned step at 119.0-119.9 tokens per
+  second at 32 tokens, 120.0-120.5 at 128, 118.7-118.9 at 512 and
+  116.8-117.0 at 1024, against 120.3-120.8, 119.3-119.4, 117.4-117.5 and
+  115.8-116.1 for the opt-in graph replay and 101-107 for the backend's own
+  decode loop. `planned_decode` is now on for CUDA. Gemma 4 keeps its own
+  decoder and graph replay unless asked (`ANTFLY_GPT_PLAIN_KV=1`): its
+  planned step runs generic ops where the replay runs the gated decoder's
+  fused kernels (E2B 90.4 against 117 tokens per second, E4B 61.5 against
+  70).
 - **Gemma 4 on Metal.** The planned step serves Gemma 4 (sliding layers
   through the cache ops' window, shared-KV layers through their donor's
   view, each layer's head geometry and the sequence's SWA ring policy in
