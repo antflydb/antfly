@@ -60835,6 +60835,11 @@ pub const DB = struct {
             return try a.dupe(u8, raw);
         }
 
+        fn supportsUnits(ctx: ?*anyopaque, _: ?[]const u8) bool {
+            // Capability checked against the catalog at acquisition.
+            return from(ctx).request.hierarchy_group_level == .unit;
+        }
+
         fn textExecutor(reader: *TextStatement) db_query_search.SearchTextQueryExecutor {
             return .{
                 .ctx = reader,
@@ -60842,6 +60847,7 @@ pub const DB = struct {
                 .resolve_indexed_filter = TextStatement.predicate,
                 .text_index_entry = DenseSnapshotExecutor.text,
                 .text_index_is_chunk_backed = TextStatement.chunk,
+                .text_index_supports_unit_grouping = supportsUnits,
                 .search_match_all = TextStatement.matchAll,
                 .project_stored_search = TextStatement.project,
                 .load_stored = DenseSnapshotExecutor.stored,
@@ -60862,6 +60868,7 @@ pub const DB = struct {
             expansion.resolved_doc_filter = null;
             var executor = execution;
             executor.pinned_parent_ordinal = ordinal;
+            if (scoped.hierarchy_group_level == .unit) return self.expandUnit(a, hit, expansion, term, executor);
             var matches = try db_query_search.searchTextQuery(a, expansion, term, executor);
             defer matches.deinit();
             if (matches.hits.len == 0 or matches.hits.len > scoped.max_chunks_per_parent) return error.IndexRebuilding;
@@ -60881,6 +60888,81 @@ pub const DB = struct {
                 initialized += 1;
             }
             hit.chunk_hits = children;
+        }
+
+        // Several extracted units can share a document ordinal. Walk the
+        // parent's ranked members in bounded pages until the selected unit
+        // has enough evidence. Never substitute a sibling's text.
+        fn expandUnit(self: *@This(), a: Allocator, hit: *types.SearchHit, request: types.SearchRequest, term: types.TextQuery, executor: db_query_search.SearchTextQueryExecutor) !void {
+            const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
+            const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, ref.document_id, ref.name, ref.unit_id orelse return error.InvalidChunkArtifact);
+            defer a.free(unit);
+            const fingerprint = try db_query_result_shape.groupedUnitRevisionEnvelopeFingerprint(a, hit.stored_data orelse return error.InvalidChunkArtifact);
+            defer a.free(fingerprint);
+            var evidence: std.ArrayListUnmanaged(types.ChunkHit) = .empty;
+            errdefer {
+                for (evidence.items) |*child| child.deinit(a);
+                evidence.deinit(a);
+            }
+            var page = request;
+            page.limit = 32;
+            page.include_stored = false;
+            page.fields = &.{};
+            page.include_all_fields = false;
+            const budget = db_query_search.groupedCandidateBudget();
+            while (evidence.items.len < request.limit) {
+                try db_query_search.checkSearchRequestDeadline(request);
+                if (page.offset >= budget) return error.QueryCandidateBudgetExceeded;
+                page.limit = @min(page.limit, budget - page.offset);
+                var matches = try db_query_search.searchTextQuery(a, page, term, executor);
+                defer matches.deinit();
+                for (matches.hits) |match| {
+                    const parent_key = try parent(self, a, match);
+                    defer a.free(parent_key);
+                    if (match.doc_ordinal != hit.doc_ordinal or !std.mem.eql(u8, parent_key, ref.document_id)) return error.InvalidChunkArtifact;
+                    const payload = try loadMember(self, a, match.id) orelse return error.IndexRebuilding;
+                    defer a.free(payload);
+                    var identity = try db_query_result_shape.resolveHitUnitIdentity(a, match, payload);
+                    defer identity.deinit(a);
+                    if (!std.mem.eql(u8, identity.key, unit)) continue;
+                    if (!std.mem.eql(u8, identity.fingerprint orelse return error.InvalidChunkArtifact, fingerprint)) return error.IndexRebuilding;
+                    var child = try chunkHitFromSearchHitAlloc(a, match);
+                    errdefer child.deinit(a);
+                    if (child.stored_data) |stored| a.free(stored);
+                    child.stored_data = null;
+                    if (request.include_stored) child.stored_data = try RankedStatement.projectOwnedRow(a, request, match.id, try hierarchy_navigation.publicArtifactPayloadAlloc(a, payload));
+                    try evidence.append(a, child);
+                    if (evidence.items.len == request.limit) break;
+                }
+                page.offset += @intCast(matches.hits.len);
+                if (matches.hits.len < page.limit or (matches.total_hits_relation == .exact and page.offset >= matches.total_hits)) break;
+                // Scoring includes the offset. Double the window to avoid
+                // repeatedly scoring long prefixes for late units.
+                page.limit = page.limit +| page.limit;
+            }
+            // A remote posting owner may hold only sibling passages.
+            // Check for missing evidence on the completed group.
+            hit.chunk_hits = try evidence.toOwnedSlice(a);
+        }
+
+        fn hydrateUnit(self: *@This(), a: Allocator, hit: *types.SearchHit, req: types.SearchRequest) !bool {
+            if (hit.chunk_hits.len == 0) return error.IndexRebuilding;
+            const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
+            const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, ref.document_id, ref.name, ref.unit_id orelse return error.InvalidChunkArtifact);
+            defer a.free(unit);
+            try db_query_search.checkSearchRequestDeadline(req);
+            const raw = try @import("artifact_chunk_generation.zig").readMember(a, &self.txn, unit) orelse return false;
+            const fingerprint = try db_query_result_shape.groupedUnitRevisionEnvelopeFingerprint(a, hit.stored_data orelse return error.InvalidChunkArtifact);
+            defer a.free(fingerprint);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidChunkArtifact;
+            const actual = parsed.value.object.get(hierarchy_navigation_unit_fingerprint_field) orelse return error.InvalidChunkArtifact;
+            if (actual != .string or !std.mem.eql(u8, fingerprint, actual.string)) return error.IndexRebuilding;
+            const public = try RankedStatement.projectOwnedRow(a, req, unit, try hierarchy_navigation.publicArtifactPayloadAlloc(a, raw));
+            a.free(hit.stored_data.?);
+            hit.stored_data = public;
+            return true;
         }
 
         fn attachAsset(self: *@This(), a: Allocator, hit: *types.SearchHit, name: []const u8) !void {
@@ -61395,11 +61477,6 @@ pub const DB = struct {
         pub fn projectReductionPage(req: types.SearchRequest, result: *types.SearchResult) !void {
             if (!supportsReductionPage(req)) return error.UnsupportedQueryRequest;
             if (req.include_stored and !db_query_projection.shouldProjectSearchStored(req)) return;
-            const loader = struct {
-                fn reject(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror!?std.json.Value {
-                    return error.UnsupportedQueryRequest;
-                }
-            };
             for (result.hits) |*hit| {
                 try db_query_search.checkSearchRequestDeadline(req);
                 const bytes = hit.stored_data orelse return error.UnsupportedQueryRequest;
@@ -61408,13 +61485,22 @@ pub const DB = struct {
                     result.alloc.free(bytes);
                     continue;
                 }
-                hit.stored_data = try db_query_projection.projectOwnedStoredBytesForSearch(result.alloc, req, hit.id, bytes, .{
-                    .ctx = null,
-                    .load_chunks = loader.reject,
-                    .load_embeddings = loader.reject,
-                    .load_artifacts = loader.reject,
-                });
+                hit.stored_data = try projectOwnedRow(result.alloc, req, hit.id, bytes);
             }
+        }
+
+        fn projectOwnedRow(a: Allocator, req: types.SearchRequest, id: []const u8, bytes: []u8) ![]u8 {
+            const loader = struct {
+                fn reject(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror!?std.json.Value {
+                    return error.UnsupportedQueryRequest;
+                }
+            };
+            return db_query_projection.projectOwnedStoredBytesForSearch(a, req, id, bytes, .{
+                .ctx = null,
+                .load_chunks = loader.reject,
+                .load_embeddings = loader.reject,
+                .load_artifacts = loader.reject,
+            });
         }
 
         /// Multiple named scorers need a single explicit population.
@@ -61550,6 +61636,26 @@ pub const DB = struct {
             try db_query_search.checkSearchRequestDeadline(reader.request);
             try reader.db.enforcePortableRuntimeGate();
             return reader.db.executeRankedStatement(a, statement, per_list[0], &.{}, true);
+        }
+
+        /// Resolve the source in this owner's ordinal namespace. A unit
+        /// outside its top prefix can still contribute a winning passage.
+        pub fn expandShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, per_list: ListStats) !void {
+            const reader = &statement.reader;
+            if (reader.request.hierarchy_group_level != .unit or !reader.passages) return error.UnsupportedQueryRequest;
+            const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
+            const ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &reader.txn, ref.document_id) orelse return;
+            _ = try statement.scopedRequest(false);
+            if (statement.scope) |scope| {
+                if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys) return error.UnsupportedQueryRequest;
+                if (!scope.include.containsOrdinal(ordinal) or scope.exclude.containsOrdinal(ordinal)) return;
+            }
+            hit.doc_ordinal = ordinal;
+            try statement.expandShardWinner(a, hit, per_list);
+        }
+
+        pub fn hydrateShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, req: types.SearchRequest) !bool {
+            return statement.reader.hydrateUnit(a, hit, req);
         }
 
         pub fn expandShardWinner(statement: *@This(), a: Allocator, winner: *types.SearchHit, per_list: ListStats) !void {
@@ -61859,11 +61965,13 @@ pub const DB = struct {
         if (req.include_all_fields and req.fields.len == 0) shape.include_stored = false;
         // A primary hit is already one group. Derived members are loaded
         // separately from the same statement transaction after group selection.
-        if (req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and
-            req.hierarchy_grouped_matches and req.return_mode == .parent_with_chunks and !req.hierarchy_match_include_all_fields)
+        const grouped_unit = req.hierarchy_group_level == .unit and req.return_mode == .unit_with_chunks and
+            req.aggregations_json.len == 0 and !req.hierarchy_omit_implicit_source_ancestor_document and RankedStatement.supportsReductionPage(req);
+        if (((req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and req.return_mode == .parent_with_chunks) or grouped_unit) and
+            req.hierarchy_grouped_matches and !req.hierarchy_match_include_all_fields)
         {
             const defaults = types.SearchRequest{};
-            inline for (.{ "return_mode", "hierarchy_omit_implicit_source_ancestor_document", "hierarchy_grouped_matches", "hierarchy_match_include_all_fields", "hierarchy_match_fields", "max_chunks_per_parent" }) |field| {
+            inline for (.{ "return_mode", "hierarchy_group_level", "hierarchy_omit_implicit_source_ancestor_document", "hierarchy_grouped_matches", "hierarchy_match_include_all_fields", "hierarchy_match_fields", "max_chunks_per_parent" }) |field| {
                 @field(shape, field) = @field(defaults, field);
             }
         }
@@ -61969,6 +62077,7 @@ pub const DB = struct {
         const zero_vector_window = hybrid and vector_window == 0;
         const metrics_only = aggregates.len != 0 and (!hybrid or zero_vector_window) and (request.count_only or request.limit == 0);
         var selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
+        if (selection.return_mode == .unit) selection.defer_hierarchy_child_hydration = true;
         if (collect_parents or metrics_only) {
             const plan = @import("../../api/aggregation_plan.zig");
             selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
@@ -62054,6 +62163,7 @@ pub const DB = struct {
                 for (result.hits) |*hit| {
                     try db_query_search.checkSearchRequestDeadline(request);
                     if (reader.passages) try reader.expandPassages(a, hit, scoped, term, execution) else try reader.attachAsset(a, hit, name);
+                    if (request.hierarchy_group_level == .unit and !try reader.hydrateUnit(a, hit, request)) return error.IndexRebuilding;
                 }
             }
             result.read_projection = if (reader.passages) try std.json.Stringify.valueAlloc(result.alloc, .{
@@ -62085,18 +62195,21 @@ pub const DB = struct {
         if (try @import("privacy_read.zig").capture(self, arena.allocator()) != null) return error.UnsupportedQueryRequest;
         const ranked = self.core.textIndexEntry(selected) orelse return error.UnsupportedQueryRequest;
         const name = ranked.config.name;
+        const unit = req.hierarchy_group_level == .unit;
+        if (unit and !self.core.textIndexSupportsUnitGrouping(name)) return error.UnsupportedHierarchyGrouping;
         if (!try self.core.textIndexIsChunkBacked(a, name)) {
             if (req.primary_text_index_name) |primary| if (!std.mem.eql(u8, name, primary)) return error.UnsupportedQueryRequest;
             return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
         }
         // Parent ordinals are shared with the selected artifact index.
         // Document numbers remain local to each index.
-        if (!req.hierarchy_grouped_matches or req.return_mode != .parent_with_chunks or req.max_chunks_per_parent == 0 or
+        if (!req.hierarchy_grouped_matches or (if (unit) req.return_mode != .unit_with_chunks else req.return_mode != .parent_with_chunks) or req.max_chunks_per_parent == 0 or
             !req.include_stored or
             ranked.source_artifact_names.len != 1 or ranked.source_selected_fields.len != 1 or
             !std.mem.eql(u8, ranked.source_selected_fields[0] orelse "", "text") or ranked.isPrivacyProjection()) return error.UnsupportedQueryRequest;
         const asset = ranked.source_artifact_names[0];
         const passages = self.core.index_manager.getEnrichment(.chunk, asset) != null;
+        if (unit and !passages) return error.UnsupportedQueryRequest;
         if (!passages) {
             const config = self.core.index_manager.getEnrichment(.asset, asset) orelse return error.UnsupportedQueryRequest;
             if (!std.mem.eql(u8, config.content_type, "text/plain")) return error.UnsupportedQueryRequest;

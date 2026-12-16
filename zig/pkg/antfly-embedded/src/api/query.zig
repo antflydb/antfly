@@ -627,7 +627,7 @@ fn requestUsesHierarchyUnitScoreOrdering(req: db_mod.types.SearchRequest) bool {
         (req.order_by.len > 0 and std.mem.eql(u8, req.order_by[0].field, "_score"));
 }
 
-fn mergeHierarchyUnitChunks(
+pub fn mergeHierarchyUnitChunks(
     alloc: std.mem.Allocator,
     existing: *db_mod.types.SearchHit,
     incoming: []const db_mod.types.ChunkHit,

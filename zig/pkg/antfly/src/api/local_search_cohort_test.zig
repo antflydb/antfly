@@ -83,6 +83,9 @@ pub fn rankedAggregation() !void {
         try groupedParents(false, mode);
         try groupedParents(true, mode);
     }
+    try groupedParents(true, .unit);
+    try groupedParents(true, .all_units);
+    try groupedParents(true, .overlap);
     try checkOwnerPair(false);
     try checkOwnerPair(true);
 }
@@ -421,10 +424,13 @@ fn namedTextLists() !void {
     try std.testing.expectEqualStrings("5", no_page.aggregation_results[0].value_json.?);
 }
 
-const ParentReduction = enum { none, labels, sum };
+const ParentReduction = enum { none, labels, sum, unit, all_units, overlap };
 
 fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
-    const aggregate = mode != .none;
+    errdefer std.debug.print("groupedParents chunks={} mode={s}\n", .{ chunks, @tagName(mode) });
+    const aggregate = mode == .labels or mode == .sum;
+    const unit = mode == .unit or mode == .all_units or mode == .overlap;
+    const last = if (mode == .overlap) @as([]const u8, "a") else "z";
     const a = std.testing.allocator;
     var left_dir = try TestDirectory.init("grouped-left");
     defer left_dir.cleanup();
@@ -435,16 +441,19 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     defer left.close();
     var right = try db_mod.DB.open(a, right_dir.path(), options);
     defer right.close();
-    for ([_]*db_mod.DB{ &left, &right }, [_][]const u8{ "a", "z" }) |db, key| {
+    // Both encodings repeat "archive launch " for multiple passages.
+    const archive = "archive launch archive launch archive launch archive launch archive launch ";
+    const encoded = "YXJjaGl2ZSBsYXVuY2ggYXJjaGl2ZSBsYXVuY2ggYXJjaGl2ZSBsYXVuY2ggYXJjaGl2ZSBsYXVuY2ggYXJjaGl2ZSBsYXVuY2gg";
+    for ([_]*db_mod.DB{ &left, &right }, [_][]const u8{ "a", last }) |db, key| {
         try db.setSchemaJson(a,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
         try db.addIndex(.{ .name = "parents", .kind = .full_text, .config_json = "{}" });
-        try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
-        if (chunks) try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "units", .field = "text", .chunk_size = 32, .chunk_overlap = 0 });
+        if (unit) try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "body", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}" }) else try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+        if (chunks) try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "units", .field = "text", .chunk_size = if (unit) 30 else 32, .chunk_overlap = 0 });
         try db.addIndex(.{ .name = "unit_text", .kind = .full_text, .config_json = if (chunks) "{\"sources\":[{\"artifact\":\"passages\",\"field\":\"text\"}]}" else "{\"sources\":[{\"artifact\":\"units\",\"field\":\"text\"}]}" });
         try db.batch(.{ .writes = &.{
-            .{ .key = key, .value = "{\"body\":\"archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch \",\"source_id\":\"wanted\",\"n\":3,\"label\":\"amber\"}" },
+            .{ .key = key, .value = if (unit) "{\"body\":\"data:text/plain;base64," ++ encoded ++ encoded ++ encoded ++ encoded ++ "\",\"source_id\":\"wanted\"}" else "{\"body\":\"" ++ archive ++ archive ++ archive ++ archive ++ "\",\"source_id\":\"wanted\",\"n\":3,\"label\":\"amber\"}" },
         }, .sync_level = .enrichments });
         if (aggregate and db == &left) try db.batch(.{ .writes = &.{
             .{ .key = "b", .value = "{\"body\":\"archive launch archive launch archive launch archive launch \",\"source_id\":\"wanted\",\"n\":3,\"label\":\"amber\"}" },
@@ -453,11 +462,14 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     }
     const routes = @import("table_reads.zig");
     const contract = @import("antfly_local_sources").api_query_contract;
-    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs", if (unit)
+        \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["text"],"filter_query":{"term":{"path":"/source_id","value":"wanted"}},"limit":1,"hierarchy":{"group_by":{"level":"unit","matches":{"limit":2,"fields":["text"]}}},"consistency":{"mode":"published"}}
+    else
         \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["label"],"filter_query":{"term":{"path":"/source_id","value":"wanted"}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":2,"fields":["text"]}}},"consistency":{"mode":"published"}}
     );
     defer parsed.deinit(a);
     var req = parsed.req;
+    if (mode == .all_units or mode == .overlap) req.limit = 3;
     if (mode == .sum) req.aggregations_json =
         \\{"total":{"type":"sum","field":"n"}}
     ;
@@ -471,7 +483,7 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
     defer pins.deinit();
     try left.batch(.{ .deletes = &.{"a"}, .sync_level = .enrichments });
-    try right.batch(.{ .writes = &.{.{ .key = "z", .value = "{\"body\":\"archive changed\",\"source_id\":\"wanted\",\"label\":\"cobalt\"}" }}, .sync_level = .enrichments });
+    try right.batch(.{ .writes = &.{.{ .key = last, .value = if (unit) "{\"body\":\"data:text/plain;base64,Y2hhbmdlZA==\",\"source_id\":\"wanted\"}" else "{\"body\":\"archive changed\",\"source_id\":\"wanted\",\"label\":\"cobalt\"}" }}, .sync_level = .enrichments });
     try left.runUntilIdle();
     try right.runUntilIdle();
     var meta: query_api.QueryResponseMeta = .{};
@@ -483,7 +495,12 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     }
     var result = try routes.executeRankedCohort(a, &ids, req, &pins, &meta);
     defer result.deinit();
-    try std.testing.expectEqual(if (aggregate) @as(usize, 3) else 2, result.total_hits);
+    if (unit) {
+        // The bounded distinct merge only proves an exact count after
+        // exhausting the union. The one-row page proves a lower bound.
+        try std.testing.expectEqual(if (mode == .unit) @as(db_mod.types.TotalHitsRelation, .gte) else .exact, result.total_hits_relation);
+        try std.testing.expectEqual(if (mode == .all_units) @as(u32, 2) else 1, result.total_hits);
+    } else try std.testing.expectEqual(if (aggregate) @as(usize, 3) else 2, result.total_hits);
     if (mode == .sum) try std.testing.expectEqualStrings("9", meta.aggregation_results[0].value_json.?);
     if (mode == .labels) {
         try std.testing.expectEqual(1, meta.aggregation_results.len);
@@ -493,12 +510,37 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         try std.testing.expectEqual(@as(i64, 3), metadata.value.object.get("fg_doc_count").?.integer);
         try std.testing.expectEqual(@as(i64, 3), metadata.value.object.get("bg_doc_count").?.integer);
     }
-    try std.testing.expectEqual(1, result.hits.len);
+    try std.testing.expectEqual(if (mode == .all_units) @as(usize, 2) else 1, result.hits.len);
     const winner = result.hits[0];
-    try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, "amber") != null);
+    try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, if (unit) "launch" else "amber") != null);
+    if (unit and winner.chunk_hits.len != 2) return error.UnexpectedPassageCount;
+    if (unit and std.mem.eql(u8, winner.chunk_hits[0].id, winner.chunk_hits[1].id)) return error.DuplicatePassage;
     try std.testing.expectEqual(if (chunks) @as(usize, 2) else 1, winner.chunk_hits.len);
+    if (unit) {
+        try std.testing.expect(winner.artifact_ref.?.unit_id != null);
+        try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, "_hierarchy_unit_revision_token") == null);
+        const readers = try pins.orderedReaders(&ids);
+        // The single-owner path expands and hydrates locally, without
+        // consulting a coordinator or reopening the updated database.
+        for (readers) |*entry| {
+            var local = try entry.value.search(a, &.{});
+            defer local.result.deinit();
+            try std.testing.expectEqual(1, local.result.hits.len);
+            const row = local.result.hits[0];
+            try std.testing.expectEqual(2, row.chunk_hits.len);
+            try std.testing.expect(std.mem.indexOf(u8, row.stored_data.?, "launch") != null);
+        }
+        // A stale unit must never replace the revision proved by the passages.
+        var stale = winner;
+        stale.stored_data = try a.dupe(u8, "{\"_hierarchy_unit_revision_token\":\"other\"}");
+        defer a.free(stale.stored_data.?);
+        const owner: usize = if (std.mem.eql(u8, winner.artifact_ref.?.document_id, "a")) 0 else 1;
+        if (mode != .overlap) try std.testing.expect(!try readers[1 - owner].value.hydrateShardUnit(a, &stale, req));
+        try std.testing.expectError(error.IndexRebuilding, readers[owner].value.hydrateShardUnit(a, &stale, req));
+    }
     for (winner.chunk_hits) |child| {
-        try std.testing.expectEqualStrings(winner.id, child.artifact_ref.?.document_id);
-        try std.testing.expect(std.mem.indexOf(u8, child.stored_data.?, "launch") != null);
+        if (unit) try std.testing.expect(std.mem.indexOf(u8, child.stored_data.?, "_artifact_unit_fingerprint") == null);
+        try std.testing.expectEqualStrings(if (unit) winner.artifact_ref.?.document_id else winner.id, child.artifact_ref.?.document_id);
+        if (std.mem.indexOf(u8, child.stored_data.?, "launch") == null) return error.MissingOriginalPassage;
     }
 }

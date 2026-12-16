@@ -10569,7 +10569,7 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
-        (req.hierarchy_grouped_matches and (req.hierarchy_group_level != .source or req.return_mode != .parent_with_chunks or
+        (req.hierarchy_grouped_matches and ((if (req.hierarchy_group_level == .unit) req.return_mode != .unit_with_chunks or req.aggregations_json.len != 0 else req.return_mode != .parent_with_chunks) or
             req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
         req.hierarchy_children != null or req.fusion_union or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
@@ -10718,7 +10718,24 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
         try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
     }
-    if (req.hierarchy_grouped_matches) {
+    if (req.hierarchy_grouped_matches and req.hierarchy_group_level == .unit) {
+        // Posting ranges can split one unit. Ask every pinned owner for
+        // its local top matches and keep a bounded global evidence list.
+        for (merged.hits) |*hit| {
+            for (readers) |*entry| {
+                try checkQueryDeadline(req);
+                var header = hit.*;
+                header.chunk_hits = &.{};
+                var local = try header.clone(alloc);
+                defer local.deinit(alloc);
+                try entry.value.expandShardUnit(alloc, &local, terms);
+                if (local.chunk_hits.len != 0) try query_api.mergeHierarchyUnitChunks(alloc, hit, local.chunk_hits, req.max_chunks_per_parent);
+            }
+            for (readers) |*entry| {
+                if (try entry.value.hydrateShardUnit(alloc, hit, req)) break;
+            } else return error.IndexRebuilding;
+        }
+    } else if (req.hierarchy_grouped_matches) {
         // The merger owns the winning rows. Bind each row to exactly
         // one shard before expansion changes any borrowed hit keys.
         const Match = struct { index: usize, owner: ?usize = null };
@@ -10741,7 +10758,8 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         var selected = winners.valueIterator();
         while (selected.next()) |winner| {
             const i = winner.owner orelse return error.CatalogGenerationChanged;
-            try readers[i].value.expandShardWinner(alloc, &merged.hits[winner.index], terms);
+            const hit = &merged.hits[winner.index];
+            try readers[i].value.expandShardWinner(alloc, hit, terms);
         }
     }
     if (results.len != 0 and merged.read_projection == null) {

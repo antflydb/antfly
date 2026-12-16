@@ -35,7 +35,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Qualify per-list statistics, field projection and highlighting with two named indexes on fenced resident shards.
 - [x] Cover nonresident local text owners with stable storage for statement readers.
 - [x] Rank source groups across locally routed shards. Expand scalar assets and passages for global winners on the captured reader. Verify scoped population counts and numeric sums after concurrent deletes and updates.
-- [ ] Cover distributed unit grouping, joins and remote readers.
+- [x] Select document-extraction unit groups across local owners and merge their pinned child evidence. Cover exact counts, lower bounds, overlapping owners, stale fingerprints and local hydration.
+- [ ] Qualify disjoint posting and payload placement and unit aggregations. Cover joins and remote readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
@@ -1157,3 +1158,23 @@ parent and replaces another after capture. It checks old labels, excerpts,
 and child identities. With one visible row and three matching parents it
 checks both complete population counts and the sum. A two-candidate limit
 must fail without returning shard observations or metrics.
+
+### Extracted document units
+
+Unit selection retains the identity and revision fingerprint of each
+winning group. The source ordinal alone cannot distinguish units. Every
+participating reader resolves the document in its own namespace, checks
+its scope, and selects matching passages for that exact unit. Ranking
+uses the original statement statistics. Growing windows stop at the
+grouped candidate budget or when enough matches have been found. The
+coordinator merges and deduplicates these bounded lists. Hydration uses
+a pinned transaction and requires agreement with the selected unit
+fingerprint before the response can expose its payload.
+
+A one-result unit page can report a lower bound for distinct units.
+The exhausted two-owner union reports two for distinct documents and
+one for overlapping copies. The fixtures mutate both owners after
+capture and exercise both single-owner and merged reads. They also
+reject mismatched unit fingerprints. The fixtures use local readers
+with overlapping or separate documents. They do not prove correct
+routing when different ranges own the primary, unit and passage keys.

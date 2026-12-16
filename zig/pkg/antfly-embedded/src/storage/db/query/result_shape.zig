@@ -650,7 +650,7 @@ const ChunkUnitIdentity = struct {
     }
 };
 
-fn resolveHitUnitIdentity(
+pub fn resolveHitUnitIdentity(
     alloc: Allocator,
     hit: types.SearchHit,
     stored: []const u8,
@@ -751,7 +751,7 @@ fn groupedUnitRevisionEnvelopeAlloc(alloc: Allocator, fingerprint: []const u8) !
     }, .{});
 }
 
-fn groupedUnitRevisionEnvelopeFingerprint(alloc: Allocator, stored: []const u8) ![]u8 {
+pub fn groupedUnitRevisionEnvelopeFingerprint(alloc: Allocator, stored: []const u8) ![]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.StorageReadTemporarilyUnavailable;
