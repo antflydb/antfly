@@ -1740,7 +1740,7 @@ fn relocationTargetHasDataReport(evidence: *const StoreEvidenceIndex, intent: ra
     return evidence.hasDataReport(intent.record.group_id, store.store_id);
 }
 
-const StoreEvidenceIndex = struct {
+pub const StoreEvidenceIndex = struct {
     const StoreGroupEvidence = struct {
         status: ?*const table_manager.GroupStatusReport = null,
         status_ambiguous: bool = false,
@@ -1749,6 +1749,7 @@ const StoreEvidenceIndex = struct {
 
     const PlacementTopology = struct {
         member_count: usize = 0,
+        quepaxa: bool = false,
         quepaxa_nodes: [initial_placement.max_hosted_voters]u64 = @splat(0),
         voter_count: usize = 0,
         voter_set_fingerprint: table_manager.VoterSetFingerprint = @as([table_manager.voter_set_fingerprint_len]u8, @splat(0)),
@@ -1767,7 +1768,7 @@ const StoreEvidenceIndex = struct {
     relocation_source_by_group: std.AutoHashMapUnmanaged(u64, *const raft_reconciler.PlacementIntent) = .empty,
     relocation_watermark_by_group: std.AutoHashMapUnmanaged(u64, RelocationWatermark) = .empty,
 
-    fn init(alloc: std.mem.Allocator, current: CurrentMetadataState) !StoreEvidenceIndex {
+    pub fn init(alloc: std.mem.Allocator, current: CurrentMetadataState) !StoreEvidenceIndex {
         var self = StoreEvidenceIndex{ .alloc = alloc };
         errdefer self.deinit();
         try self.merged_status_by_group.ensureTotalCapacity(
@@ -1813,6 +1814,7 @@ const StoreEvidenceIndex = struct {
             );
             if (!topology_entry.found_existing) topology_entry.value_ptr.* = .{};
             const topology = topology_entry.value_ptr;
+            if (intent.record.bootstrap_mode == .quepaxa_genesis) topology.quepaxa = true;
             if (topology.member_count < topology.quepaxa_nodes.len and
                 intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving and
                 intent.store_id != 0 and intent.record.metadata_version != 0 and intent.learner_node_ids.len == 0)
@@ -1935,7 +1937,12 @@ const StoreEvidenceIndex = struct {
             );
     }
 
-    fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
+    pub fn isQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64) bool {
+        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        return topology.quepaxa;
+    }
+
+    pub fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
         const topology = self.placement_topology_by_group.get(group_id) orelse return false;
         if (topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
             topology.voter_count != topology.member_count) return false;

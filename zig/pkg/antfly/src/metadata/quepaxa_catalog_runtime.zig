@@ -261,6 +261,71 @@ pub fn Server(comptime voters: usize) type {
             return self.work_coordinator.step(&self.host.voter.catalog, now_ns);
         }
 
+        pub fn runNativeReplicationSources(self: *Self, io: std.Io, root: []const u8, config: @import("../api/http_server.zig").ApiHttpServerConfig, retained: @import("../api/source_payload_retention.zig").Store) void {
+            const backfill = @import("replication_backfill.zig");
+            const foreign = @import("../foreign/mod.zig");
+            const table_writes = @import("antfly_source_root").antfly_sources.table_writes;
+            const router_api = @import("../api/table_router.zig");
+            const group = &self.host.voter.catalog;
+            var registry: foreign.Registry = .{};
+            defer registry.deinit(self.alloc);
+            foreign.registerDefaultPostgresExecutor(self.alloc, &registry) catch |err| {
+                std.log.err("QuePaxa replication source provider unavailable err={s}", .{@errorName(err)});
+                return;
+            };
+            const catalog = catalog_http.catalogSource(group);
+            var router = router_api.CatalogBackedGroupRouter.init(catalog, 0);
+            const credentials = self.service_auth.primary;
+            var delivery: @import("../api/hosted_completion.zig").Hosted = .{
+                .catalog = catalog,
+                .router = router.router(),
+                .executor = self.host.http.executor(),
+                .secret = credentials.secret,
+                .issuer = credentials.issuer,
+            };
+            const authorizer: @import("antfly_local_sources").api_stored_destination_authorization.Authorizer = .{
+                .manager = config.user_manager,
+                .auth_enabled = config.auth_enabled,
+            };
+            var writes = table_writes.HostedProvisionedTableWriteSource.init(root, catalog, router.router(), delivery.executor);
+            _ = writes.withSecretStore(config.secret_store);
+            _ = writes.withDestinationAuthorization(authorizer);
+            _ = writes.withInternalServiceAuth(credentials.secret, credentials.issuer);
+            var cursors = [_]backfill.SourceRoundCursor{ .{}, .{} };
+            const phases = [_]catalog_http.NativeSourceRound{ .snapshot, .streaming };
+            var generation: u64 = 0;
+            var last_error: ?anyerror = null;
+            while (true) {
+                if (group.localWork()) |owner| {
+                    if (owner.generation != generation) {
+                        generation = owner.generation;
+                        cursors = .{ .{}, .{} };
+                    }
+                    for (phases, &cursors) |phase, *cursor| {
+                        const request: RequestContext = .{ .deadline_ns = time.monotonicNs() +| backfill.default_runtime_quantum_ns };
+                        if (catalog_http.runNativeSourceRound(group, owner, &delivery, .{
+                            .alloc = self.alloc,
+                            .io = io,
+                            .registry = &registry,
+                            .write_source = writes.source(),
+                            .secret_store = config.secret_store,
+                            .destination_authorizer = authorizer,
+                        }, retained, phase, cursor, request)) {
+                            last_error = null;
+                        } else |err| switch (err) {
+                            error.Canceled, error.Cancelled => io.checkCancel() catch return,
+                            error.NotLeader, error.DeadlineExceeded, error.MetadataSnapshotUnavailable => {},
+                            else => if (last_error == null or last_error.? != err) {
+                                last_error = err;
+                                std.log.warn("QuePaxa replication source round deferred err={s}", .{@errorName(err)});
+                            },
+                        }
+                    }
+                }
+                io.sleep(.fromSeconds(1), .awake) catch return;
+            }
+        }
+
         pub fn runWorkOwnership(self: *Self, io: std.Io) void {
             const restore = self.service_auth.restore;
             defer if (restore) |worker| worker.update(worker.ptr, null) catch {};

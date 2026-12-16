@@ -823,6 +823,10 @@ pub fn Group(comptime Peer: type) type {
                 .remove_job_state_if_matches => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
                 .apply_schema_validation => |bytes| if (!owns_work and
                     try @import("schema_validation/ledger.zig").requiresCoordinatorAuthority(self.peer.alloc, bytes)) return error.NotLeader,
+                .publish_native_replication_bootstrap,
+                .seal_native_root_producer_cohort,
+                .complete_replication_source_retirement,
+                => if (!owns_work or prefix == null) return error.NotLeader,
                 else => {},
             }
         }

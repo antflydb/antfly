@@ -1606,7 +1606,7 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
 
 
 @pytest.fixture
-def cdc_merge_cluster(request, monkeypatch, tmp_path, owner_link_fault, pg_cdc_source):
+def cdc_replication_spool(monkeypatch, tmp_path):
     original = backups.ThreeByThreeBackupCluster._write_config
 
     def configure(cluster):
@@ -1625,7 +1625,71 @@ def cdc_merge_cluster(request, monkeypatch, tmp_path, owner_link_fault, pg_cdc_s
         cluster.config_path.write_text(json.dumps(config))
 
     monkeypatch.setattr(backups.ThreeByThreeBackupCluster, "_write_config", configure)
-    return request.getfixturevalue("three_by_three_backup_cluster")
+
+
+@pytest.fixture
+def cdc_merge_cluster(
+    cdc_replication_spool,
+    owner_link_fault,
+    pg_cdc_source,
+    three_by_three_backup_cluster,
+):
+    return three_by_three_backup_cluster
+
+
+@backups.both_replication_backends
+def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
+    cdc_replication_spool, pg_cdc_source, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"native_cdc_{time.time_ns()}"
+    provider = pg_cdc_source["table_name"]
+    source = {
+        "type": "postgres",
+        "dsn": cdc._pg_dsn(),
+        "postgres_table": provider,
+        "key_template": "id",
+        "slot_name": pg_cdc_source["slot_name"],
+        "publication_name": pg_cdc_source["publication_name"],
+        "require_exact_cutover": True,
+    }
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "replication_sources": [source]}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+
+        def has_name(key, name):
+            for url in cluster.data_api_urls[:2]:
+                try:
+                    document = backups._lookup_doc_from_url(
+                        session, url, table, key, timeout_s=3
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if document and document.get("name") == name:
+                    return True
+            return False
+
+        assert wait_until(lambda: has_name("user-1", "Alice"), timeout_s=120), (
+            cluster.debug_logs()
+        )
+        cdc._run_psql(
+            f"insert into {provider} (id, name, tier) values ('user-2', 'Bob', 'gold');"
+        )
+        assert wait_until(lambda: has_name("user-2", "Bob"), timeout_s=75), (
+            cluster.debug_logs()
+        )
+        cluster.restart_cold_majority(metadata=True, voters=(0, 1))
+        cdc._run_psql(f"update {provider} set name = 'Robert' where id = 'user-2';")
+        assert wait_until(lambda: has_name("user-2", "Robert"), timeout_s=80), (
+            cluster.debug_logs()
+        )
+        assert has_name("user-1", "Alice")
 
 
 @pytest.mark.parametrize(

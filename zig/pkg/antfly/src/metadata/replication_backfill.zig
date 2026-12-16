@@ -1134,7 +1134,7 @@ pub const SnapshotBackfillRunner = struct {
                         encoded_rows,
                     ),
                     .final = final_page,
-                    .managed_dispatch = @hasDecl(Sink, "commitNativeReplicationSnapshotPage"),
+                    .managed_dispatch = @hasDecl(Sink, "captureNativeReplicationSnapshotPage") or @hasDecl(Sink, "commitNativeReplicationSnapshotPage"),
                     .checkpoint = cursor,
                 };
                 if (comptime @hasDecl(Sink, "captureNativeReplicationSnapshotPage")) {
@@ -1730,19 +1730,22 @@ fn runSelectedSnapshot(
     };
     if (comptime @hasDecl(Service, "admitFreshNativeReplicationBootstrap")) {
         if (existing == null and !runner.protected_native_bootstrap) {
-            var parsed = try parseReplicationSourceConfig(runner.alloc, table.name, table.replication_sources_json, ordinal, runner.destination_authorizer);
-            defer parsed.deinit(runner.alloc);
-            if (parsed.require_exact_cutover) {
-                var external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(runner.alloc, table.schema_json);
-                defer if (external) |*binding| binding.deinit(runner.alloc);
-                if (external == null) {
-                    try service.admitFreshNativeReplicationBootstrap(try runner.workDeadlineNs());
-                    runner.protected_native_bootstrap = true;
-                }
+            if (try usesProtectedNativeBootstrap(runner.alloc, table, ordinal, runner.destination_authorizer)) {
+                try service.admitFreshNativeReplicationBootstrap(try runner.workDeadlineNs());
+                runner.protected_native_bootstrap = true;
             }
         }
     }
     return runner.runTableSourceFromStatus(service, table, ordinal, start_offset, existing);
+}
+
+pub fn usesProtectedNativeBootstrap(a: Allocator, table: metadata_table_manager.TableRecord, ordinal: u32, authorizer: ?stored_destination_authorization.Authorizer) !bool {
+    var parsed = try parseReplicationSourceConfig(a, table.name, table.replication_sources_json, ordinal, authorizer);
+    defer parsed.deinit(a);
+    if (!parsed.require_exact_cutover) return false;
+    var external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(a, table.schema_json);
+    defer if (external) |*binding| binding.deinit(a);
+    return external == null;
 }
 
 pub const SnapshotBackfillCoordinator = struct {
@@ -1762,8 +1765,18 @@ pub const SnapshotBackfillCoordinator = struct {
             platform_time.monotonicNs() +| self.runtime_quantum_ns;
         self.runner.quantum_deadline_ns = quantum_deadline_ns;
         defer self.runner.quantum_deadline_ns = null;
-        var readiness_snapshot = try metadata_api.captureSnapshot(self.alloc, service);
-        defer metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        var readiness_snapshot = if (comptime @hasDecl(Service, "captureReplicationSnapshot"))
+            try service.captureReplicationSnapshot()
+        else
+            try metadata_api.captureSnapshot(self.alloc, service);
+        defer if (comptime @hasDecl(Service, "captureReplicationSnapshot")) {
+            service.freeReplicationSnapshot(&readiness_snapshot);
+        } else {
+            metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        };
+        var placements = try replicationPlacementEvidence(self.alloc, &readiness_snapshot);
+        defer if (placements) |*evidence| evidence.deinit();
+        const placement_evidence = if (placements) |*evidence| evidence else null;
 
         const tables = try service.listProjectedTables(self.alloc);
         defer service.freeProjectedTables(self.alloc, tables);
@@ -1806,7 +1819,7 @@ pub const SnapshotBackfillCoordinator = struct {
                 return summary;
             }
             const table_ready = (table.storage.engine == .object and self.runner.external_destination != null) or
-                tableReadyForReplication(&readiness_snapshot, table.table_id);
+                tableReadyForReplication(&readiness_snapshot, placement_evidence, table.table_id);
             const has_existing_status = tableHasReplicationSourceStatus(statuses, table.table_id);
             if (!table_ready and !has_existing_status) {
                 if (!is_wrap) std.log.info("metadata cdc snapshot skip table not ready table={s}", .{table.name});
@@ -1823,6 +1836,9 @@ pub const SnapshotBackfillCoordinator = struct {
                 try self.runner.checkpointWork();
                 summary.sources_considered += 1;
                 const existing = findReplicationSourceStatus(statuses, table.table_id, @intCast(ordinal));
+                if (comptime @hasDecl(Service, "supportsSnapshotSource")) {
+                    if (!try service.supportsSnapshotSource(table, @intCast(ordinal), existing)) continue;
+                }
                 const control = @import("source_control.zig");
                 if (comptime @hasDecl(Service, "releaseNativeReplicationSnapshotPage")) {
                     if (existing) |record| {
@@ -2577,8 +2593,18 @@ pub const StreamingReplicationCoordinator = struct {
         try self.runner.checkpointWork();
         const quantum_deadline_ns =
             platform_time.monotonicNs() +| self.runtime_quantum_ns;
-        var readiness_snapshot = try metadata_api.captureSnapshot(self.alloc, service);
-        defer metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        var readiness_snapshot = if (comptime @hasDecl(Service, "captureReplicationSnapshot"))
+            try service.captureReplicationSnapshot()
+        else
+            try metadata_api.captureSnapshot(self.alloc, service);
+        defer if (comptime @hasDecl(Service, "captureReplicationSnapshot")) {
+            service.freeReplicationSnapshot(&readiness_snapshot);
+        } else {
+            metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        };
+        var placements = try replicationPlacementEvidence(self.alloc, &readiness_snapshot);
+        defer if (placements) |*evidence| evidence.deinit();
+        const placement_evidence = if (placements) |*evidence| evidence else null;
 
         const tables = try service.listProjectedTables(self.alloc);
         defer service.freeProjectedTables(self.alloc, tables);
@@ -2616,7 +2642,7 @@ pub const StreamingReplicationCoordinator = struct {
                 return summary;
             }
             const table_ready = (table.storage.engine == .object and self.runner.external_destination != null) or
-                tableReadyForReplication(&readiness_snapshot, table.table_id);
+                tableReadyForReplication(&readiness_snapshot, placement_evidence, table.table_id);
             const status_allows_streaming = tableHasStreamingEligibleStatus(statuses, table.table_id);
             if (!table_ready and !status_allows_streaming) {
                 if (!is_wrap) std.log.info("metadata cdc stream skip table not ready table={s}", .{table.name});
@@ -2632,6 +2658,10 @@ pub const StreamingReplicationCoordinator = struct {
                 }
                 try self.runner.checkpointWork();
                 summary.sources_considered += 1;
+                if (comptime @hasDecl(Service, "supportsStreamingSource")) {
+                    const status = findReplicationSourceStatus(statuses, table.table_id, @intCast(ordinal));
+                    if (!service.supportsStreamingSource(status)) continue;
+                }
                 switch (try legacyIntake(service, self.alloc, table, @intCast(ordinal))) {
                     .allowed => {},
                     .destination_actor => {
@@ -3717,26 +3747,39 @@ fn keyTemplateContainsField(key_template: []const u8, field: []const u8) bool {
     return false;
 }
 
-fn tableReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, table_id: u64) bool {
+fn replicationPlacementEvidence(a: Allocator, snapshot: *const metadata_api.AdminSnapshot) !?metadata_reconciler.StoreEvidenceIndex {
+    for (snapshot.placement_intents) |intent| {
+        if (intent.record.bootstrap_mode == .quepaxa_genesis) return try metadata_reconciler.StoreEvidenceIndex.init(a, .{
+            .placement_intents = snapshot.placement_intents,
+            .stores = snapshot.stores,
+            .merged_group_statuses = snapshot.merged_group_statuses,
+        });
+    }
+    return null;
+}
+
+fn tableReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, placements: ?*const metadata_reconciler.StoreEvidenceIndex, table_id: u64) bool {
     if (snapshot.ranges.len == 0 and snapshot.merged_group_statuses.len == 0) return true;
     var range_count: usize = 0;
     for (snapshot.ranges) |range| {
         if (range.table_id != table_id) continue;
         range_count += 1;
-        if (!groupReadyForReplication(snapshot, range.group_id)) return false;
+        if (!groupReadyForReplication(snapshot, placements, range.group_id)) return false;
     }
     return range_count > 0;
 }
 
-fn groupReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, group_id: u64) bool {
-    const status = findMergedGroupStatus(snapshot, group_id) orelse return groupReadyForReplicationWithoutHealthStatus(snapshot, group_id);
+fn groupReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, placements: ?*const metadata_reconciler.StoreEvidenceIndex, group_id: u64) bool {
+    const quepaxa = if (placements) |index| index.isQuePaxaPlacement(group_id) else false;
+    const status = findMergedGroupStatus(snapshot, group_id) orelse
+        return !quepaxa and groupReadyForReplicationWithoutHealthStatus(snapshot, group_id);
     if (status.updated_at_millis == 0) return false;
-    if (!status.leader_known) return false;
     if (status.joint_consensus) return false;
     if (status.transition_pending) return false;
     if (status.replay_required and !status.replay_caught_up) return false;
     if (status.restore_pending) return false;
-    return groupHasExpectedHealthyPlacement(snapshot, group_id, status);
+    if (quepaxa) return placements.?.hasFreshQuePaxaPlacement(group_id, .{}, platform_time.realtimeNs() / std.time.ns_per_ms);
+    return status.leader_known and groupHasExpectedHealthyPlacement(snapshot, group_id, status);
 }
 
 fn findMergedGroupStatus(

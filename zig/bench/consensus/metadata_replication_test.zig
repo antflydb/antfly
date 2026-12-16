@@ -2406,6 +2406,13 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     _ = try first.waitForApplied(table_receipt);
     const stored_table = (try first_store.getTable(tmp, group, feed_table.table_id)).?;
     const feed_binding = (try antfly.metadata.table_manager.cloneRoutingTable(tmp, stored_table)).routing_storage_binding.?;
+    const routing = try antfly.metadata.quepaxa_catalog_http.catalogSource(&first).routingSource();
+    var routing_cut = try routing.linearizableSnapshot(null);
+    defer routing_cut.deinit();
+    const routed_table = for (routing_cut.value.tables) |record| {
+        if (record.table_id == feed_table.table_id) break record;
+    } else return error.TestExpectedTableProjection;
+    try std.testing.expectEqual(@as(?[32]u8, feed_binding), routed_table.routing_storage_binding);
     const feed_port = antfly.metadata.quepaxa_catalog_http.adminSource(&first).changefeeds.?;
     const feed_id: [16]u8 = @splat(9);
     const maintenance: antfly.public_api.operation.RequestContext = .{
@@ -2448,6 +2455,13 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     try std.testing.expectError(error.NotLeader, first.publishWork(initial, 1, command));
     try std.testing.expectError(error.NotLeader, second.publishWork(initial, 1, command));
     try std.testing.expectError(error.NotLeader, first.applyObservedWork(initial, before_handoff, command));
+    const source_seal: antfly.metadata.TransitionCommand = .{ .seal_native_root_producer_cohort = .{
+        .table_id = stored_table.table_id,
+        .table_binding = feed_binding,
+    } };
+    const source_cut = try second.readWorkCut(successor);
+    try std.testing.expectError(error.NotLeader, second.proposeAfter(source_cut, 9, source_seal));
+    try std.testing.expectError(error.NotLeader, first.applyObservedWork(initial, before_handoff, source_seal));
     try std.testing.expectError(error.NotLeader, first_jobs.put(key, running, initial.generation));
     try std.testing.expectError(error.NotLeader, second_jobs.put(key, running, initial.generation));
     const recovered = try second_jobs.load(tmp);

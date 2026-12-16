@@ -1597,8 +1597,13 @@ fn mutateObservedOnService(svc: anytype, a: A, write: Write, request: anytype, c
     const expected = try encode(arena.allocator(), next);
     const command = try encodeWrite(arena.allocator(), write);
     try request.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_source_control = command });
-    svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
+    const Service = @TypeOf(svc.*);
+    if (comptime @hasDecl(Service, "commitSourceControlWithContext")) {
+        try svc.commitSourceControlWithContext(command, request);
+    } else {
+        const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_source_control = command });
+        svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
+    }
     const observed = try store.getSourceControl(a, svc.metadata_group_id, write.table_id, write.source_id);
     defer a.free(observed);
     if (!std.mem.eql(u8, expected, observed)) return error.MetadataMutationOutcomeUnknown;

@@ -1690,6 +1690,8 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
 
 fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions) !void {
     const Runtime = @TypeOf(server.*);
+    var cdc_payload = try @import("cdc_payload_store.zig").Binding.open(server.alloc, options.api, null);
+    defer cdc_payload.deinit(server.alloc);
     var active = false;
     var relation_at_ns: u64 = 0;
     var prefer_relation_gc = false;
@@ -1712,6 +1714,8 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
             try workers.concurrent(io, Runtime.runRelationalIndexPublication, .{ server, io });
             try workers.concurrent(io, Runtime.runLogicalPublication, .{ server, io });
+            if (cdc_payload.store) |store|
+                try workers.concurrent(io, Runtime.runNativeReplicationSources, .{ server, io, options.root, options.api, store });
             try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
             if (server.host.profile.runsSuccessorWorker())
                 try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io });

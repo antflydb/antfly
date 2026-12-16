@@ -184,6 +184,16 @@ fn AdapterFor(comptime Group: type) type {
             };
             errdefer freeSnapshot(self, &result);
             if (!std.meta.eql(result.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
+            // Full table records come directly from the durable projection.
+            // Attach their storage identity before routing can retain an
+            // ordered destination plan across a fresh catalog read.
+            if (name == null or with_definition) {
+                const clock = try budget(request);
+                for (result.tables, 0..) |*table, index| {
+                    try clock.checkpointIndex(index);
+                    table.routing_storage_binding = changefeed_control.tableBinding(table.*);
+                }
+            }
             result.change_token = .fromSnapshot(result);
             try request.ensureActive();
             return result;
@@ -498,9 +508,10 @@ fn AdapterFor(comptime Group: type) type {
 
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
+                const source_payload = self.catalog_worker != null and isSourcePayloadDecoder(required_version);
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
-                if (required_version != topology_protocol.graph_definition_version and
+                if (!source_payload and required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
@@ -584,7 +595,9 @@ fn AdapterFor(comptime Group: type) type {
                     (command == .apply_fk_initial_create and
                         (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version or required == topology_protocol.native_initial_fk_cancel_version or required == topology_protocol.native_initial_fk_adoption_version or required == topology_protocol.native_initial_fk_provision_recovery_version or required == topology_protocol.native_initial_fk_forward_recovery_version or required == topology_protocol.native_initial_fk_image_replacement_version or required == topology_protocol.store_root_replacement_version));
                 const root_replacement = command == .apply_store_root_enrollment and required == topology_protocol.store_root_replacement_version;
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !prepared_catalog and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement) or
+                const source_payload = self.catalog_worker != null and command == .apply_source_control and isSourcePayloadDecoder(required) and
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(required));
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !prepared_catalog and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement and !source_payload) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 return cut;
             }
@@ -630,6 +643,28 @@ fn AdapterFor(comptime Group: type) type {
                     .index = receipt.index,
                     .prefix = receipt.prefix,
                 };
+            }
+
+            pub fn activateNativeSourceDecoder(self: *@This(), request: operation.RequestContext, version: u16) !void {
+                if (self.catalog_worker == null) return error.NotLeader;
+                try self.ensureLinearizableReadWithContext(request);
+                _ = try self.ensureDecoderActivation(version);
+            }
+
+            pub fn commitNativeSourceWorkerTransition(self: *@This(), command: storage.TransitionCommand, request: operation.RequestContext) !void {
+                const owner = self.catalog_worker orelse return error.NotLeader;
+                const cut = try self.admittedCut(command);
+                runRequest(void, self.group, request, Group.applyObservedWork, .{ self.group, owner, cut, command }) catch |err|
+                    return proposalError(err);
+            }
+
+            pub fn commitSourceControlWithContext(self: *@This(), encoded: []const u8, request: operation.RequestContext) !void {
+                const command: storage.TransitionCommand = .{ .apply_source_control = encoded };
+                // The source actor's revision and projected state are its
+                // receipt. Fence worker attempts at the observed cut.
+                if (self.catalog_worker != null) return self.commitNativeSourceWorkerTransition(command, request);
+                const receipt = try self.proposeTransitionCommandWithReceipt(command);
+                self.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
             }
         };
 
@@ -716,6 +751,18 @@ fn AdapterFor(comptime Group: type) type {
                 return client.fetchRelationalIndexClaims(uri, request.group_id, table, request, context);
             }
         };
+
+        fn isSourcePayloadDecoder(version: u16) bool {
+            const control = @import("source_control.zig");
+            return version == control.qualified_completion_stall_protocol_version or
+                version == control.retained_payload_protocol_version or
+                version == control.checkpoint_authority.successor_protocol_version or
+                version == topology_protocol.source_successor_retirement_guard_version or
+                version == control.payload_prewrite_protocol_version or
+                version == control.epoch_attempt_progress_protocol_version;
+        }
+
+        const NativeSourceWorker = @import("quepaxa_native_source_worker.zig").Worker(CatalogMutation);
 
         const CatalogWorkerSource = struct {
             session: CatalogMutation,
@@ -2048,6 +2095,14 @@ fn AdapterFor(comptime Group: type) type {
             return adminSnapshotAtCut(self, request, null);
         }
 
+        fn adminSnapshotWithBudget(raw: *anyopaque, clock: RoutingBudget) !api.AdminSnapshot {
+            return linearizableAdminSnapshot(raw, .{
+                .deadline_ns = clock.deadline_ns,
+                .deadline_io = clock.io,
+                .cancellation = clock.cancellation,
+            });
+        }
+
         fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
             var capture: AdminCapture = .{ .group = self, .budget = try budget(request) };
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
@@ -2161,6 +2216,50 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
     return .{ .session = session };
 }
 
+pub const NativeSourceRound = enum { snapshot, streaming };
+
+pub fn runNativeSourceRound(
+    group: anytype,
+    owner: WorkToken,
+    hosted: *@import("../api/hosted_completion.zig").Hosted,
+    runner: @import("replication_backfill.zig").SnapshotBackfillRunner,
+    retained: @import("../api/source_payload_retention.zig").Store,
+    phase: NativeSourceRound,
+    cursor: *@import("replication_backfill.zig").SourceRoundCursor,
+    request: operation.RequestContext,
+) !void {
+    const Adapter = AdapterFor(@TypeOf(group.*));
+    var session = Adapter.CatalogMutation.init(group, request);
+    session.catalog_worker = owner;
+    var guarded_hosted = hosted.*;
+    var worker: Adapter.NativeSourceWorker = .{
+        .session = &session,
+        .metadata_group_id = owner.group,
+        .alloc = runner.alloc,
+        .authorizer = runner.destination_authorizer,
+        .hosted = &guarded_hosted,
+        .retained = retained,
+        .request = request,
+    };
+    guarded_hosted.provision_policy = true;
+    guarded_hosted.policy_guard = worker.policyGuard();
+    var guarded_runner = runner;
+    guarded_runner.work_permit = worker.permit();
+    const backfill = @import("replication_backfill.zig");
+    switch (phase) {
+        .snapshot => _ = try backfill.runSnapshotRound(runner.alloc, &worker, guarded_runner, backfill.default_runtime_quantum_ns, cursor),
+        .streaming => _ = try backfill.runStreamingRound(runner.alloc, &worker, .{
+            .alloc = runner.alloc,
+            .io = runner.io,
+            .registry = runner.registry,
+            .write_source = runner.write_source,
+            .secret_store = runner.secret_store,
+            .destination_authorizer = runner.destination_authorizer,
+            .work_permit = guarded_runner.work_permit,
+        }, backfill.default_runtime_quantum_ns, cursor),
+    }
+}
+
 /// Finish installing the actor for a snapshot whose last page and cleanup
 /// have already been published. The scan is a wakeup hint. Both the current
 /// source state and destination root are qualified before any publication.
@@ -2207,7 +2306,15 @@ pub fn reconcilePreparedReplicationSource(
         .secret = credentials.secret,
         .issuer = credentials.issuer,
     };
-    const write = (try native.prepareActorWrite(session, a, current, status, null, &hosted, request)) orelse return;
+    const write = (try native.prepareActorWrite(session, a, current, status, null, &hosted, request)) orelse prepared: {
+        const definition = try control.definitionDigest(a, current.replication_sources_json, status.source_ordinal);
+        const id = control.nativeBootstrapSourceId(current.table_id, status.source_ordinal, definition);
+        const bytes = try control.readOnService(session, a, current.table_id, id, request);
+        defer a.free(bytes);
+        var actor = try control.parse(a, bytes);
+        defer actor.deinit();
+        break :prepared (try native.bootstrapCertification(current, status, actor.value)) orelse return;
+    };
     const guard = struct {
         table: manager.TableRecord,
         status: manager.ReplicationSourceStatusRecord,
@@ -2408,6 +2515,7 @@ pub fn catalogSource(group: anytype) @import("../api/table_catalog.zig").Catalog
     const Adapter = AdapterFor(@TypeOf(group.*));
     return .{ .ptr = group, .vtable = &.{
         .admin_snapshot = Adapter.adminSnapshot,
+        .admin_snapshot_with_budget = Adapter.adminSnapshotWithBudget,
         .free_admin_snapshot = Adapter.freeAdminSnapshot,
         .catalog_identity = Adapter.catalogIdentity,
         .sql_relation_boot = Adapter.sqlRelationBoot,
