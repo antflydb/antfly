@@ -1880,6 +1880,9 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         .encoder_rms_norm = self.arch_config == .embedding_gemma2,
         .deferred_attention = deferred_attention,
         .projection_fusions = deferred_attention,
+        // Gemma 4's text decoders give the same tokens under the parallel
+        // row-norm reduce (E2B, E4B, A4B checked) and run faster with it.
+        .parallel_row_norms = self.arch_config == .gpt and self.arch_config.gpt.gemma4_channel_protocol and !self.arch_config.gpt.gemma4_mtp_assistant,
     });
 }
 

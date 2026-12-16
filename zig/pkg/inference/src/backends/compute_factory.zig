@@ -91,6 +91,10 @@ pub const MetalPolicy = struct {
     encoder_rms_norm: bool = false,
     deferred_attention: bool = false,
     projection_fusions: bool = false,
+    /// Few-row RMS norms take the threadgroup reduce, a different FP32
+    /// summation order than the serial one; declared by models whose tokens
+    /// were checked under it.
+    parallel_row_norms: bool = false,
 };
 
 /// Exact caller allocator request for the ORIGINAL receiving-header
@@ -145,6 +149,7 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
         metal_runtime.antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(raw, @intFromBool(policy.encoder_rms_norm));
         metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
         metal_runtime.antfly_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
+        metal_runtime.antfly_metal_decode_runtime_set_parallel_row_norms(raw, @intFromBool(policy.parallel_row_norms));
     }
     return compute.ownedComputeBackend();
 }

@@ -791,6 +791,41 @@ attention 4.2 ms and FFN 5.4 ms a token against weight floors near 1.5 and
 On CUDA (GB10) A4B decodes at 80.5 tok/s from the CLI against llama.cpp's
 81.2, on its q8_1 kernels.
 
+**A4B on the planned step.** Routing stays on the device: `moeSelectRoutesTensor`
+writes route ids and weights as tensors and `moeRoutedExperts` consumes
+them, so a plain-KV step records the whole MoE block. Four things kept the
+step from running as one pipelined frame per token, each fixed:
+
+- MoE decode forced an evaluation every twelve layers, which bounds lazy
+  graphs but splits a planned step into submit-and-wait frames.
+- The pipelined greedy step hands each token to the next on the device.
+  That needs an embedding gather at a device index, which quantized tables
+  now have.
+- A step whose forward was still unguided could not stage its token, and
+  that turned pipelining off for the whole sequence. This affected every
+  model: E2B's planned step never pipelined.
+- The CLI kept a host mirror of the KV. It read rows a frame had not run
+  yet, and failed once a pipelined step wrote ahead of the host's block
+  table. The CLI now builds prepared-runtime pools as the server does,
+  device-only.
+
+`ANTFLY_INFERENCE_PLAN_STATS=1` names the entries that split segments, and
+`ANTFLY_GEN_STAGE_DEBUG=1` names the reason a pipelined step declines. On an
+M4 Max (planned against default, same session, identical tokens on three
+prompts each):
+
+| Model | Default | Planned step |
+|---|---|---|
+| Gemma 4 A4B | 91.2–91.3 tok/s | 90.3–90.5 |
+| Gemma 4 E2B | 140.0–140.4 | 137.5–138.8 |
+| Gemma 4 E4B | 77.7–77.8 | 78.8–79.0 |
+
+These numbers come from a session where the machine ran a background
+indexer. The same build of e14a8caeb3 that measured 96.4–96.9 tok/s on A4B
+earlier measures 91.4 here, while llama.cpp holds at 105.3. Our decode
+encodes on the host for about 1.75 ms a token, so it feels CPU contention
+that llama.cpp does not.
+
 **Multimodal.** Ordered content parts reach the model as the user wrote
 them: chat detects media paths, quoted or escaped, and data URIs inside a
 message, keeps their position, echoes each attachment, and refuses media
@@ -811,6 +846,21 @@ CUDA dialects compile on the GB10 and match an f64 reference, but are not
 dispatched: CUDA's q8_1 integer-dot projections are 3-13% faster than the
 F32 row schedule on all thirteen Gemma 4 shapes measured (8192x2816: 63 vs
 71 us), so a shared CUDA projection has to describe the q8_1 algorithm.
+`lib/tile/src/q4_q8_projection.zig` does, for Q4_0 weights. It renders:
+
+- the plain column-tile entries;
+- the column partial and the warp-ordered store;
+- the pair and pair-activation impls;
+- the multi-row impl;
+- the column, pair, multi-row and Q/K/V phases that the other CUDA
+  families splice.
+
+Each renders the artifact's existing text byte for byte, and the
+regenerated PTX, fatbin and sm89 cubin match the checked-in ones. Still
+outside it are the remaining `projection_direct.cu` entries, the L2
+prefetch kernels, the routed expert kernels, Q6_K against q8_1, the FFN
+kernels that write q8_1, and the quantization compiler's generated
+kernels.
 
 ## Verification
 

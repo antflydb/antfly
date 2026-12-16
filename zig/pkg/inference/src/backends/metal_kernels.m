@@ -2513,6 +2513,8 @@ typedef struct antfly_metal_decode_runtime {
     bool parallel_row_kernels_forced;
     // The model on this runtime has every routed expert resident.
     bool resident_experts;
+    // The model declared parallel few-row RMS norms (MetalPolicy).
+    bool parallel_row_norms;
     // Route-slot buffers saved while caller tensors stand in for them
     // (antfly_metal_decode_runtime_bind_moe_routes).
     id<MTLBuffer> moe_routes_saved_buffers[2];
@@ -4654,6 +4656,18 @@ static bool antfly_metal_resident_experts_for(const antfly_metal_decode_runtime 
     } \
     ((antfly_metal_resident_experts_for(runtime) || antfly_a4b_enable_) && !antfly_a4b_disable_); })
 
+// Few-row RMS norms over wide rows take the threadgroup (SIMD4) reduce, a
+// different FP32 summation order, where the model declares it
+// (`MetalPolicy.parallel_row_norms`, qualified per model) or has resident
+// experts. ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM turns both off.
+#define ANTFLY_METAL_PARALLEL_ROW_NORMS(runtime) ({ \
+    static int antfly_row_norms_disable_ = -1; \
+    if (antfly_row_norms_disable_ < 0) \
+        antfly_row_norms_disable_ = antfly_metal_env_flag_truthy(getenv("ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM")); \
+    (((runtime) != NULL && (runtime)->parallel_row_norms && !antfly_row_norms_disable_) || \
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM", \
+            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM")); })
+
 static void antfly_metal_refresh_concurrent_planned_dispatch_policy(antfly_metal_decode_runtime *runtime);
 
 // The runtime-wide defaults the A4B bundle changes. Runs at creation and
@@ -4699,6 +4713,11 @@ static void antfly_metal_apply_resident_experts_policy(antfly_metal_decode_runti
 }
 
 // Called by the owner of a runtime whose model holds every A4B expert.
+void antfly_metal_decode_runtime_set_parallel_row_norms(antfly_metal_decode_runtime *runtime, int enabled) {
+    if (runtime == NULL) return;
+    runtime->parallel_row_norms = enabled != 0;
+}
+
 void antfly_metal_decode_runtime_set_resident_experts(antfly_metal_decode_runtime *runtime, bool enabled) {
     if (runtime == NULL || runtime->resident_experts == enabled) return;
     runtime->resident_experts = enabled;
@@ -39333,8 +39352,7 @@ static bool antfly_metal_rms_norm_rows_reduce_preferred(
         small_rows_enabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE")) &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE"));
     }
-    if (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
-            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM")) {
+    if (ANTFLY_METAL_PARALLEL_ROW_NORMS(runtime)) {
         return rows >= 1u && rows <= 32u && hidden_size >= 128u;
     }
     if (antfly_metal_qwen_short_rows_enabled(runtime) &&
@@ -39369,8 +39387,7 @@ static bool antfly_metal_a4b_simd4_rms_norm_rows_preferred(
         (hidden_size == 1024u || hidden_size == 128u) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS")) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARALLEL_NORM"))) return true;
-    const int enabled = ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
-        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM") ? 1 : 0;
+    const int enabled = ANTFLY_METAL_PARALLEL_ROW_NORMS(runtime) ? 1 : 0;
     // The qualified long-prompt profile can exercise the same SIMD reduction
     // on wide prefill rows. Keep the changed FP32 summation order opt-in.
     if (enabled == 1 && runtime->grouped_flash_prefill && hidden_size == 2816u &&
@@ -40828,8 +40845,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
                 !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) ||
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED")) && runtime->rms_norm_generated_pipeline == nil) ||
-            (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
-                "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM") &&
+            (ANTFLY_METAL_PARALLEL_ROW_NORMS(runtime) &&
                 (runtime->rms_norm_rows_simd4_reduce_pipeline == nil ||
                  runtime->rms_norm_add_scale_simd4_pipeline == nil)) ||
             (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
@@ -40879,8 +40895,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
                 !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) fprintf(stderr, " e2b_flash_prefill_hd256");
             if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED")) && runtime->rms_norm_generated_pipeline == nil) fprintf(stderr, " generated_rms_norm");
-            if (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
-                    "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM") &&
+            if (ANTFLY_METAL_PARALLEL_ROW_NORMS(runtime) &&
                 (runtime->rms_norm_rows_simd4_reduce_pipeline == nil ||
                  runtime->rms_norm_add_scale_simd4_pipeline == nil)) fprintf(stderr, " a4b_parallel_rms_norm");
             if (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
