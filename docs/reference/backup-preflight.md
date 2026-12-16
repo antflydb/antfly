@@ -490,8 +490,8 @@ and any field keys inside the archive.
 #### Stage a signed native restore
 
 Use [stage_native_recovery.py](../../scripts/stage_native_recovery.py)
-to prepare one full native generation on a private encrypted scratch
-volume. Start from a read-only repository snapshot and an independently
+to prepare full native generations on a private encrypted scratch volume.
+Start from a read-only repository snapshot and an independently
 approved inventory digest. The destination must be a new directory under
 a trusted parent. Run the command with the recovery identity.
 
@@ -510,14 +510,24 @@ audit. If the live ref has advanced, pass the original retained ref with
 `--reference-file`. Keep that file and the matching completion seal when
 archiving a generation. A manifest and its blobs alone cannot be restored.
 
-The command checks the ref and seal against the pinned manifest, streams
-the selected objects into the new directory, and verifies both signatures
-and every encrypted object there. Use `--max-input-bytes` and
-`--max-expanded-bytes` to bound individual archive objects. It installs
-the ref last. Only exit 0
-and a JSON status of `staged` qualify this scratch copy for a restore
-attempt. Discard an interrupted staging directory and start with a new
-one. The command leaves keyrings and verifier policy outside the repository.
+Repeat `--ref` to stage multiple backup IDs from the same repository,
+for example `--ref daily:1 --ref weekly:1`. The command copies shared
+blobs once. It authenticates each manifest separately and reuses an
+object verification only under the same unchanged recovery keyring.
+For historical generations that share a backup ID, use separate
+destinations and one `--reference-file` per invocation.
+
+The command checks each ref and seal against its pinned manifest,
+streams the selected objects into the new directory and verifies both
+signatures and every encrypted object there. Use `--max-input-bytes` and
+`--max-expanded-bytes` to bound individual archive objects. It publishes
+the entire refs directory in one rename after checking every generation.
+Only exit 0 and a JSON status of `staged` qualify the copy for a restore
+attempt. A multi-generation response includes a distinct `blob_count`
+and a `generations` array in request order. Pass each array element to
+its own recovery drill and keep one observation per inventory reference.
+Discard an interrupted staging directory and start with a new one.
+The command leaves keyrings and verifier policy outside the repository.
 
 For the drill, configure a fresh cluster with the historical verifier,
 the archive recovery keys and a fresh destination primary policy. Restore

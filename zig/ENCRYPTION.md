@@ -1823,9 +1823,15 @@ a complete voter restart and retains the controller's observation time.
 Fleet reconciliation replays the pinned native observations against
 each independent audit, including the backup ID, verifier generation,
 object count and time bounds on the server job.
-Both coordinator tests audited an independent retention copy with one
-generation, requiring complete manifest and blob coverage and native
-key descriptors. Each drill staged a separate restore from that copy.
+Both coordinator tests required complete manifest and blob coverage and
+native key descriptors on an independent retention copy. The data
+coordinator retained one generation. The metadata coordinator retained
+two signed generations across a catalog and shard wrapping key rotation
+and an archive cipher cutover. The original generation still required
+the retiring shard key. The AES-256-GCM generation used the new keys.
+Each generation recovered on a fresh cluster with only its audited
+wrapping keys. The fleet verifier accepted both cold reads together
+without clearing the original key dependency.
 This establishes coverage of the retained copy only. The writer's
 repository needs its own inventory, audit and recovery evidence. Fleet
 plans must pin every native root and reconcile every manifest and blob.

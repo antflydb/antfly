@@ -625,6 +625,21 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 # The two archives must contain different source revisions.
                 write_and_confirm(table, 8)
 
+                # Rotate both writer keys at the cipher cutover. Only the
+                # recovery keyring needs both generations after publication.
+                recovery = json.loads(cluster.backup_restore_keyring.read_bytes())
+                for ring_path in (
+                    cluster.backup_catalog_keyring,
+                    cluster.backup_shard_keyring,
+                ):
+                    ring = json.loads(ring_path.read_bytes())
+                    ring["active"] += "-v2"
+                    new_wrapper = {"id": ring["active"], "key": secrets.token_hex(32)}
+                    ring["keys"].append(new_wrapper)
+                    recovery["keys"].append(new_wrapper)
+                    ring_path.write_text(json.dumps(ring))
+                cluster.backup_restore_keyring.write_text(json.dumps(recovery))
+
                 enrolled = json.loads(required_policy.read_text())
                 enrolled.update(version=2, write_cipher="aes256-gcm")
                 cutover_started = time.monotonic()
@@ -1031,39 +1046,28 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 finally:
                     detached.rename(repository)
 
-            # After the source shuts down, recovery may use only the selected
-            # generation and its wrapping keys. The metadata coordinator has a
-            # separate catalog wrapper. The data coordinator uses its shard key.
+            generations = {"signed": (ref, signed, 7)}
             if coordinator == "metadata":
-                backup_id, publication, selected, expected_value = (
-                    "signed-aes",
-                    aes_ref,
-                    upgraded,
-                    8,
-                )
+                generations["signed-aes"] = (aes_ref, upgraded, 8)
                 catalog_ring = cluster.backup_catalog_keyring
                 recovery_ring = cluster.backup_restore_keyring
             else:
-                backup_id, publication, selected, expected_value = (
-                    "signed",
-                    ref,
-                    signed,
-                    7,
-                )
                 catalog_ring = recovery_ring = cluster.backup_shard_keyring
-            digest = publication["manifest_sha256"]
 
             def pin_repository():
                 inventory.write_text(
                     json.dumps(
                         {
                             "version": 1,
-                            "copies": [retained_copy(backup_id, publication)],
+                            "copies": [
+                                retained_copy(name, publication)
+                                for name, (publication, _, _) in generations.items()
+                            ],
                         }
                     )
                 )
 
-            def stage_generation(destination):
+            def stage_generations(destination, names):
                 staged = subprocess.run(
                     [
                         sys.executable,
@@ -1071,8 +1075,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         inventory,
                         "--inventory-sha256",
                         hashlib.sha256(inventory.read_bytes()).hexdigest(),
-                        "--ref",
-                        backup_id,
+                        *(arg for name in names for arg in ("--ref", name)),
                         "--destination",
                         destination,
                         *recovery_options,
@@ -1083,9 +1086,13 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert staged.returncode == 0, staged.stderr
                 result = json.loads(staged.stdout)
                 assert result["status"] == "staged"
-                assert result["manifest_sha256"] == digest
-                assert result["verified_object_count"] == len(selected["objects"])
-                return result
+                rows = result["generations"] if len(names) > 1 else [result]
+                assert [row["ref"] for row in rows] == list(names)
+                for row in rows:
+                    publication, selected, _ = generations[row["ref"]]
+                    assert row["manifest_sha256"] == publication["manifest_sha256"]
+                    assert row["verified_object_count"] == len(selected["objects"])
+                return rows
 
             recovery_options = [
                 "--antfly",
@@ -1097,11 +1104,11 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 "--archive-keyring",
                 cluster.backup_shard_keyring,
             ]
-            # Scope this audit to the independent retention copy, which has
-            # exactly one generation. The writer repository has its own history.
+            # Keep every successfully published generation in a single
+            # independent repository and audit all distinct retained bytes.
             pin_repository()
             retained = tmp_path / "retained"
-            stage_generation(retained)
+            stage_generations(retained, generations)
             repository = retained
             pin_repository()
             audit = subprocess.run(
@@ -1111,28 +1118,59 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     inventory,
                     *recovery_options,
                     "--retiring-key",
-                    "unused-recovery-fixture",
+                    "shards",
                     "--require-complete-native-repositories",
                     "--require-key-descriptors",
                 ],
                 capture_output=True,
                 timeout=45,
             )
-            assert audit.returncode == 0, (audit.stdout, audit.stderr)
+            assert audit.returncode == 1, (audit.stdout, audit.stderr)
             audited = json.loads(audit.stdout)
+            assert audited["status"] == "retirement_dependency"
+            audited_copies = {row["ref"]: row for row in audited["copies"]}
+            assert audited_copies["signed"]["status"] == "requires_key"
+            if coordinator == "metadata":
+                assert audited_copies["signed-aes"]["status"] == "verified_other_key"
+                for name, suffix in (("signed", ""), ("signed-aes", "-v2")):
+                    assert {
+                        w["wrapping_key_id"] for w in audited_copies[name]["wrappers"]
+                    } == {"catalog" + suffix, "shards" + suffix}
             assert audited["repository_coverage"] == [
                 {
                     "path": str(retained),
                     "status": "verified",
-                    "manifest_count": 1,
-                    "blob_count": len(selected["blobs"]),
+                    "manifest_count": len(generations),
+                    "blob_count": len(
+                        {
+                            blob["content_sha256"]
+                            for _, manifest, _ in generations.values()
+                            for blob in manifest["blobs"]
+                        }
+                    ),
                 }
             ]
-            scratch = tmp_path / "restore-scratch"
-            staged_report = stage_generation(scratch)
-            archive_keys = tmp_path / "recovery-archive.json"
-            archive_keys.touch(mode=0o600)
-            shutil.copyfile(recovery_ring, archive_keys)
+            staged_copies = {}
+            for name in generations:
+                scratch = tmp_path / f"restore-{name}"
+                (staged_report,) = stage_generations(scratch, [name])
+                # Prove the recovery target needs only the keys reported for
+                # this generation, even while the fleet retains both.
+                required = {
+                    w["wrapping_key_id"] for w in audited_copies[name]["wrappers"]
+                }
+                keys = [
+                    key
+                    for key in json.loads(recovery_ring.read_bytes())["keys"]
+                    if key["id"] in required
+                ]
+                assert {key["id"] for key in keys} == required
+                archive_keys = tmp_path / f"recovery-{name}.json"
+                archive_keys.touch(mode=0o600)
+                archive_keys.write_text(
+                    json.dumps({"active": keys[0]["id"], "keys": keys})
+                )
+                staged_copies[name] = scratch, staged_report, archive_keys
             failed = False
         finally:
             cluster.stop(test_failed=failed)
@@ -1144,147 +1182,160 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 shutil.copyfile(archive_keys, self.backup_restore_keyring)
 
         monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
-        repository = scratch
-        cluster = RecoveryCluster(binary, root_parent=tmp_path, native_backup=True)
-        failed = True
-        try:
-            cluster._enroll_store_roots(prepare_pq=True)
-            assert not (cluster.primary_keyrings / f"{primary_key}.json").exists()
-            new_key = secrets.token_hex(16)
-            _write_keyring(cluster.primary_keyrings / f"{new_key}.json")
-            seal = repository / "seals" / digest
-            offline_seal = tmp_path / "missing-seal"
-            seal.rename(offline_seal)
+        probes = {}
+        for backup_id, (
+            repository,
+            staged_report,
+            archive_keys,
+        ) in staged_copies.items():
+            digest = staged_report["manifest_sha256"]
+            expected_value = generations[backup_id][2]
+            cluster = RecoveryCluster(binary, root_parent=tmp_path, native_backup=True)
+            failed = True
             try:
-                missing = wait_until(
-                    lambda: request_restore(backup_id, destination_name, new_key),
-                    timeout_s=45,
-                )
-                assert missing is not None, (
-                    last_restore_response,
-                    cluster.debug_logs(),
-                )
-                status, body = missing
-                assert status == 404, body
-                assert body["error"] == "published backup generation not found"
-                assert "job_id" not in body
-            finally:
-                offline_seal.rename(seal)
-            monkeypatch.syspath_prepend(str(script.parent))
-            from recovery.drills import document_digest
-            from recovery.native import drill
-            from verify_key_retirement_evidence import LOCAL, match_backup_recovery
+                cluster._enroll_store_roots(prepare_pq=True)
+                assert not (cluster.primary_keyrings / f"{primary_key}.json").exists()
+                new_key = secrets.token_hex(16)
+                _write_keyring(cluster.primary_keyrings / f"{new_key}.json")
+                seal = repository / "seals" / digest
+                offline_seal = tmp_path / "missing-seal"
+                seal.rename(offline_seal)
+                try:
+                    missing = wait_until(
+                        lambda: request_restore(backup_id, destination_name, new_key),
+                        timeout_s=45,
+                    )
+                    assert missing is not None, (
+                        last_restore_response,
+                        cluster.debug_logs(),
+                    )
+                    status, body = missing
+                    assert status == 404, body
+                    assert body["error"] == "published backup generation not found"
+                    assert "job_id" not in body
+                finally:
+                    offline_seal.rename(seal)
+                monkeypatch.syspath_prepend(str(script.parent))
+                from recovery.drills import document_digest
+                from recovery.native import drill
+                from verify_key_retirement_evidence import LOCAL, match_backup_recovery
 
-            target = cluster.data_api_urls[0] + destination_name
+                target = cluster.data_api_urls[0] + destination_name
 
-            def voters():
-                return {
-                    f"{role}-{i}": str(proc.pid)
+                def voters():
+                    return {
+                        f"{role}-{i}": str(proc.pid)
+                        for role, group in (
+                            ("metadata", cluster.metadata_procs),
+                            ("data", cluster.data_procs),
+                        )
+                        for i, proc in enumerate(group)
+                        if proc.poll() is None
+                    }
+
+                def lookup(key):
+                    def get():
+                        response = requests.get(
+                            target + "/documents/" + key, auth=auth, timeout=5
+                        )
+                        if response.status_code in (404, 503):
+                            return None
+                        response.raise_for_status()
+                        return response.json(), int(
+                            response.headers["X-Antfly-Version"]
+                        )
+
+                    return wait_until(get, timeout_s=45)
+
+                def restart():
+                    repository.rename(tmp_path / f"offline-{backup_id}")
+                    _write_keyring(cluster.backup_restore_keyring, "unrelated")
+                    cluster.cold_restart_metadata_voters()
+                    cluster.cold_restart_data_voters()
+
+                roster = [
+                    f"{role}-{i}"
                     for role, group in (
                         ("metadata", cluster.metadata_procs),
                         ("data", cluster.data_procs),
                     )
-                    for i, proc in enumerate(group)
-                    if proc.poll() is None
+                    for i in range(len(group))
+                ]
+                evidence = drill(
+                    identity="disposable",
+                    scope_id="local",
+                    staged=staged_report,
+                    restore=lambda: recover(
+                        backup_id, destination_name, new_key, expected=expected_value
+                    ),
+                    voters=voters,
+                    read=lookup,
+                    document_key="row",
+                    detach_and_restart=restart,
+                )
+                report = tmp_path / f"native-{backup_id}.json"
+                report.write_text(json.dumps(evidence))
+                probes[backup_id] = {
+                    "report": report.name,
+                    "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+                    "table_name": "restored",
+                    "destination_primary_key_policy_id": new_key,
+                    "idempotency_key": f"restore-{backup_id}-{new_key}",
+                    "manifest_policy_generation": 1,
+                    "voters": roster,
+                    "document_key": "row",
+                    "document_sha256": document_digest({"value": expected_value}),
                 }
-
-            def lookup(key):
-                def get():
-                    response = requests.get(
-                        target + "/documents/" + key, auth=auth, timeout=5
-                    )
-                    if response.status_code in (404, 503):
-                        return None
-                    response.raise_for_status()
-                    return response.json(), int(response.headers["X-Antfly-Version"])
-
-                return wait_until(get, timeout_s=45)
-
-            def restart():
-                repository.rename(tmp_path / "offline")
-                _write_keyring(cluster.backup_restore_keyring, "unrelated")
-                cluster.cold_restart_metadata_voters()
+                write_and_confirm(target, 11)
                 cluster.cold_restart_data_voters()
+                assert wait_until(lambda: read(target), timeout_s=45) == {"value": 11}
+                failed = False
+            finally:
+                cluster.stop(test_failed=failed)
 
-            roster = [
-                f"{role}-{i}"
-                for role, group in (
-                    ("metadata", cluster.metadata_procs),
-                    ("data", cluster.data_procs),
-                )
-                for i in range(len(group))
-            ]
-            evidence = drill(
-                identity="disposable",
-                scope_id="local",
-                staged=staged_report,
-                restore=lambda: recover(
-                    backup_id, destination_name, new_key, expected=expected_value
-                ),
-                voters=voters,
-                read=lookup,
-                document_key="row",
-                detach_and_restart=restart,
-            )
-            report = tmp_path / "native.json"
-            report.write_text(json.dumps(evidence))
-            probe = {
-                "report": report.name,
-                "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
-                "table_name": "restored",
-                "destination_primary_key_policy_id": new_key,
-                "idempotency_key": f"restore-{backup_id}-{new_key}",
-                "manifest_policy_generation": 1,
-                "voters": roster,
-                "document_key": "row",
-                "document_sha256": document_digest({"value": expected_value}),
-            }
-            pin = audited["inventory_sha256"]
-            plan = tmp_path / "plan.json"
-            plan.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "recovery_identity": "disposable",
-                        "scopes": {
-                            "local": {
-                                "inventory": inventory.name,
-                                "inventory_sha256": pin,
-                                "probes": {backup_id: probe},
-                            }
-                        },
-                    }
-                )
-            )
-            receipt = subprocess.run(
-                [
-                    sys.executable,
-                    script.with_name("verify_local_backup_recovery.py"),
-                    plan,
-                    "--antfly",
-                    binary,
-                    "--scratch-dir",
-                    tmp_path,
-                ],
-                timeout=15,
-                capture_output=True,
-            )
-            assert receipt.returncode == 0, (receipt.stderr, evidence, probe)
-            assert match_backup_recovery(
+        pin = audited["inventory_sha256"]
+        plan = tmp_path / "plan.json"
+        plan.write_text(
+            json.dumps(
                 {
+                    "version": 1,
                     "recovery_identity": "disposable",
-                    "sha256": hashlib.sha256(receipt.stdout).hexdigest(),
-                    "native_probes": {
-                        "local": {backup_id: {**probe, "report": str(report)}}
+                    "scopes": {
+                        "local": {
+                            "inventory": inventory.name,
+                            "inventory_sha256": pin,
+                            "probes": probes,
+                        }
                     },
+                }
+            )
+        )
+        receipt = subprocess.run(
+            [
+                sys.executable,
+                script.with_name("verify_local_backup_recovery.py"),
+                plan,
+                "--antfly",
+                binary,
+                "--scratch-dir",
+                tmp_path,
+            ],
+            timeout=15,
+            capture_output=True,
+        )
+        assert receipt.returncode == 0, (receipt.stderr, probes)
+        assert match_backup_recovery(
+            {
+                "recovery_identity": "disposable",
+                "sha256": hashlib.sha256(receipt.stdout).hexdigest(),
+                "native_probes": {
+                    "local": {
+                        name: {**probe, "report": str(tmp_path / probe["report"])}
+                        for name, probe in probes.items()
+                    }
                 },
-                receipt.stdout,
-                {"local": ({"audit": LOCAL, "inventory_sha256": pin}, audited, None)},
-                datetime.now(UTC),
-            ) == {"status": "verified", "copy_count": 1}
-            write_and_confirm(target, 11)
-            cluster.cold_restart_data_voters()
-            assert wait_until(lambda: read(target), timeout_s=45) == {"value": 11}
-            failed = False
-        finally:
-            cluster.stop(test_failed=failed)
+            },
+            receipt.stdout,
+            {"local": ({"audit": LOCAL, "inventory_sha256": pin}, audited, None)},
+            datetime.now(UTC),
+        ) == {"status": "verified", "copy_count": len(generations)}

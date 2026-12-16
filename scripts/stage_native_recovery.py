@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stage one authenticated native repository generation for an isolated restore."""
+"""Stage authenticated native repository generations for an isolated restore."""
 
 import argparse
 import hashlib
@@ -94,19 +94,70 @@ def stage(args):
     raw = read_pinned(args.inventory, observed, MAX_REPOSITORY_MANIFEST_BYTES)
     if hashlib.sha256(raw).hexdigest() != args.inventory_sha256:
         raise ValueError("inventory changed")
-    (copy,) = (
-        item
+    copies = {
+        item["ref"]: item
         for item in inventory(raw)
-        if item["ref"] == args.ref
-        and item["format"] == "native_repository"
-        and "disposition" not in item
-    )
+        if item["format"] == "native_repository" and "disposition" not in item
+    }
+    refs = args.ref
+    if len(set(refs)) != len(refs) or (len(refs) > 1 and args.reference_file):
+        raise ValueError("duplicate or ambiguous generation selection")
+    if len({copies[ref]["path"] for ref in refs}) != 1:
+        raise ValueError("stage each repository independently")
     args.native_profiles = {}
     if args.native_recovery_profiles is not None:
         args.native_profiles, args.native_profiles_generation = load_recovery_profiles(
             args.native_recovery_profiles,
             {"catalog_keyring", "shard_keyring", "policy"},
         )
+    destination = args.destination.absolute()
+    destination.mkdir(mode=0o700)
+    try:
+        for name in (
+            "manifests",
+            "seals",
+            "blobs/sha256",
+            "signatures.pending",
+            "refs.pending",
+        ):
+            (destination / name).mkdir(parents=True)
+        copied, blob_reports = set(), {}
+        results = [
+            stage_generation(
+                args, copies[ref], destination, observed, copied, blob_reports
+            )
+            for ref in refs
+        ]
+        if not current_generations(observed):
+            raise ValueError("recovery inputs changed")
+        for result in results:
+            digest = result["manifest_sha256"]
+            attestation = (
+                destination
+                / "attestations/v1"
+                / str(result["manifest_policy_generation"])
+            )
+            attestation.mkdir(parents=True, exist_ok=True)
+            (destination / "signatures.pending" / digest).rename(attestation / digest)
+        (destination / "signatures.pending").rmdir()
+        # Publish the whole set in one directory rename. No restore can
+        # resolve an earlier ref while a later signature is still pending.
+        (destination / "refs.pending").rename(destination / "refs")
+        if len(results) == 1:
+            return results[0]
+        return {
+            "version": 1,
+            "status": "staged",
+            "inventory_sha256": args.inventory_sha256,
+            "blob_count": len(copied),
+            "generations": results,
+        }
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+def stage_generation(args, copy, destination, observed, copied, blob_reports):
     if "recovery_profile" in copy:
         if copy["recovery_profile"] not in args.native_profiles:
             raise ValueError("missing recovery profile")
@@ -125,78 +176,76 @@ def stage(args):
     signature = read_pinned(
         args.inventory.parent / copy["signature_set"], observed, 65536
     )
-    destination = args.destination.absolute()
-    # Never merge into an existing or live repository. The private destination
-    # has no published ref until the complete staged copy authenticates.
-    destination.mkdir(mode=0o700)
-    try:
-        for name in ("manifests", "seals", "blobs/sha256"):
-            (destination / name).mkdir(parents=True)
-        (destination / "manifests" / digest).write_bytes(encoded)
-        staged_seal = destination / "seals" / digest
-        staged_seal.write_bytes(seal)
-        observed.append(recovery_generation(staged_seal))
-        pending = destination / "signature.pending"
-        pending.write_bytes(signature)
-        for obj in objects:
-            relative = Path("blobs/sha256") / obj["content_sha256"]
-            source = root / relative
-            observed.append(recovery_generation(source))
-            size = obj["logical_size_bytes"]
-            if type(size) is not int or size <= 0 or source.stat().st_size != size:
-                raise ValueError("invalid object length")
-            if args.max_input_bytes is not None and size > args.max_input_bytes:
-                raise ValueError("archive exceeds configured limit")
-            with (
-                source.open("rb") as reader,
-                (destination / relative).open("xb") as writer,
-            ):
-                remaining = size
-                while remaining:
-                    chunk = reader.read(min(remaining, 1024 * 1024))
-                    if not chunk:
-                        raise ValueError("short object")
-                    writer.write(chunk)
-                    remaining -= len(chunk)
-        # Reuse the retirement verifier on the destination, including the
-        # trusted policy, both signatures and every authenticated AFE stream.
-        verified = {}
-        report = verify_native_repository(
-            {**copy, "signature_set": str(pending)}, args, destination, verified, {}
-        )
-        if report["status"] != "verified" or not current_generations(
-            observed + verified[args.ref]
+    # Exclusive creation also catches backup IDs that collide on the
+    # destination filesystem, including case-insensitive volumes.
+    unpublished = destination / "refs.pending" / manifest["backup_id"]
+    with unpublished.open("xb") as writer:
+        writer.write(ref)
+    observed.append(recovery_generation(unpublished))
+    (destination / "manifests" / digest).write_bytes(encoded)
+    staged_seal = destination / "seals" / digest
+    staged_seal.write_bytes(seal)
+    observed.append(recovery_generation(staged_seal))
+    pending = destination / "signatures.pending" / digest
+    pending.write_bytes(signature)
+    for obj in objects:
+        relative = Path("blobs/sha256") / obj["content_sha256"]
+        source = root / relative
+        observed.append(recovery_generation(source))
+        size = obj["logical_size_bytes"]
+        if type(size) is not int or size <= 0 or source.stat().st_size != size:
+            raise ValueError("invalid object length")
+        if args.max_input_bytes is not None and size > args.max_input_bytes:
+            raise ValueError("archive exceeds configured limit")
+        if relative in copied:
+            continue
+        copied.add(relative)
+        with (
+            source.open("rb") as reader,
+            (destination / relative).open("xb") as writer,
         ):
-            raise ValueError("unverified recovery inputs")
-        generation = report["manifest_policy_generation"]
-        attestation = destination / "attestations/v1" / str(generation)
-        attestation.mkdir(parents=True)
-        pending.rename(attestation / digest)
-        refs = destination / "refs"
-        refs.mkdir()
-        unpublished = destination / "ref.pending"
-        unpublished.write_bytes(ref)
-        unpublished.rename(refs / manifest["backup_id"])
-        return {
-            "version": 1,
-            "status": "staged",
-            "ref": args.ref,
-            "inventory_sha256": args.inventory_sha256,
-            "manifest_sha256": digest,
-            "backup_id": manifest["backup_id"],
-            "manifest_policy_generation": generation,
-            "verified_object_count": report["verified_object_count"],
-        }
-    except BaseException:
-        shutil.rmtree(destination)
-        raise
+            remaining = size
+            while remaining:
+                chunk = reader.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("short object")
+                writer.write(chunk)
+                remaining -= len(chunk)
+    # Reuse the retirement verifier on the destination, including the
+    # trusted policy, both signatures and every authenticated AFE stream.
+    verified = {}
+    report = verify_native_repository(
+        {**copy, "signature_set": str(pending)},
+        args,
+        destination,
+        verified,
+        blob_reports,
+    )
+    if report["status"] != "verified":
+        raise ValueError("unverified recovery inputs")
+    observed.extend(verified[copy["ref"]])
+    return {
+        "version": 1,
+        "status": "staged",
+        "ref": copy["ref"],
+        "inventory_sha256": args.inventory_sha256,
+        "manifest_sha256": digest,
+        "backup_id": manifest["backup_id"],
+        "manifest_policy_generation": report["manifest_policy_generation"],
+        "verified_object_count": report["verified_object_count"],
+    }
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("--inventory-sha256", required=True)
-    parser.add_argument("--ref", required=True)
+    parser.add_argument(
+        "--ref",
+        required=True,
+        action="append",
+        help="inventory reference (repeat for distinct backup IDs from one repository)",
+    )
     for field in ("destination", "antfly", "manifest-openssl-library"):
         parser.add_argument("--" + field, type=Path, required=True)
     for field in (

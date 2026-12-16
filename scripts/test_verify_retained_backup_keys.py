@@ -4896,3 +4896,164 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert (dest / "preserve").read_text() == "keep"
         else:
             assert not dest.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "shared",
+        "separate_keys",
+        "changed_first_ref",
+        "changed_first_blob",
+        "changed_pending_ref",
+        "second_signature",
+        "duplicate",
+        "same_backup_id",
+        "mixed_roots",
+        "ambiguous_reference",
+        "unknown",
+    ],
+)
+def test_stage_native_set_publishes_only_complete_selection(
+    native_inventory, tmp_path, monkeypatch, capsys, case
+):
+    import stage_native_recovery as staging
+
+    inventory, reports, _, _ = native_inventory
+    document = json.loads(inventory.read_bytes())
+    first = document["copies"][0]
+    root = tmp_path / first["path"]
+    dest = tmp_path / "selection"
+    (root / "refs").mkdir()
+    (root / "seals").mkdir()
+    manifest = json.loads((root / "manifests" / first["sha256"]).read_bytes())
+    if case != "same_backup_id":
+        manifest["backup_id"] = "weekly"
+    encoded = json.dumps(manifest).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    second = dict(first, ref="weekly:1", sha256=digest)
+    if case == "mixed_roots":
+        second["path"] = "other"
+    if case == "separate_keys":
+        for copy, profile in ((first, "a"), (second, "b")):
+            del copy["policy"]
+            copy["recovery_profile"] = profile
+    document["copies"].append(second)
+    inventory.write_text(json.dumps(document))
+    (root / "manifests" / digest).write_bytes(encoded)
+    for item, name in ((first, "daily"), (second, manifest["backup_id"])):
+        (root / "refs" / name).write_bytes(
+            staging.canonical(
+                dict(
+                    schema_version=1,
+                    backup_id=name,
+                    manifest_sha256=item["sha256"],
+                    generation=1,
+                    updated_at_unix_ns=1,
+                )
+            )
+        )
+        (root / "seals" / item["sha256"]).write_bytes(
+            staging.canonical(
+                dict(
+                    schema_version=1,
+                    manifest_sha256=item["sha256"],
+                    blob_count=len(reports),
+                    representation="portable",
+                )
+            )
+        )
+    verified = []
+    scans = []
+
+    def verify(command, timeout):
+        assert not (dest / "refs").exists()
+        if command[3] == "verify-manifest":
+            path = command[command.index("--manifest") + 1]
+            backup_id = json.loads(path.read_bytes())["backup_id"]
+            verified.append(backup_id)
+            if backup_id == "weekly":
+                if case == "second_signature":
+                    raise subprocess.CalledProcessError(1, command)
+                if case == "changed_first_ref":
+                    (root / "refs/daily").write_bytes(b"changed")
+                if case == "changed_first_blob":
+                    (dest / "blobs/sha256" / next(iter(reports)).name).write_bytes(
+                        b"changed"
+                    )
+                if case == "changed_pending_ref":
+                    (dest / "refs.pending/daily").write_bytes(b"changed")
+            return dict(
+                manifest_sha256=path.name,
+                backup_id=backup_id,
+                policy_generation=len(verified),
+            )
+        blob = command[command.index("--input") + 1]
+        scans.append(blob.name)
+        return reports[root / "blobs/sha256" / blob.name]
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    other = {"duplicate": first["ref"], "unknown": "absent"}.get(case, second["ref"])
+    args = [
+        str(inventory),
+        "--inventory-sha256",
+        hashlib.sha256(inventory.read_bytes()).hexdigest(),
+        "--destination",
+        str(dest),
+        "--antfly",
+        "antfly",
+        "--manifest-openssl-library",
+        "crypto",
+        "--ref",
+        first["ref"],
+        "--ref",
+        other,
+    ]
+    if case == "separate_keys":
+        (tmp_path / "other-shards").write_text("{}")
+        profiles = tmp_path / "profiles.json"
+        profiles.write_text(
+            json.dumps(
+                {
+                    name: dict(
+                        policy="active-policy",
+                        catalog_keyring="catalog",
+                        shard_keyring=shards,
+                    )
+                    for name, shards in (("a", "shards"), ("b", "other-shards"))
+                }
+            )
+        )
+        args.extend(["--native-recovery-profiles", str(profiles)])
+    else:
+        args.extend(
+            [
+                "--archive-keyring",
+                str(tmp_path / "shards"),
+                "--native-catalog-keyring",
+                str(tmp_path / "catalog"),
+            ]
+        )
+    if case == "ambiguous_reference":
+        args.extend(["--reference-file", str(root / "refs/daily")])
+    status = staging.main(args)
+    output = capsys.readouterr()
+    if case not in ("shared", "separate_keys"):
+        assert status == 2 and not output.out and not dest.exists()
+        if case.startswith("changed_") or case == "second_signature":
+            assert verified == ["daily", "weekly"]
+        return
+    assert status == 0, output.err
+    report = json.loads(output.out)
+    assert report["blob_count"] == len(reports)
+    assert verified == ["daily", "weekly"]
+    assert [row["ref"] for row in report["generations"]] == [
+        first["ref"],
+        second["ref"],
+    ]
+    assert len(scans) == len(reports) + int(case == "separate_keys")
+    assert {p.name for p in (dest / "refs").iterdir()} == set(verified)
+    for generation, item in enumerate((first, second), 1):
+        assert (
+            dest / "attestations/v1" / str(generation) / item["sha256"]
+        ).read_bytes() == b"signed"
