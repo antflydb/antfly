@@ -757,6 +757,60 @@ misses. Parakeet 0.6B on a 3 s clip: the arena serves 8,037 allocations
 key's first forward, so that forward records the steady-state calls and the
 second is guided. Six test forwards over two keys run in 13 segments.
 
+## Gemma 4 A4B, multimodal and shared kernel descriptions
+
+**A4B on Metal.** A Metal A4B request without a memory budget gets the
+resident envelope on machines with at least 32 GiB (16 GiB budget, every
+expert mapped, the streamed envelope's 512 MB KV reservation; requests admit
+their own KV on top, so a larger reservation refused ~3k-token prompts).
+The model's own runtime is marked resident when its provider is created
+(`antfly_metal_decode_runtime_set_a4b_high_memory`), and the high-memory
+kernel bundle follows that mark rather than a process flag. A server that
+loads E2B and A4B together gives E2B the same hash and speed before and
+after A4B arrives. On an M4 Max:
+
+| Route | Before | Now | llama.cpp |
+|---|---|---|---|
+| CLI decode, short prompt | 7.3 tok/s | 91.9 | 105.0 (tg128) |
+| CLI decode, ~1.1k keys | — | 82.1 | 97.8 (tg128 @ d1100) |
+| CLI decode, ~3k keys | refused (KV) | 79.0 | 93.7 (tg128 @ d3000) |
+| Server decode, text / image | 7.6 / 7.6 | 92.8 / 92.3 | — |
+
+Greedy text matches llama.cpp on four prompts. The kernel choices behind
+the last steps are shape rules: Q4_0 single-row projections take four
+outputs per SIMD group from 2048 outputs; the split decode attention's key
+floor is 1024 for sixteen-head geometries, below which one shared decode
+dispatch replaces the split's two (19 vs 36 us a layer at 47 keys); a
+single-row RMS norm takes the reduction its rows path picks; the fused
+Q/K/V head kernel writes K and V straight into the paged cache. The
+remaining gap to llama.cpp is serial small dispatches (per-op roofline:
+attention 4.2 ms and FFN 5.4 ms a token against weight floors near 1.5 and
+2.8 ms) and the routed-expert kernels (~265 GB/s).
+
+On CUDA (GB10) A4B decodes at 80.5 tok/s from the CLI against llama.cpp's
+81.2, on its q8_1 kernels.
+
+**Multimodal.** Ordered content parts reach the model as the user wrote
+them: chat detects media paths, quoted or escaped, and data URIs inside a
+message, keeps their position, echoes each attachment, and refuses media
+the model has no encoder for; `/image`, `/audio`, `--image` and `--audio`
+attach explicitly. The server accepts `input_audio` parts. Warm-server
+image TTFT on an M4 Max, branch against main with identical outputs: E2B
+297 against 488 ms, E4B 424 against 633 ms. On the GB10 every model and
+modality matches main's output hash and speed (best of six interleaved
+rounds).
+
+**Shared descriptions.** `lib/tile/src/row_gemv.zig` (single-row Q4_0,
+Q4_K, Q6_K and the Q4_K pair, rows per SIMD group as a parameter) and
+`lib/tile/src/qkv_heads.zig` (split-half head norm with RoPE for Q, K and
+V, with a paged-cache form) render Metal and CUDA. Their Metal output is
+bit-identical to the hand-written kernels they replace. Each output's sum
+is independent of the row count, so rows per group is schedule only. The
+CUDA dialects compile on the GB10 and match an f64 reference, but are not
+dispatched: CUDA's q8_1 integer-dot projections are 3-13% faster than the
+F32 row schedule on all thirteen Gemma 4 shapes measured (8192x2816: 63 vs
+71 us), so a shared CUDA projection has to describe the q8_1 algorithm.
+
 ## Verification
 
 `zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`,
@@ -870,7 +924,14 @@ On host backends the gain is memory:
     test host also holds Qwen4-35B-A3B (Q4_K_M), so both can be measured
     before and after a move;
   - models with expert routing, sliding windows, learned positions, or
-    state between steps besides the cache;
+    state between steps besides the cache. Gemma 4 A4B decodes through its
+    own prepared runtime on Metal and CUDA. Its routing exists as
+    device-only plan nodes (`moeSelectRoutesTensor` returns the route ids
+    and weights as tensors, `moeRoutedExperts` reads them; Metal binds them
+    in place of its route slots for the call, CUDA in place of its scratch),
+    and `plainKvServes` admits a qualified A4B model behind
+    `ANTFLY_GPT_PLAIN_KV_MOE=1` until its planned step is measured against
+    the prepared runtime. Qwen4 and Inkling 2 have no Metal path;
   - server requests the scheduler batches across sequences, and any batch
     above one;
   - prefill, which fills the paged KV through the pipeline's own attention
@@ -923,8 +984,10 @@ On host backends the gain is memory:
   native pipeline's planned step and layers of mixed widths are not wired
   there.
 - **Shared schedules beyond single-query decode.** The single-row quantized
-  projection is not yet one schedule across backends, and prefill attention
-  stays per backend. On Metal, Qwen3 prompts take the chunked flash prefill
+  projection and the fused head norm are shared descriptions, dispatched on
+  Metal only (see Gemma 4 A4B, multimodal and shared kernel descriptions);
+  CUDA's q8_1 projections, the routed-expert kernels and the row norms are
+  still per backend, and prefill attention stays per backend. On Metal, Qwen3 prompts take the chunked flash prefill
   (each 8-query tile stops at its last visible key and gathers K and V four
   halves at a time) and the multi-row Q4_K/Q6_K matrix kernels, both
   scoped to the model's runtime: same tokens, prefill of a 3.6k-token
@@ -952,4 +1015,7 @@ On host backends the gain is memory:
   provider. It waits on a provider-level mirror cache keyed by weight.
 - **Regions.** Entries inside `VTable.regions` are not deferred. A forward
   that calls one under a plan reruns eagerly (`fallback`), or does not see
-  it (`hidden`).
+  it (`hidden`). The entries that only attribute work or pick a reduction
+  the plan's frame already sets (`decoder.pushComputeRegion`,
+  `decoder.popComputeRegion`, `decoder.setParallelRowKernels`) stay absent
+  under `fallback` too, so labelling a stage no longer costs an eager rerun.

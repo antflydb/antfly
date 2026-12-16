@@ -12741,7 +12741,7 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_E2B_DEFAULT_MIN_KV_TOKENS 192u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_E4B_A4B_DEFAULT_MIN_KV_TOKENS 32u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_metal_a4b_decode_gqa_split_enabled()"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_metal_a4b_decode_gqa_split_enabled(runtime)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "num_kv_heads == 1u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "kv_tokens < min_kv_tokens"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_below_min_kv_calls += 1u"));

@@ -32,7 +32,6 @@ const MetalTensor = metal_compute_mod.MetalTensor;
 const ParameterIdentity = metal_compute_mod.ParameterIdentity;
 const a4bConfigAllowsPreparedResidentMoe = metal_compute_mod.a4bConfigAllowsPreparedResidentMoe;
 const a4bExplicitCandidateEnabled = metal_compute_mod.a4bExplicitCandidateEnabled;
-const a4bHighMemoryFeatureEnabled = metal_compute_mod.a4bHighMemoryFeatureEnabled;
 const disableRuntimeElementwise = metal_compute_mod.disableRuntimeElementwise;
 const getenvBool = metal_compute_mod.getenvBool;
 const sameMetalRuntime = metal_compute_mod.sameMetalRuntime;
@@ -319,12 +318,13 @@ pub fn prepareA4bMoeLayer(
     cb: *const ops.ComputeBackend,
     request: *const A4bPreparedMoeLayerRequest,
 ) !bool {
-    if (cb.kind() != .metal or
-        !a4bHighMemoryFeatureEnabled(
-            "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
-            "ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE",
-        )) return false;
+    if (cb.kind() != .metal) return false;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    if (!metal_compute_mod.a4bHighMemoryFeatureFor(
+        self,
+        "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
+        "ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE",
+    )) return false;
     const config = self.data.a4b_inference orelse return false;
     if (!a4bConfigAllowsPreparedResidentMoe(config)) return false;
     if (request.layer_index >= self.a4b_prepared_moe_layers.len or

@@ -377,15 +377,18 @@ fn audioExecutionFlag(comptime name: [*:0]const u8) bool {
     return getenvBool(name);
 }
 
-fn a4bHighMemoryFastPathEnabled() bool {
-    return a4b_feature_flags.highMemoryFastPathEnabled();
+/// The high-memory A4B bundle for one model: its own resident config, the
+/// raw-prompt qualification lane, or the environment.
+fn a4bHighMemoryFastPathFor(self: *const MetalCompute) bool {
+    return a4b_feature_flags.highMemoryFastPathEnabledFor(self.a4bResident());
 }
 
-pub fn a4bHighMemoryFeatureEnabled(
+pub fn a4bHighMemoryFeatureFor(
+    self: *const MetalCompute,
     comptime enable_name: [*:0]const u8,
     comptime disable_name: [*:0]const u8,
 ) bool {
-    return a4b_feature_flags.highMemoryFeatureEnabled(enable_name, disable_name);
+    return a4b_feature_flags.highMemoryFeatureEnabledFor(self.a4bResident(), enable_name, disable_name);
 }
 
 pub fn a4bExplicitCandidateEnabled(
@@ -2834,6 +2837,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return formats;
     }
 
+    /// This model's A4B experts are all resident (its loader's config).
+    pub fn a4bResident(self: *const MetalCompute) bool {
+        const config = self.data.a4b_inference orelse return false;
+        return config.residency_mode == .resident;
+    }
+
     /// Initialize directly in the caller's allocation. Embedded callers may
     /// have small foreign-language stacks, so do not pass the large context
     /// through several value-returning initialization frames.
@@ -2869,6 +2878,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const created = try std.heap.c_allocator.create(MetalNativeProvider);
             errdefer std.heap.c_allocator.destroy(created);
             created.* = try MetalNativeProvider.createWithKernelJitOptionsAndPipelineFormats(kernel_jit_options, modelPipelineFormats(data, kernel_jit_options));
+            if (data.a4b_inference) |config| if (config.residency_mode == .resident)
+                metal_runtime.antfly_metal_decode_runtime_set_a4b_high_memory(created.raw_decode_runtime, true);
             data.shared_metal_native_provider = created;
             break :blk created;
         };
@@ -8112,7 +8123,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const reuse_published_mapping = getenvBool("ANTFLY_INFERENCE_METAL_REUSE_PACKED_MOE_BINDING") and
                 self.provider_impl.raw_linear_slot_model_buffer_bound[slot] and
                 entry.generation == metal_runtime.antfly_metal_prepared_binding_generation(self.provider_impl.raw_decode_runtime, .linear, slot);
-            const descriptor = (try metal_runtime.decoderRuntimePreparePackedMoeLinear(self.provider_impl, storage, slot, in_dim, out_dim, reuse_published_mapping)) orelse return null;
+            const descriptor = (try metal_runtime.decoderRuntimePreparePackedMoeLinear(self.provider_impl, storage, slot, in_dim, out_dim, reuse_published_mapping, self.a4bResident())) orelse return null;
             if (reuse_published_mapping) return descriptor;
             self.dynamic_linear_slots.getPtr(key).?.* = CachedPreparedSlot.capture(self.provider_impl, .linear, slot, 0);
             return descriptor;
@@ -8125,6 +8136,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             in_dim,
             out_dim,
             false,
+            self.a4bResident(),
         )) orelse return null;
         try self.dynamic_linear_slots.put(self.allocator, key, CachedPreparedSlot.capture(self.provider_impl, .linear, slot, 0));
         return descriptor;
@@ -8532,13 +8544,170 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.ctFromOwnedMetalTensor(out);
     }
 
+    /// The resident mapped route for one token of a qualified A4B model, or
+    /// null: the device-route ops serve only that contract.
+    fn deviceRoutedA4bConfig(self: *MetalCompute, layer_index: usize, total: usize, num_experts: usize, top_k: usize) ?backend_contracts.A4bInferenceConfig {
+        const config = self.data.a4b_inference orelse return null;
+        if (total != 1 or layer_index >= config.geometry.moe_layer_count or
+            num_experts != config.geometry.expert_count or top_k != config.geometry.top_k) return null;
+        const resident = a4bHighMemoryFeatureFor(
+            self,
+            "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
+            "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
+        );
+        const route = resolveA4bMappedMoeRoute(config, layer_index, false, resident) catch return null;
+        if (route != .resident) return null;
+        return config;
+    }
+
+    fn deviceRouteDecline(comptime op: []const u8, comptime reason: []const u8) void {
+        if (getenvBool("ANTFLY_METAL_TRACE_DEVICE_ROUTES")) std.debug.print("metal_device_routes: {s} declined reason={s}\n", .{ op, reason });
+    }
+
+    /// Device-route ops run inside the caller's frame, or their own when none
+    /// is open (a plan's first, eagerly recorded forward).
+    fn beginDeviceRouteFrame(self: *MetalCompute) !bool {
+        if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime)) return false;
+        return try decoderRuntimeBeginFrameOp(self);
+    }
+
+    fn endDeviceRouteFrame(self: *MetalCompute, owned: bool) !void {
+        if (owned) try decoderRuntimeSubmitAndWaitFrameOp(self);
+    }
+
+    fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
+            deviceRouteDecline("select", "not-resident-a4b");
+            return null;
+        };
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const logits = toBuf(request.router_logits).metal_tensor orelse {
+            deviceRouteDecline("select", "logits-not-device");
+            return null;
+        };
+        if (!logits.isDevice() or logits.elemCount() != request.total * request.num_experts) {
+            deviceRouteDecline("select", "logits-shape");
+            return null;
+        }
+        const route_count = request.total * request.top_k;
+        const dims = [_]i32{ @intCast(request.total), @intCast(request.top_k) };
+        // Fresh buffers: the route slots they stand in for are read at offset 0.
+        var ids = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(u32), .private, &dims, false);
+        ids.dtype = .i32;
+        errdefer self.retireTemporaryWorkspaceValue(&ids);
+        var weights = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(f32), .private, &dims, false);
+        errdefer self.retireTemporaryWorkspaceValue(&weights);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        errdefer self.endDeviceRouteFrame(frame_owned) catch {};
+        if (!metal_runtime.bindMoeRoutes(self.provider_impl, ids, weights, route_count)) {
+            deviceRouteDecline("select", "bind");
+            try self.endDeviceRouteFrame(frame_owned);
+            self.retireTemporaryWorkspaceValue(&ids);
+            self.retireTemporaryWorkspaceValue(&weights);
+            return null;
+        }
+        const selected = metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(
+            self.provider_impl,
+            request.layer_index,
+            logits,
+            request.total,
+            request.num_experts,
+            request.top_k,
+            request.router_logit_scale,
+        );
+        metal_runtime.restoreMoeRoutes(self.provider_impl);
+        try self.endDeviceRouteFrame(frame_owned);
+        if (!selected) {
+            deviceRouteDecline("select", "selector");
+            self.retireTemporaryWorkspaceValue(&ids);
+            self.retireTemporaryWorkspaceValue(&weights);
+            return null;
+        }
+        const ids_ct = try self.ctFromOwnedMetalTensor(ids);
+        setIntegerBounds(toBuf(ids_ct), .{ .minimum = 0, .maximum = @intCast(request.num_experts - 1) }, true);
+        return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
+    }
+
+    fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const config = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
+            deviceRouteDecline("experts", "not-resident-a4b");
+            return null;
+        };
+        if (request.activation != .gelu_new or request.hidden_size != config.geometry.hidden_size or
+            request.inter_size != config.geometry.expert_intermediate_size)
+        {
+            deviceRouteDecline("experts", "geometry");
+            return null;
+        }
+        const ids = toBuf(request.route_ids).metal_tensor orelse {
+            deviceRouteDecline("experts", "ids-not-device");
+            return null;
+        };
+        const weights = toBuf(request.route_weights).metal_tensor orelse {
+            deviceRouteDecline("experts", "weights-not-device");
+            return null;
+        };
+        const route_count = request.total * request.top_k;
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != route_count or weights.elemCount() != route_count) {
+            deviceRouteDecline("experts", "route-shape");
+            return null;
+        }
+        const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, request.hidden_size, request.inter_size)) orelse return null;
+        const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, request.hidden_size, request.inter_size)) orelse return null;
+        const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
+        const fuse_gate_up = a4bHighMemoryFeatureFor(
+            self,
+            "ANTFLY_METAL_ENABLE_A4B_FUSED_GATE_UP",
+            "ANTFLY_METAL_DISABLE_A4B_FUSED_GATE_UP",
+        ) and mappedMoeGateUpCanFuse(gate, up, request.inter_size);
+        var input = try self.ownedDeviceMetalTensorFromCt(request.input);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        var scale: ?MetalTensor = null;
+        defer if (scale) |*value| value.deinit();
+        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try ids.retainForActiveFrame();
+        try weights.retainForActiveFrame();
+        if (!metal_runtime.bindMoeRoutes(self.provider_impl, ids, weights, route_count)) {
+            deviceRouteDecline("experts", "bind");
+            return null;
+        }
+        defer metal_runtime.restoreMoeRoutes(self.provider_impl);
+        const output = (try metal_runtime.decoderRuntimeMoeForwardQ4_0MappedDevice(
+            self.provider_impl,
+            request.layer_index,
+            gate,
+            up,
+            down,
+            input,
+            request.total,
+            request.hidden_size,
+            request.inter_size,
+            request.num_experts,
+            request.top_k,
+            request.activation,
+            false,
+            A4bMappedMoeRoute.resident.residencyPolicy(),
+            fuse_gate_up,
+            scale,
+        )) orelse {
+            deviceRouteDecline("experts", "mapped-forward");
+            return null;
+        };
+        return self.takeTensor(output);
+    }
+
     fn runMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (request.total > 1)
             return self.groupedQ4RoutedPrefill(request);
         const config = self.data.a4b_inference orelse return null;
         const mapped_layer0 = getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE");
-        const resident_mapped_requested = a4bHighMemoryFeatureEnabled(
+        const resident_mapped_requested = a4bHighMemoryFeatureFor(
+            self,
             "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
             "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
         );
@@ -8667,7 +8836,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 request.hidden_size,
             )) orelse return error.A4bMetalRouteUnavailable;
             const fuse_requested = switch (route) {
-                .resident => a4bHighMemoryFeatureEnabled(
+                .resident => a4bHighMemoryFeatureFor(
+                    self,
                     "ANTFLY_METAL_ENABLE_A4B_FUSED_GATE_UP",
                     "ANTFLY_METAL_DISABLE_A4B_FUSED_GATE_UP",
                 ),
@@ -21607,7 +21777,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const ordered_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
             !platform.env.getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
-        if (!ordered_prefill and !a4bHighMemoryFeatureEnabled(
+        if (!ordered_prefill and !a4bHighMemoryFeatureFor(
+            self,
             "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
             "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
         )) return null;
@@ -21625,7 +21796,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (input_mt.ndim() != 2 or @as(usize, @intCast(input_mt.dim(1))) != dim) return null;
         const rows: usize = @intCast(input_mt.dim(0));
         if (rows == 0 or (rows > 32 and (!ordered_prefill or rows > 896 or dim != 2816))) return null;
-        if (rows <= 32 and !a4bHighMemoryFeatureEnabled(
+        if (rows <= 32 and !a4bHighMemoryFeatureFor(
+            self,
             "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
             "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
         )) return null;
@@ -21653,7 +21825,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         request: *const ops.ParallelFfnPostResidualRequest,
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!a4bHighMemoryFeatureEnabled(
+        if (!a4bHighMemoryFeatureFor(
+            self,
             "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
             "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
         ) or
@@ -21804,7 +21977,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn addScalarOp(ctx: *anyopaque, input: CT, scalar: f32) anyerror!?CT {
-        if (!(a4bHighMemoryFastPathEnabled() or
+        const self: *const MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!(a4bHighMemoryFastPathFor(self) or
             getenvBool("ANTFLY_METAL_ENABLE_A4B_NORM_WEIGHT_CACHE") or
             getenvBool("ANTFLY_METAL_ENABLE_A4B_RMS_NORM_ADD_FUSION") or
             getenvBool("ANTFLY_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION") or
@@ -24579,7 +24753,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         eps: f32,
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!a4bHighMemoryFeatureEnabled(
+        if (!a4bHighMemoryFeatureFor(
+            self,
             "ANTFLY_METAL_ENABLE_A4B_RMS_NORM_ADD_FUSION",
             "ANTFLY_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION",
         )) return null;
@@ -26399,7 +26574,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // for the parallel row kernels takes it, and only for a single row.
         const parallel_row = self.frame_parallel_row_kernels and rows == 1 and
             !getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION");
-        if (!parallel_row and !a4bHighMemoryFeatureEnabled(
+        if (!parallel_row and !a4bHighMemoryFeatureFor(
+            self,
             "ANTFLY_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION",
             "ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION",
         )) return null;
@@ -33167,7 +33343,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             metal_runtime.lightOnPrefillFfnEnabled(self.provider_impl);
         if (!lighton and !lighton_prefill and (self.data.a4b_inference == null or
             request.rows != 1 or
-            !a4bHighMemoryFeatureEnabled(
+            !a4bHighMemoryFeatureFor(
+                self,
                 "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_FUSION",
                 "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_FUSION",
             )))
@@ -38611,7 +38788,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             var active = true;
             self.cancelDecoderRuntimeFrame(runtime, &active);
         }
-        if (a4bHighMemoryFeatureEnabled(
+        if (a4bHighMemoryFeatureFor(
+            self,
             "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
             "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
         )) {
@@ -41759,6 +41937,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.moeScatterAdd = moeScatterAddOp;
         vt.moeSelectRoutes = moeSelectRoutesOp;
         vt.runMoeBlock = runMoeBlockOp;
+        vt.moeSelectRoutesTensor = moeSelectRoutesTensorOp;
+        vt.moeRoutedExperts = moeRoutedExpertsOp;
         vt.prewarmA4bMappedLayer0 = prewarmA4bMappedLayer0Op;
         vt.splitLastDim3 = splitLastDim3Op;
         vt.linearPair = linearPairOp;

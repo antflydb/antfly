@@ -98,6 +98,9 @@ pub const max_suppress_token_ids = 64;
 pub const max_vision_deepstack_layers = 64;
 
 pub const Config = struct {
+    /// Set by the loader when this model's A4B experts are all resident:
+    /// its high-memory kernel bundle and prepared decoder follow it.
+    a4b_resident: bool = false,
     family: ModelFamily = .gpt2,
     hidden_size: u32 = 768,
     num_hidden_layers: u32 = 12,

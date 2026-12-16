@@ -1239,10 +1239,9 @@ pub fn prepare(
                 model_path,
             },
         );
-        if (config.residency_mode == .resident) {
-            @import("../util/a4b_feature_flags.zig").resident_runtime.store(true, .release);
-            metal_runtime.antfly_metal_set_a4b_resident_runtime(true);
-        }
+        // The model's own config carries its residency to the architecture
+        // gates; its Metal runtime is marked when MetalCompute creates it.
+        if (config.residency_mode == .resident and arch_config == .gpt) arch_config.gpt.a4b_resident = true;
     }
 
     var lazy_weights = std.StringHashMapUnmanaged(gpu_hosted_store_mod.LazyWeightEntry){};

@@ -18,10 +18,7 @@
            // (quant_metal.gemv_q1_0), NQ=8 lanes per block instead of 16 and a
            // fixed two-simdgroup threadgroup (not yet wired to the dynamic
            // simdgroups_per_threadgroup the production gate_up/down dispatch uses).
-           ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD(antfly_q4_0_linear_id_a4b_down_nq8) "\n"
-           "    q4_0_routed_expert_gemv_impl<128u, 8u, 22u, 2816u, 8u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg, 2u);\n"
-           "}\n"
-// native-program:entry antfly_q4_0_pair_linear
+{{routed_down_nq8}}// native-program:entry antfly_q4_0_pair_linear
            ANTFLY_MSL_ABI_QUANT_PAIR_SCALAR_GRID(antfly_q4_0_pair_linear) "\n"
            "    if (p.rows >= 8u && grid.y == (p.rows + 3u) / 4u) {\n"
            "        const uint o = tid.x, r = 4u * tid.y;\n"

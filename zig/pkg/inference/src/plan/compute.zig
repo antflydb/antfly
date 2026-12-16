@@ -1954,10 +1954,27 @@ pub const unsupported_entries: []const []const u8 = blk: {
     break :blk names;
 };
 
+/// Entries that only attribute work (stage timing, counters) or pick a
+/// reduction the plan's frame already sets. Under `.fallback` they stay
+/// absent, which the backend wrappers treat as a no-op, instead of marking
+/// the forward unsupported and rerunning it eagerly.
+const pass_through_region_entries = [_][]const u8{
+    "decoder.pushComputeRegion",
+    "decoder.popComputeRegion",
+    "decoder.setParallelRowKernels",
+};
+
+fn passesThrough(comptime name: []const u8) bool {
+    for (pass_through_region_entries) |entry| {
+        if (std.mem.eql(u8, entry, name)) return true;
+    }
+    return false;
+}
+
 /// Region entries for `Options.regions = .fallback`: each one the wrapped
 /// backend has records the forward as unsupported and answers neutrally (an
 /// error, null, false or zero). Entries whose result cannot be made up stay
-/// absent.
+/// absent, as do the pass-through entries above.
 fn fallbackRegions(inner: *const ComputeBackend.Regions) ComputeBackend.Regions {
     @setEvalBranchQuota(400_000);
     var out: ComputeBackend.Regions = .{};
@@ -1965,6 +1982,7 @@ fn fallbackRegions(inner: *const ComputeBackend.Regions) ComputeBackend.Regions 
     inline for (regions.field_names, regions.field_types) |region_name, Region| {
         const fields = @typeInfo(Region).@"struct";
         inline for (fields.field_names, fields.field_types) |entry_name, Entry| {
+            if (comptime passesThrough(region_name ++ "." ++ entry_name)) continue;
             if (comptime FnOf(Entry)) |F| {
                 const Fallback = RegionFallback(F, "regions." ++ region_name ++ "." ++ entry_name);
                 if (comptime Fallback.supported) {
@@ -2566,4 +2584,11 @@ fn Wrapper(comptime op: Op) type {
             return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15 });
         }
     };
+}
+
+test "device-only MoE routing records as plan nodes" {
+    // Route selection returns its routes as tensors and the routed experts
+    // take them as tensors, so a planned step defers both without a readback.
+    try std.testing.expectEqual(Class.lazy, comptime classify(.moeSelectRoutesTensor));
+    try std.testing.expectEqual(Class.lazy, comptime classify(.moeRoutedExperts));
 }

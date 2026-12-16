@@ -1030,6 +1030,47 @@ pub const MoeForwardFusedRequest = struct {
 
 pub const RunMoeBlockRequest = MoeForwardFusedRequest;
 
+/// One token's routes as device tensors: `ids` holds `total * top_k` expert
+/// indices (32-bit), `weights` their router weights, in route order.
+pub const MoeRoutes = struct {
+    ids: CT,
+    weights: CT,
+};
+
+/// Route selection that keeps its result on the device, so a plan can record
+/// it and hand it to `moeRoutedExperts` without a readback.
+pub const MoeSelectRoutesTensorRequest = struct {
+    layer_index: usize,
+    router_logits: CT, // [total, num_experts]
+    total: usize,
+    num_experts: usize,
+    top_k: usize,
+    router_logit_scale: f32 = 1.0,
+    /// Per-expert output scale. Both halves receive it and a backend applies
+    /// it exactly once, where its kernels always have: CUDA folds it into the
+    /// route weights, Metal into the routed sum.
+    expert_scale: ?CT = null,
+};
+
+/// The routed experts of `MoeForwardFusedRequest` reading routes chosen by
+/// `moeSelectRoutesTensor`.
+pub const MoeRoutedExpertsRequest = struct {
+    layer_index: usize,
+    input: CT, // [total, hidden_size]
+    route_ids: CT,
+    route_weights: CT,
+    w1: CT,
+    w3: CT,
+    w2: CT,
+    expert_scale: ?CT,
+    total: usize,
+    hidden_size: usize,
+    inter_size: usize,
+    num_experts: usize,
+    top_k: usize,
+    activation: DecoderRuntimeActivationKind,
+};
+
 /// Prepare the page-backed packed projections consumed by the qualified A4B
 /// layer-0 device-mapped MoE path. The backend must keep this bounded to the
 /// three supplied projection spans and complete the touch before returning.
@@ -3718,6 +3759,10 @@ pub const ComputeBackend = struct {
         /// the dense/gated decoder-block contracts and should only exist where
         /// routed-expert execution is structurally distinct.
         runMoeBlock: ?*const fn (ctx: *anyopaque, request: *const RunMoeBlockRequest) anyerror!?CT = null,
+        /// Device-only routing for plans: `moeSelectRoutesTensor` then
+        /// `moeRoutedExperts`, with the routes as explicit tensors.
+        moeSelectRoutesTensor: ?*const fn (ctx: *anyopaque, request: *const MoeSelectRoutesTensorRequest) anyerror!?MoeRoutes = null,
+        moeRoutedExperts: ?*const fn (ctx: *anyopaque, request: *const MoeRoutedExpertsRequest) anyerror!?CT = null,
 
         /// Synchronously make the qualified layer-0 mapped expert projections
         /// GPU-visible during model preparation. Backends return null when the
@@ -7859,6 +7904,49 @@ pub const ComputeBackend = struct {
             return op(self.ptr, request);
         }
         return null;
+    }
+
+    pub fn moeSelectRoutesTensor(self: *const ComputeBackend, request: *const MoeSelectRoutesTensorRequest) !?MoeRoutes {
+        const op = self.vtable.moeSelectRoutesTensor orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn moeRoutedExperts(self: *const ComputeBackend, request: *const MoeRoutedExpertsRequest) !?CT {
+        const op = self.vtable.moeRoutedExperts orelse return null;
+        return op(self.ptr, request);
+    }
+
+    /// Routes on the device, then the routed experts, both recordable. Null
+    /// when the backend has either half missing or declines.
+    pub fn moeDeviceRouted(self: *const ComputeBackend, request: *const MoeForwardFusedRequest) !?CT {
+        if (self.vtable.moeSelectRoutesTensor == null or self.vtable.moeRoutedExperts == null) return null;
+        const routes = (try self.moeSelectRoutesTensor(&.{
+            .layer_index = request.layer_index,
+            .router_logits = request.router_logits,
+            .total = request.total,
+            .num_experts = request.num_experts,
+            .top_k = request.top_k,
+            .router_logit_scale = request.router_logit_scale,
+            .expert_scale = request.expert_scale,
+        })) orelse return null;
+        defer self.free(routes.ids);
+        defer self.free(routes.weights);
+        return self.moeRoutedExperts(&.{
+            .layer_index = request.layer_index,
+            .input = request.input,
+            .route_ids = routes.ids,
+            .route_weights = routes.weights,
+            .w1 = request.w1,
+            .w3 = request.w3,
+            .w2 = request.w2,
+            .expert_scale = request.expert_scale,
+            .total = request.total,
+            .hidden_size = request.hidden_size,
+            .inter_size = request.inter_size,
+            .num_experts = request.num_experts,
+            .top_k = request.top_k,
+            .activation = request.activation,
+        });
     }
 
     pub fn runMoeBlock(self: *const ComputeBackend, request: *const RunMoeBlockRequest) !?CT {

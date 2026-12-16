@@ -43,4 +43,5 @@ pub const native_attention = @import("native_attention.zig");
 pub const decode_attention = @import("decode_attention.zig");
 pub const row_gemv = @import("row_gemv.zig");
 pub const qkv_heads = @import("qkv_heads.zig");
+pub const routed_gemv = @import("routed_gemv.zig");
 pub const native_sampling = @import("native_sampling.zig");

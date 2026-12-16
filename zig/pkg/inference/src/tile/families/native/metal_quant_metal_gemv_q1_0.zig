@@ -33,15 +33,12 @@ const scalar_source =
     \\           "}\n"
     \\
 ;
-const indexed_projection = @import("std").mem.cutPrefix(u8, @embedFile("metal/indexed_q4_0_projection.metal"), @import("../../source_boundary.zig").apache_header).?;
+const routed_gemv = @import("antfly_tile").routed_gemv;
+const indexed_projection = @import("../../native_program.zig").render(
+    @import("std").mem.cutPrefix(u8, @embedFile("metal/indexed_q4_0_projection.metal"), @import("../../source_boundary.zig").apache_header).?,
+    .{ .routed = routed_gemv.renderHelpers(.metal) },
+);
 pub const source_0 = @import("../../native_program.zig").join(&.{ scalar_source, @import("../../native_program.zig").metal(indexed_projection) });
 
-pub const source_1 =
-    \\           ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(antfly_q4_0_linear_id_a4b_gate_up) "\n"
-    \\           "    q4_0_routed_expert_gemv_impl<128u, 8u, 88u, 1408u, 16u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
-    \\           "}\n"
-    \\           ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(antfly_q4_0_linear_id_a4b_down) "\n"
-    \\           "    q4_0_routed_expert_gemv_impl<128u, 8u, 22u, 2816u, 16u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
-    \\           "}\n"
-    \\
-;
+/// The A4B routed entries, from the description's descriptor list.
+pub const source_1 = routed_gemv.renderMetalEncodedEntries(&routed_gemv.a4b);

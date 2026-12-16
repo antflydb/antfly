@@ -6721,7 +6721,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
         opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
             admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
             gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
-            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and metal_runtime.appleSimdgroupDeviceDefault() and
+            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabledFor(gpt_config.a4b_resident) and metal_runtime.appleSimdgroupDeviceDefault() and
             graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
     else
         false;

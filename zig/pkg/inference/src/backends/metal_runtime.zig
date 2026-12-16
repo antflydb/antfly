@@ -1257,13 +1257,6 @@ pub fn appleSimdgroupFeatureEnabled(comptime name: [*:0]const u8, default_eligib
     return @import("antfly_platform").env.getenvBoolDefault(name, default_eligible and appleSimdgroupDeviceDefault());
 }
 
-fn a4bHighMemoryFeatureEnabled(
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return a4b_feature_flags.highMemoryFeatureEnabled(enable_name, disable_name);
-}
-
 fn q4_0LinearRmsAddF16ProjectEnabled() bool {
     if (getenvFlagValue("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT")) |enabled| return enabled;
     return getenvFlagEnabled("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT");
@@ -7099,6 +7092,20 @@ pub fn decoderRuntimeSelectMoeRoutesOptimisticDevice(
 /// weights in runtime-owned device buffers. No slot map, checkpoint ledger, or
 /// host readback is involved; a following fused MoE dispatch must consume the
 /// buffers before another route selection overwrites them.
+pub extern fn antfly_metal_decode_runtime_bind_moe_routes(runtime: ?*RawMetalDecodeRuntime, ids_handle: ?*anyopaque, ids_offset: usize, weights_handle: ?*anyopaque, weights_offset: usize, route_count: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_restore_moe_routes(runtime: ?*RawMetalDecodeRuntime) void;
+
+/// Route tensors standing in for the runtime's route slots for one call.
+pub fn bindMoeRoutes(self: anytype, ids: MetalTensor, weights: MetalTensor, route_count: usize) bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (!ids.isDevice() or !weights.isDevice()) return false;
+    return antfly_metal_decode_runtime_bind_moe_routes(runtime, ids.deviceHandle(), ids.deviceByteOffset(), weights.deviceHandle(), weights.deviceByteOffset(), route_count) == 0;
+}
+
+pub fn restoreMoeRoutes(self: anytype) void {
+    antfly_metal_decode_runtime_restore_moe_routes(self.raw_decode_runtime);
+}
+
 pub fn decoderRuntimeSelectMoeRoutesBufferedDevice(
     self: anytype,
     layer_index: usize,
@@ -15505,7 +15512,7 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 
 pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
-pub extern fn antfly_metal_set_a4b_resident_runtime(enabled: bool) void;
+pub extern fn antfly_metal_decode_runtime_set_a4b_high_memory(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
 /// Apple MPS picks its internal contraction per GPU. Callers that reproduce
 /// MPS arithmetic exactly use this; schedule selection must not.
 pub fn isM4Max() bool {
@@ -27082,6 +27089,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     in_dim: usize,
     out_dim: usize,
     reuse_published_mapping: bool,
+    a4b_resident: bool,
 ) !?PackedMoeLinearDescriptor {
     if (preparedBindingRetired(self, .linear, slot)) return null;
     const runtime = self.raw_decode_runtime orelse return null;
@@ -27124,7 +27132,8 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     // The resident A4B qualification lane can publish the complete GGUF mmap
     // as one Metal allocation. Every packed expert slot then binds an offset
     // into that allocation, preserving the mmap as the only source of truth.
-    const model_buffer_requested = a4bHighMemoryFeatureEnabled(
+    const model_buffer_requested = a4b_feature_flags.highMemoryFeatureEnabledFor(
+        a4b_resident,
         "ANTFLY_METAL_ENABLE_A4B_MODEL_BUFFER",
         "ANTFLY_METAL_DISABLE_A4B_MODEL_BUFFER",
     );

@@ -2247,7 +2247,7 @@ fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
     return pipelinedDecodeFrameEnabledForFlags(
         platform.env.getenvBool("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
         platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
-        a4b_feature_flags.highMemoryFastPathEnabled(),
+        a4b_feature_flags.highMemoryFastPathEnabledFor(gpt_config.a4b_resident),
         qualified_a4b,
         qualified_a4b and gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
     );

@@ -666,10 +666,14 @@ pub const PackedTerminalRows = struct {
 
 /// Whether a step over a `PlainKvCache` is this model's whole decode step:
 /// rotary positions, every layer attending the full cache, and no state
-/// between steps besides the cache (expert routing, linear-attention or
-/// compressed caches, multimodal positions).
+/// between steps besides the cache (linear-attention or compressed caches,
+/// multimodal positions). Expert routing qualifies only as device-only ops
+/// (`moeSelectRoutesTensor`, `moeRoutedExperts`) for a qualified A4B model,
+/// opted in with ANTFLY_GPT_PLAIN_KV_MOE=1 until its speed gate passes.
 pub fn plainKvServes(config: *const Config) bool {
-    if (config.position_encoding != .rope or config.usesMoe()) return false;
+    if (config.position_encoding != .rope) return false;
+    if (config.usesMoe() and !(gemma4_runtime.isQualifiedA4bArchitecture(config.*) and getenvBool("ANTFLY_GPT_PLAIN_KV_MOE")))
+        return false;
     return switch (config.family) {
         .llama, .mistral, .phi, .qwen2, .qwen3 => config.sliding_window == 0,
         // Sliding layers pass their window to the cache ops; layers that
@@ -3958,13 +3962,16 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // A4B keeps one frame across the stack so routing misses can be
     // resolved from a checkpoint after the terminal wait.
     const Submission = @import("../execution/submission.zig").Scope;
+    // A planned step's frames belong to the plan, and its routes never miss
+    // (they stay on the device), so it takes neither the frame nor a checkpoint.
     const frame_needed = cb.kind() == .metal and isDecodeStep(decode_context) and
+        decode_context.?.plain_kv == null and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME") and
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_FORWARD_FRAME");
     const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
-        gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
+        gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabledFor(config.a4b_resident) and
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
     const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
         // These resident prompt chunks fit one command frame on the qualified M4 Max.
@@ -7161,7 +7168,7 @@ fn decoderBlock(
             decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
             !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
             (getenvBool("ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
-                a4b_feature_flags.highMemoryFastPathEnabled())) break :regime .prefill;
+                a4b_feature_flags.highMemoryFastPathEnabledFor(config.a4b_resident))) break :regime .prefill;
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
             if (qwen3VlMetalPrefillFastPathEnabled() and
@@ -9065,20 +9072,14 @@ fn getenvBool(comptime name: [*:0]const u8) bool {
     return forwardEnv(name, bool, platform.env.getenvBool);
 }
 
-fn a4bHighMemoryFeatureEnabled(
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return a4b_feature_flags.highMemoryFeatureEnabled(enable_name, disable_name);
-}
-
 fn a4bParallelFfnFusionEnabled(
     cb: *const ComputeBackend,
+    config: Config,
     comptime metal_enable_name: [*:0]const u8,
     comptime metal_disable_name: [*:0]const u8,
 ) bool {
     return switch (cb.kind()) {
-        .metal => a4bHighMemoryFeatureEnabled(metal_enable_name, metal_disable_name),
+        .metal => a4b_feature_flags.highMemoryFeatureEnabledFor(config.a4b_resident, metal_enable_name, metal_disable_name),
         .cuda => true,
         else => false,
     };
@@ -12734,6 +12735,29 @@ fn moeFeedForwardInner(
             if (trace_moe_weights) std.debug.print("metal_routed_prefill_weights: layer={d} rows={d} lookup_ns={d}\n", .{
                 layer, total, monotonicNowNs() -| weights_start,
             });
+            const moe_request: ops.MoeForwardFusedRequest = .{
+                .layer_index = layer,
+                .input = input,
+                .router_logits = router_logits_ct,
+                .w1 = w1.?,
+                .w3 = w3.?,
+                .w2 = w2.?,
+                .expert_scale = expert_scale_ct,
+                .total = total,
+                .hidden_size = hidden_size,
+                .inter_size = inter_size,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .router_logit_scale = router_logit_scale,
+                .activation = decoderRuntimeActivationKind(config.activation),
+            };
+            // A planned step records the routes as tensors and has no host
+            // readback to fall back on.
+            if (decode_context != null and decode_context.?.plain_kv != null) {
+                const routed_output = (try cb.moeDeviceRouted(&moe_request)) orelse return error.PlanMoeRoutesUnavailable;
+                if (skip_shared_expert) return routed_output;
+                return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
+            }
             if (try cb.runMoeBlock(&.{
                 .layer_index = layer,
                 .input = input,
@@ -13881,6 +13905,7 @@ fn applyGemmaParallelFfnPreNorms(
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
     if (!ordered_prefill and !a4bParallelFfnFusionEnabled(
         cb,
+        config,
         "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
         "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
     )) return null;
@@ -13968,6 +13993,7 @@ fn applyGemmaParallelFfnPostResidual(
 ) !?CT {
     if (!a4bParallelFfnFusionEnabled(
         cb,
+        config,
         "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
         "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
     )) return null;

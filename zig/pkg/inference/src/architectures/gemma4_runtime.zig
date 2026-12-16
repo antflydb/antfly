@@ -81,7 +81,7 @@ pub fn supportsPreparedA4bRuntimeConfig(config: gpt_mod.Config) bool {
     // gives us a stable, same-binary rollback/control lane while iterating on
     // the frame implementation.
     const flags = @import("../util/a4b_feature_flags.zig");
-    return flags.resident_decode_request or flags.residentRuntime() or getenvBool("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE");
+    return flags.resident_decode_request or config.a4b_resident or getenvBool("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE");
 }
 
 pub fn wholeFramePrefillExplicitlyDisabled() bool {

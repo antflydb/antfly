@@ -1850,49 +1850,90 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
     return createTensor(self, output, shape, count);
 }
 
-pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+const A4bRequestShape = struct { layer_index: usize, total: usize, hidden_size: usize, inter_size: usize, num_experts: usize, top_k: usize, activation: ops.DecoderRuntimeActivationKind };
+
+fn a4bRuntimeFor(self: *CudaCompute, shape: A4bRequestShape) !?*CudaA4bRuntime {
     const runtime = if (self.gemma4.a4b_runtime) |*value| value else {
         if (self.gemma4.a4b_inference != null) return error.A4bCudaRuntimeUnavailable;
         return null;
     };
     const config = runtime.config;
-    if (request.layer_index >= config.geometry.moe_layer_count or
-        request.total == 0 or request.total > max_a4b_prefill_rows or
-        request.hidden_size != config.geometry.hidden_size or
-        request.inter_size != config.geometry.expert_intermediate_size or
-        request.num_experts != config.geometry.expert_count or
-        request.top_k != config.geometry.top_k or
-        request.activation != .gelu_new)
+    if (shape.layer_index >= config.geometry.moe_layer_count or
+        shape.total == 0 or shape.total > max_a4b_prefill_rows or
+        shape.hidden_size != config.geometry.hidden_size or
+        shape.inter_size != config.geometry.expert_intermediate_size or
+        shape.num_experts != config.geometry.expert_count or
+        shape.top_k != config.geometry.top_k or
+        shape.activation != .gelu_new)
     {
         return error.A4bCudaUnsupportedRequest;
     }
-    const layer = runtime.layers[request.layer_index] orelse return error.A4bCudaLayerUnavailable;
-    const input = tensorFromCt(request.input);
-    const router_logits = tensorFromCt(request.router_logits);
-    try ensureF32(input);
-    try ensureF32(router_logits);
-    try ensureCount(input, try checkedMul(request.total, request.hidden_size));
-    try ensureCount(router_logits, try checkedMul(request.total, request.num_experts));
-    const expert_scale: ?buffer_mod.DeviceBuffer = if (request.expert_scale) |scale_ct| blk: {
-        const scale = tensorFromCt(scale_ct);
-        try ensureF32(scale);
-        if (scale.elem_count < request.num_experts) return error.InvalidShape;
-        break :blk scale.buffer;
-    } else null;
+    return runtime;
+}
 
+fn expertScaleBuffer(scale_ct: ?CT, num_experts: usize) !?buffer_mod.DeviceBuffer {
+    const scale = tensorFromCt(scale_ct orelse return null);
+    try ensureF32(scale);
+    if (scale.elem_count < num_experts) return error.InvalidShape;
+    return scale.buffer;
+}
+
+/// Routes into `ids` and `weights`; CUDA folds the per-expert scale into the
+/// route weights here, so the routed experts apply none.
+fn launchA4bTopK(self: *CudaCompute, ids: buffer_mod.DeviceBuffer, weights: buffer_mod.DeviceBuffer, router_logits_ct: CT, expert_scale_ct: ?CT, total: usize, num_experts: usize, top_k: usize, logit_scale: f32) !void {
+    const router_logits = tensorFromCt(router_logits_ct);
+    try ensureF32(router_logits);
+    try ensureCount(router_logits, try checkedMul(total, num_experts));
+    try self.kernels.launchGemma4A4BTopKRowsF32(&self.ctx, ids, weights, router_logits.buffer, try expertScaleBuffer(expert_scale_ct, num_experts), total, num_experts, top_k, logit_scale);
+}
+
+pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const shape: A4bRequestShape = .{ .layer_index = request.layer_index, .total = request.total, .hidden_size = request.hidden_size, .inter_size = request.inter_size, .num_experts = request.num_experts, .top_k = request.top_k, .activation = request.activation };
+    const runtime = (try a4bRuntimeFor(self, shape)) orelse return null;
+    try launchA4bTopK(self, runtime.scratch.ids, runtime.scratch.weights, request.router_logits, request.expert_scale, request.total, request.num_experts, request.top_k, request.router_logit_scale);
+    return try a4bRoutedExperts(self, runtime, shape, request.input, runtime.scratch.ids, runtime.scratch.weights);
+}
+
+/// Device-only route selection for plans: the routes as their own tensors.
+pub fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const runtime = self.gemma4.a4b_runtime orelse return null;
+    const config = runtime.config;
+    if (request.layer_index >= config.geometry.moe_layer_count or request.total == 0 or request.total > max_a4b_prefill_rows or
+        request.num_experts != config.geometry.expert_count or request.top_k != config.geometry.top_k) return null;
     const routes = try checkedMul(request.total, request.top_k);
-    try self.kernels.launchGemma4A4BTopKRowsF32(
-        &self.ctx,
-        runtime.scratch.ids,
-        runtime.scratch.weights,
-        router_logits.buffer,
-        expert_scale,
-        request.total,
-        request.num_experts,
-        request.top_k,
-        request.router_logit_scale,
-    );
+    var ids = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(u32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &ids);
+    var weights = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(f32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &weights);
+    try launchA4bTopK(self, ids, weights, request.router_logits, request.expert_scale, request.total, request.num_experts, request.top_k, request.router_logit_scale);
+    const ids_shape = try allocShape2(self.allocator, request.total, request.top_k);
+    errdefer self.allocator.free(ids_shape);
+    const weights_shape = try allocShape2(self.allocator, request.total, request.top_k);
+    errdefer self.allocator.free(weights_shape);
+    const ids_ct = try createTensorWithDType(self, ids, ids_shape, routes, .i32);
+    return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
+}
+
+/// The routed experts reading routes from `moeSelectRoutesTensor`.
+pub fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const shape: A4bRequestShape = .{ .layer_index = request.layer_index, .total = request.total, .hidden_size = request.hidden_size, .inter_size = request.inter_size, .num_experts = request.num_experts, .top_k = request.top_k, .activation = request.activation };
+    const runtime = (a4bRuntimeFor(self, shape) catch return null) orelse return null;
+    const routes = try checkedMul(request.total, request.top_k);
+    const ids = tensorFromCt(request.route_ids);
+    const weights = tensorFromCt(request.route_weights);
+    if (ids.elem_count != routes or weights.elem_count != routes) return null;
+    return try a4bRoutedExperts(self, runtime, shape, request.input, ids.buffer, weights.buffer);
+}
+
+fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRequestShape, input_ct: CT, route_ids: buffer_mod.DeviceBuffer, route_weights: buffer_mod.DeviceBuffer) !?CT {
+    const layer = runtime.layers[request.layer_index] orelse return error.A4bCudaLayerUnavailable;
+    const input = tensorFromCt(input_ct);
+    try ensureF32(input);
+    try ensureCount(input, try checkedMul(request.total, request.hidden_size));
+    const routes = try checkedMul(request.total, request.top_k);
     try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, runtime.scratch.encoded, input.buffer, request.total, request.hidden_size);
     const gate = try layer.gate.view();
     const up = try layer.up.view();
@@ -1900,7 +1941,7 @@ pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest)
     errdefer self.allocator.free(shape);
     var output_buffer = try allocDeviceBuffer(self, try checkedMul(try checkedMul(request.total, request.hidden_size), @sizeOf(f32)));
     errdefer discardUnpublishedDeviceBuffer(self, &output_buffer);
-    var projection_routes = try self.kernels.prepareRoutedQ4Q8Tiles(&self.ctx, runtime.scratch.ids, output_buffer, request.total, request.num_experts, request.top_k, request.hidden_size, request.inter_size);
+    var projection_routes = try self.kernels.prepareRoutedQ4Q8Tiles(&self.ctx, route_ids, output_buffer, request.total, request.num_experts, request.top_k, request.hidden_size, request.inter_size);
     projection_routes.planes = layer.prefill_planes;
     // A short final chunk can use GGUF gate/up arithmetic while down still
     // needs the original packed bank layout and expert stride.
@@ -1930,7 +1971,7 @@ pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest)
                 runtime.scratch.dense,
                 runtime.scratch.encoded,
                 down,
-                runtime.scratch.ids,
+                route_ids,
                 layer.down.expert_stride,
                 request.total,
                 request.top_k,
@@ -1951,7 +1992,7 @@ pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest)
                 runtime.scratch.dense,
                 runtime.scratch.encoded,
                 down,
-                runtime.scratch.ids,
+                route_ids,
                 layer.down.expert_stride,
                 request.total,
                 request.top_k,
@@ -1978,7 +2019,7 @@ pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest)
         &self.ctx,
         output_buffer,
         runtime.scratch.dense,
-        runtime.scratch.weights,
+        route_weights,
         request.total,
         request.top_k,
         request.hidden_size,

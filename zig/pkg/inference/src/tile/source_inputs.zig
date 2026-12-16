@@ -37,6 +37,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/norm.zig",
     "../../lib/tile/src/parallel.zig",
     "../../lib/tile/src/qkv_heads.zig",
+    "../../lib/tile/src/routed_gemv.zig",
     "../../lib/tile/src/row_gemv.zig",
     "../../lib/tile/src/rows.zig",
     "../../lib/tile/src/scoring.zig",

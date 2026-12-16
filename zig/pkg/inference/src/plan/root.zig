@@ -1399,6 +1399,50 @@ test "plan compute cache attention with grouped key heads matches causal attenti
     }
 }
 
+test "plan compute passes region attribution through under fallback" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    const Attribution = struct {
+        var pushes: usize = 0;
+        fn push(_: *anyopaque, _: ops.DecoderRuntimeComputeRegion) anyerror!?usize {
+            pushes += 1;
+            return 0;
+        }
+        fn pop(_: *anyopaque, _: usize) anyerror!void {}
+        fn parallelRows(_: *anyopaque, _: bool) void {}
+    };
+    vtable.regions.decoder.pushComputeRegion = Attribution.push;
+    vtable.regions.decoder.popComputeRegion = Attribution.pop;
+    vtable.regions.decoder.setParallelRowKernels = Attribution.parallelRows;
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    const Forward = struct {
+        input: []const f32,
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            // Model code that labels its stages and picks row kernels.
+            var scope = try cb.decoderRuntimePushComputeRegion(.attention);
+            defer scope.deinit();
+            cb.decoderRuntimeSetParallelRowKernels(true);
+            return tinyForward(cb, std.testing.allocator, f.input, true);
+        }
+        pub fn discard(_: @This(), result: []f32) void {
+            std.testing.allocator.free(result);
+        }
+    };
+    Attribution.pushes = 0;
+    const planned = (try runOnce(a, capable, &guides, 21, .fallback, Forward, Forward{ .input = &input })).?;
+    defer a.free(planned);
+    try std.testing.expectEqualSlices(f32, expected, planned);
+    // The plan answered the attribution itself; the backend's entry was not called.
+    try std.testing.expectEqual(@as(usize, 0), Attribution.pushes);
+}
+
 test "plan compute falls back to eager when a forward relies on a region" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
