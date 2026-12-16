@@ -2578,8 +2578,58 @@ pub const IndexManager = struct {
         }
     };
 
+    // One last compatible pair per dense owner. Keep only immutable
+    // references here. Sessions, thread bindings and cursors are per query.
+    // DenseIndex can move with the catalog, so never cache its address.
+    pub const HybridCut = struct {
+        text: *TextCut,
+        blocks: *SharedVectorBlockGeneration,
+        ann: hbc_mod.HBCIndex.QuerySnapshot,
+        slot: usize,
+        incarnation: u64,
+
+        fn retain(entry: *DenseIndex, text: *TextCut, blocks: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot) HybridCut {
+            // The caller owns a pin on this exact pair.
+            const slot = entry.snapshot_pins.acquire(blocks, ann) orelse unreachable;
+            blocks.retain();
+            _ = text.refs.fetchAdd(1, .monotonic);
+            return .{ .text = text, .blocks = blocks, .ann = ann.forkStatement(), .slot = slot, .incarnation = entry.capture_incarnation };
+        }
+
+        pub fn release(self: *@This(), entry: *DenseIndex) void {
+            entry.snapshot_pins.release(self.slot);
+            self.ann.deinit();
+            self.blocks.release();
+            self.text.release();
+            self.* = undefined;
+        }
+
+        pub fn forkDense(self: *const @This(), entry: *DenseIndex) !DenseReadSnapshot {
+            const context = entry.vector_loader_context orelse return error.IndexRebuilding;
+            const txn = try self.text.primary.forkStatementRead();
+            const slot = entry.snapshot_pins.acquire(self.blocks, self.ann) orelse unreachable;
+            self.blocks.retain();
+            const manager = context.manager;
+            return .{ .entry = entry, .pin_slot = slot, .ann = self.ann.forkStatement(), .source = .{
+                .context = context,
+                .read_txn = txn,
+                .read_txn_kind = .snapshot,
+                .snapshot_generation = self.blocks,
+                .snapshot_native_only = if (manager.resource_manager) |rm| rm.dense_query_snapshot_native_only else false,
+                .working_slice = .dense_search_working_set,
+                .recycle_raw_reads = false,
+                .cache_raw_values = false,
+                .cache_vectors = false,
+                .cache_decoded_vectors = false,
+            } };
+        }
+    };
+
     pub const DenseIndex = struct {
         snapshot_pins: DenseSnapshotPins = .{},
+        hybrid_mutex: std.atomic.Mutex = .unlocked,
+        hybrid_cut: ?HybridCut = null,
+
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
         /// A certificate is checked against the resident HBC generation once.
@@ -2655,6 +2705,36 @@ pub const IndexManager = struct {
                 verified.generation == checkpoint.generation and
                 verified.config_hash == checkpoint.config_hash and
                 verified.published_count == certified_count;
+        }
+
+        pub fn acquireHybrid(self: *DenseIndex, instance: u64) ?HybridCut {
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.hybrid_mutex.unlock();
+            const pair = self.hybrid_cut orelse return null;
+            if (pair.text.binding.instance != instance or pair.incarnation != self.capture_incarnation or pair.ann.index != self.index) return null;
+            return HybridCut.retain(self, pair.text, pair.blocks, pair.ann);
+        }
+
+        pub fn publishHybrid(self: *DenseIndex, text: *TextCut, dense: *const DenseReadSnapshot) void {
+            if (text.revision != dense.ann.sourceSequence()) return;
+            const blocks = dense.source.snapshot_generation orelse return;
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            var old = self.hybrid_cut;
+            const install = old == null or old.?.text.revision < text.revision or
+                !std.meta.eql(old.?.text.binding, text.binding) or old.?.incarnation != self.capture_incarnation;
+            if (install) self.hybrid_cut = HybridCut.retain(self, text, blocks, dense.ann);
+            self.hybrid_mutex.unlock();
+            if (install) if (old) |*pair| pair.release(self);
+        }
+
+        fn retireHybrid(self: *DenseIndex, before: ?u64, instance: ?u64) void {
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            var old = self.hybrid_cut;
+            const discard = old != null and (before == null or old.?.text.revision < before.?) and
+                (instance == null or old.?.text.binding.instance == instance.?);
+            if (discard) self.hybrid_cut = null;
+            self.hybrid_mutex.unlock();
+            if (discard) old.?.release(self);
         }
 
         pub fn memberBacked(self: *const DenseIndex) bool {
@@ -6340,16 +6420,19 @@ pub const IndexManager = struct {
         self.text_cut_sweep.store(sequence, .release);
         if (self.text_indexes.items.len == 0) return;
         const threshold: ?u64 = if (self.textCutPressure()) null else sequence -| max_text_cut_lag;
+        for (self.dense_indexes.items) |*entry| entry.retireHybrid(threshold, null);
         for (self.text_indexes.items) |*entry| entry.retireCutBefore(threshold);
     }
 
     /// Drop owner pins before portable publication drains primary readers.
     /// The caller has exclusive apply admission.
     pub fn releaseTextCuts(self: *IndexManager) void {
+        for (self.dense_indexes.items) |*entry| entry.retireHybrid(null, null);
         for (self.text_indexes.items) |*entry| entry.retireCutBefore(null);
     }
 
     fn deinitTextIndexEntry(self: *IndexManager, entry: *TextIndex, abandon_after_crash: bool) void {
+        for (self.dense_indexes.items) |*owner| owner.retireHybrid(null, entry.instance_id);
         entry.retireCutBefore(null);
         entry.detachAllMergeDeletionStates();
         entry.merge_deletion_states.deinit(self.alloc);
@@ -7572,6 +7655,7 @@ pub const IndexManager = struct {
     }
 
     fn deinitDenseIndexEntry(self: *IndexManager, entry: *DenseIndex, abandon_after_crash: bool) void {
+        entry.retireHybrid(null, null);
         if (abandon_after_crash) {
             entry.index.abandonAfterCrash();
         } else {
@@ -7696,6 +7780,7 @@ pub const IndexManager = struct {
 
         if (self.primary_store) |store| try apply_state.invalidateProjectionCompletion(self.alloc, store);
 
+        entry.retireHybrid(null, null);
         entry.index.close();
         if (entry.vector_loader_context) |ctx| {
             ctx.deinit(self.alloc);
@@ -20205,7 +20290,12 @@ pub const IndexManager = struct {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
             return null;
         }
-        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return declineSnapshotCapture("pin_budget", sequence);
+        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse blk: {
+            // A cached larger generation must not starve its smaller
+            // successor after compaction. Active statement pins stay intact.
+            entry.retireHybrid(sequence, null);
+            break :blk entry.snapshot_pins.acquire(generation, ann) orelse return declineSnapshotCapture("pin_budget", sequence);
+        };
         if (!retain_primary) txn.abort();
         txn_owned = false;
         ann_owned = false;
