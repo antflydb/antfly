@@ -30,7 +30,9 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify standalone multi-vector capture on both engines during replay, with key filtering, aggregation, offsets and minimum revisions.
 - [x] Verify named primary text indexes on one owner, including skewed replay, deletion, slow readers and aggregate pages.
 - [x] Verify mixed multi-text and vector search on a single owner, both replay orders and multiple named lists in API responses.
-- [ ] Cover distributed multi-text statistics, field projections, highlights, unit grouping, background statistics and joins with compatible readers.
+- [x] Verify cancellation while waiting to acquire the joint publication lock.
+- [x] Qualify per-list statistics, field projection and highlighting with two named indexes on fenced resident shards.
+- [ ] Cover distributed unit grouping, multi-index background statistics, joins and nonresident readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
@@ -812,3 +814,71 @@ The same storage binary ran 25 times with three suite filters prefixed
 by `published text query pins ` and ending in `multiple text indexes`,
 `hybrid aggregation` and `multiple vector lists`. Each run passed eight
 cases with no reported leaks (400 cases across the two branches).
+
+### Statistics for named text queries on resident shards
+
+The coordinator groups statistics by list position before merging field
+statistics across shards. A field name can appear in several independently
+analyzed lists. Each component resolves scope through the same statement
+and collects frequencies from its own pinned index. The composed executor
+uses that component's statistics when ranking. A single field projection
+can describe the union only when all readers select that field.
+
+Admission still requires simultaneous primary and replay fences and a
+fully caught-up reader per resident shard. Different local sequence
+numbers are expected. Independently choosing older shard generations
+could expose only part of a multi-shard change. Accepting lag requires
+a previously coordinated frontier or equivalent commit visibility proof.
+This implementation keeps the fence checks and rejects missing lists or
+conflicting field selections. Multi-index significance backgrounds remain
+outside this admission path.
+
+The two-owner test initially returned `UnsupportedQueryRequest` on
+both branches. A selected-field reader need only cover matching rows
+to score a named text list. Complete coverage remains required to
+evaluate shared JSON predicates or pair with a vector index.
+
+Both branches passed four ranked API cases and 12 additional runs
+of the two-owner case. Use the ranked API binary with
+`--suite-filter "aggregation completeness preserves global ranked"`.
+Only one of two right-hand rows is in scope. The scoped frequencies for
+archive and manual are 0 and 1. After deletion on the left and update on
+the right, the old page projects only n, highlights the original text,
+and sums 2 + 3. These checks exercise resident execution with match
+queries. The new route admits named term and match lists. It does not
+qualify distributed phrase scoring or remote worker transport.
+
+### Resource counters during replay
+
+Both branches passed 45/45 storage tests including cancellation during
+publication lock acquisition. The reader checks cancellation and expiry
+before each group of 32 lock attempts. Contention leaves ownership intact.
+
+Run `python3 ../scripts/bench/statement_reads.py "$binary" "$new_directory" --rate 200 --rounds 2` in each Zig directory after the stripped Debug build.
+Each case used 4,096 queries per round. The first two numbers in each
+pair are native and locked respectively. Rates and latency are medians.
+Memory is the largest resource manager charge across both rounds, in
+bytes. It includes initialization. Each workload uses a separate manager.
+
+| Branch | Engine | Workload | QPS | p99 ms | Peak ledger bytes |
+|---|---|---|---|---|---|
+| main | LSM | read | 11493.5 / 11910.5 | 0.0985 / 0.137 | 3196487 / 3196487 |
+| main | LSM | mixed | 6809.5 / 5725.5 | 0.648 / 1.1295 | 13642159 / 66644263 |
+| main | Lite | read | 10945.5 / 10549.0 | 0.107 / 0.1465 | 2104341 / 2104341 |
+| main | Lite | mixed | 3647.5 / 3476.5 | 0.516 / 0.9305 | 12445971 / 65040423 |
+| v0.3.x | LSM | read | 11489.0 / 11897.5 | 0.1215 / 0.122 | 3195502 / 3195306 |
+| v0.3.x | LSM | mixed | 6938.0 / 4522.0 | 0.613 / 1.3015 | 13668307 / 21697468 |
+| v0.3.x | Lite | read | 10351.5 / 10025.0 | 0.1235 / 0.1315 | 2104191 / 2104191 |
+| v0.3.x | Lite | mixed | 5809.5 / 3060.5 | 1.212 / 2.085 | 12448435 / 19477125 |
+
+Native reads had no mismatches across 65,536 queries and lagged by at
+most three revisions. The four mixed locked cases reported 5,121, 5,192,
+5,897 and 5,824 mismatches in table order. Main Lite mixed delivered
+only 115.5 / 111.5 writes per second, with native catch-up as long as
+50,399 µs. The other mixed workloads delivered 185–192 writes per second.
+LSM read-only native throughput remained about 3.5% below locked.
+
+The runner records independent peaks of statement visibility, segment
+residency, Lite snapshot cache, WAL and compaction work. Zero cache or
+compaction charges cannot establish zero pinned pages or obsolete bytes.
+Physical disk and RSS measurements and optimized comparisons remain open.

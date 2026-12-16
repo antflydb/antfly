@@ -9745,6 +9745,12 @@ fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest)
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
         req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense_queries.len != 0 or req.dense != null)
         return null;
+    if (req.full_text_queries.len > 1) {
+        for (req.full_text_queries) |list| switch (list.query) {
+            .term, .match => {},
+            else => return null,
+        };
+    }
     var shard = req;
     shard.offset = 0;
     shard.limit = try std.math.add(u32, req.limit, req.offset);
@@ -9753,7 +9759,7 @@ fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest)
         if (!db_mod.DB.RankedStatement.supportsReductionPage(req)) return null;
         const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
         defer query_api.freeAggregationRequests(alloc, requests);
-        if (!db_mod.aggregations.supportsStatementDomain(requests, true)) return null;
+        if (!db_mod.aggregations.supportsStatementDomain(requests, req.full_text_queries.len <= 1)) return null;
         shard.limit = aggregationFullResultBudget();
         shard.include_stored = true;
         shard.include_all_fields = true;
@@ -9767,17 +9773,31 @@ fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest)
 /// The caller owns the physical leases through encoding. No table lookup or
 /// new search session may occur between collecting statistics and reduction.
 pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, meta: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
-    const fields = try alloc.alloc([]const distributed_stats_mod.TextFieldStats, group_ids.len);
+    if (group_ids.len == 0) return error.CatalogGenerationChanged;
+    // Merge only corresponding lists across shards. Two logical lists can
+    // target the same field, even on indexes with different analyzers.
+    const Stats = []const distributed_stats_mod.TextFieldStats;
+    const fields = try alloc.alloc(Stats, group_ids.len);
     defer alloc.free(fields);
-    var collected: usize = 0;
-    defer for (fields[0..collected]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
-    for (group_ids, 0..) |id, i| {
-        try checkQueryDeadline(req);
-        fields[i] = try (try ranked.reader(id)).textStats(alloc);
-        collected += 1;
+    const terms = try alloc.alloc(Stats, @max(1, req.full_text_queries.len));
+    defer alloc.free(terms);
+    var initialized: usize = 0;
+    defer for (terms[0..initialized]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
+    for (terms, 0..) |*list, component| {
+        var collected: usize = 0;
+        defer for (fields[0..collected]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
+        const selected = try (try ranked.reader(group_ids[0])).componentField(component);
+        for (group_ids, 0..) |id, i| {
+            try checkQueryDeadline(req);
+            const pin = try ranked.reader(id);
+            const field = try pin.componentField(component);
+            if ((selected == null) != (field == null) or !std.mem.eql(u8, selected orelse "", field orelse "")) return error.CatalogGenerationChanged;
+            fields[i] = try pin.componentStats(alloc, component);
+            collected += 1;
+        }
+        list.* = try mergeDistributedTextStats(alloc, fields);
+        initialized += 1;
     }
-    const terms = try mergeDistributedTextStats(alloc, fields);
-    defer distributed_stats_mod.deinitTextFieldStats(alloc, terms);
     const results = try alloc.alloc(db_mod.types.SearchResult, group_ids.len);
     defer alloc.free(results);
     const identities = try alloc.alloc(?u64, group_ids.len);
@@ -9790,7 +9810,7 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
         try checkQueryDeadline(req);
         const pin = try ranked.reader(id);
         identities[i] = pin.identity();
-        const page = try pin.search(alloc, terms);
+        const page = try pin.searchComponents(alloc, terms);
         results[i] = page.result;
         used += 1;
         if (results[i].read_revision != pin.revision() or results[i].target_revision != pin.revision()) return error.CatalogGenerationChanged;
