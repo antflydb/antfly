@@ -2736,6 +2736,12 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         stream_id="ac" * 16,
         wrapping_key_id="catalog",
     )
+    roots = [str(tmp_path / name) for name in ("first", "second")]
+    scope["scope"]["repository_roots"] = roots
+    reports["local"]["repository_coverage"] = [
+        dict(path=root, status="verified", manifest_count=1, blob_count=2)
+        for root in roots
+    ]
     for ref, wrappers in (
         ("first", [shard, catalog]),
         ("second", [dict(catalog), dict(shard)]),
@@ -3065,6 +3071,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         "wrong-root",
         "detached",
         "shared-stream",
+        "no-roots",
     ],
 )
 def test_replay_native_repository_coverage(inventories, tmp_path, change):
@@ -3154,6 +3161,9 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
         del coverage["blob_count"]
     elif change == "unlisted":
         coverage["unlisted_blob_count"] = 1
+    elif change == "no-roots":
+        scope["scope"]["repository_roots"] = []
+        del report["repository_coverage"]
     elif change == "shared-stream":
         report["copies"][-2]["wrappers"][0] = dict(catalog, stream_id="fe" * 16)
     elif change == "wrong-root":
@@ -6952,6 +6962,11 @@ def test_fleet_replays_signed_native_recovery(
             ),
         ],
     )
+    root = str(tmp_path / "repo")
+    scope["scope"]["repository_roots"] = [root]
+    local["repository_coverage"] = [
+        dict(path=root, status="verified", manifest_count=1, blob_count=2)
+    ]
     local["copies"].append(audit)
     destination = dict(
         table_name="docs",
@@ -7078,3 +7093,25 @@ def test_fleet_replays_signed_native_recovery(
             "manifest_policy_generation": 3,
             "destination_primary_key_policy_id": "ab" * 16,
         }
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_native_retirement_requires_replayable_inventory(retirement, version):
+    _, reports, write, now = fleet_plan(retirement) if version == 2 else retirement
+    reports["local"]["copies"].append(
+        dict(
+            ref="saved",
+            format="native_repository",
+            expected_sha256="f0" * 32,
+            status="verified_other_key",
+            verified_object_count=2,
+            wrappers=[
+                dict(role="catalog", path="catalog.afe", wrapping_key_id="new"),
+                dict(role="encrypted_shard", path="shard-1.afe", wrapping_key_id="new"),
+            ],
+        )
+    )
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    local = next(row for row in result["scopes"] if row["id"] == "local")
+    assert local["reason"] == "native retirement requires a pinned inventory"

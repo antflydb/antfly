@@ -1823,10 +1823,13 @@ a complete voter restart and retains the controller's observation time.
 Fleet reconciliation replays the pinned native observations against
 each independent audit, including the backup ID, verifier generation,
 object count and time bounds on the server job.
-Both coordinator tests reconciled a single selected generation against
-an independent retention audit. Neither test establishes full repository
-coverage. The controller must attest isolation and protect the plan and
-evidence.
+Both coordinator tests audited an independent retention copy with one
+generation, requiring complete manifest and blob coverage and native
+key descriptors. Each drill staged a separate restore from that copy.
+This establishes coverage of the retained copy only. The writer's
+repository needs its own inventory, audit and recovery evidence. Fleet
+plans must pin every native root and reconcile every manifest and blob.
+The controller must attest isolation and protect the plan and evidence.
 
 Qualify routine rotation and signer compromise separately. Before
 re-signing a retained archive after compromise, verify its exact

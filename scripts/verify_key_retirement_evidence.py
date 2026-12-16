@@ -1438,6 +1438,10 @@ def match_local_inventory(
                 coverage.get("raft_snapshot_refs")
             ) != {item["ref"] for item in payloads.values()}:
                 raise ValueError("Raft snapshot coverage differs from inventory")
+    if any(
+        item["format"] == "native_repository" for item in expected
+    ) and not report.get("repository_coverage"):
+        raise ValueError("native retention requires complete repository coverage")
     if coverage := report.get("repository_coverage"):
         if inventory_dir is None:
             raise ValueError("missing native repository inventory location")
@@ -2308,6 +2312,14 @@ def reconcile(
             )
             status = match_report(entry, report, start, end, clock(), fleet)
             sources = [source]
+            if (
+                entry["audit"] == LOCAL
+                and "inventory" not in entry
+                and any(
+                    copy["format"] == "native_repository" for copy in report["copies"]
+                )
+            ):
+                raise ValueError("native retirement requires a pinned inventory")
             if "inventory" in entry:
                 inventory = recovery_generation(entry["inventory"])
                 bindings = match_inventory(

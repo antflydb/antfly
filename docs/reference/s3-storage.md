@@ -1333,7 +1333,12 @@ file scan alone cannot establish query results or replication progress.
 Version 2 plans omit the `inventory` path. They retain the fleet key check
 and trust the auditor’s assertion of inventory coverage. Version 1 plans
 check only each scope’s own targets and remain available for cipher-only
-reviews. Cipher targets remain specific to each scope in all versions.
+reviews. Neither version can clear a `native_repository` entry. Use
+version 3 or later with a pinned inventory and [complete repository
+coverage](backup-preflight.md#check-full-repository-coverage) for those
+entries, including a root whose last manifest was destroyed. Version 5
+or later adds the signed restore check. Cipher targets remain specific
+to each scope in all versions.
 
 Inspect `fleet.keys` for dependencies and unresolved references by key
 and `fleet.unverified_scopes` for gaps. A scope’s `audit_status` preserves

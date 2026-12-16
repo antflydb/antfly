@@ -1052,61 +1052,84 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 )
                 catalog_ring = recovery_ring = cluster.backup_shard_keyring
             digest = publication["manifest_sha256"]
-            inventory.write_text(
-                json.dumps(
-                    {"version": 1, "copies": [retained_copy(backup_id, publication)]}
+
+            def pin_repository():
+                inventory.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "copies": [retained_copy(backup_id, publication)],
+                        }
+                    )
                 )
-            )
+
+            def stage_generation(destination):
+                staged = subprocess.run(
+                    [
+                        sys.executable,
+                        script.with_name("stage_native_recovery.py"),
+                        inventory,
+                        "--inventory-sha256",
+                        hashlib.sha256(inventory.read_bytes()).hexdigest(),
+                        "--ref",
+                        backup_id,
+                        "--destination",
+                        destination,
+                        *recovery_options,
+                    ],
+                    capture_output=True,
+                    timeout=45,
+                )
+                assert staged.returncode == 0, staged.stderr
+                result = json.loads(staged.stdout)
+                assert result["status"] == "staged"
+                assert result["manifest_sha256"] == digest
+                assert result["verified_object_count"] == len(selected["objects"])
+                return result
+
+            recovery_options = [
+                "--antfly",
+                binary,
+                "--manifest-openssl-library",
+                library,
+                "--native-catalog-keyring",
+                catalog_ring,
+                "--archive-keyring",
+                cluster.backup_shard_keyring,
+            ]
+            # Scope this audit to the independent retention copy, which has
+            # exactly one generation. The writer repository has its own history.
+            pin_repository()
+            retained = tmp_path / "retained"
+            stage_generation(retained)
+            repository = retained
+            pin_repository()
             audit = subprocess.run(
                 [
                     sys.executable,
                     script,
                     inventory,
-                    "--antfly",
-                    binary,
-                    "--manifest-openssl-library",
-                    library,
-                    "--native-catalog-keyring",
-                    catalog_ring,
-                    "--archive-keyring",
-                    cluster.backup_shard_keyring,
+                    *recovery_options,
                     "--retiring-key",
                     "unused-recovery-fixture",
+                    "--require-complete-native-repositories",
+                    "--require-key-descriptors",
                 ],
                 capture_output=True,
                 timeout=45,
             )
             assert audit.returncode == 0, (audit.stdout, audit.stderr)
             audited = json.loads(audit.stdout)
-            retained = tmp_path / "retained"
-            staged = subprocess.run(
-                [
-                    sys.executable,
-                    script.with_name("stage_native_recovery.py"),
-                    inventory,
-                    "--inventory-sha256",
-                    hashlib.sha256(inventory.read_bytes()).hexdigest(),
-                    "--ref",
-                    backup_id,
-                    "--destination",
-                    retained,
-                    "--antfly",
-                    binary,
-                    "--manifest-openssl-library",
-                    library,
-                    "--native-catalog-keyring",
-                    catalog_ring,
-                    "--archive-keyring",
-                    cluster.backup_shard_keyring,
-                ],
-                capture_output=True,
-                timeout=45,
-            )
-            assert staged.returncode == 0, staged.stderr
-            staged_report = json.loads(staged.stdout)
-            assert staged_report["status"] == "staged"
-            assert staged_report["manifest_sha256"] == digest
-            assert staged_report["verified_object_count"] == len(selected["objects"])
+            assert audited["repository_coverage"] == [
+                {
+                    "path": str(retained),
+                    "status": "verified",
+                    "manifest_count": 1,
+                    "blob_count": len(selected["blobs"]),
+                }
+            ]
+            scratch = tmp_path / "restore-scratch"
+            staged_report = stage_generation(scratch)
             archive_keys = tmp_path / "recovery-archive.json"
             archive_keys.touch(mode=0o600)
             shutil.copyfile(recovery_ring, archive_keys)
@@ -1121,7 +1144,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 shutil.copyfile(archive_keys, self.backup_restore_keyring)
 
         monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
-        repository = retained
+        repository = scratch
         cluster = RecoveryCluster(binary, root_parent=tmp_path, native_backup=True)
         failed = True
         try:

@@ -565,8 +565,12 @@ by the recorded cold read, even when the summary is assembled later.
 
 ### Check full repository coverage
 
-For a full local repository retirement check, stage an immutable copy of the
-repository and pass `--require-complete-native-repositories`. Include every
+Fleet retirement requires a pinned inventory and complete coverage for
+each local native repository. Audit an immutable copy of the entire
+repository with `--require-complete-native-repositories`. Pin its absolute
+path in `scope.repository_roots`. A separately retained export has its
+own root and cannot establish coverage of the writer's repository.
+Keep both in the plan while both exist. Include every
 retained manifest under `manifests/` as a `native_repository` entry. Every
 file under `blobs/sha256/` must be covered by an authenticated manifest or by
 an independently verified `afe` entry. For an unreferenced encrypted blob,
