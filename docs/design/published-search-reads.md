@@ -26,7 +26,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [ ] Measure page and obsolete file retention, allocator overhead and sustained compaction under pressure.
 - [ ] Close missed publication windows during ingestion and index replacement. Coalesce replay work, preserve the last compatible view and account for retained pages, segments and obsolete files without per-commit pins or database copies.
 - [ ] Verify bounded minimum waits, optional retained snapshots, and separate consistency and freshness diagnostics across supported routes.
-- [ ] Coordinate distributed shard frontiers and Lake manifest, segment and WAL boundaries. Test incompatible frontiers and partial acquisition cleanup.
+- [x] Validate retained range partitions before fanout. Bind the Lake WAL overlay to the selected immutable publication and exercise pinned text reductions.
+- [ ] Coordinate ordinary distributed reads across shards. Prove rank, reduction and hydration share a compatible frontier, including partial acquisition cleanup and replacement.
 - [ ] Recheck current authorization before delivery, including revocations during a slow read.
 
 ### Qualification and consumers
@@ -146,6 +147,12 @@ The resource manager charges the statement inventory per reader and the exact co
 One resource ledger observation checks aggregate memory, segment and statement storage, Lite pages, WAL retention and compaction pressure. Hard pressure at a commit bypasses the periodic 64-sequence sweep. The catalog drops owner references even when it contains only vector indexes. Active readers keep their independent references. The sweep uses nonblocking catalog admission and retries on the next commit after contention.
 
 Both branches passed 33 embedded cases. The focused index runs passed 40 tests on main and 30 on v0.3.x, including 100 further iterations per branch of each of four visibility cases with zero leaks. Run the compiled index test executable with `--suite-filter "index.test.published text query pins"`.
+
+### Lake and distributed boundaries
+
+When narrowing a retained request to one physical group, validate the contiguous partition and selected slot before dropping the logical range list. Every slot uses the same generation identity format. Old namespace-based covers and explicit generation IDs are distinct formats. Two isolated contract tests per branch include a regression where narrowing previously discarded evidence of a gap.
+
+Lake uses the prepared statement for domain collection, preserves the response page’s delivery state, and hydrates unique metric inputs at the selected manifest and WAL boundary. Nested background statistics, significant terms and joins require additional readers and remain unsupported. Three cases passed 30 iterations on each branch. They exercise the archive boundary, a real WAL-backed text rank and hydrate pass, and a simulated hybrid component union. End-to-end distributed ranked reductions remain open. A list of shard identity generations alone cannot establish the primary and index versions used by a later pass.
 
 ## Source-scoped scalar assets
 

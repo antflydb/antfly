@@ -60,16 +60,27 @@ pub const Recipe = struct {
     }
 };
 pub fn validateCover(table_id: u64, cover: []const Range) !void {
-    if (cover.len == 0 or cover.len > 4096 or cover[0].start_key.len != 0 or cover[cover.len - 1].end_key != null) return error.CatalogGenerationChanged;
+    try validatePartition(table_id, cover);
+    for (cover, 0..) |range, i| {
+        for (cover[0..i]) |previous| try requireDistinct(previous, range);
+    }
+}
+
+fn requireDistinct(left: Range, right: Range) !void {
+    if (left.group_id == right.group_id) return error.CatalogGenerationChanged;
+    if (left.generation_id) |id| {
+        if (std.mem.eql(u8, id, right.generation_id.?)) return error.CatalogGenerationChanged;
+    } else if (left.namespace.eql(right.namespace)) return error.CatalogGenerationChanged;
+}
+
+// Every physical slot has its own generation, or the whole legacy cover
+// shares the request ID and distinguishes slots by namespace.
+fn validatePartition(table_id: u64, cover: []const Range) !void {
+    if (table_id == 0 or cover.len == 0 or cover.len > 4096 or cover[0].start_key.len != 0 or cover[cover.len - 1].end_key != null) return error.CatalogGenerationChanged;
     for (cover, 0..) |range, i| {
         if (range.group_id == 0 or range.namespace.table_id != table_id) return error.CatalogGenerationChanged;
         if (range.generation_id) |id| try validateId(id);
-        for (cover[0..i]) |previous| {
-            if (previous.group_id == range.group_id) return error.CatalogGenerationChanged;
-            if (previous.generation_id != null and range.generation_id != null) {
-                if (std.mem.eql(u8, previous.generation_id.?, range.generation_id.?)) return error.CatalogGenerationChanged;
-            } else if (previous.namespace.eql(range.namespace)) return error.CatalogGenerationChanged;
-        }
+        if ((range.generation_id == null) != (cover[0].generation_id == null)) return error.CatalogGenerationChanged;
         if (range.end_key) |end| if (std.mem.order(u8, range.start_key, end) != .lt) return error.CatalogGenerationChanged;
         if (i != 0) {
             const end = cover[i - 1].end_key orelse return error.CatalogGenerationChanged;
@@ -119,7 +130,13 @@ pub const Request = struct {
     /// retains the whole cover; its virtual owners bind each original range.
     pub fn forGroup(self: Request, group_id: u64) !Request {
         if (self.cover.len == 0) return self;
-        for (self.cover) |range| if (range.group_id == group_id) {
+        // Binding discards the logical cover. Validate the partition before
+        // narrowing it and check this slot against every peer. Repeating
+        // all pairwise checks at every owner would make fanout cubic.
+        if (self.origin != null or self.recipe == null) return error.CatalogGenerationChanged;
+        try validatePartition(self.table_id, self.cover);
+        for (self.cover, 0..) |range, i| if (range.group_id == group_id) {
+            for (self.cover, 0..) |peer, j| if (i != j) try requireDistinct(range, peer);
             var selected = self;
             selected.id = range.generation_id orelse self.id;
             selected.origin = range.namespace;
@@ -177,7 +194,7 @@ pub const Request = struct {
         if (self.id.len != 64 or self.table_id == 0) return error.InvalidQueryRequest;
         if (self.cover.len != 0) {
             try validateCover(self.table_id, self.cover);
-            if (self.recipe == null) return error.CatalogGenerationChanged;
+            if (self.origin != null or self.recipe == null) return error.CatalogGenerationChanged;
         }
         if (self.origin) |origin| if (origin.table_id != self.table_id) return error.CatalogGenerationChanged;
         try validateId(self.id);
@@ -209,4 +226,37 @@ test "native query origins retain identities across repartition and isolate cach
     request.origin = .{ .table_id = 8 };
     try std.testing.expectError(error.CatalogGenerationChanged, request.validate(1));
     try std.testing.expectError(error.CatalogGenerationChanged, request.namespace(replacement));
+}
+
+test "native fanout validates the original frontier before dropping its cover" {
+    const a = std.testing.allocator;
+    const logical: [64]u8 = @splat('a');
+    const first: [64]u8 = @splat('b');
+    const second: [64]u8 = @splat('c');
+    const ns: Namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 3 };
+    var cover = [_]Range{
+        .{ .group_id = 11, .namespace = ns, .start_key = "", .end_key = "m", .generation_id = &first },
+        .{ .group_id = 12, .namespace = ns, .start_key = "m", .generation_id = &second },
+    };
+    var cut: Request = .{ .create = true, .id = &logical, .expires_ms = 100, .table_id = 7, .cover = &cover, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "" } };
+    try std.testing.expectEqualStrings(&first, (try cut.forGroup(11)).id);
+    cover[1].start_key = "n";
+    try std.testing.expectError(error.CatalogGenerationChanged, cut.forGroup(11));
+    const body = try std.json.Stringify.valueAlloc(a, .{ .query_request = .{ ._native_cut = cut } }, .{});
+    defer a.free(body);
+    try std.testing.expectError(error.CatalogGenerationChanged, bindBodyAlloc(a, body, 12));
+    cover[1].start_key = "m";
+    cover[1].group_id = 11;
+    try std.testing.expectError(error.CatalogGenerationChanged, cut.forGroup(11));
+    cover[1].group_id = 12;
+    cover[1].generation_id = &first;
+    try std.testing.expectError(error.CatalogGenerationChanged, cut.forGroup(11));
+    cover[1].generation_id = null;
+    cover[1].namespace.range_id = 4;
+    try std.testing.expectError(error.CatalogGenerationChanged, cut.validate(1));
+    cover[0].generation_id = null;
+    try cut.validate(1);
+    try std.testing.expectEqualStrings(&logical, (try cut.forGroup(11)).id);
+    cut.origin = ns;
+    try std.testing.expectError(error.CatalogGenerationChanged, cut.forGroup(11));
 }
