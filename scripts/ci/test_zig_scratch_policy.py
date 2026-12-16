@@ -248,6 +248,47 @@ def raw_proof_operations(source):
         yield token.value
 
 
+def dependency_report_operations(source):
+    """Inspect each Zig initializer separately, including nested report members."""
+    if "wrapping_key_id" not in source and "key_dependency" not in source:
+        return
+    ts = tokens(source)
+    pairs = delimiter_pairs(ts)
+    fields = []
+    skip = -1
+    for i, token in enumerate(ts):
+        if i <= skip:
+            continue
+        if token.kind == "identifier" and token.value == "test":
+            body = i + 1
+            if ts[body].kind == "string":
+                body += 1
+            if ts[body].value == "{":
+                skip = pairs[body]
+            continue
+        if token.value == "{":
+            fields.append(set())
+        elif token.value == "}":
+            names = fields.pop()
+            if "wrapping_key_id" in names and names & {"cipher", "envelope_cipher"}:
+                if "key_dependency" not in names:
+                    yield "unpaired cipher and key ID"
+        elif token.value in {'"key_dependency"', '"wrapping_key_id"'}:
+            if i >= 2 and ts[i - 2].value == "objectField" and ts[i - 1].value == "(":
+                yield "manual JSON field"
+        elif (
+            fields
+            and token.value
+            in {"key_dependency", "wrapping_key_id", "cipher", "envelope_cipher"}
+            and ts[i - 1].value == "."
+            and ts[i + 1].value == "="
+            and ts[i - 2].value in {"{", ","}
+        ):
+            fields[-1].add(token.value)
+            if token.value == "key_dependency":
+                yield "descriptor initializer"
+
+
 class HybridProofPolicy(unittest.TestCase):
     def test_new_metadata_proofs_use_shared_codecs(self):
         root = ROOT / "antfly/src/metadata"
@@ -454,6 +495,57 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_new_dependency_reports_use_shared_descriptor_writer(self):
+        operations = Counter()
+        for package in ("antfly", "antfly-embedded"):
+            for path in (ROOT / package / "src").rglob("*.zig"):
+                operations.update(
+                    (path.relative_to(ROOT).as_posix(), op)
+                    for op in dependency_report_operations(path.read_text())
+                )
+        # Retained reports compose typed descriptors across multiple stores.
+        self.assertEqual(
+            operations,
+            {
+                (
+                    "antfly-embedded/src/common/secret_record.zig",
+                    "manual JSON field",
+                ): 2,
+                # Internal Verification and KeyEvidence values. Report writers
+                # attach the authenticated stream identity at serialization.
+                (
+                    "antfly-embedded/src/storage/encrypted_backup.zig",
+                    "unpaired cipher and key ID",
+                ): 2,
+                (
+                    "antfly/src/raft/storage/retained_cohort_evidence.zig",
+                    "descriptor initializer",
+                ): 2,
+                (
+                    "antfly/src/raft/storage/retained_physical_generation.zig",
+                    "descriptor initializer",
+                ): 7,
+            },
+        )
+
+    def test_nested_dependencies_cannot_cover_a_sibling_report(self):
+        source = """
+        test "fixture" { try stream.objectField("wrapping_key_id"); }
+        const report = .{
+            .first = .{ .key_dependency = dep.describe(.file) },
+            .second = .{ .wrapping_key_id = id, .envelope_cipher = cipher },
+        };
+        try stream.objectField("key_dependency");
+        """
+        self.assertEqual(
+            list(dependency_report_operations(source)),
+            [
+                "descriptor initializer",
+                "unpaired cipher and key ID",
+                "manual JSON field",
+            ],
+        )
+
     def test_transported_primaries_share_read_only_journal_policy(self):
         # These sources have no live journal. Raft can select the new journal
         # only after repair has materialized the destination generation.

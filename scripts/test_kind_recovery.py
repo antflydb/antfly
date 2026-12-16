@@ -241,3 +241,66 @@ def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
         ["launch", 2, 2],
         ["launch", 3, 2],
     ]
+
+
+@pytest.mark.parametrize("rotated", [1, 4])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "changed-claim",
+        "duplicate-claim",
+        "placement",
+        "missing",
+        "stale",
+        "reused",
+        None,
+    ],
+)
+def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.group = 9
+    drill.docs = {"row0": "before", "row1": "during"}
+    drill.receipts = {"docs": 41}
+    drill.claims = {n: f"claim-{n}" for n in drill.diagnostic_nodes}
+    drill.forwards.update(dict.fromkeys(drill.diagnostic_nodes))
+    drill.evidence = [{"store_id": "original"}]
+    observed = drill.claims.copy()
+    if fault == "changed-claim":
+        observed[2] = "replacement"
+    if fault == "duplicate-claim":
+        observed[6] = drill.claims[6] = observed[5]
+    if fault == "missing":
+        del drill.forwards[5]
+    reads = []
+
+    def read(node, *, local):
+        assert local
+        reads.append(node)
+        if fault == "stale" and node == 6:
+            raise RuntimeError("local replica behind")
+
+    monkeypatch.setattr(drill, "check_rows", read)
+    monkeypatch.setattr(drill, "pvc_uid", observed.__getitem__)
+    monkeypatch.setattr(drill, "placement", lambda: 10 if fault == "placement" else 9)
+    monkeypatch.setattr(drill, "snapshot", lambda node: {"docs": 41})
+    receipts = [{"store_id": "original" if fault == "reused" else "other"}]
+    if fault:
+        with pytest.raises(RuntimeError):
+            drill.complete_rotation(rotated, receipts)
+        assert drill.evidence == [{"store_id": "original"}]
+        assert drill.checkpoints == []
+    else:
+        drill.complete_rotation(rotated, receipts)
+        assert reads == list(data.DATA)
+        assert drill.checkpoints == [
+            dict(
+                voter=rotated,
+                pvc_uids=observed,
+                tables=1,
+                group=9,
+                local_rows_per_voter=2,
+            )
+        ]
+        assert drill.evidence[-1] == receipts[0]

@@ -409,6 +409,11 @@ jobs:
             scripts/ci/test_embedded_sdk_native.py \
             ':(glob)scripts/recovery/**' \
             scripts/backup_recovery_drill.py \
+            scripts/kind_encrypted_voters.py \
+            scripts/kind_encrypted_data.py \
+            scripts/test_kind_recovery.py \
+            scripts/verify_artifact_recovery.py \
+            scripts/test_verify_artifact_recovery.py \
             scripts/test_key_dependency.py \
             scripts/verify_retained_backup_keys.py \
             scripts/test_verify_retained_backup_keys.py \
@@ -2284,6 +2289,8 @@ jobs:
         run: >-
           uv run --no-project --with pytest python -m pytest -q
           scripts/test_key_dependency.py
+          scripts/test_kind_recovery.py
+          scripts/test_verify_artifact_recovery.py
           scripts/test_verify_retained_backup_keys.py
           scripts/test_verify_key_retirement_evidence.py
           scripts/test_verify_gcs_retirement.py

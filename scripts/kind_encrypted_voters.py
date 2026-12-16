@@ -113,6 +113,7 @@ class Drill:
         self.receipts = {}
         self.peers = {}
         self.evidence = []
+        self.checkpoints = []
         self.binary = None
 
     def create(self, kind, name, **fields):
@@ -368,6 +369,24 @@ class Drill:
             raise RuntimeError("missing PVC identity")
         return uid
 
+    def verify_fleet(self):
+        self.check()
+        claims = {}
+        for node in self.diagnostic_nodes:
+            uid = self.pvc_uid(node)
+            if uid != self.claims[node] or uid in claims.values():
+                raise RuntimeError(f"unexpected PVC identity on voter {node}")
+            claims[node] = uid
+        return dict(pvc_uids=claims, tables=len(self.receipts))
+
+    def complete_rotation(self, node, receipts):
+        stores = [item["store_id"] for item in [*self.evidence, *receipts]]
+        if len(stores) != len(set(stores)):
+            raise RuntimeError("expected a distinct store for each voter and role")
+        verified = self.verify_fleet()
+        self.evidence.extend(receipts)
+        self.checkpoints.append(dict(voter=node, **verified))
+
     def rotate_catalog(self, *, write_during_rotation):
         for node in NODES:
             name = f"voter-{node}"
@@ -383,19 +402,16 @@ class Drill:
             self.connect(node)
             # Kubernetes interleaves the CLI's stderr progress with its JSON reports.
             log = run(self.kube + ["logs", name, "-c", "rotate"])
-            self.evidence.extend(
-                rotation_evidence(log, node, self.catalog_stores(node))
-            )
+            receipts = rotation_evidence(log, node, self.catalog_stores(node))
             self.check()
             if write_during_rotation:
                 self.commit(node)
+            self.complete_rotation(node, receipts)
 
         expected = len(NODES) * len(STORES)
         catalog = [item for item in self.evidence if item["voter"] in NODES]
-        if len(catalog) != expected or len(
-            {item["store_id"] for item in self.evidence}
-        ) != len(self.evidence):
-            raise RuntimeError("expected a distinct store for each voter and role")
+        if len(catalog) != expected:
+            raise RuntimeError("incomplete catalog rotation")
 
     def recover_catalog(self, claims):
         # All data pods (if configured) must already have stopped. Keep the
@@ -425,9 +441,10 @@ class Drill:
             self.connect(node)
         self.check()
         self.commit(1)
-        claims = {node: self.pvc_uid(node) for node in NODES}
+        self.claims = {node: self.pvc_uid(node) for node in NODES}
+        self.verify_fleet()
         self.rotate_catalog(write_during_rotation=True)
-        recovery = self.recover_catalog(claims)
+        recovery = self.recover_catalog(self.claims)
         self.commit(1)
         return {
             "audit": "kind-catalog-rotation",
@@ -436,6 +453,7 @@ class Drill:
             "offline_writes": len(NODES),
             "backend": "quepaxa-catalog",
             "rotations": self.evidence,
+            "rolling_checks": self.checkpoints,
             "catalog_writes": len(self.receipts),
             "cold_catalog": recovery,
         }

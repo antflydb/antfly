@@ -295,6 +295,16 @@ class DataDrill(Drill):
             return super().rotation(node)
         return rotation_script(CLI, self.targets, require_marker=False)
 
+    def verify_fleet(self):
+        verified = super().verify_fleet()
+        if self.placement() != self.group:
+            raise RuntimeError("unexpected shard placement")
+        for voter in DATA:
+            if voter not in self.forwards:
+                raise RuntimeError(f"data voter {voter} unavailable")
+            self.check_rows(voter, local=True)
+        return dict(verified, group=self.group, local_rows_per_voter=len(self.docs))
+
     def rotate(self, node):
         print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
         name = f"voter-{node}"
@@ -305,9 +315,10 @@ class DataDrill(Drill):
         self.launch(node, 2, rewrap=True)
         self.connect(node)
         log = run(self.kube + ["logs", name, "-c", "rotate"])
-        self.evidence.extend(rotation_evidence(log, node, self.targets))
+        receipts = rotation_evidence(log, node, self.targets)
         self.check_rows(node)
         self.write(node)
+        self.complete_rotation(node, receipts)
 
     def cold_reopen(self):
         # Drain each projection before removing quorum. No peer can supply
@@ -359,13 +370,11 @@ class DataDrill(Drill):
             raise RuntimeError("unexpected table identity")
         self.check()
         self.write(4)
+        self.verify_fleet()
         for node in DATA:
             self.rotate(node)
-        if (
-            len({e["store_id"] for e in self.evidence}) != len(DATA) * 5
-            or self.placement() != self.group
-        ):
-            raise RuntimeError("inconsistent placement or reused store")
+        if len(self.evidence) != len(DATA) * 5:
+            raise RuntimeError("incomplete data rotation")
         self.rotate_catalog(write_during_rotation=False)
         isolated = self.cold_reopen()
         recovery = self.recover_catalog(self.claims)
@@ -379,16 +388,14 @@ class DataDrill(Drill):
             self.connect(node)
             self.check_rows(node)
         self.write(DATA[0])
-        for node in DATA:
-            self.check_rows(node, local=True)
-        if self.placement() != self.group:
-            raise RuntimeError("placement changed after cold recovery")
+        self.verify_fleet()
         return {
             "audit": "kind-data-rotation",
             "status": "verified",
             "binary_sha256": self.binary,
             "group": self.group,
             "writes": len(self.docs),
+            "rolling_checks": self.checkpoints,
             "offline_writes": len(DATA),
             "rotations": [e for e in self.evidence if e["voter"] in DATA],
             "catalog_rotations": [e for e in self.evidence if e["voter"] in NODES],

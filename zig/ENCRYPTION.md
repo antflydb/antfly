@@ -10291,12 +10291,18 @@ three QuePaxa data voters alongside three catalog voters. Each data voter
 stops in turn while the surviving pair accepts a write. An init container
 rewraps the WAL, root and group apply stores, table primary and change
 journal on the original PVC. The replacement starts with the new keys.
-After each rejoin, the drill checks document reads through each online
-endpoint and verifies the final placement. It then rewraps the three
-catalog voters one at a time, checking table identities at every step.
-Public reads can route to a different replica, so the drill also checks
-each physical shard through the internal local read endpoint before
-stopping all three data pods.
+Public reads can route to a different replica. Before the first rotation,
+after each of the three data and three catalog rotations, and after cold
+recovery, the drill also reads every expected row locally on each data
+voter. It checks the shard group and placement, all six original PVC
+UIDs and the catalog table identities before proceeding. Both drills
+reject duplicate store IDs before advancing to another voter.
+
+The `rolling_checks` array records each completed rejoin in order with
+the voter, PVC UIDs and table count. The data drill also records the
+group and local row count per voter. These observations cover a local
+rewrap exercise. Retirement still requires independent successor-only
+recovery evidence and retained dependency reconciliation.
 
 For the isolated recovery phase, the drill deletes the generation-one
 data key Secrets. It then starts one data pod at a time with its
@@ -10316,6 +10322,14 @@ separates `catalog_rotations` from data `rotations` and records the
 recovered catalog PVCs and table count in `cold_catalog`. This scenario
 retains the volumes, cluster credentials and snapshot transfer key. Loss
 of the volumes requires a separate backup restore.
+
+The three-node kind run with Linux arm64 binary SHA-256 prefix
+`615c5863fcb1` verified 21 distinct stores. All three local projections
+contained three, five and seven rows after successive data rotations
+and seven throughout catalog rotation. Each isolated voter recovered
+seven rows. All three then read the eighth row after cold recovery.
+This run used a previously built package and qualifies the drill with
+that binary only.
 
 The [volume replacement drill](../scripts/kind_encrypted_volumes.py)
 runs the combined drill, then stops all six processes again. It uses
