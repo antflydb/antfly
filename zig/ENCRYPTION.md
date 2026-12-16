@@ -10323,14 +10323,6 @@ recovered catalog PVCs and table count in `cold_catalog`. This scenario
 retains the volumes, cluster credentials and snapshot transfer key. Loss
 of the volumes requires a separate backup restore.
 
-The three-node kind run with Linux arm64 binary SHA-256 prefix
-`615c5863fcb1` verified 21 distinct stores. All three local projections
-contained three, five and seven rows after successive data rotations
-and seven throughout catalog rotation. Each isolated voter recovered
-seven rows. All three then read the eighth row after cold recovery.
-This run used a previously built package and qualifies the drill with
-that binary only.
-
 The [volume replacement drill](../scripts/kind_encrypted_volumes.py)
 runs the combined drill, then stops all six processes again. It uses
 read-only mounts in helper pods without database keys to capture the
@@ -10359,7 +10351,10 @@ and both rolling drills. The six catalog and fifteen data stores
 retained their identities. The verifier required the old key to report
 `error.Unavailable` followed by a successful open with the replacement.
 Each rolling drill completed seven writes, including three during
-outages. The extended data drill then recovered all seven rows
+outages. A repeat on three kind nodes with the same package verified
+three, five and seven rows on every data voter after successive data
+rotations and seven throughout catalog rotation. These results apply
+to that binary only. The data drill then recovered all seven rows
 independently from each of three distinct PVCs and verified the eighth
 write locally on all voters after rejoin. The standalone catalog
 recovered seven table identities and accepted an eighth table creation
