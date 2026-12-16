@@ -150,7 +150,9 @@ const CrashWal = struct {
     }
 
     fn afterSynced(self: *CrashWal, data: []const u8) !void {
-        if (std.mem.startsWith(u8, data, "QPB1")) {
+        if (std.mem.startsWith(u8, data, "QPB1") or std.mem.startsWith(u8, data, "QPB2") or
+            std.mem.startsWith(u8, data, "QPB3"))
+        {
             if (self.fault.routed_input.swap(null, .acq_rel)) |input| {
                 try std.Io.File.stdout().writeStreamingAll(self.fault.io, "cut routed payload\n");
                 const resume_word = try input.takeDelimiter('\n') orelse return error.EndOfStream;
@@ -373,7 +375,7 @@ const Control = struct {
             const race = std.mem.eql(u8, op, "batch-race") or std.mem.eql(u8, op, "batch-timed-race");
             if (race) self.sink.fault.routed_input.store(input, .release);
             defer if (race) self.sink.fault.routed_input.store(null, .release);
-            if (!timed_batch and !std.mem.eql(u8, op, "batch-captured")) {
+            if (std.mem.eql(u8, op, "batch")) {
                 try self.writeNativeBatch(table, body);
                 return out.writeAll("ok\n");
             }

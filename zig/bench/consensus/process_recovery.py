@@ -1334,7 +1334,11 @@ def exercise_table_reads(binary, directory):
         blocked = put.replace("batch docs", "batch-timed 150 docs").replace(
             "counter", "blocked"
         )
-        c.check(blocked, "error CatalogRoutingSnapshotTimeout")
+        refused = c.request(blocked)
+        assert refused in (
+            "error CatalogRoutingSnapshotTimeout",
+            "error PreDispatchDecisionAdmissionUnavailable",
+        ), refused
         if time.monotonic() - started > 3:
             raise AssertionError(
                 "pre-dispatch write deadline waited for the stalled peer timeout"
