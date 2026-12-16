@@ -215,11 +215,11 @@ pub fn prepareSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operat
         return if (request.relation != null) @import("relations.zig").prepare(alloc, store, svc.metadata_group_id, request) else @import("catalog_mutations.zig").prepareView(alloc, store, svc.metadata_group_id, request);
     }
     if (request.request.mutation.kind == .subscription) {
-        try @import("../metadata/service.zig").ensureSqlReplicationCatalogCapabilityWithContext(svc, context);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const requires_apply = try @import("replication/logical_replication.zig").subscriptionRequiresApply(scratch.allocator(), request.request.mutation);
         const version = if (requires_apply) protocol.sql_subscription_apply_version else protocol.sql_replication_catalog_version;
+        try @import("../metadata/service.zig").ensureSqlReplicationCatalogCapabilityWithContext(svc, context, version);
         const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, version);
         try svc.ensureLinearizableReadWithContext(context);
         try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
@@ -252,7 +252,7 @@ pub fn mutateSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operati
         const requires_apply = try @import("replication/logical_replication.zig").subscriptionRequiresApply(scratch.allocator(), command.mutation);
         if (command.sql_subscription_ddl.?.subscription_apply != (if (requires_apply) @as(?bool, true) else null))
             return error.InvalidCatalogMutation;
-        try @import("../metadata/service.zig").ensureSqlReplicationCatalogCapabilityWithContext(svc, context);
+        try @import("../metadata/service.zig").ensureSqlReplicationCatalogCapabilityWithContext(svc, context, catalog.subscriptionDecoderVersion(command));
     }
     if (command.sql_publication_ddl != null) try @import("../metadata/service.zig").ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (command.sql_publication_ddl != null) protocol.sql_publication_capture_version else if (command.sql_subscription_ddl != null) catalog.subscriptionDecoderVersion(command) else if (command.sql_collation_ddl != null) protocol.sql_collation_catalog_version else label_version orelse protocol.sql_catalog_journal_version);
@@ -3389,6 +3389,102 @@ fn replaceRelation(svc: anytype, alloc: std.mem.Allocator, context: operation.Re
     return std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
 }
 
+pub fn callSqlPublication(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_publication_slot_control => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            const service = @import("../metadata/service.zig");
+            const version = request.minimumDecoderVersion();
+            try service.ensureSqlReplicationCatalogCapabilityWithContext(svc, context, version);
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, version);
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const lookup: @import("replication/installation.zig").WorkRequest = .{ .slot = .{ .outcome = request } };
+            const previous = try store.sqlPublicationCaptureWork(alloc, svc.metadata_group_id, lookup, context);
+            if (!std.mem.eql(u8, previous, "null")) break :blk previous;
+            alloc.free(previous);
+            const observed: ?u64 = switch (request.action) {
+                .acquire => |value| value.observed_at_unix_ns,
+                .acknowledge => |value| value.observed_at_unix_ns,
+                .feed => |value| value.observed_at_unix_ns,
+                .expire => |value| value.observed_at_unix_ns,
+                .claim_subscription => |value| value.observed_at_unix_ns,
+                .start_subscription => |value| value.observed_at_unix_ns,
+                .bind_subscription_origin => |value| value.observed_at_unix_ns,
+                .bind_subscription_export => |value| value.observed_at_unix_ns,
+                .transition_subscription_export => |value| value.observed_at_unix_ns,
+                else => null,
+            };
+            if (observed) |value| {
+                const now = @import("antfly_platform").time.realtimeNs();
+                if (value == 0 or (now -| value) > 5 * std.time.ns_per_s or (value -| now) > 5 * std.time.ns_per_s)
+                    return error.ReplicationSlotLeaseChanged;
+            }
+            const command = @import("catalog_mutations.zig").publicationSlotControlCommand(request);
+            const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
+            defer alloc.free(bytes);
+            if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
+            const receipt = proposed: {
+                svc.lockCatalogMutation();
+                defer svc.unlockCatalogMutation();
+                try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+                break :proposed try service.proposeCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+            };
+            svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+            const outcome = store.sqlPublicationCaptureWork(alloc, svc.metadata_group_id, lookup, context) catch return error.MetadataMutationOutcomeUnknown;
+            if (std.mem.eql(u8, outcome, "null")) {
+                alloc.free(outcome);
+                return error.MetadataMutationOutcomeUnknown;
+            }
+            break :blk outcome;
+        },
+        .sql_publication_collection_ack => |ack| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try ack.validate(alloc);
+            const service = @import("../metadata/service.zig");
+            try service.ensureSqlPublicationCollectionCapabilityWithContext(svc, context);
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_publication_collection_version);
+            const command = @import("catalog_mutations.zig").publicationCollectionAckCommand(ack);
+            const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
+            defer alloc.free(bytes);
+            if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
+            const receipt = proposed: {
+                svc.lockCatalogMutation();
+                defer svc.unlockCatalogMutation();
+                try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+                break :proposed try service.proposeCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+            };
+            try svc.waitForTransitionAppliedWithContext(receipt, context);
+            break :blk alloc.dupe(u8, "null");
+        },
+        .sql_publication_advance => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            const service = @import("../metadata/service.zig");
+            try service.ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_publication_capture_version);
+            const command = @import("catalog_mutations.zig").publicationAdvanceCommand(request);
+            const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
+            defer alloc.free(bytes);
+            if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
+            const receipt = proposed: {
+                svc.lockCatalogMutation();
+                defer svc.unlockCatalogMutation();
+                try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+                break :proposed try service.proposeCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+            };
+            try svc.waitForTransitionAppliedWithContext(receipt, context);
+            break :blk alloc.dupe(u8, "null");
+        },
+        .sql_publication_capture_work => |request| sqlPublicationCaptureWork(svc, alloc, context, request),
+        else => error.UnsupportedOperation,
+    };
+}
+
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
@@ -3561,95 +3657,11 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_routine_snapshot,
         .sql_routine_outcome,
         => callSqlTypeCatalog(svc, alloc, context, input),
-        .sql_publication_slot_control => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            const service = @import("../metadata/service.zig");
-            try service.ensureSqlPublicationSlotControlCapabilityWithContext(svc, context);
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.minimumDecoderVersion());
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const lookup: @import("replication/installation.zig").WorkRequest = .{ .slot = .{ .outcome = request } };
-            const previous = try store.sqlPublicationCaptureWork(alloc, svc.metadata_group_id, lookup, context);
-            if (!std.mem.eql(u8, previous, "null")) break :blk previous;
-            alloc.free(previous);
-            const observed: ?u64 = switch (request.action) {
-                .acquire => |value| value.observed_at_unix_ns,
-                .acknowledge => |value| value.observed_at_unix_ns,
-                .feed => |value| value.observed_at_unix_ns,
-                .expire => |value| value.observed_at_unix_ns,
-                .claim_subscription => |value| value.observed_at_unix_ns,
-                .start_subscription => |value| value.observed_at_unix_ns,
-                .bind_subscription_origin => |value| value.observed_at_unix_ns,
-                .bind_subscription_export => |value| value.observed_at_unix_ns,
-                .transition_subscription_export => |value| value.observed_at_unix_ns,
-                else => null,
-            };
-            if (observed) |value| {
-                const now = @import("antfly_platform").time.realtimeNs();
-                if (value == 0 or (now -| value) > 5 * std.time.ns_per_s or (value -| now) > 5 * std.time.ns_per_s)
-                    return error.ReplicationSlotLeaseChanged;
-            }
-            const command = @import("catalog_mutations.zig").publicationSlotControlCommand(request);
-            const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-            defer alloc.free(bytes);
-            if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-            const receipt = proposed: {
-                svc.lockCatalogMutation();
-                defer svc.unlockCatalogMutation();
-                try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-                break :proposed try service.proposeCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-            };
-            svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-            const outcome = store.sqlPublicationCaptureWork(alloc, svc.metadata_group_id, lookup, context) catch return error.MetadataMutationOutcomeUnknown;
-            if (std.mem.eql(u8, outcome, "null")) {
-                alloc.free(outcome);
-                return error.MetadataMutationOutcomeUnknown;
-            }
-            break :blk outcome;
-        },
-        .sql_publication_collection_ack => |ack| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try ack.validate(alloc);
-            const service = @import("../metadata/service.zig");
-            try service.ensureSqlPublicationCollectionCapabilityWithContext(svc, context);
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_publication_collection_version);
-            const command = @import("catalog_mutations.zig").publicationCollectionAckCommand(ack);
-            const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-            defer alloc.free(bytes);
-            if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-            const receipt = proposed: {
-                svc.lockCatalogMutation();
-                defer svc.unlockCatalogMutation();
-                try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-                break :proposed try service.proposeCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-            };
-            try svc.waitForTransitionAppliedWithContext(receipt, context);
-            break :blk alloc.dupe(u8, "null");
-        },
-        .sql_publication_advance => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            const service = @import("../metadata/service.zig");
-            try service.ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_publication_capture_version);
-            const command = @import("catalog_mutations.zig").publicationAdvanceCommand(request);
-            const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-            defer alloc.free(bytes);
-            if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-            const receipt = proposed: {
-                svc.lockCatalogMutation();
-                defer svc.unlockCatalogMutation();
-                try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-                break :proposed try service.proposeCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-            };
-            try svc.waitForTransitionAppliedWithContext(receipt, context);
-            break :blk alloc.dupe(u8, "null");
-        },
-        .sql_publication_capture_work => |request| sqlPublicationCaptureWork(svc, alloc, context, request),
+        .sql_publication_slot_control,
+        .sql_publication_collection_ack,
+        .sql_publication_advance,
+        .sql_publication_capture_work,
+        => callSqlPublication(svc, alloc, context, input),
         .sql_catalog_prepare => |request| prepareSqlCatalog(svc, alloc, context, request),
         .sql_catalog_mutate => |command| mutateSqlCatalog(svc, alloc, context, command),
         .sql_catalog_outcome => |request| blk: {

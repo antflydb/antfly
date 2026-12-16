@@ -134,6 +134,121 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     try std.testing.expectEqual(later.index, (try compacted.committedRequest(2)).?.index);
 }
 
+test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const test_driver = adapter.TestDriver;
+    const Call = test_driver.catalogCall;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('8'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    var second_store_open = true;
+    defer if (second_store_open) second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+    const source = adapter.adminSource(&first);
+    const call = source.vtable.system_catalog.?;
+    const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
+    const query: Call = .{ .sql_publication_capture_work = .{ .ddl = .{ .database = "default", .name = "docs_pub" } } };
+    const DdlView = test_driver.publicationInstallation.DdlView;
+    const cut = try std.json.parseFromSliceLeaky(DdlView, tmp, try call(source.ptr, tmp, context, query), .{});
+    try std.testing.expect(cut.definition == null);
+    const create: Call = .{ .sql_catalog_mutate = test_driver.catalogJournal.publicationCommand(cut.revision, .{
+        .admission = .{ .head = cut.head, .nonce = @splat(7) },
+        .incarnation = cut.incarnation,
+        .database = query.sql_publication_capture_work.ddl.?.database,
+        .database_id = cut.database_id,
+        .name = query.sql_publication_capture_work.ddl.?.name,
+        .operation = .{ .create_publication = .{ .owner = .auth_disabled, .all_tables = true, .tables = &.{}, .options = .{} } },
+    }) };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, create));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, context, create));
+    for (&cluster.peers) |*peer| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = catalog.restore_activation_decoder_version;
+    }
+    const created = try call(source.ptr, tmp, context, create);
+    const outcome = try std.json.parseFromSliceLeaky(test_driver.catalogJournal.Outcome, tmp, created, .{});
+    try std.testing.expect(outcome.pending.identity.id > 0);
+
+    const intent = try std.json.Stringify.valueAlloc(tmp, test_driver.logicalReplication.SubscriptionCreateIntent{
+        .owner = .auth_disabled,
+        .execution_actor = .{ .session_user = .bootstrap, .credential = "" },
+        .connection = "host=localhost dbname=default",
+        .publications = &.{"docs_pub"},
+        .options = .{ .connect = false, .create_slot = false, .enabled = false, .copy_data = false, .slot_name = .none },
+    }, .{});
+    const prepare: Call = .{ .sql_catalog_prepare = .{
+        .request = .{ .mutation = .{ .kind = .subscription, .action = .create, .name = "docs_sub", .source_json = intent } },
+        .nonce = @splat(8),
+    } };
+    const prepared = try call(source.ptr, tmp, context, prepare);
+    const subscribe: Call = .{ .sql_catalog_mutate = try std.json.parseFromSliceLeaky(@FieldType(Call, "sql_catalog_mutate"), tmp, prepared, .{}) };
+    const subscribed = try call(source.ptr, tmp, context, subscribe);
+    const subscription = try std.json.parseFromSliceLeaky(test_driver.catalogJournal.Outcome, tmp, subscribed, .{});
+    try std.testing.expect((try subscription.result()).identity.?.id > 0);
+
+    const slot: Call = .{ .sql_publication_slot_control = .{
+        .realm = .{ .group_id = group, .incarnation = std.fmt.bytesToHex(cut.incarnation, .lower), .database_id = cut.database_id },
+        .nonce = @splat(9),
+        .observed_head = 0,
+        .action = .{ .create_slot = .{ .database_id = cut.database_id, .name = "docs_slot", .snapshot = .nothing, .connection = @splat(2), .nonce = @splat(10) } },
+    } };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, slot));
+    const slotted = try call(source.ptr, tmp, context, slot);
+    const slot_result = try std.json.parseFromSliceLeaky(test_driver.publicationJournal.ControlResult, tmp, slotted, .{});
+    try std.testing.expectEqualStrings("docs_slot", slot_result.slot.reference.name);
+
+    _ = try second.readCut();
+    cluster.stop(0);
+    cluster.stop(1);
+    second_store.deinit();
+    second_store_open = false;
+    try cluster.recover(1);
+    second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    second_store_open = true;
+    second = try Catalog.open(&cluster.peers[1], &second_store, .recover);
+    const survivor = adapter.adminSource(&second);
+    const recovered_call = survivor.vtable.system_catalog.?;
+    const before_retry = try second.readCut();
+    try std.testing.expectEqualStrings(created, try recovered_call(survivor.ptr, tmp, context, create));
+    try std.testing.expectEqualStrings(subscribed, try recovered_call(survivor.ptr, tmp, context, subscribe));
+    try std.testing.expectEqualStrings(slotted, try recovered_call(survivor.ptr, tmp, context, slot));
+    try std.testing.expectEqual(before_retry.index, (try second.readCut()).index);
+    const Worker = test_driver.publicationWorker;
+    const NoOwners = struct {
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: Worker.Capture.Request, _: antfly.public_api.operation.RequestContext) !Worker.Receipt {
+            return error.UnexpectedPublicationOwner;
+        }
+    };
+    const driver: Worker.Driver = .{ .ptr = &second, .execute = NoOwners.execute };
+    const worker_source = adapter.restoreStatusSource(&second);
+    var cursor: ?test_driver.publicationInstallation.Address = null;
+    try Worker.step(tmp, worker_source, driver, &cursor, context);
+    try std.testing.expectEqual(outcome.pending.identity.id, cursor.?.owner.id());
+    cursor = null;
+    try Worker.step(tmp, worker_source, driver, &cursor, context);
+    const published = try recovered_call(survivor.ptr, tmp, context, create);
+    const terminal = try std.json.parseFromSliceLeaky(test_driver.catalogJournal.Outcome, tmp, published, .{});
+    try std.testing.expectEqual(outcome.pending.identity.id, (try terminal.result()).identity.?.id);
+    const recovered = try std.json.parseFromSliceLeaky(DdlView, tmp, try recovered_call(survivor.ptr, tmp, context, query), .{});
+    try std.testing.expect(recovered.definition.?.active);
+    try std.testing.expectEqual(outcome.pending.identity.id, recovered.definition.?.id);
+}
+
 test "QuePaxa HTTP catalog recovers guarded relation changes and index publication decisions" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

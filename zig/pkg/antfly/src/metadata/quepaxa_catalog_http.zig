@@ -78,6 +78,11 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const indexWorker = makeIndexWorker;
     pub const indexAuth = @import("../api/internal_service_auth.zig").Config;
     pub const catalogCall = @import("../system_catalog/server_call.zig").Call;
+    pub const catalogJournal = @import("../system_catalog/catalog_mutations.zig");
+    pub const publicationInstallation = @import("../system_catalog/replication/installation.zig");
+    pub const publicationJournal = @import("../system_catalog/replication/decision_journal.zig");
+    pub const publicationWorker = @import("../api/logical_replication_capture_worker.zig");
+    pub const logicalReplication = @import("../system_catalog/replication/logical_replication.zig");
     pub const abandonedNamespaceStep = abandoned_temporary.stepCatalog;
     pub const temporaryNamespace = @import("retirement/scope/temporary_namespace_fixture.zig");
     pub const scopeRetirement = @import("retirement/scope/ledger.zig");
@@ -506,6 +511,11 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.native_initial_fk_image_replacement_version and
                     required_version != topology_protocol.store_root_replacement_version and
                     required_version != topology_protocol.sql_collation_catalog_version and
+                    required_version != topology_protocol.sql_replication_catalog_version and
+                    required_version != topology_protocol.sql_publication_capture_version and
+                    required_version != topology_protocol.sql_publication_collection_version and
+                    required_version != topology_protocol.sql_publication_slot_control_version and
+                    required_version != topology_protocol.sql_subscription_apply_version and
                     required_version != topology_protocol.sql_document_view_indexes_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
@@ -905,6 +915,10 @@ fn AdapterFor(comptime Group: type) type {
         ) bool {
             if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
             if (mutation.kind == .graph or mutation.kind == .query_source) return false;
+            if (mutation.kind == .subscription) return view == null and switch (mutation.action) {
+                .create, .alter, .drop => true,
+                else => false,
+            };
             if (mutation.kind == .collation) return view == null and switch (mutation.action) {
                 .create, .rename, .drop => true,
                 else => false,
@@ -1281,7 +1295,8 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
-                .sql_publication_capture_work => |work| return operations.sqlPublicationCaptureWork(&session, a, request, work),
+                .sql_publication_capture_work => return operations.callSqlPublication(&session, a, request, input),
+                .sql_publication_slot_control, .sql_publication_collection_ack, .sql_publication_advance => return retryUnapplied(&session, request, operations.callSqlPublication, .{ a, request, input }),
                 .query_population_job => |job| return operations.callQueryPopulationJob(&session, a, request, job, self.query_population_jobs) catch |err| {
                     std.log.debug("QuePaxa SQL population job operation={s} error={s}", .{ @tagName(job), @errorName(err) });
                     return err;
@@ -1336,7 +1351,8 @@ fn AdapterFor(comptime Group: type) type {
                     return retryUnapplied(&session, request, operations.prepareSqlCatalog, .{ a, request, prepare });
                 },
                 .sql_catalog_mutate => |command| {
-                    if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
+                    if (command.sql_publication_ddl == null and
+                        !supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, submitPreparedSqlCatalog, .{ a, request, command });
                 },
                 .sql_extension_mutate,

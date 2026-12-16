@@ -58,7 +58,8 @@ pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;
             if (wire.requiresSqlCollationDdl(bytes)) break :blk topology_protocol.sql_collation_catalog_version;
-            break :blk null;
+            const markers = wire.catalogMarkers(bytes) orelse break :blk null;
+            break :blk @import("service.zig").sqlReplicationCatalogDecoder(markers);
         },
         .apply_table_topology => |topology| switch (topology) {
             .create => |create| if (isGuardedDocumentViewTable(create.table)) document_views else null,

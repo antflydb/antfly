@@ -4431,16 +4431,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (notifications) return metadata_topology_protocol.sql_notifications_version;
     if (command == .apply_system_catalog) {
         const markers = @import("schema_reader_wire.zig").catalogMarkers(command.apply_system_catalog) orelse return metadata_topology_protocol.current_version;
-        if (markers.contains(.sql_subscription_ddl)) {
-            return if (markers.contains(.subscription_apply)) metadata_topology_protocol.sql_subscription_apply_version else metadata_topology_protocol.sql_replication_catalog_version;
-        }
-        if (markers.contains(.sql_publication_slot_control)) {
-            const completion = markers.contains(.finish_subscription_disable) or markers.contains(.finish_subscription_drop) or
-                markers.contains(.bind_subscription_export) or markers.contains(.transition_subscription_export) or markers.contains(.provider_preflight_identity);
-            return if (completion) metadata_topology_protocol.sql_subscription_apply_version else metadata_topology_protocol.sql_publication_slot_control_version;
-        }
-        if (markers.contains(.sql_publication_collection_ack)) return metadata_topology_protocol.sql_publication_collection_version;
-        if (markers.contains(.sql_publication_ddl) or markers.contains(.sql_publication_advance)) return metadata_topology_protocol.sql_publication_capture_version;
+        if (sqlReplicationCatalogDecoder(markers)) |version| return version;
         if (markers.contains(.sql_collation_ddl)) return metadata_topology_protocol.sql_collation_catalog_version;
         if (markers.contains(.sql_security_label) and markers.contains(.selinux_approval)) return metadata_topology_protocol.sql_selinux_approval_version;
         if (markers.contains(.sql_security_label) or markers.contains(.sql_security_labels)) return metadata_topology_protocol.sql_security_labels_version;
@@ -5051,12 +5042,23 @@ pub fn ensureQueryPopulationDecoderWithContext(service: anytype, bytes: []const 
     if (required != 0) try ensureDurableDecoderActivation(service, context, required);
 }
 
-pub fn ensureSqlReplicationCatalogCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_replication_catalog_version);
+/// Shared transition floor for logical replication catalog mutations.
+pub fn sqlReplicationCatalogDecoder(markers: @import("schema_reader_wire.zig").CatalogMarkers) ?u16 {
+    if (markers.contains(.sql_subscription_ddl)) {
+        return if (markers.contains(.subscription_apply)) metadata_topology_protocol.sql_subscription_apply_version else metadata_topology_protocol.sql_replication_catalog_version;
+    }
+    if (markers.contains(.sql_publication_slot_control)) {
+        const completion = markers.contains(.finish_subscription_disable) or markers.contains(.finish_subscription_drop) or
+            markers.contains(.bind_subscription_export) or markers.contains(.transition_subscription_export) or markers.contains(.provider_preflight_identity);
+        return if (completion) metadata_topology_protocol.sql_subscription_apply_version else metadata_topology_protocol.sql_publication_slot_control_version;
+    }
+    if (markers.contains(.sql_publication_collection_ack)) return metadata_topology_protocol.sql_publication_collection_version;
+    if (markers.contains(.sql_publication_ddl) or markers.contains(.sql_publication_advance)) return metadata_topology_protocol.sql_publication_capture_version;
+    return null;
 }
 
-pub fn ensureSqlPublicationSlotControlCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_publication_slot_control_version);
+pub fn ensureSqlReplicationCatalogCapabilityWithContext(service: anytype, context: api_operation.RequestContext, required_version: u16) !void {
+    try ensureDurableDecoderActivation(service, context, required_version);
 }
 
 pub fn ensureSqlPublicationCollectionCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
