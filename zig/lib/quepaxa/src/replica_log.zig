@@ -2489,30 +2489,38 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn isPayloadFrame(frame: []const u8) bool {
-            if (frame.len < 4) return false;
+            return payloadFrameKind(frame) != null;
+        }
+
+        fn payloadFrameKind(frame: []const u8) ?PayloadKind {
+            if (frame.len < 4) return null;
             return switch (std.mem.readInt(u32, frame[0..4], .little)) {
-                std.mem.readInt(u32, "QPB1", .little),
-                std.mem.readInt(u32, "QPB2", .little),
-                std.mem.readInt(u32, "QPB3", .little),
-                std.mem.readInt(u32, "QPT1", .little),
-                => true,
-                else => false,
+                std.mem.readInt(u32, "QPB1", .little) => .command,
+                std.mem.readInt(u32, "QPT1", .little) => .control,
+                std.mem.readInt(u32, "QPB2", .little) => .slot_bound,
+                std.mem.readInt(u32, "QPB3", .little) => .windowed,
+                else => null,
             };
         }
 
         fn decodePayload(frame: []const u8) !struct { value: u256, request: u128, kind: PayloadKind } {
             if (frame.len < content_header) return error.InvalidConsensusRecord;
-            const marker = frame[0..4];
             const value = std.mem.readInt(u256, frame[4..36], .big);
             const request = std.mem.readInt(u128, frame[36..52], .little);
-            const kind = try payloadKind(value, request, frame[content_header..]);
-            if (!std.mem.eql(u8, marker, switch (kind) {
-                .command => "QPB1",
-                .control => "QPT1",
-                .slot_bound => "QPB2",
-                .windowed => "QPB3",
-            })) return error.InvalidConsensusRecord;
-            return .{ .value = value, .request = request, .kind = kind };
+            const data = frame[content_header..];
+            if (payloadFrameKind(frame)) |kind| {
+                const matches = switch (kind) {
+                    .command => digest(request, data) == value,
+                    .control => request == 0 and sealDigest(data) == value,
+                    .slot_bound => request >> 64 != 0 and slotBoundDigest(request, data) == value,
+                    .windowed => request != 0 and windowedDigest(request, data) == value,
+                };
+                if (matches) return .{ .value = value, .request = request, .kind = kind };
+            }
+            // Distinguish corrupted payload bytes from a frame labeled with
+            // a different digest domain. This extra work is for invalid frames.
+            _ = try payloadKind(value, request, data);
+            return error.InvalidConsensusRecord;
         }
 
         fn checkCompactedDecision(self: *const Self, index: u64, payload: Payload) !void {

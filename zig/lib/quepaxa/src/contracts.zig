@@ -1582,6 +1582,13 @@ test "a pipelined windowed vote shares durability and fences predecessor retries
     defer reopened.deinit();
     try std.testing.expectEqual(Log.RequestReceipt{ .index = 2, .value = second_value }, (try reopened.committedWindowedRequest(second)).?);
     try std.testing.expectEqual(null, try reopened.recordedValue(try reopened.slot(3)));
+
+    const frame = for (wal.inner.rows.items) |row| {
+        if (std.mem.startsWith(u8, row, "QPB3")) break row;
+    } else return error.MissingPayload;
+    frame[0..4].* = "QPB1".*;
+    try std.testing.expectError(error.InvalidConsensusRecord, reopened.fetch(a, first_value));
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recover(a, &wal, config));
 }
 
 test "windowed receipt index preserves keys across growth and cold replay" {
