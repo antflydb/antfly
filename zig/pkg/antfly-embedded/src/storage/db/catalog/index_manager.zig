@@ -29131,6 +29131,11 @@ pub const IndexManager = struct {
 
     /// Some index still owes a refresh from the tip: merges planned for it
     /// wait, and a synchronous drain is not done.
+    /// Requires the apply lock, like the scheduler's dispatch and completion.
+    pub fn textMergeInFlight(self: *const IndexManager) bool {
+        return self.text_merge_scheduler.in_flight.items.len != 0;
+    }
+
     pub fn textTipRefreshPending(self: *IndexManager) bool {
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
