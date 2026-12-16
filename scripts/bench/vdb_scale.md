@@ -155,7 +155,11 @@ For each pair, `paired_effort` reports percentage-point changes and
 percentile intervals from 10,000 paired bootstrap draws of whole queries
 (seed 104729). These intervals describe query sampling variability on
 one recovered index. They do not measure run-to-run variability or adjust
-for multiple comparisons. The pre-restart default recall and the post-restart explicit 0.50 result
+for multiple comparisons. The driver also compares the ordered digest of each replacement top 100
+from the default pass before restart with the corresponding explicit 0.50
+result after restart. A change fails verification even if recall is equal.
+The comparator flags receipts without this proof, including trials that
+omit the sweep. The pre-restart default recall and the post-restart explicit 0.50 result
 are separate measurements. Compare effort on the same index before
 comparing storage configurations. These three arms leave the experimental
 row-manifest split reuse disabled.
