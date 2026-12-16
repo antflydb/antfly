@@ -89,6 +89,48 @@ pub const Policy = enum {
     };
 };
 
+/// A group floor advances on accepted evidence, independently of store
+/// enrollment. Live admission, standby projection and snapshot recovery must
+/// agree on the durable key, marker bytes and minimum decoder.
+pub const GroupFloor = enum {
+    replication_bootstrap,
+    initial_child,
+    signed_manifest,
+
+    pub fn version(self: GroupFloor) u16 {
+        const protocol = @import("topology_protocol.zig");
+        return switch (self) {
+            .replication_bootstrap => protocol.replication_bootstrap_mldsa87_version,
+            .initial_child => protocol.initial_child_mldsa87_version,
+            .signed_manifest => protocol.native_restore_manifest_required_version,
+        };
+    }
+
+    const Descriptor = struct {
+        key: *const fn ([]u8, u64) anyerror![]const u8,
+        marker: []const u8,
+        version: u16,
+    };
+
+    pub fn descriptor(comptime self: GroupFloor) Descriptor {
+        const child = @import("initial_child_root_attestation.zig");
+        const replication = @import("replication_initialization_attestation.zig");
+        const restore = @import("../api/restore_job_inputs.zig");
+        return switch (self) {
+            .replication_bootstrap => .{ .key = replication.pqRequiredKey, .marker = replication.pq_required_marker, .version = self.version() },
+            .initial_child => .{ .key = child.pqRequiredKey, .marker = child.pq_required_marker, .version = self.version() },
+            .signed_manifest => .{ .key = restore.nativeManifestRequiredKey, .marker = restore.native_manifest_required_marker, .version = self.version() },
+        };
+    }
+
+    pub const all = blk: {
+        const floors = std.meta.tags(GroupFloor);
+        var entries: [floors.len]Descriptor = undefined;
+        for (floors, &entries) |floor, *entry| entry.* = floor.descriptor();
+        break :blk entries;
+    };
+};
+
 /// Check the complete immutable key before exposing borrowed catalog bytes.
 /// All callers must consume or copy the result before the next reader access.
 pub fn enrolledKey(id: Digest, raw: ?[]const u8) !*const keys.PqPublicKey {

@@ -20,6 +20,10 @@ const initial_placement = @import("../initial_placement.zig");
 const quepaxa_split_cutover = @import("../quepaxa_split_cutover.zig");
 const native_return_cutover = @import("../native_return_cutover.zig");
 const successor_plan = @import("../quepaxa_successor_plan.zig");
+const replication_bootstrap_floor = GroupFloor.replication_bootstrap.descriptor();
+const initial_child_floor = GroupFloor.initial_child.descriptor();
+const signed_manifest_floor = GroupFloor.signed_manifest.descriptor();
+const GroupFloor = @import("../hybrid_proof.zig").GroupFloor;
 const std = @import("std");
 const sql_views = @import("../../system_catalog/views.zig");
 const sql_types = @import("../../system_catalog/named_types.zig");
@@ -20946,7 +20950,7 @@ pub const ApplyStore = struct {
         const native_publication_prefix = try native_birth.Publication.prefix(&native_publication_buf, descriptor.group_id);
         var new_publication: ?native_birth.Publication = null;
         var manifest_buf: [96]u8 = undefined;
-        const manifest_policy_key = try restore_inputs.nativeManifestRequiredKey(&manifest_buf, descriptor.group_id);
+        const manifest_policy_key = try signed_manifest_floor.key(&manifest_buf, descriptor.group_id);
         var jobs_buf: [128]u8 = undefined;
         const jobs_prefix = try restoreJobPrefixForGroup(&jobs_buf, descriptor.group_id);
         var pending_root: StandbyEnrollment = .{};
@@ -20955,12 +20959,10 @@ pub const ApplyStore = struct {
         var rollout_buf: [96]u8 = undefined;
         const floor_prefix = try checkpoint_policy.keyPrefix(&floor_buf, descriptor.group_id);
         const rollout_prefix = try checkpoint_rollout.prefix(&rollout_buf, descriptor.group_id);
-        const child_attest = @import("../initial_child_root_attestation.zig");
         var child_key_buf: [96]u8 = undefined;
-        const child_policy_key = try child_attest.pqRequiredKey(&child_key_buf, descriptor.group_id);
-        const replication_attest = @import("../replication_initialization_attestation.zig");
+        const child_policy_key = try initial_child_floor.key(&child_key_buf, descriptor.group_id);
         var replication_key_buf: [96]u8 = undefined;
-        const replication_policy_key = try replication_attest.pqRequiredKey(&replication_key_buf, descriptor.group_id);
+        const replication_policy_key = try replication_bootstrap_floor.key(&replication_key_buf, descriptor.group_id);
         var proof_activation_buf: [160]u8 = undefined;
         const proof_activation_key = try topologyActivationKeyForGroup(&proof_activation_buf, descriptor.group_id);
         var sql_buf: [96]u8 = undefined;
@@ -21070,7 +21072,7 @@ pub const ApplyStore = struct {
             } else if (store_root_enrollment.recordParent(row.key) != null) return error.InvalidMetadataHAEffect;
             if (std.mem.eql(u8, row.key, manifest_policy_key)) {
                 const marker = row.value orelse return error.InvalidMetadataHAEffect;
-                if (!decoder.header.policies.signed_manifest or !std.mem.eql(u8, marker, restore_inputs.native_manifest_required_marker))
+                if (!decoder.header.policies.signed_manifest or !std.mem.eql(u8, marker, signed_manifest_floor.marker))
                     return error.InvalidMetadataHAEffect;
                 seen_policies.signed_manifest = true;
             } else if (restore_inputs.isNativeManifestRequiredKey(row.key)) return error.InvalidMetadataHAEffect;
@@ -21084,13 +21086,13 @@ pub const ApplyStore = struct {
             }
             if (std.mem.eql(u8, row.key, replication_policy_key)) {
                 const marker = row.value orelse return error.InvalidMetadataHAEffect;
-                if (!decoder.header.policies.replication_bootstrap or !std.mem.eql(u8, marker, replication_attest.pq_required_marker))
+                if (!decoder.header.policies.replication_bootstrap or !std.mem.eql(u8, marker, replication_bootstrap_floor.marker))
                     return error.InvalidMetadataHAEffect;
                 seen_policies.replication_bootstrap = true;
             }
             if (std.mem.eql(u8, row.key, child_policy_key)) {
                 const marker = row.value orelse return error.InvalidMetadataHAEffect;
-                if (!decoder.header.policies.initial_child or !std.mem.eql(u8, marker, child_attest.pq_required_marker))
+                if (!decoder.header.policies.initial_child or !std.mem.eql(u8, marker, initial_child_floor.marker))
                     return error.InvalidMetadataHAEffect;
                 seen_policies.initial_child = true;
             }
@@ -21317,7 +21319,7 @@ pub const ApplyStore = struct {
         if (previous != null) return; // Existing unsigned jobs retain their original recovery policy.
         const pinned = try self.nativeRestoreManifestRequiredTxn(txn, group);
         if (!signed and (pinned or installs_floor)) return error.InvalidMetadataHAEffect;
-        if (signed and activation.version >= topology_protocol.native_restore_manifest_required_version and !pinned and !installs_floor)
+        if (signed and activation.version >= GroupFloor.signed_manifest.version() and !pinned and !installs_floor)
             return error.InvalidMetadataHAEffect;
     }
 
@@ -21373,11 +21375,11 @@ pub const ApplyStore = struct {
         if (try file.readPositionalAll(io, &magic, 0) != 8) return error.InvalidMetadataHACheckpoint;
         const policies = try metadata_hot_standby.ProofPolicies.fromCheckpoint(&magic);
         var manifest_buf: [96]u8 = undefined;
-        const manifest_key = try restore_inputs.nativeManifestRequiredKey(&manifest_buf, group_ids.main_metadata_group_id);
+        const manifest_key = try signed_manifest_floor.key(&manifest_buf, group_ids.main_metadata_group_id);
         var child_buf: [96]u8 = undefined;
-        const child_key = try @import("../initial_child_root_attestation.zig").pqRequiredKey(&child_buf, group_ids.main_metadata_group_id);
+        const child_key = try initial_child_floor.key(&child_buf, group_ids.main_metadata_group_id);
         var policy_buf: [96]u8 = undefined;
-        const policy_key = try @import("../replication_initialization_attestation.zig").pqRequiredKey(&policy_buf, group_ids.main_metadata_group_id);
+        const policy_key = try replication_bootstrap_floor.key(&policy_buf, group_ids.main_metadata_group_id);
         var offset: u64 = 8;
         var previous: ?[]u8 = null;
         defer if (previous) |key| self.alloc.free(key);
@@ -27829,12 +27831,20 @@ pub const ApplyStore = struct {
         return self.nativeRestoreManifestRequiredTxn(&txn, group);
     }
 
-    fn nativeRestoreManifestRequiredTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
+    fn groupFloorRequiredTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor) !bool {
+        const policy = comptime floor.descriptor();
         var buf: [96]u8 = undefined;
-        const marker = (try stagingGet(txn, try restore_inputs.nativeManifestRequiredKey(&buf, group))) orelse return false;
-        if (!std.mem.eql(u8, marker, restore_inputs.native_manifest_required_marker)) return error.InvalidRestoreJobRecord;
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_manifest_required_version);
+        const marker = (try stagingGet(txn, try policy.key(&buf, group))) orelse return false;
+        if (!std.mem.eql(u8, marker, policy.marker)) return switch (floor) {
+            .signed_manifest => error.InvalidRestoreJobRecord,
+            .initial_child, .replication_bootstrap => error.InvalidCatalogRecord,
+        };
+        _ = try self.requireTopologyActivationTxn(txn, group, policy.version);
         return true;
+    }
+
+    fn nativeRestoreManifestRequiredTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
+        return self.groupFloorRequiredTxn(txn, group, .signed_manifest);
     }
 
     fn requireActiveNativeRestoreJobTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table: metadata.TableRecord, restore_source: ?native_birth.RestoreSource) !void {
@@ -30922,13 +30932,16 @@ pub const ApplyStore = struct {
         return std.json.Stringify.valueAlloc(alloc, decision, .{});
     }
 
+    /// Complete all policy reads before borrowing the verifier from the txn.
+    fn groupProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor, enrolled: store_root_enrollment.Identity, hybrid: bool, comptime denied: anyerror) !?*const StoreRootSigning.PqPublicKey {
+        const required = try self.groupFloorRequiredTxn(txn, group, floor);
+        if (!hybrid and required) return denied;
+        if (hybrid and !required) _ = try self.requireTopologyActivationTxn(txn, group, floor.version());
+        return self.storeRootPqKeyTxn(txn, group, enrolled);
+    }
+
     fn initialChildMldsa87RequiredTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
-        const attest = @import("../initial_child_root_attestation.zig");
-        var buf: [96]u8 = undefined;
-        const marker = (try stagingGet(txn, try attest.pqRequiredKey(&buf, group))) orelse return false;
-        if (!std.mem.eql(u8, marker, attest.pq_required_marker)) return error.InvalidCatalogRecord;
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.initial_child_mldsa87_version);
-        return true;
+        return self.groupFloorRequiredTxn(txn, group, .initial_child);
     }
 
     fn requireInitialChildRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
@@ -30937,16 +30950,14 @@ pub const ApplyStore = struct {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
             else => return err,
         }) orelse return error.InitialChildRootReceiptChanged;
-        const verifier = self.storeRootPqKeyTxn(txn, group_id, enrolled) catch |err| switch (err) {
+        const verifier = self.groupProofVerifierTxn(txn, group_id, .initial_child, enrolled, proof.mldsa87 != null, error.InitialChildRootReceiptChanged) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
             else => return err,
         };
         if (proof.mldsa87 != null) {
-            _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.initial_child_mldsa87_version);
             proof.verifyPq(verifier orelse return error.InitialChildRootReceiptChanged, receipt.digest()) catch
                 return error.InitialChildRootReceiptChanged;
         } else {
-            if (try self.initialChildMldsa87RequiredTxn(txn, group_id)) return error.InitialChildRootReceiptChanged;
             proof.verify(receipt.digest()) catch return error.InitialChildRootReceiptChanged;
         }
         const current = (try self.loadStoreHeaderTxn(txn, group_id, proof.identity.store_id)) orelse return error.InitialChildRootReceiptChanged;
@@ -31216,8 +31227,7 @@ pub const ApplyStore = struct {
                 };
             } else try previous.apply(a, command);
             if (hybrid_child and !try self.initialChildMldsa87RequiredTxn(txn, group_id)) {
-                const attest = @import("../initial_child_root_attestation.zig");
-                try txn.put(try attest.pqRequiredKey(&key_buf, group_id), attest.pq_required_marker);
+                try txn.put(try initial_child_floor.key(&key_buf, group_id), initial_child_floor.marker);
             }
             if (command.action == .seal_support or publication.phase == .canceled) {
                 // The support-seal changes the immutable plan digest before
@@ -44013,9 +44023,9 @@ pub const ApplyStore = struct {
         .{ .projection = .sql_lock_connections, .key = .{ .prefix = SqlLocks.connectionPrefixForGroup } },
         .{ .projection = .sql_lock_ledger, .key = .{ .prefix = SqlLocks.ledgerPrefixForGroup } },
         .{ .projection = .sql_prepared_transactions, .key = .{ .prefix = @import("../../system_catalog/prepared_transactions.zig").prefixForGroup } },
-        .{ .projection = .replication_bootstrap_pq_floor, .key = .{ .point = @import("../replication_initialization_attestation.zig").pqRequiredKey } },
-        .{ .projection = .initial_child_pq_floor, .key = .{ .point = @import("../initial_child_root_attestation.zig").pqRequiredKey } },
-        .{ .projection = .native_restore_manifest_floor, .key = .{ .point = restore_inputs.nativeManifestRequiredKey } },
+        .{ .projection = .replication_bootstrap_pq_floor, .key = .{ .point = replication_bootstrap_floor.key } },
+        .{ .projection = .initial_child_pq_floor, .key = .{ .point = initial_child_floor.key } },
+        .{ .projection = .native_restore_manifest_floor, .key = .{ .point = signed_manifest_floor.key } },
         .{ .projection = .sql_publication_decision_journal, .key = .{ .prefix = @import("../../system_catalog/replication/decision_journal.zig").groupPrefix } },
         .{ .projection = .schema_validation, .key = .{ .prefix = schema_validation.prefix } },
         .{ .projection = .schema_validation_dependency, .key = .{ .prefix = @import("../schema_validation/dependencies.zig").prefixForGroup } },
@@ -48436,13 +48446,13 @@ pub const ApplyStore = struct {
                     if (first_admission) {
                         const required = try self.nativeRestoreManifestRequiredTxn(txn, group_id);
                         if (!signed and required) return;
-                        install_manifest_floor = signed and !required and activation.version >= topology_protocol.native_restore_manifest_required_version;
+                        install_manifest_floor = signed and !required and activation.version >= GroupFloor.signed_manifest.version();
                     }
                 }
                 try self.putRestoreJobTxn(txn, key, record.value);
                 if (install_manifest_floor) {
                     var policy_buf: [96]u8 = undefined;
-                    try txn.put(try restore_inputs.nativeManifestRequiredKey(&policy_buf, group_id), restore_inputs.native_manifest_required_marker);
+                    try txn.put(try signed_manifest_floor.key(&policy_buf, group_id), signed_manifest_floor.marker);
                 }
                 // Only consumers add this work to ordinary restore writes.
                 // The persistence API accepts opaque legacy values; neither
@@ -57060,12 +57070,7 @@ pub const ApplyStore = struct {
     }
 
     fn replicationBootstrapPqActiveTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
-        const attest = @import("../replication_initialization_attestation.zig");
-        var key_buf: [96]u8 = undefined;
-        const marker = (try stagingGet(txn, try attest.pqRequiredKey(&key_buf, group))) orelse return false;
-        if (!std.mem.eql(u8, marker, attest.pq_required_marker)) return error.InvalidCatalogRecord;
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.replication_bootstrap_mldsa87_version);
-        return true;
+        return self.groupFloorRequiredTxn(txn, group, .replication_bootstrap);
     }
 
     fn requireSubscriptionSignerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, proof: @import("../replication_initialization_attestation.zig").Proof) !void {
@@ -57073,12 +57078,8 @@ pub const ApplyStore = struct {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.ExternalTransactionDecisionChanged,
             else => return err,
         }) orelse return error.ExternalTransactionDecisionChanged;
-        const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
-        const pq_required = try self.replicationBootstrapPqActiveTxn(txn, group);
-        if (proof.mldsa87 == null and pq_required)
-            return error.ExternalTransactionDecisionChanged;
+        const verifier = try self.groupProofVerifierTxn(txn, group, .replication_bootstrap, enrolled, proof.mldsa87 != null, error.ExternalTransactionDecisionChanged);
         if (proof.mldsa87 != null) {
-            _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.replication_bootstrap_mldsa87_version);
             proof.verifyPq(verifier orelse return error.ExternalTransactionDecisionChanged) catch
                 return error.ExternalTransactionDecisionChanged;
         }
@@ -57470,13 +57471,13 @@ pub const ApplyStore = struct {
             const attest = @import("../replication_initialization_attestation.zig");
             if (attest.hasHybridProof(command)) {
                 var key_buf: [96]u8 = undefined;
-                const key = try attest.pqRequiredKey(&key_buf, group);
+                const key = try replication_bootstrap_floor.key(&key_buf, group);
                 // Publish the floor in the same transaction as the verified
                 // admission. Aborted proposals cannot activate it.
                 if (try stagingGet(txn, key) == null) {
                     planned.writes = try std.mem.concat(a, PreparedTransactions.Write, &.{ planned.writes, &.{.{
                         .key = try a.dupe(u8, key),
-                        .value = attest.pq_required_marker,
+                        .value = replication_bootstrap_floor.marker,
                     }} });
                 }
             }
@@ -69781,23 +69782,7 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: any
         !std.meta.eql(activation.value.incarnation, id.metadata_incarnation)) return error.InvalidMetadataSnapshot;
 }
 
-const metadata_snapshot_group_policy_floors = [_]struct { key: ApplyStore.MetadataSnapshotKeyFn, marker: []const u8, version: u16 }{
-    .{
-        .key = @import("../replication_initialization_attestation.zig").pqRequiredKey,
-        .marker = @import("../replication_initialization_attestation.zig").pq_required_marker,
-        .version = topology_protocol.replication_bootstrap_mldsa87_version,
-    },
-    .{
-        .key = @import("../initial_child_root_attestation.zig").pqRequiredKey,
-        .marker = @import("../initial_child_root_attestation.zig").pq_required_marker,
-        .version = topology_protocol.initial_child_mldsa87_version,
-    },
-    .{
-        .key = restore_inputs.nativeManifestRequiredKey,
-        .marker = restore_inputs.native_manifest_required_marker,
-        .version = topology_protocol.native_restore_manifest_required_version,
-    },
-};
+const metadata_snapshot_group_policy_floors = GroupFloor.all;
 
 /// An already enrolled recipient cannot install a later Raft snapshot that
 /// rewinds its PQ policy to a legacy state, even if that snapshot is internally
@@ -74947,6 +74932,20 @@ test "native primary readiness commits exact enrolled voters through Raft and su
 
     drain_request.target.root_incarnation += 1;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, retiring_store.nativePrimaryDrainScopeJson(a, group, drain_request));
+}
+
+test "snapshot key registry keeps group proof floors independent across groups" {
+    var buffers: [GroupFloor.all.len * 2][96]u8 = undefined;
+    var keys: [buffers.len][]const u8 = undefined;
+    for (GroupFloor.all, 0..) |policy, i| {
+        try std.testing.expect(policy.marker.len != 0);
+        try std.testing.expect(policy.version <= topology_protocol.current_version);
+        for (0..2) |offset| {
+            const slot = i * 2 + offset;
+            keys[slot] = try policy.key(&buffers[slot], offset + 1);
+            for (keys[0..slot]) |prior| try std.testing.expect(!std.mem.eql(u8, prior, keys[slot]));
+        }
+    }
 }
 
 test "metadata raft apply store snapshot key registry covers every durable projection class" {

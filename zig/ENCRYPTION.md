@@ -112,6 +112,11 @@ inventory.
   rollback to an older reporter or protocol. Historical verification must
   use the accepted record's policy. Test each new family before and after
   activation and after a cold reopen.
+  The `GroupFloor` registry binds each group-wide proof requirement to its
+  catalog key, marker bytes and minimum decoder. CDC bootstrap, initial child
+  receipts and signed native restore manifests advance on accepted evidence.
+  Root enrollment alone leaves these requirements unchanged. Live admission,
+  standby replay and Raft snapshot validation use the same descriptors.
 
 Historical proof readers use
 [`Identity.confirmedIdentity`](pkg/antfly/src/metadata/store_root_enrollment.zig)

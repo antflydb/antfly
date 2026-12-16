@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
 const httpx = @import("httpx");
 const platform_sync = @import("antfly_platform").sync;
@@ -1354,7 +1355,7 @@ fn metadataRestoreJobCreate(ptr: *anyopaque, alloc: std.mem.Allocator, key: []co
     const native = try inputs.nativeBackupVersion(alloc, value);
     const required_version = if (native) |version|
         if (version == inputs.signed_native_backup_job_version)
-            protocol.native_restore_manifest_required_version
+            GroupFloor.signed_manifest.version()
         else
             protocol.native_primary_restore_verification_version
     else if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value))

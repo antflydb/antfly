@@ -15,6 +15,7 @@
 
 const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
+const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const store_report_baseline = @import("store_report_baseline.zig");
@@ -3902,7 +3903,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                     required = @max(required, metadata_topology_protocol.guarded_publication_version);
             }
             if (parsed.value.child_receipt) |receipt| if (receipt.root_attestation) |proof| {
-                if (proof.mldsa87 != null) required = @max(required, metadata_topology_protocol.initial_child_mldsa87_version);
+                if (proof.mldsa87 != null) required = @max(required, GroupFloor.initial_child.version());
             };
         },
         .apply_fk_generation_publication, .apply_restore_staging => |bytes| {
@@ -4106,7 +4107,7 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
             if (try inputs.nativeBackupVersion(a, record.value)) |version| {
                 if (version == inputs.signed_native_backup_job_version)
                     return if (command == .create_restore_job)
-                        metadata_topology_protocol.native_restore_manifest_required_version
+                        GroupFloor.signed_manifest.version()
                     else
                         metadata_topology_protocol.signed_native_backup_restore_version;
                 // New submissions preserve terminal cleanup. Raft can still
@@ -6178,7 +6179,7 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
     const publisher = metadata_topology_protocol.sql_publication_slot_version;
     const required = switch (request.operation) {
         .replication_admit => |command| if (@import("replication_initialization_attestation.zig").hasHybridProof(command))
-            metadata_topology_protocol.replication_bootstrap_mldsa87_version
+            GroupFloor.replication_bootstrap.version()
         else
             metadata_topology_protocol.sql_subscription_apply_version,
         .replication_advance, .replication_ack_publish, .replication_checkpoint => metadata_topology_protocol.sql_subscription_apply_version,

@@ -852,7 +852,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, relation_namespace_tests).step);
     const index_publication_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],
-        .filters = &.{ "relational index publication", "snapshot key registry" },
+        .filters = &.{ "relational index publication", "snapshot key registry", "native restore manifest requirement survives snapshot recovery", "CDC initialization metadata", "initial child ML-DSA policy survives Raft snapshots", "initial child root receipt requires enrollment" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const index_publication_run = addFilteredTestRunArtifact(b, index_publication_tests);

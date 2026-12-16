@@ -377,6 +377,9 @@ class HybridProofPolicy(unittest.TestCase):
         }
         self.assertTrue(
             {
+                "replication_bootstrap_mldsa87_version",
+                "initial_child_mldsa87_version",
+                "native_restore_manifest_required_version",
                 "native_restore_mldsa87_version",
                 "managed_file_installation_pq_version",
                 "initial_fk_retirement_pq_version",
@@ -385,6 +388,12 @@ class HybridProofPolicy(unittest.TestCase):
             }
             <= versions
         )
+        floor_fields = {
+            "pqRequiredKey",
+            "pq_required_marker",
+            "nativeManifestRequiredKey",
+            "native_manifest_required_marker",
+        }
         observed = []
         for layer in ("metadata", "system_catalog"):
             for path in (root / layer).rglob("*.zig"):
@@ -394,7 +403,8 @@ class HybridProofPolicy(unittest.TestCase):
                 observed.extend(
                     (name, owner, field)
                     for owner, field in operations(
-                        path.read_text(), versions | {"enrollment_versions"}
+                        path.read_text(),
+                        versions | floor_fields | {"enrollment_versions"},
                     )
                     if (name, owner) not in fixtures
                 )
