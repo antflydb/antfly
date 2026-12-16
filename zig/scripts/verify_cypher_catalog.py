@@ -37,6 +37,8 @@ def main():
         status=None,
         retry_aborted=False,
         read_only=False,
+        timeout_s=40,
+        attempts=40,
     ):
         request = urllib.request.Request(
             args.url.rstrip("/")
@@ -50,14 +52,14 @@ def main():
             },
             method=method,
         )
-        for attempt in range(40):
+        for attempt in range(attempts):
             try:
-                with urllib.request.urlopen(request, timeout=40) as response:
+                with urllib.request.urlopen(request, timeout=timeout_s) as response:
                     code, raw = response.status, response.read()
             except urllib.error.HTTPError as error:
                 code, raw = error.code, error.read()
             if (
-                attempt < 39
+                attempt + 1 < attempts
                 and status != code
                 and retry_allowed(code, raw, path=path, body=body, read_only=read_only)
             ):
@@ -103,6 +105,37 @@ def main():
             "POST",
             f"/graphs/{graph}/query",
             {"query": "MATCH (n:Document) RETURN n.id ORDER BY n.id"},
+        )
+
+    def drop_table(table):
+        path = f"/tables/{table}"
+        try:
+            call("DELETE", path)
+            return
+        except AssertionError as rejected:
+            if rejected.args[0][2:] != (
+                409,
+                "table mutation outcome is unknown; observe table state before retrying",
+            ):
+                raise
+
+        # Observe the original deletion to completion. The failed delivery
+        # may already have removed this table, so send no second mutation.
+        deadline = time.monotonic() + 15
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                call("GET", path, timeout_s=min(2, remaining), attempts=1)
+            except AssertionError as observed:
+                status = observed.args[0][2]
+                if status == 404:
+                    return
+                if status not in (409, 503, 504):
+                    raise
+            except (TimeoutError, urllib.error.URLError):
+                pass
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        raise AssertionError(
+            f"Table remains visible after an unknown deletion of {table}"
         )
 
     try:
@@ -212,7 +245,7 @@ def main():
         if created_graph:
             call("DELETE", f"/graphs/{graph}")
         for table in reversed(created_tables):
-            call("DELETE", f"/tables/{table}")
+            drop_table(table)
 
 
 if __name__ == "__main__":

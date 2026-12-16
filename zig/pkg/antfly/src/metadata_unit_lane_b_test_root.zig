@@ -48,6 +48,7 @@ comptime {
     _ = http_client;
     _ = http_routes;
     _ = http_server;
+    _ = @import("metadata/remote_transaction_sessions.zig");
     _ = api;
     _ = admin;
     _ = placement_planner;

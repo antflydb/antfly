@@ -10235,6 +10235,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata.http_client.",
             "metadata.http_routes.",
             "metadata.http_server.",
+            "metadata.remote_transaction_sessions.",
+            "metadata.transaction_session_store.",
         },
         &.{
             "metadata.state.",

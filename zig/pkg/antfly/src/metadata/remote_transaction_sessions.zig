@@ -1,0 +1,307 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Data API transaction sessions stored in the replicated metadata catalog.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const erased = local.storage_backend_erased;
+const Context = local.api_operation.RequestContext;
+const sessions = @import("../api/transactions.zig");
+const catalog = @import("../system_catalog/server_call.zig");
+const record = @import("transaction_session_record.zig");
+const adapter = @import("transaction_session_store.zig");
+const wire = @import("transaction_session_wire.zig");
+const A = std.mem.Allocator;
+
+pub const Runtime = struct {
+    pub const max_compare_bytes = wire.max_compare_bytes;
+    source: Source,
+    adapter_store: adapter.Store,
+    store: erased.Store,
+    durable: sessions.DurableSessionStore,
+
+    pub const Source = struct {
+        ptr: *anyopaque,
+        call: *const fn (*anyopaque, A, Context, catalog.Call) anyerror![]u8,
+    };
+
+    pub fn init(self: *Runtime, a: A, source: Source) void {
+        self.source = source;
+        self.adapter_store = .{
+            .host = .{ .ptr = self, .remote = .{ .open = open, .compare = compare } },
+            .max_compare_bytes = max_compare_bytes,
+        };
+        self.store = self.adapter_store.runtime(a);
+        self.durable = sessions.DurableSessionStore.initRuntime(a, &self.store);
+        self.durable.routing_access = .{
+            .ptr = &self.adapter_store,
+            .vtable = &.{ .read = adapter.Store.readControlled, .write = adapter.Store.writeControlled },
+        };
+    }
+
+    pub fn deinit(self: *Runtime) void {
+        self.durable.deinitVolatilePayloads();
+        self.store.deinit();
+        self.* = undefined;
+    }
+
+    fn call(self: *Runtime, a: A, original: Context, input: catalog.Call) ![]u8 {
+        var request = original;
+        request.setting_admin = true;
+        request.sql_command_fence = null;
+        request.sql_completion = null;
+        return self.source.call(self.source.ptr, a, request, input);
+    }
+
+    fn open(ptr: *anyopaque, a: A, context: Context) !adapter.Host.Snapshot {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        const response = try self.call(a, context, .{ .transaction_session_read = .{ .selection = .epoch } });
+        defer a.free(response);
+        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{});
+        defer value.deinit();
+        const cut = value.value.cut;
+        if (cut.identity.group == 0 or std.mem.allEqual(u8, &cut.identity.incarnation, 0) or value.value.entry != null or value.value.count != null)
+            return error.InvalidTransactionSessionRecord;
+        const read = try a.create(Read);
+        read.* = .{ .runtime = self, .context = context, .cut = cut, .arena = .init(a) };
+        return .{ .txn = .{ .allocator = a, .ptr = read, .vtable = &Read.vtable }, .cut = cut };
+    }
+
+    fn compare(ptr: *anyopaque, bytes: []const u8, identity: wire.Identity, submitted: *bool, context: Context) !bool {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        const a = self.store.allocator;
+        const frame = try wire.encodeBytes(a, bytes);
+        defer a.free(frame);
+        var request = context;
+        request.sql_completion_submission = submitted;
+        const response = self.call(a, request, .{ .transaction_session_compare = .{ .identity = identity, .frame = frame } }) catch |err| {
+            if (err == error.MetadataMutationOutcomeUnknown) submitted.* = true;
+            return err;
+        };
+        defer a.free(response);
+        if (std.mem.eql(u8, response, "true")) return true;
+        if (std.mem.eql(u8, response, "false")) return false;
+        submitted.* = true;
+        return error.InvalidTransactionSessionRecord;
+    }
+};
+
+const Read = struct {
+    runtime: *Runtime,
+    context: Context,
+    cut: wire.Cut,
+    arena: std.heap.ArenaAllocator,
+    refs: std.atomic.Value(usize) = .init(1),
+
+    const vtable: erased.ReadTxn.VTable = .{ .abort = abort, .get = get, .open_cursor = cursor, .count_prefix = count };
+
+    fn cast(ptr: *anyopaque) *Read {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn abort(a: A, ptr: *anyopaque) void {
+        const self = cast(ptr);
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.arena.deinit();
+        a.destroy(self);
+    }
+
+    fn query(self: *const Read, a: A, selection: @FieldType(wire.Read, "selection")) !std.json.Parsed(wire.ReadResult) {
+        const response = try self.runtime.call(a, self.context, .{ .transaction_session_read = .{ .cut = self.cut, .selection = selection } });
+        defer a.free(response);
+        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{ .allocate = .alloc_always });
+        errdefer value.deinit();
+        if (!std.meta.eql(value.value.cut.identity, self.cut.identity)) return error.CatalogGenerationChanged;
+        if (value.value.cut.epoch != self.cut.epoch) return error.SessionLeaseLost;
+        return value;
+    }
+
+    fn logicalKey(self: *const Read, key: []const u8, buffer: []u8) ![]const u8 {
+        const prefix = try record.prefixForGroup(buffer, self.cut.identity.group);
+        if (!std.mem.startsWith(u8, key, prefix)) return error.InvalidTransactionSessionRecord;
+        return key[prefix.len..];
+    }
+
+    fn get(ptr: *anyopaque, key: []const u8) ![]const u8 {
+        const self = cast(ptr);
+        const a = self.arena.child_allocator;
+        var group: [96]u8 = undefined;
+        const encoded = try wire.encodeBytes(a, try self.logicalKey(key, &group));
+        defer a.free(encoded);
+        const value = try self.query(a, .{ .get = encoded });
+        defer value.deinit();
+        const entry = value.value.entry orelse return error.NotFound;
+        if (!std.mem.eql(u8, entry.key, encoded)) return error.InvalidTransactionSessionRecord;
+        return wire.decodeBytes(self.arena.allocator(), entry.value, record.max_bytes + record.max_receipt_growth);
+    }
+
+    fn count(ptr: *anyopaque, prefix: []const u8) !u64 {
+        const self = cast(ptr);
+        const a = self.arena.child_allocator;
+        var group: [96]u8 = undefined;
+        const encoded = try wire.encodeBytes(a, try self.logicalKey(prefix, &group));
+        defer a.free(encoded);
+        const value = try self.query(a, .{ .count = encoded });
+        defer value.deinit();
+        return value.value.count orelse error.InvalidTransactionSessionRecord;
+    }
+
+    fn cursor(a: A, ptr: *anyopaque) !erased.Cursor {
+        const result = try a.create(Cursor);
+        result.* = .{ .read = cast(ptr), .arena = .init(a) };
+        _ = result.read.refs.fetchAdd(1, .monotonic);
+        return .{ .allocator = a, .ptr = result, .vtable = &Cursor.vtable };
+    }
+};
+
+const Cursor = struct {
+    read: *Read,
+    arena: std.heap.ArenaAllocator,
+    current: ?[]const u8 = null,
+    keys_only: bool = false,
+
+    const vtable: erased.Cursor.VTable = .{
+        .close = close,
+        .first = first,
+        .last = last,
+        .next = next,
+        .prev = prev,
+        .seek_at_or_after = after,
+        .seek_at_or_before = before,
+        .set_keys_only = setKeysOnly,
+    };
+
+    fn cast(ptr: *anyopaque) *Cursor {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn close(a: A, ptr: *anyopaque) void {
+        const self = cast(ptr);
+        Read.abort(self.read.arena.child_allocator, self.read);
+        self.arena.deinit();
+        a.destroy(self);
+    }
+
+    fn seek(self: *Cursor, start: ?[]const u8, reverse: bool, exclusive: bool) !?erased.Entry {
+        const a = self.arena.child_allocator;
+        var group: [96]u8 = undefined;
+        const prefix = try record.prefixForGroup(&group, self.read.cut.identity.group);
+        const position = if (start) |key| position: {
+            if (std.mem.startsWith(u8, key, prefix)) break :position try wire.encodeBytes(a, key[prefix.len..]);
+            const before_group = std.mem.order(u8, key, prefix) == .lt;
+            if (reverse == before_group) {
+                self.current = null;
+                return null;
+            }
+            break :position null;
+        } else null;
+        defer if (position) |value| a.free(value);
+        const response = try self.read.query(a, .{ .scan = .{ .start = position, .reverse = reverse, .exclusive = exclusive, .keys_only = self.keys_only } });
+        defer response.deinit();
+        _ = self.arena.reset(.retain_capacity);
+        self.current = null;
+        const entry = response.value.entry orelse return null;
+        const scratch = self.arena.allocator();
+        const logical = try wire.decodeBytes(scratch, entry.key, 512);
+        const key = try record.keyAlloc(scratch, self.read.cut.identity.group, logical);
+        const value = try wire.decodeBytes(scratch, entry.value, record.max_bytes + record.max_receipt_growth);
+        self.current = key;
+        return .{ .key = key, .value = value };
+    }
+
+    fn first(ptr: *anyopaque) !?erased.Entry {
+        return cast(ptr).seek(null, false, false);
+    }
+    fn last(ptr: *anyopaque) !?erased.Entry {
+        return cast(ptr).seek(null, true, false);
+    }
+    fn next(ptr: *anyopaque) !?erased.Entry {
+        const self = cast(ptr);
+        return self.seek(self.current orelse return null, false, true);
+    }
+    fn prev(ptr: *anyopaque) !?erased.Entry {
+        const self = cast(ptr);
+        return self.seek(self.current orelse return null, true, true);
+    }
+    fn after(ptr: *anyopaque, key: []const u8) !?erased.Entry {
+        return cast(ptr).seek(key, false, false);
+    }
+    fn before(ptr: *anyopaque, key: []const u8) !?erased.Entry {
+        return cast(ptr).seek(key, true, false);
+    }
+    fn setKeysOnly(ptr: *anyopaque) void {
+        cast(ptr).keys_only = true;
+    }
+};
+
+test "remote transaction sessions share commits and reject stale read cuts" {
+    const Fixture = struct {
+        store: *erased.Store,
+        const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
+
+        fn call(ptr: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(request.setting_admin);
+            switch (input) {
+                .transaction_session_read => |query| {
+                    var txn = try self.store.beginRead();
+                    defer txn.abort();
+                    return wire.read(a, &txn, identity, query);
+                },
+                .transaction_session_compare => |compare_value| {
+                    try std.testing.expectEqualDeep(identity, compare_value.identity);
+                    const bytes = try wire.decodeBytes(a, compare_value.frame, record.max_bytes);
+                    defer a.free(bytes);
+                    var txn = try self.store.beginWrite();
+                    errdefer txn.abort();
+                    const matched = try record.apply(&txn, a, identity.group, bytes);
+                    try txn.commit();
+                    return a.dupe(u8, if (matched) "true" else "false");
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "metadata" });
+    defer physical.deinit();
+    var fixture: Fixture = .{ .store = &physical };
+    const source: Runtime.Source = .{ .ptr = &fixture, .call = Fixture.call };
+    var first: Runtime = undefined;
+    first.init(a, source);
+    defer first.deinit();
+    var second: Runtime = undefined;
+    second.init(a, source);
+    defer second.deinit();
+
+    var old_read = try second.store.beginRead();
+    defer old_read.abort();
+    var write = try first.store.beginWrite();
+    {
+        errdefer write.abort();
+        try write.put("receipt", "\x00\x80\xff");
+        try write.commit();
+    }
+    try std.testing.expectError(error.SessionLeaseLost, old_read.get("receipt"));
+    var current = try second.store.beginRead();
+    defer current.abort();
+    try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
+    var ordered = try current.openCursor();
+    defer ordered.close();
+    try std.testing.expectEqualStrings("receipt", (try ordered.last()).?.key);
+    try std.testing.expect((try ordered.prev()) == null);
+}

@@ -3514,7 +3514,7 @@ pub fn callGraphPreparation(svc: anytype, alloc: std.mem.Allocator, context: ope
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
-        .restore_worker_apply => error.UnsupportedOperation,
+        .restore_worker_apply, .transaction_session_read, .transaction_session_compare => error.UnsupportedOperation,
         .sql_population_lineage => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();

@@ -54,6 +54,7 @@ pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecor
 pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
     const document_views = topology_protocol.sql_document_view_indexes_version;
     return switch (command) {
+        .apply_transaction_sessions => topology_protocol.transaction_sessions_version,
         .apply_system_catalog => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;
@@ -78,6 +79,8 @@ pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
 pub fn topologyActivationDecoder(version: u16) ?u16 {
     return if (version <= table_topology_version)
         0
+    else if (version == topology_protocol.transaction_sessions_version)
+        version
     else if (version <= restore_topology_version)
         restore_activation_decoder_version
     else switch (version) {
@@ -294,6 +297,28 @@ pub fn Group(comptime Peer: type) type {
                 .index = index,
                 .prefix = try self.peer.log.prefixHash(index),
             };
+        }
+
+        /// Match the session CAS in the same applied cut that authorizes its
+        /// successor slot. A competing writer invalidates that cut before
+        /// this command can be chosen.
+        pub fn captureSessionCompare(self: *Self, a: std.mem.Allocator, record: @import("transaction_session_record.zig").Record, matched: *bool) !ReadCut {
+            const sessions = @import("transaction_session_record.zig");
+            const Capture = struct {
+                store: *storage.ApplyStore,
+                alloc: std.mem.Allocator,
+                group: u64,
+                command: sessions.Record,
+                result: *bool,
+
+                pub fn open(capture: *@This(), _: u64) !void {
+                    var txn = try capture.store.openSessionRead(capture.alloc, capture.group);
+                    defer txn.abort();
+                    capture.result.* = try sessions.matches(&txn, capture.alloc, capture.group, capture.command);
+                }
+            };
+            var capture: Capture = .{ .store = self.store, .alloc = a, .group = self.peer.log.config.group, .command = record, .result = matched };
+            return self.captureReadCut(&capture);
         }
 
         /// Retire one previous read layout after every current host reports

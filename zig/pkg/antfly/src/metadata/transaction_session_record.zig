@@ -283,67 +283,82 @@ pub fn receiptSplice(a: std.mem.Allocator, previous: []const u8, replacement: []
     return try std.mem.concat(a, u8, &.{ &header, replacement[0..new_offset], replacement[new_offset + shared ..] });
 }
 
-fn expandReceiptSplice(a: std.mem.Allocator, previous: []const u8, patch: []const u8) ![]u8 {
+fn receiptSpliceParts(previous: []const u8, patch: []const u8) ![3][]const u8 {
     const old_offset: usize = std.mem.readInt(u32, patch[0..4], .little);
     const new_offset: usize = std.mem.readInt(u32, patch[4..8], .little);
     const shared: usize = std.mem.readInt(u32, patch[8..12], .little);
     const edits = patch[12..];
     if (old_offset > previous.len or shared > previous.len - old_offset or new_offset > edits.len or
         edits.len +| shared > max_bytes + max_receipt_growth) return error.InvalidTransactionSessionRecord;
-    return std.mem.concat(a, u8, &.{ edits[0..new_offset], previous[old_offset..][0..shared], edits[new_offset..] });
+    return .{ edits[0..new_offset], previous[old_offset..][0..shared], edits[new_offset..] };
+}
+
+pub fn readEpoch(txn: anytype, a: std.mem.Allocator, group: u64) !u64 {
+    const key = try keyAlloc(a, group, epoch_key);
+    defer a.free(key);
+    return if (try optionalGet(txn, key)) |value| blk: {
+        if (value.len != 8) return error.InvalidTransactionSessionRecord;
+        break :blk std.mem.readInt(u64, value[0..8], .little);
+    } else 0;
+}
+
+const ChangeSummary = struct {
+    supplied_count: bool = false,
+    writes_count: bool = false,
+    membership_changed: bool = false,
+};
+
+fn match(txn: anytype, a: std.mem.Allocator, group: u64, record: Record, epoch: u64, comptime preview: bool) !?ChangeSummary {
+    if (record.scan_epoch) |expected| if (expected != epoch) return null;
+    var summary: ChangeSummary = .{};
+    for (record.changes) |change| {
+        const key = try keyAlloc(a, group, change.key);
+        defer a.free(key);
+        if (std.mem.eql(u8, change.key, count_key)) {
+            summary.supplied_count = true;
+            summary.writes_count = change.value != null;
+        }
+        if (std.mem.startsWith(u8, change.key, session_prefix) and (change.expected == null) != (change.value == null)) summary.membership_changed = true;
+        // CAS always uses the canonical bytes, including on replicas whose
+        // derived watermark was last maintained by a different binary.
+        const actual = try optionalGet(txn, key);
+        if (change.expected) |expected| {
+            const current = actual orelse return null;
+            if (change.expected_is_digest) {
+                var digest: [Digest.digest_length]u8 = undefined;
+                Digest.hash(current, &digest, .{});
+                if (!std.mem.eql(u8, &digest, expected)) return null;
+            } else if (!std.mem.eql(u8, current, expected)) return null;
+            if (preview and change.value_is_splice) _ = try receiptSpliceParts(current, change.value.?);
+        } else if (actual != null) return null;
+    }
+    return summary;
+}
+
+pub fn matches(txn: anytype, a: std.mem.Allocator, group: u64, record: Record) !bool {
+    return (try match(txn, a, group, record, try readEpoch(txn, a, group), true)) != null;
 }
 
 pub fn apply(txn: anytype, a: std.mem.Allocator, group: u64, bytes: []const u8) !bool {
     const record = try decode(a, bytes);
     defer a.free(record.changes);
+    const epoch = try readEpoch(txn, a, group);
+    const summary = (try match(txn, a, group, record, epoch, false)) orelse return false;
+    if (record.changes.len == 0) return true;
     const epoch_physical = try keyAlloc(a, group, epoch_key);
     defer a.free(epoch_physical);
-    const raw_epoch = txn.get(epoch_physical) catch |err| switch (err) {
-        error.NotFound => null,
-        else => return err,
-    };
-    const epoch = if (raw_epoch) |value| blk: {
-        if (value.len != 8) return error.InvalidTransactionSessionRecord;
-        break :blk std.mem.readInt(u64, value[0..8], .little);
-    } else 0;
-    if (record.scan_epoch) |expected| if (expected != epoch) return false;
-    var supplied_count = false;
-    var writes_count = false;
-    var membership_changed = false;
-    for (record.changes) |change| {
-        const key = try keyAlloc(a, group, change.key);
-        defer a.free(key);
-        const is_count = std.mem.eql(u8, change.key, count_key);
-        if (is_count) {
-            supplied_count = true;
-            writes_count = change.value != null;
-        }
-        if (std.mem.startsWith(u8, change.key, session_prefix) and (change.expected == null) != (change.value == null)) membership_changed = true;
-        // CAS always uses the canonical bytes, including on replicas whose
-        // derived watermark was last maintained by a different binary.
-        const actual = try optionalGet(txn, key);
-        if (change.expected) |expected| {
-            const current = actual orelse return false;
-            if (change.expected_is_digest) {
-                var digest: [Digest.digest_length]u8 = undefined;
-                Digest.hash(current, &digest, .{});
-                if (!std.mem.eql(u8, &digest, expected)) return false;
-            } else if (!std.mem.eql(u8, current, expected)) return false;
-        } else if (actual != null) return false;
-    }
-    if (record.changes.len == 0) return true;
     const next = std.math.add(u64, epoch, 1) catch return error.InvalidTransactionSessionRecord;
     const marker_key = try keyAlloc(a, group, watermark_key);
     defer a.free(marker_key);
     const gen = (try generation(txn, marker_key, epoch)) orelse next;
     const count_stamp = try keyAlloc(a, group, count_watermark);
     defer a.free(count_stamp);
-    const carry_count = !supplied_count and !membership_changed and try countIsCurrent(txn, a, group, epoch);
+    const carry_count = !summary.supplied_count and !summary.membership_changed and try countIsCurrent(txn, a, group, epoch);
     for (record.changes) |change| {
         const key = try keyAlloc(a, group, change.key);
         defer a.free(key);
         const expanded = if (change.value_is_splice)
-            try expandReceiptSplice(a, (try optionalGet(txn, key)) orelse return error.InvalidTransactionSessionRecord, change.value.?)
+            try std.mem.concat(a, u8, &(try receiptSpliceParts((try optionalGet(txn, key)) orelse return error.InvalidTransactionSessionRecord, change.value.?)))
         else
             null;
         defer if (expanded) |bytes_owned| a.free(bytes_owned);
@@ -371,7 +386,7 @@ pub fn apply(txn: anytype, a: std.mem.Allocator, group: u64, bytes: []const u8) 
     std.mem.writeInt(u64, marker[8..16], gen, .little);
     try txn.put(epoch_physical, marker[0..8]);
     try txn.put(marker_key, &marker);
-    if (writes_count or carry_count) try txn.put(count_stamp, marker[0..8]);
+    if (summary.writes_count or carry_count) try txn.put(count_stamp, marker[0..8]);
     return true;
 }
 test "replicated session records preserve binary values and reject malformed changes" {
@@ -451,6 +466,9 @@ test "replicated session compare and set rejects lost updates and scan phantoms 
     const physical_session_key = try keyAlloc(a, 7, session_key);
     defer a.free(physical_session_key);
     try map.put(physical_session_key, old_plan);
+    const invalid_patch = @as([12]u8, @splat(0xff));
+    const invalid_change: Change = .{ .key = session_key, .expected = &digest, .value = &invalid_patch, .expected_is_digest = true, .value_is_splice = true };
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, matches(&map, a, 7, .{ .changes = &.{invalid_change} }));
     const spliced = try encode(a, .{ .changes = &.{.{ .key = session_key, .expected = &digest, .value = patch, .expected_is_digest = true, .value_is_splice = true }} });
     defer a.free(spliced);
     try std.testing.expectEqual(@as(u8, 4), spliced[0]);

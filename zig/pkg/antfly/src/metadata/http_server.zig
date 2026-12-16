@@ -103,9 +103,61 @@ fn systemCatalogServiceCall(comptime Service: type) *const fn (*anyopaque, std.m
             var native = context;
             native.deadline_ns = (api_table_catalog.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
             native.deadline_io = null;
+            if (comptime Service == service.MetadataHttpService) {
+                switch (input) {
+                    .transaction_session_read, .transaction_session_compare => return transactionSessionCall(svc, alloc, native, input),
+                    else => {},
+                }
+            }
             return system_catalog_operations.call(svc, alloc, native, input);
         }
     }.call;
+}
+
+fn transactionSessionCall(svc: *service.MetadataHttpService, a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+    if (!request.setting_admin) return error.Forbidden;
+    const wire = @import("transaction_session_wire.zig");
+    const catalog = try svc.catalogIdentity();
+    const identity: wire.Identity = .{ .group = catalog.metadata_group_id, .incarnation = catalog.metadata_incarnation };
+    switch (call) {
+        .transaction_session_read => |query| {
+            if (query.cut == null) try svc.ensureSessionLinearizableRead(request);
+            try request.ensureActive();
+            const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
+            var txn = try projected.openSessionRead(a, identity.group);
+            defer txn.abort();
+            return wire.read(a, &txn, identity, query);
+        },
+        .transaction_session_compare => |compare| {
+            if (!std.meta.eql(compare.identity, identity)) return error.CatalogGenerationChanged;
+            const record = @import("transaction_session_record.zig");
+            const frame = try wire.decodeBytes(a, compare.frame, wire.max_compare_bytes);
+            defer a.free(frame);
+            const changes = try record.decode(a, frame);
+            defer a.free(changes.changes);
+            try svc.ensureSessionLinearizableRead(request);
+            {
+                const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
+                var txn = try projected.openSessionRead(a, identity.group);
+                defer txn.abort();
+                if (!try record.matches(&txn, a, identity.group, changes)) return a.dupe(u8, "false");
+            }
+            const command: @import("storage/mod.zig").TransitionCommand = .{ .apply_transaction_sessions = frame };
+            const version = try service.transitionRequiredCoordinatedDecoderVersion(a, command);
+            _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, version);
+            const term = (try svc.localSessionLeadershipTerm(request)) orelse return error.NotLeader;
+            const accepted = try a.dupe(u8, "true");
+            errdefer a.free(accepted);
+            const rejected = try a.dupe(u8, "false");
+            errdefer a.free(rejected);
+            var submitted = false;
+            const applied = svc.proposeSessionCommandObserved(frame, term, &submitted, request) catch |err|
+                return if (submitted) error.MetadataMutationOutcomeUnknown else err;
+            a.free(if (applied) rejected else accepted);
+            return if (applied) accepted else rejected;
+        },
+        else => unreachable,
+    }
 }
 
 fn systemCatalogIdentityCall(comptime Service: type) *const fn (*anyopaque) anyerror!metadata_api.CatalogIdentity {
@@ -2410,7 +2462,7 @@ pub const MetadataHttpServer = struct {
         }
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_committed);
         try ctx.setHeader("content-type", input.responseContentType());
-        if (input.isSchemaValidationCall()) try ctx.setHeader("cache-control", "no-store");
+        if (input.isSchemaValidationCall() or input == .transaction_session_read) try ctx.setHeader("cache-control", "no-store");
         _ = ctx.response.body(response);
         return ctx.response.build();
     }
@@ -6149,6 +6201,16 @@ fn expectCatalogAdministrativeGrants(calls: []const @import("../system_catalog/s
         try std.testing.expectEqual(before + 1, fixture.calls);
         try std.testing.expectEqual(reads + @as(usize, if (call.isMutation()) 0 else 2), fixture.identity_reads);
     }
+}
+
+test "transaction session catalog access requires a body-bound administrative grant" {
+    try expectCatalogAdministrativeGrants(&.{
+        .{ .transaction_session_read = .{ .selection = .epoch } },
+        .{ .transaction_session_compare = .{
+            .identity = .{ .group = 1, .incarnation = @splat('1') },
+            .frame = "c2Vzc2lvbg",
+        } },
+    });
 }
 
 test "sequence catalog HTTP grants bind exact bodies and keep status reads nonmutating" {

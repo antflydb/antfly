@@ -268,6 +268,8 @@ pub const Call = union(enum) {
     resolve_many: ResolveMany,
     sql_view_mutate: @import("views.zig").Request,
     sql_prepared_read: @import("prepared_transactions.zig").Read,
+    transaction_session_read: @import("../metadata/transaction_session_wire.zig").Read,
+    transaction_session_compare: @import("../metadata/transaction_session_wire.zig").Compare,
     sql_lock_read: @import("lock_authority.zig").Query,
     sql_lock_mutate: @import("lock_authority.zig").Request,
     sql_lock_outcome: @import("lock_authority.zig").Request,
@@ -434,6 +436,7 @@ pub const Call = union(enum) {
 
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
+            .transaction_session_read, .transaction_session_compare => true,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
@@ -527,6 +530,8 @@ pub const Call = union(enum) {
     }
 
     pub fn isMutation(self: @This()) bool {
+        if (self == .transaction_session_read) return false;
+        if (self == .transaction_session_compare) return true;
         if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
         if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .restore_worker_apply) return true;

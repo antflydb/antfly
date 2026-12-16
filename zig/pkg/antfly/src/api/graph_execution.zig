@@ -377,6 +377,7 @@ pub fn httpStatus(err: anyerror) u16 {
         error.CatalogNotFound, error.TableNotFound, error.IndexNotFound => 404,
         error.GraphCycle, error.CatalogGenerationChanged, error.SchemaVersionChanged, error.RowPolicyCatalogChanged, error.CypherTransactionConflict, error.CypherWriteRequestAlreadyUsed => 409,
         error.GraphConstraintCapacity, error.GraphConstraintNotReady, error.GraphConstraintBusy => 503,
+        error.UnknownGroup, error.SessionLeaseLost => 503,
         error.StorageOwnerAdmissionPending, error.CatalogRoutingSnapshotTimeout, error.DocIdentityNamespaceMismatch, error.IndexRebuilding, error.PrivacyPending, error.PrivacyStale, error.PrivacyPublicationPending, error.PrivacyInspectionFailed, error.PrivacyReadFenceUnavailable, error.EnrichmentRetryInProgress, error.CypherSnapshotRequired, error.CypherSnapshotNotReady, error.ReadUnavailable, error.NotLeader, error.LeaderUnavailable, error.ReadIndexTimeout, error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.StorageBusy, error.RetainedReadRestartRequired, error.GroupLeaderUnavailable, error.Backpressured, error.ConnectionResetByPeer, error.ConnectionRefused, error.ConnectionTimedOut, error.Timeout => 503,
         error.OutOfMemory, error.CypherResponseTooLarge, error.CypherMemoryBudgetExceeded, error.CypherAnchorBudgetExceeded, error.CypherEdgeBudgetExceeded, error.CypherStateBudgetExceeded, error.SqlWriteCapacityUnavailable, error.SessionLimitExceeded => 429,
         error.SessionRecordTooLarge, error.TransactionTooLarge => 413,
@@ -404,6 +405,8 @@ pub fn errorMessage(err: anyerror, outcome: WriteOutcome) []const u8 {
         error.GraphConstraintCapacity => "Graph validation exceeded its work budget.",
         error.GraphConstraintNotReady, error.GraphConstraintBusy => "Graph validation is temporarily unavailable.",
         error.CypherTransactionConflict => "The write was aborted because its read set changed. Run a new statement with a new write request ID.",
+        error.UnknownGroup => "A graph shard is temporarily unavailable. Check graph readiness and try again after its replicas become available.",
+        error.SessionLeaseLost => "The transaction receipt changed during execution. Check its status and try again.",
         error.StorageOwnerAdmissionPending, error.CatalogRoutingSnapshotTimeout, error.DocIdentityNamespaceMismatch, error.IndexRebuilding, error.PrivacyPending, error.PrivacyStale, error.PrivacyPublicationPending, error.PrivacyInspectionFailed, error.PrivacyReadFenceUnavailable, error.EnrichmentRetryInProgress, error.CypherSnapshotRequired, error.CypherSnapshotNotReady, error.ReadUnavailable, error.NotLeader, error.LeaderUnavailable, error.ReadIndexTimeout, error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.StorageBusy, error.RetainedReadRestartRequired, error.GroupLeaderUnavailable, error.Backpressured, error.ConnectionResetByPeer, error.ConnectionRefused, error.ConnectionTimedOut, error.Timeout => "A coherent graph read is temporarily unavailable. Check graph readiness and try again after the owners become available.",
         error.CypherValueDepthExceeded => "A computed or input value exceeds 64 nesting levels. Reduce nested list or map construction.",
         error.CypherResponseTooLarge => "The result exceeds the response limit. Reduce RETURN data or add a smaller LIMIT.",
@@ -414,6 +417,11 @@ pub fn errorMessage(err: anyerror, outcome: WriteOutcome) []const u8 {
         error.MissingCypherParameter, error.InvalidCypherParameters => "Provide every query parameter using the supported parameter object or typed parameter format.",
         else => @errorName(err),
     };
+}
+
+test "Cypher reports unmounted shards and changing receipts as unavailable" {
+    try std.testing.expectEqual(@as(u16, 503), httpStatus(error.UnknownGroup));
+    try std.testing.expectEqual(@as(u16, 503), httpStatus(error.SessionLeaseLost));
 }
 
 test "Cypher write releases retained owner reads before commit and cleanup is idempotent" {

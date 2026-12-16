@@ -331,12 +331,12 @@ def _verify_cypher_mutations(cluster, *, contract, preexisting_producers=False):
     assert f"Authenticated Cypher {contract} contract passed" in result.stdout
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_across_replicated_owner_nodes(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    endpoint = f"{leader.scheme}://{leader.hostname}:{leader.port}"
+    endpoint = _cypher_public_endpoint(cluster)
     script = Path(__file__).resolve().parents[2] / "scripts" / "verify_cypher_http.py"
     receipt_file = cluster.root / "cypher-write-receipt.json"
     result = subprocess.run(
@@ -435,31 +435,30 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
                 return result
             except urllib.error.HTTPError as error:
                 assert error.code == 503 and time.monotonic() < deadline, (
-                    base,
-                    error.code,
-                    error.read().decode(),
-                    cluster.debug_logs(),
+                    f"{base} {error.code} {error.read().decode()}\n{cluster.debug_logs()}"
                 )
             except (TimeoutError, ConnectionError):
                 assert time.monotonic() < deadline, (base, cluster.debug_logs())
             time.sleep(0.1)
 
-    # Reads must work on every metadata replica, without routing to an owner.
-    for base in cluster.metadata_admin_urls:
-        receipt(base)
+    if cluster.backend == "quepaxa":
+        receipt_urls = cluster.data_urls
+    else:
+        receipt_urls = cluster.metadata_admin_urls
+    for url in receipt_urls:
+        receipt(url)
 
-    owner_index = cluster.metadata_admin_ports.index(leader.port)
+    owner_index = _metadata_work_owner_index(cluster)
     owner = cluster.metadata_procs[owner_index]
     owner.kill()
     owner.wait(timeout=15)
-    for index, base in enumerate(cluster.metadata_admin_urls):
-        if index != owner_index:
-            receipt(base)
+    for index, url in enumerate(receipt_urls):
+        if cluster.backend == "quepaxa" or index != owner_index:
+            receipt(url)
 
-    # A committed request ID is globally reserved after leader failover, even
-    # when submitted against a different graph and the original table is gone.
-    new_leader = urlsplit(cluster.metadata_leader_public_url())
-    base = f"{new_leader.scheme}://{new_leader.hostname}:{new_leader.port}"
+    # A committed request ID is globally reserved after metadata failover,
+    # including on a different graph after the original table is removed.
+    base = _cypher_public_endpoint(cluster)
     table = "cypher_failover_" + uuid.uuid4().hex
     graph = table + "_graph"
     created_table = created_graph = False
@@ -538,8 +537,8 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
     cluster.restart_crashed_node(
         metadata=True, index=owner_index, startup_timeout_s=120.0
     )
-    for base in cluster.metadata_admin_urls:
-        receipt(base)
+    for url in receipt_urls:
+        receipt(url)
 
 
 @test_backup_restore._replication_backends(auth_enabled=True)
@@ -723,7 +722,7 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
                 assert result["durable"] is True, result
                 break
             assert result.get("disposition") != "aborted", result
-            assert time.monotonic() < deadline, (result, cluster.debug_logs())
+            assert time.monotonic() < deadline, f"{result!r}\n{cluster.debug_logs()}"
             time.sleep(0.2)
         nodes = call(
             f"/graphs/{graph}/query",

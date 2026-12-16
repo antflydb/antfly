@@ -4556,6 +4556,7 @@ pub const ProvisionedTableReadSource = struct {
                 const normalized = @import("read_operational_errors.zig").normalizeDistributedReadTransportError(err);
                 const unavailable = switch (normalized) {
                     error.WriterLocked, error.StorageBusy => error.StorageReadTemporarilyUnavailable,
+                    error.UnknownGroup => error.GroupLeaderUnavailable,
                     error.NotLeader, error.GroupLeaderUnavailable, error.ReadUnavailable, error.Backpressured, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable, error.CypherSnapshotNotReady, error.TopologyChanged => normalized,
                     else => return err,
                 };

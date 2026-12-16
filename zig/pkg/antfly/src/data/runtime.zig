@@ -6704,6 +6704,7 @@ pub const DataServer = struct {
     /// The API kernel opens and owns the native store. Keep its configured
     /// path alive across API reinitialization and release it after API teardown.
     owned_session_store_path: ?[]u8 = null,
+    owned_remote_transaction_sessions: ?@import("../metadata/remote_transaction_sessions.zig").Runtime = null,
     api_server_cfg: antfly.public_api.http_server.ApiHttpServerConfig,
     pgwire_spool_files: ?@import("../serverless/artifacts/fs_store.zig").FsStore = null,
     pgwire_spool_store: ?@import("../serverless/artifacts/store.zig").ArtifactStore = null,
@@ -10125,6 +10126,23 @@ pub const DataServer = struct {
             }
             api_server_cfg.incoming_graph_route_store = &self.owned_incoming_graph_route_store.?;
         }
+        if (api_server_cfg.session_store == null and api_server_cfg.session_store_path == null and
+            self.quepaxa_shards != null and self.remote_metadata != null)
+        {
+            if (self.owned_remote_transaction_sessions == null) {
+                const Sessions = @import("../metadata/remote_transaction_sessions.zig").Runtime;
+                self.owned_remote_transaction_sessions = @as(Sessions, undefined);
+                self.owned_remote_transaction_sessions.?.init(self.alloc, .{
+                    .ptr = self.remote_metadata.?,
+                    .call = RemoteMetadataSource.remoteSystemCatalog,
+                });
+            }
+            api_server_cfg.session_store = &self.owned_remote_transaction_sessions.?.durable;
+            api_server_cfg.session_store_scope = .cluster_shared;
+            api_server_cfg.session_store_path_only = true;
+            api_server_cfg.sql_catalog_session_authority = true;
+            if (api_server_cfg.session_owner_lease_ttl_ns == null) api_server_cfg.session_owner_lease_ttl_ns = 15 * std.time.ns_per_s;
+        }
         // Each distributed API issuer owns connection/session state on its
         // persistent node volume. Listening alone must not leave transactions,
         // prepared resources and session locks dependent on test-only injection.
@@ -10240,6 +10258,8 @@ pub const DataServer = struct {
             if (self.data_raft) |raft| {
                 api_server_cfg.session_executor = raft.host.http_host.request_executor;
                 if (raft.host.http_host.executor) |executor| api_server_cfg.configureDefaultSqlPeerTransport(executor.cfg);
+            } else if (self.owned_remote_transaction_sessions != null) {
+                api_server_cfg.session_executor = try self.distributedReadExecutor();
             }
         }
         api_server_cfg.resource_manager = &self.provisioned_storage.resource_manager;
@@ -14334,6 +14354,7 @@ pub const DataServer = struct {
         if (self.owned_incoming_graph_route_store) |*store| store.deinit();
         if (self.owned_incoming_graph_route_backend) |*backend| backend.close();
         if (self.owned_session_store_path) |path| self.alloc.free(path);
+        if (self.owned_remote_transaction_sessions) |*sessions| sessions.deinit();
         if (self.remote_metadata) |remote_metadata| {
             remote_metadata.deinit();
             self.alloc.destroy(remote_metadata);
@@ -14380,6 +14401,7 @@ pub const DataServer = struct {
         self.owned_incoming_graph_route_store = null;
         self.owned_incoming_graph_route_backend = null;
         self.owned_session_store_path = null;
+        self.owned_remote_transaction_sessions = null;
     }
 
     fn ensureHttpRuntime(self: *DataServer) !*httpx.HttpRuntime {
@@ -24573,7 +24595,10 @@ pub const DataServer = struct {
             .clock = clock,
             .cancellation = if (route.cancellation) |signal| signal.token() else cancellation,
         };
-        var peers = try remote.acquireControlReadGeneration(budget);
+        const fresh_rows = identity == null and req.hasOnlyOrdinaryDocumentEffects();
+        const classify = antfly.public_api.distributed_txn.preDispatchRoutingError;
+        var peers = remote.acquireControlReadGeneration(budget) catch |err|
+            return if (fresh_rows) classify(err, .{}) else err;
         defer peers.release();
         for (0..2) |attempt| {
             if (peers.hasQuePaxaReadRoster(group)) {
@@ -24609,7 +24634,8 @@ pub const DataServer = struct {
             // A placement change can retire every cached target while this
             // request is in flight. Refresh endpoint hints once, retaining
             // the exact route fence and request identity.
-            const refreshed = try remote.refreshControlReadGenerationAfterMiss(peers, budget);
+            const refreshed = remote.refreshControlReadGenerationAfterMiss(peers, budget) catch |err|
+                return if (fresh_rows) classify(err, .{}) else err;
             peers.release();
             peers = refreshed;
         }
@@ -42857,7 +42883,7 @@ const RemoteMetadataSource = struct {
         // backend's source-neutral controls; definition/publication writers
         // and unknown future controls remain conservative even on ambiguity.
         return switch (input) {
-            .sql_lock_mutate, .sql_prepared_mutate, .sql_sequence_counter_mutate, .sql_graph_preparation_admit, .lake_index_lifecycle_mutate, .backup_cohort_write, .restore_coordinator_ack => false,
+            .transaction_session_compare, .sql_lock_mutate, .sql_prepared_mutate, .sql_sequence_counter_mutate, .sql_graph_preparation_admit, .lake_index_lifecycle_mutate, .backup_cohort_write, .restore_coordinator_ack => false,
             // Delivery acceptance/completion write only private source/target
             // inventories and publication owner/head progress. The catalog
             // replacement is a separate publish command; cancellation ACKs

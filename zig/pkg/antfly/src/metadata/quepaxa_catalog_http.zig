@@ -44,6 +44,7 @@ const pg_publication = @import("pg_publication.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 const notification_maintenance = @import("../api/sql/notifications/maintenance.zig");
 const abandoned_temporary = @import("../api/sql/recovery/abandoned_temporary.zig");
+const transaction_sessions = @import("transaction_session_wire.zig");
 
 /// Retry the same immutable command after a lost prefix race. Each attempt
 /// recaptures the projection and reruns the operation's own validation.
@@ -500,6 +501,7 @@ fn AdapterFor(comptime Group: type) type {
                 if (required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
+                    required_version != topology_protocol.transaction_sessions_version and
                     required_version != topology_protocol.index_delivery_version and
                     required_version != topology_protocol.quepaxa_index_receipt_version and
                     required_version != topology_protocol.quepaxa_index_delivery_version and
@@ -1299,6 +1301,27 @@ fn AdapterFor(comptime Group: type) type {
             }
         };
 
+        fn compareTransactionSession(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: transaction_sessions.Compare) ![]u8 {
+            const record = @import("transaction_session_record.zig");
+            const config = session.group.peer.log.config;
+            if (input.identity.group != config.group or !std.meta.eql(config.incarnation, @as(?[32]u8, input.identity.incarnation)))
+                return error.CatalogGenerationChanged;
+            const frame = try transaction_sessions.decodeBytes(a, input.frame, transaction_sessions.max_compare_bytes);
+            defer a.free(frame);
+            const change = try record.decode(a, frame);
+            defer a.free(change.changes);
+            const command: storage.TransitionCommand = .{ .apply_transaction_sessions = frame };
+            try session.ensureSubmissionDecoder(request, topology_protocol.transaction_sessions_version);
+            var matched = false;
+            session.cut = runRequest(Catalog.ReadCut, session.group, request, Group.captureSessionCompare, .{ session.group, a, change, &matched }) catch |err|
+                return readAvailabilityError(err);
+            if (!matched) return a.dupe(u8, "false");
+            const result = try a.dupe(u8, "true");
+            errdefer a.free(result);
+            _ = try transition_commit.apply(session, request, command);
+            return result;
+        }
+
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const reads = @import("../system_catalog/replicated_reads.zig");
             const operations = @import("../system_catalog/operations.zig");
@@ -1311,6 +1334,22 @@ fn AdapterFor(comptime Group: type) type {
             }
             switch (input) {
                 .snapshot => return operations.snapshotJson(&session, a, request),
+                .transaction_session_read => |query| {
+                    if (!request.setting_admin) return error.Forbidden;
+                    // The first read establishes the quorum cut. A continuation
+                    // can serve only the same incarnation and session epoch
+                    // from its pinned local projection.
+                    if (query.cut == null) try read(self, request);
+                    try request.ensureActive();
+                    const config = self.peer.log.config;
+                    var txn = try self.store.openSessionRead(a, config.group);
+                    defer txn.abort();
+                    return transaction_sessions.read(a, &txn, .{ .group = config.group, .incarnation = config.incarnation.? }, query);
+                },
+                .transaction_session_compare => |compare| {
+                    if (!request.setting_admin or request.metadata_work != null) return error.Forbidden;
+                    return retryUnapplied(&session, request, compareTransactionSession, .{ a, request, compare });
+                },
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),

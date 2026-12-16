@@ -5986,6 +5986,8 @@ test "system catalog schema validation client binds exact identity projection fr
 fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call) ?usize {
     const publication = @import("relational_index/publication.zig");
     return switch (input) {
+        .transaction_session_read => @import("transaction_session_wire.zig").max_read_response_bytes,
+        .transaction_session_compare => 64,
         .restore_coordinator_read, .restore_coordinator_apply => @import("restore_staging.zig").max_encoded_bytes,
         .restore_worker_apply => |write| if (write.progress_only) 4096 else @import("restore_staging.zig").max_encoded_bytes,
         .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_ack => 4096,
