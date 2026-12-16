@@ -53,6 +53,7 @@ from recovery.archives import (
     archive_bindings,
     managed_table_inventory,
     match_archive_payload,
+    reconcile_archive_restores,
     recovery_bindings,
     retained_archive_bindings,
 )
@@ -1884,29 +1885,23 @@ def match_s3_restore(pin, audit, copy, sources, now):
 
 
 def match_s3_archives(entry, audit, scan, sources, result, now):
-    remaining = {(row["object_key"], row["version_id"]): row for row in audit["copies"]}
-    count = 0
-    errors = []
-    for pin in entry["archive_recoveries"]:
-        copy = remaining.pop((pin["object_key"], pin["version_id"]), None)
-        if copy is None:
-            errors.append("unexpected or duplicate S3 restore")
-            continue
-        try:
-            archive, lite, receipt = match_s3_restore(pin, audit, copy, sources, now)
-            encryption = receipt["object_encryption"]
-            if scan.receipts is not None:
-                scan.receipts.verified_archive(pin, receipt)
-            version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
-            scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
-            scan.envelope_bindings.extend(recovery_bindings(archive, lite))
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            errors.append(str(error))
-            continue
-        count += 1
+    def verify(pin, copy):
+        archive, lite, receipt = match_s3_restore(pin, audit, copy, sources, now)
+        encryption = receipt["object_encryption"]
+        if scan.receipts is not None:
+            scan.receipts.verified_archive(pin, receipt)
+        version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
+        scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
+        scan.envelope_bindings.extend(recovery_bindings(archive, lite))
+
+    count, errors = reconcile_archive_restores(
+        audit["copies"],
+        entry["archive_recoveries"],
+        provider="S3",
+        identity=lambda row: (row["object_key"], row["version_id"]),
+        verify=verify,
+    )
     result["archive_recovery_count"] = count
-    if remaining:
-        errors.append("missing S3 version restore")
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
 
@@ -1914,37 +1909,20 @@ def match_s3_archives(entry, audit, scan, sources, result, now):
 def match_gcs_archives(entry, audit, scan, sources, result, now):
     # Never let a failed recovery erase known provider or archive dependencies.
     # Restoring a soft-deleted generation requires a distinct provider operation.
-    required = {
-        (copy["name"], copy["generation"]): copy
-        for copy in audit["copies"]
-        if copy["state"] != "soft_deleted"
-    }
-    pins = entry["archive_recoveries"]
+    required = [copy for copy in audit["copies"] if copy["state"] != "soft_deleted"]
     ciphers = set(entry["retiring_archive_ciphers"])
     dependencies = []
-    errors = []
-    if len(required) != len(audit["copies"]):
-        errors.append("soft-deleted GCS generation needs separate recovery")
-    count = 0
-    for pin in pins:
-        copy = required.pop((pin["name"], pin["generation"]), None)
-        if copy is None:
-            errors.append("unexpected or duplicate GCS restore")
-            continue
-        try:
-            archive, retained, lite, receipt = match_gcs_restore(
-                pin, audit, copy, sources, now
-            )
-            if lite is not None:
-                pinned = "key_dependency_version" in entry
-                EnvelopeDependency.read(archive, "afe", required=pinned)
-                EnvelopeDependency.read(lite, "aflite", required=pinned)
-            components = local_components(retained, True)
-            suites = components.ciphers
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            errors.append(str(error))
-            continue
-        count += 1
+
+    def verify(pin, copy):
+        archive, retained, lite, receipt = match_gcs_restore(
+            pin, audit, copy, sources, now
+        )
+        if lite is not None:
+            pinned = "key_dependency_version" in entry
+            EnvelopeDependency.read(archive, "afe", required=pinned)
+            EnvelopeDependency.read(lite, "aflite", required=pinned)
+        components = local_components(retained, True)
+        suites = components.ciphers
         for suite in sorted(suites.intersection(ciphers)):
             dependencies.append(
                 {
@@ -1975,8 +1953,16 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             )
         )
         scan.envelope_bindings.extend(recovery_bindings(archive, lite))
-    if required:
-        errors.append("missing GCS generation restore")
+
+    count, errors = reconcile_archive_restores(
+        required,
+        entry["archive_recoveries"],
+        provider="GCS",
+        identity=lambda row: (row["name"], row["generation"]),
+        verify=verify,
+    )
+    if len(required) != len(audit["copies"]):
+        errors.insert(0, "soft-deleted GCS generation needs separate recovery")
     result["archive_recovery_count"] = count
     if ciphers:
         result["archive_cipher_dependencies"] = dependencies

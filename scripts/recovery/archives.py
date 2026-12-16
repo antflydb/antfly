@@ -281,3 +281,36 @@ def recovery_bindings(archive, lite):
         (("envelope_cipher", lite["sha256"]), lite["envelope_cipher"]),
         (("lite_documents", lite["sha256"]), lite["documents"]),
     )
+
+
+def reconcile_archive_restores(copies, pins, *, provider, identity, verify):
+    """Verify a one-to-one match and preserve evidence from independent copies.
+
+    A duplicate inventory identity is ambiguous even when both rows agree.
+    Exclude it from the verified count and continue with other versions so
+    their known dependencies survive an incomplete recovery drill.
+    """
+    remaining = {}
+    errors = []
+    for copy in copies:
+        key = identity(copy)
+        if key in remaining:
+            errors.append(f"duplicate {provider} inventory identity")
+            remaining[key] = None
+        else:
+            remaining[key] = copy
+    verified = 0
+    for pin in pins:
+        copy = remaining.pop(identity(pin), None)
+        if copy is None:
+            errors.append(f"unexpected or duplicate {provider} restore")
+            continue
+        try:
+            verify(pin, copy)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            errors.append(str(error))
+        else:
+            verified += 1
+    if remaining:
+        errors.append(f"missing {provider} restore")
+    return verified, errors

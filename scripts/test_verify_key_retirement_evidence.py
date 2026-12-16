@@ -7201,3 +7201,45 @@ def test_standalone_retained_archives_replay_pinned_audits(
         assert result["fleet"]["backup_recovery"]["copy_count"] == 3
         assert "voter_recovery" not in result["fleet"]
         assert manifest_scopes(result).keys() == selected
+
+
+@pytest.mark.parametrize(
+    "match,fields",
+    [
+        (evidence.match_gcs_archives, ("name", "generation")),
+        (evidence.match_s3_archives, ("object_key", "version_id")),
+    ],
+)
+def test_duplicate_cloud_copy_cannot_be_verified(match, fields):
+    row = {fields[0]: "backup", fields[1]: "1", "state": "live"}
+    entry = {"archive_recoveries": [row], "retiring_archive_ciphers": []}
+    result = {}
+    match(entry, {"copies": [row, dict(row)]}, None, [], result, None)
+    assert result["archive_recovery_count"] == 0
+    assert result["status"] == evidence.UNVERIFIED
+    assert "inventory identity" in result["reason"]
+
+
+def test_archive_reconciliation_keeps_independent_evidence():
+    verified = []
+
+    def verify(pin, copy):
+        if pin == 1:
+            raise ValueError("stale receipt")
+        verified.append(copy)
+
+    count, errors = evidence.reconcile_archive_restores(
+        [1, 2, 3, 4, 4],
+        [1, 2, 2, 4],
+        provider="fixture",
+        identity=lambda value: value,
+        verify=verify,
+    )
+    assert verified == [2] and count == 1
+    assert errors == [
+        "duplicate fixture inventory identity",
+        "stale receipt",
+        "unexpected or duplicate fixture restore",
+        "unexpected or duplicate fixture restore",
+        "missing fixture restore",
+    ]
