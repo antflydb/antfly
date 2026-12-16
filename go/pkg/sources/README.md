@@ -1429,3 +1429,9 @@ Runtimes implement the optional `management.DeclarationBackend`; older runtimes
 may return the full source view. Status commands continue to request readiness.
 Opaque connector config rejects `management.ReservedSourceConfigFields()` in both
 manifest preflight and the shared HTTP handler.
+
+### Delegated search
+
+Hosts can use `ViewerIndexedTarget` with a request-scoped `ViewerAuthorizer`
+for provider-managed permissions. See the [viewer authorization contract](../../../docs/design/collaboration-sources.md#viewer-authorization-for-shared-drive-indexes)
+for host obligations, Google Drive and Microsoft 365 support, and query limits.

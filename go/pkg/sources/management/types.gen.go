@@ -681,6 +681,8 @@ type NativeIndexDeclaration struct {
 
 // Permissions defines model for Permissions.
 type Permissions struct {
+	// Mode Omit for static readers. provider requires delegated per-item authorization with public false and no readers.
+	Mode    string   `json:"mode,omitempty,omitzero"`
 	Public  bool     `json:"public"`
 	Readers []string `json:"readers"`
 }
@@ -740,6 +742,8 @@ type RankedCatalog struct {
 
 // RankedHit defines model for RankedHit.
 type RankedHit struct {
+	// ActivityAt Optional provider activity time as RFC 3339 or an all-day calendar date (YYYY-MM-DD). Never the indexing time.
+	ActivityAt  string   `json:"activity_at,omitempty,omitzero"`
 	ItemId      string   `json:"item_id"`
 	Probability *float64 `json:"probability,omitempty"`
 	Snippet     string   `json:"snippet,omitempty,omitzero"`

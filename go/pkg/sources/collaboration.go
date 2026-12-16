@@ -34,14 +34,15 @@ import (
 // CollaborationConfig selects one independently shared source on a reusable
 // connection. A Workspace connection can back many Drive, mail and calendar sources.
 type CollaborationConfig struct {
-	SiteID          string   `json:"site_id,omitempty"`
-	DriveID         string   `json:"drive_id,omitempty"`
-	FolderItemID    string   `json:"folder_item_id,omitempty"`
-	SourceURL       string   `json:"source_url,omitempty"`
-	Suffixes        []string `json:"suffixes,omitempty"`
-	Patterns        []string `json:"patterns,omitempty"`
-	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
-	MaxObjects      int      `json:"max_objects,omitempty"`
+	Permissions     *Permissions `json:"permissions,omitempty"`
+	SiteID          string       `json:"site_id,omitempty"`
+	DriveID         string       `json:"drive_id,omitempty"`
+	FolderItemID    string       `json:"folder_item_id,omitempty"`
+	SourceURL       string       `json:"source_url,omitempty"`
+	Suffixes        []string     `json:"suffixes,omitempty"`
+	Patterns        []string     `json:"patterns,omitempty"`
+	ExcludePatterns []string     `json:"exclude_patterns,omitempty"`
+	MaxObjects      int          `json:"max_objects,omitempty"`
 	preview         bool
 	tokens          map[string]string
 	Resource        string   `json:"resource,omitempty"`

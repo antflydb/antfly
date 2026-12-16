@@ -199,11 +199,12 @@ func TestFederationBoundedAndCanceled(t *testing.T) {
 }
 
 func TestFederationNativeProjectionAndFusion(t *testing.T) {
-	raw := []byte(`{"responses":[{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_id":"k","hierarchy":{"matches":[{"_source":{"$":"original text"}}]},"_source":{"source":{"uri":"gdrive://doc","path":"ADR"},"metadata":{"ignored":"secret"}}}]}}],"source_search":{"consistency":"retained_snapshot"}}`)
+	raw := []byte(`{"responses":[{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_id":"k","hierarchy":{"matches":[{"_source":{"$":"original text"}}]},"_source":{"source":{"uri":"gdrive://doc","path":"ADR"},"metadata":{"ignored":"secret","resource":"gmail","internal_date":"1704067200000"}}}]}}],"source_search":{"consistency":"retained_snapshot"}}`)
 	page, err := indexedPage(raw, SearchRequest{Limit: 1, Mode: "full_text"}, nil, "content.text")
 	require.NoError(t, err)
 	require.True(t, page.Truncated)
 	require.Equal(t, "ADR", page.Hits[0].Title)
+	require.Equal(t, "2024-01-01T00:00:00Z", page.Hits[0].ActivityAt)
 	require.Equal(t, "original text", page.Hits[0].Snippet)
 	require.Equal(t, "gdrive://doc", page.Hits[0].Uri)
 	a := management.RankedHit{ItemId: "1", SourceId: "a"}
@@ -395,4 +396,16 @@ func TestFederationRequiredGrantBeforeInference(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, out.Hits)
 	require.Zero(t, calls.Load())
+}
+
+func TestActivityTime(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"m":{"resource":"calendar","start":{"date":"2026-01-03"}}}`:              "2026-01-03",
+		`{"m.resource":"calendar","m.start.dateTime":"2026-01-03T06:00:00-08:00"}`: "2026-01-03T14:00:00Z",
+		`{"m":{"resource":"drive","modified_at":"2026-01-03T06:00:00Z"}}`:          "2026-01-03T06:00:00Z",
+		`{"m":{"resource":"drive","modified_at":"private text"}}`:                  "",
+		`{"m":{"resource":"gmail","internal_date":"99999999999999999"}}`:           "",
+	} {
+		require.Equal(t, want, activityTime([]byte(raw), "m"))
+	}
 }
