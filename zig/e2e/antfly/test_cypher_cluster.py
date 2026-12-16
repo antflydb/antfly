@@ -541,7 +541,7 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
         receipt(url)
 
 
-@test_backup_restore._replication_backends(auth_enabled=True)
+@test_backup_restore._replication_backends(auth_enabled=True, data_voters=4)
 def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
     three_by_three_backup_cluster, progressive_openai_embedder
 ):
@@ -554,6 +554,7 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         "visibility replacement 0": [0.0, 0.0, 1.0],
         "visibility replacement 1": [0.8, 0.0, 0.6],
         "visibility replacement 2": [0.0, 0.8, 0.6],
+        "visibility replacement 3": [0.8, 0.0, -0.6],
     }
 
     def vector(text):
@@ -621,8 +622,17 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         return json.loads(content) if content else None
 
     try:
-        call(f"/tables/{table}", {"num_shards": 2})
+        created = call(f"/tables/{table}", {"num_shards": 2})
         created_table = True
+        cluster.table_ids[table] = int(created["table_id"])
+        # Each shard has three replicas and four available ingress nodes.
+        # The direct batch loop therefore includes an ingress without a mount.
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=2, replica_count=3
+            ),
+            timeout_s=60,
+        ), cluster.debug_logs()
         call(
             f"/tables/{table}/indexes/semantic_idx",
             {

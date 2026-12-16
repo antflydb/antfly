@@ -20598,14 +20598,16 @@ pub const DataServer = struct {
             try cancellation.check();
             return;
         }
+        const waits_for_projection = req.sync_level == .full_index or req.sync_level == .enrichments;
         if (self.quepaxa_shards) |host| switch (host.route(fence.route.group_id)) {
             .mounted => |table_host| {
-                if ((req.sync_level == .full_index or req.sync_level == .enrichments) and
+                if (waits_for_projection and
                     try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null, .projection_owner)) return;
                 return table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
             },
             .unavailable => {
-                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null, .placement)) return;
+                const target: QuePaxaBatchTarget = if (waits_for_projection) .projection_or_placement else .placement;
+                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null, target)) return;
                 return error.PreDispatchDecisionAdmissionUnavailable;
             },
             .raft => {},
@@ -24556,6 +24558,8 @@ pub const DataServer = struct {
         }
     }
 
+    const QuePaxaBatchTarget = enum { placement, projection_owner, projection_or_placement };
+
     fn forwardQuePaxaPlacementBatch(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -24564,7 +24568,7 @@ pub const DataServer = struct {
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
         identity: ?antfly.public_api.internal_batch_forwarding.RequestIdentity,
-        target: enum { placement, projection_owner },
+        target: QuePaxaBatchTarget,
     ) !bool {
         if (self.api_server_cfg.internal_service_secret == null or
             fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or
@@ -24599,29 +24603,43 @@ pub const DataServer = struct {
             .cancellation = &signal,
             .write_route_fence = fence,
         };
-        if (target == .projection_owner) {
-            const group = fence.route.group_id;
-            const preferred = dataProjectionWorkRoute(self, alloc, group, .{
-                .clock = .{ .deadline_ns = deadline, .io = clock.io },
-                .cancellation = signal.token(),
-            }) catch |err| switch (err) {
-                error.Canceled, error.OutOfMemory => return err,
-                else => null,
-            };
-            var destination = preferred orelse return false;
-            defer destination.deinit(alloc);
-            if (destination != .remote) return false;
-            const remote = destination.remote;
-            const local = self.store_registration orelse return false;
-            if (local.node_id == remote.node_id) return false;
-            // A lost or ambiguous reply must never fall back to a second
-            // submission. The forwarding client separates that from refusal.
-            return self.forwardBatchToReplica(alloc, group, table_name, req, local.node_id, remote.node_id, remote.base_uri, deadline, route, false, identity) catch |err| switch (err) {
-                error.StorageReadTemporarilyUnavailable => false,
-                else => err,
-            };
+        if (target != .placement) {
+            const forwarded = try self.forwardQuePaxaProjectionBatch(alloc, fence.route.group_id, table_name, req, deadline, route, identity);
+            if (forwarded or target == .projection_owner) return forwarded;
         }
         return self.forwardQuePaxaPlacementRequest(alloc, fence.route.group_id, table_name, req, cancellation, deadline, route, identity);
+    }
+
+    fn forwardQuePaxaProjectionBatch(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group: u64,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        deadline: u64,
+        route: DataRaftBatchRoute,
+        identity: ?antfly.public_api.internal_batch_forwarding.RequestIdentity,
+    ) !bool {
+        const local = self.store_registration orelse return false;
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        const preferred = dataProjectionWorkRoute(self, alloc, group, .{
+            .clock = .{ .deadline_ns = deadline, .io = clock.io },
+            .cancellation = if (route.cancellation) |signal| signal.token() else .none,
+        }) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => null,
+        };
+        var destination = preferred orelse return false;
+        defer destination.deinit(alloc);
+        if (destination != .remote) return false;
+        const remote = destination.remote;
+        if (local.node_id == remote.node_id) return false;
+        // A lost or ambiguous reply must never fall back to a second
+        // submission. The forwarding client separates that from refusal.
+        return self.forwardBatchToReplica(alloc, group, table_name, req, local.node_id, remote.node_id, remote.base_uri, deadline, route, false, identity) catch |err| switch (err) {
+            error.StorageReadTemporarilyUnavailable => false,
+            else => err,
+        };
     }
 
     fn forwardQuePaxaPlacementRequest(
