@@ -60614,6 +60614,11 @@ pub const DB = struct {
         fn chunk(_: ?*anyopaque, _: Allocator, _: ?[]const u8) anyerror!bool {
             return false;
         }
+        fn predicate(ctx: ?*anyopaque, alloc: Allocator, view: *const index_mod.IndexSnapshot, json: []const u8) anyerror!?db_query_search.IndexedTextPredicate {
+            const statement = from(ctx);
+            if (view != statement.source.snapshot) return error.UnsupportedQueryRequest;
+            return try db_query_search.pinnedTextPredicate(alloc, statement.request, &statement.source, json);
+        }
         fn all(ctx: ?*anyopaque, gen: ?u64) anyerror!bool {
             return from(ctx).generation == gen;
         }
@@ -60647,8 +60652,7 @@ pub const DB = struct {
         if (req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
             req.dense != null or (direct == null and req.query != .match_all) or req.doc_filter_bindings.len != 0 or
-            req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.document_authority_mode != .none or
-            req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
+            req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
             req.primary_text_index_name != null or req.defer_stored_projection or req.offset != 0) return error.UnsupportedQueryRequest;
         var shape = req;
         shape.read_mode = .published;
@@ -60658,6 +60662,11 @@ pub const DB = struct {
         if (direct != null) shape.query = .{ .match_all = {} };
         shape.full_text = null;
         shape.full_text_queries = &.{};
+        // These are parse caches only. The resolver validates their source
+        // strings. Keep the original request and authorization predicate.
+        shape.parsed_filter = null;
+        shape.parsed_exclusion = null;
+        shape.parsed_filters = null;
         if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
         const named = if (req.full_text_queries.len == 1) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
@@ -60681,6 +60690,7 @@ pub const DB = struct {
         var result = try db_query_search.searchTextQuery(a, scoped, term, .{
             .ctx = &reader,
             .acquire_text_source = TextStatement.acquire,
+            .resolve_indexed_filter = TextStatement.predicate,
             .text_index_entry = DenseSnapshotExecutor.text,
             .text_index_is_chunk_backed = TextStatement.chunk,
             .search_match_all = TextStatement.matchAll,
@@ -136777,6 +136787,14 @@ test "published text query pins primary while a writer replaces it" {
         }
         fn verify(database: *DB, expected: []const u8) !void {
             var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1 };
+            // Exercise the public key scope through the same held statement
+            // before, during and after replay, including replacement of a term.
+            request.filter_doc_ids_positive = true;
+            request.filter_doc_ids = &.{"ready"};
+            var scope_buffer: [256]u8 = undefined;
+            request.filter_query_json = try std.fmt.bufPrint(&scope_buffer,
+                \\{{"bool":{{"filter":[{{"term":{{"path":"/tenant","value":"archive"}}}},{{"term":{{"path":"/page","value":"{s}"}}}}]}}}}
+            , .{expected});
             if (std.mem.eql(u8, expected, "after")) {
                 request.read_mode = .at_least;
                 request.minimum_revision = database.core.nextDerivedSequence();
@@ -136795,6 +136813,63 @@ test "published text query pins primary while a writer replaces it" {
         .{ .key = "ready", .value = "{\"page\":\"before\",\"tenant\":\"archive\"}" },
         .{ .key = "foreign", .value = "{\"page\":\"unrelated\",\"tenant\":\"other\"}" },
     }, .sync_level = .full_index });
+    {
+        const Case = struct { include: ?[]const []const u8 = null, exclude: []const []const u8 = &.{}, hits: usize };
+        const cases = [_]Case{
+            .{ .include = &.{}, .hits = 0 },
+            .{ .include = &.{"foreign"}, .hits = 0 },
+            .{ .include = &.{ "ready", "foreign" }, .exclude = &.{"ready"}, .hits = 0 },
+            .{ .exclude = &.{"ready"}, .hits = 0 },
+            .{ .exclude = &.{"foreign"}, .hits = 1 },
+            .{ .include = &.{ "ready", "ready" }, .hits = 1 },
+        };
+        for (cases) |case| {
+            var result = try db.search(a, .{
+                .index_name = "text",
+                .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } },
+                .filter_doc_ids_positive = case.include != null,
+                .filter_doc_ids = case.include orelse &.{},
+                .exclude_doc_ids = case.exclude,
+                .read_mode = .published,
+                .include_stored = false,
+                .limit = 2,
+            });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(?u64, db.core.nextDerivedSequence()), result.read_revision);
+            try std.testing.expectEqual(case.hits, result.hits.len);
+            if (case.hits > 0) try std.testing.expectEqualStrings("ready", result.hits[0].id);
+        }
+    }
+    {
+        const archive = "{\"term\":{\"path\":\"/tenant\",\"value\":\"archive\"}}";
+        const other = "{\"term\":{\"path\":\"/tenant\",\"value\":\"other\"}}";
+        for ([_]bool{ false, true }) |exclude| {
+            var scoped_req: types.SearchRequest = .{
+                .index_name = "text",
+                .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } },
+                .filter_query_json = if (exclude) archive else other,
+                .exclusion_query_json = if (exclude) archive else "",
+                .read_mode = .published,
+                .include_stored = false,
+                .limit = 1,
+            };
+            var parse_arena = std.heap.ArenaAllocator.init(a);
+            defer parse_arena.deinit();
+            scoped_req.parsed_filter = try @import("query/predicate.zig").parseOnce(parse_arena.allocator(), scoped_req.filter_query_json);
+            var denied = try db.search(a, scoped_req);
+            defer denied.deinit();
+            try std.testing.expectEqual(@as(usize, 0), denied.hits.len);
+            try std.testing.expect(denied.read_revision != null);
+            scoped_req.filter_query_json = archive;
+            scoped_req.exclusion_query_json = other;
+            var allowed = try db.search(a, scoped_req);
+            defer allowed.deinit();
+            try std.testing.expectEqual(@as(usize, 1), allowed.hits.len);
+            try std.testing.expectEqualStrings("ready", allowed.hits[0].id);
+            scoped_req.exclusion_query_json = "{\"unsupported\":true}";
+            try std.testing.expectError(error.UnsupportedQueryRequest, db.search(a, scoped_req));
+        }
+    }
     scoped.verify(&db, "before") catch return error.InvalidInitialProjection;
     {
         const term: types.TextQuery = .{ .match = .{ .field = "tenant", .text = "archive" } };
@@ -137033,7 +137108,16 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
         try std.testing.expectEqualStrings(baseline.hits[0].stored_data.?, published.hits[0].stored_data.?);
         try std.testing.expectEqual(db.core.nextDerivedSequence(), published.read_revision.?);
         request.filter_doc_ids_positive = true;
-        try std.testing.expectError(error.UnsupportedQueryRequest, db.search(a, request));
+        var empty = try db.search(a, request);
+        defer empty.deinit();
+        try std.testing.expectEqual(@as(usize, 0), empty.hits.len);
+        try std.testing.expectEqual(published.read_revision, empty.read_revision);
+        request.filter_doc_ids = &.{"ready"};
+        var allowed = try db.search(a, request);
+        defer allowed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), allowed.hits.len);
+        try std.testing.expectEqualStrings(published.hits[0].stored_data.?, allowed.hits[0].stored_data.?);
+        try std.testing.expectEqual(published.read_revision, allowed.read_revision);
     }
     var reader = scoped{ .db = &db };
     const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
