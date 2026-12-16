@@ -23,8 +23,14 @@ physical databases and one loopback peer. The test resolves both leader
 orders from a prepared span and verifies cleanup after partial acquisition.
 It also checks single-field and ID-only pages, caller-specified candidate
 limits and overlapping primary keys. The ownership check detects duplicates
-among returned candidates. Compact catalog routes omit the key boundaries
-needed to certify the entire domain. Lagging multi-owner cuts remain
+among returned candidates. Before ranked fanout, the provisioned and hosted query paths compare
+the full route with the same pinned routing session that produced it.
+The session verifies adjacency and both unbounded ends when indexing
+a table. The coordinator checks this proof, table ID, topology epoch,
+ordered owner list and document identity namespaces. It uses the original
+range records because compact routes omit key boundaries. No additional
+catalog read is required. This proves catalog coverage. It does not prove
+that every physical row was placed correctly during range movement. Lagging multi-owner cuts remain
 unavailable pending a shared transaction frontier.
 
 The native ranked read callback requires rebuilding the storage engine,
@@ -58,7 +64,8 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [x] Run `zig build opaque-read-session-abi-integration-test -Dstrip=true -j1 --summary all`. All seven cases passed on each branch. The separately compiled client captured revision 1, released its fence, replaced the matching row with full-index synchronization and scored the old term with the retained document. The client saw cancellation across the boundary. After release, a fresh search found the replacement. The Darwin linker warned about duplicate sanitizer symbols. Both executables completed without reported leaks.
 - [ ] Measure retained bytes for hydrated candidate rows under sustained ingestion.
 - [x] Route full-text ranking through local and remote pins. Check projection, per-shard identity, candidate counts and duplicate returned keys. Bound reduction allocations and release remote statistics before advancing to the next owner.
-- [ ] Certify disjoint ranges across the full domain, including keys outside the returned page.
+- [x] Certify catalog coverage across the full domain before ranked fanout. Both branches passed six focused cases. The routing regression checks adjacency, gaps, overlaps, empty intervals, missing owners, changed shard identity and deadline expiry.
+- [ ] Verify physical row placement during range movement, including keys outside the returned page.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
