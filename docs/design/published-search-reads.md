@@ -44,13 +44,16 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [x] Combine physical local and loopback remote full-text readers after writes on both owners. Verify scope filtering, global scores, projection, original document value, distinct revisions and release.
 - [x] Begin row-policy publication with local and remote pins open. Check that neither returns new statistics or results after revocation. Reject a changed registry scope during the last validation RPC.
 - [x] Check revocation during ordinary scoring and on a reused transaction. Both branches passed all five ranked cohort tests with no leaks.
-- [ ] Compile the storage engine and coordinator boundary for each branch.
 - [x] Exercise production participant callbacks against two databases. Both branches passed six consecutive failures after remote pin transfer against four registry slots, followed by successful scoring. The fixture supplies resolved routes and uses stale admission.
 - [x] Check single-field and ID-only projection on both owners. Both branches rejected two hits with a one-candidate limit, exposed no partial shard metadata and returned the original results with a two-candidate limit.
 - [x] Exercise acquisition from a prepared full span with local and remote group leader resolution. Both branches passed with the production encoder and router, a fixture leader map and an in-process transport.
 - [x] Reject overlapping owner candidates before merging ranked results. Two owners returning different values for the same key fail without shard metadata on both branches.
 - [x] Verify that dispatch rejects process-local filters and tie ordering before capturing any owner. Each branch passed five ranked cases and the Apache source boundary check.
-- [ ] Compile storage descriptor 47 with its adapter and consumers.
+- [x] Compile descriptor 47 with the storage adapter, API kernel and distributed unit. This checks the production archives at main `afd12be7b3` and v0.3.x `28b12c5956`. Linked execution and changes after those commits require separate verification.
+- [x] Verify hosted and provisioned wire output on a shared route. The loopback owner changes its scope revision at final validation. Both paths reject the page before the delivery sink starts. Fresh requests return one observation per group and only the requested fields. This verifies scope enforcement with the fixture identity. Real provider authorization remains separate.
+- [x] Charge the remote reader and request allocations to one stable 16 MiB budget. The retained-owner fixture limits remaining capacity to zero, expects an admission error and successfully pins after restoring capacity without reacquiring the capture fence. Shared page retention requires separate storage accounting.
+- [x] Run all three stripped targets in sequence. Main passed 5 ranked, 11 retained and 47 storage cases. The release branch passed 5 ranked, 14 retained and 47 storage cases. No failures, skips or leaks were reported.
+- [ ] Verify a routed reduction over both full rows before pagination and projection. Keep joins and background domains on their own qualified plans.
 - [ ] Integrate remote readers into routed ranking. Enforce compatible projections, document ownership, per-shard identity and candidate budgets before returning results.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 
@@ -86,7 +89,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify scoped significant terms on named text lists with an explicit complete primary reader on each shard.
 - [x] Check the aggregate candidate limit across resident owners and cleanup after the second owner rejects admission.
 - [x] Verify candidate limits on reopened readers and partial acquisition cleanup on uncached and cached roots.
-- [ ] Verify candidate limits and partial cleanup for remote owners.
+- [x] Verify caller-supplied candidate limits and partial cleanup for remote owners on a two-owner loopback request.
 - [x] Check independent index sets during a concurrent replay stall.
 - [x] Apply parent key restrictions and structured filters together for a single asset or passage stream under replacement and replay lag.
 - [x] Highlight each named text list from its retained analyzer and hydrate excerpts after deletion on Lite and LSM.

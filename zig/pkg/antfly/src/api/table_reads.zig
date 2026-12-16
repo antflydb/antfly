@@ -5311,8 +5311,58 @@ pub const ProvisionedTableReadSource = struct {
         unreachable;
     }
 
+    // The hosted route snapshot and provisioned admission are both
+    // borrowed for one synchronous query. Nothing referring to the stack
+    // adapter can outlive the pins, including their final validation RPC.
+    fn executeOwnerRankedQuery(
+        origin: anytype,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        span: anytype,
+        req: db_mod.types.SearchRequest,
+        consistency: raft_mod.ReadConsistency,
+        start_ns: u64,
+        delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+    ) !?query_api.QueryResponse {
+        const local = origin.local_read_source orelse return null;
+        if (!local.remote_statement_fences_safe or span.group_ids.len < 2 or
+            req.aggregations_json.len != 0 or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
+            req.field_projection_json.len != 0 or
+            req.include_stored != (req.include_all_fields or req.fields.len != 0)) return null;
+        const shard = (try rankedShardRequest(alloc, req)) orelse return null;
+        var adapter: ProvisionedTableReadSource = undefined;
+        var borrowed: PreparedSpanRead = undefined;
+        const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
+        if (comptime hosted) {
+            if (isDocumentLookupBatch(req)) return null;
+            adapter = ProvisionedTableReadSource.init(origin.replica_root_dir, origin.catalog, origin.read_safety_barrier);
+            adapter.local_read_source = local;
+            adapter.io_impl = origin.io_impl;
+            _ = adapter.withDistributedRouting(origin.router, origin.executor, origin.internal_service_secret, origin.internal_service_issuer);
+            borrowed = .{
+                .alloc = alloc,
+                .routes = span.routes,
+                .group_ids = span.group_ids,
+                .metadata_group_id = span.metadata_group_id,
+                .metadata_incarnation = span.metadata_incarnation,
+                .table_id = span.table_id,
+                .catalog_revision = span.catalog_revision,
+                .topology_epoch = span.topology_epoch,
+                .activity = null,
+                .full_ranked_span = true,
+            };
+        }
+        const coordinator = if (comptime hosted) &adapter else origin;
+        var pins = try coordinator.acquireOwnerRankedCohort(alloc, table, if (comptime hosted) &borrowed else span, shard, consistency);
+        defer pins.deinit();
+        // Local hydration and remote encoding already projected each row.
+        var output = req;
+        output.defer_stored_projection = false;
+        return try finishRankedQuery(origin, alloc, table, output, span.group_ids, &pins, start_ns, delivery);
+    }
+
     fn finishRankedQuery(
-        self: *ProvisionedTableReadSource,
+        self: anytype,
         alloc: std.mem.Allocator,
         table: []const u8,
         req: db_mod.types.SearchRequest,
@@ -5366,22 +5416,7 @@ pub const ProvisionedTableReadSource = struct {
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         if (group_ids.len > 1 and prepared.full_ranked_span) {
-            if (routed.local_read_source != null and
-                routed.local_read_source.?.remote_statement_fences_safe and req.aggregations_json.len == 0 and
-                !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
-                req.field_projection_json.len == 0 and req.include_stored == (req.include_all_fields or req.fields.len != 0))
-            {
-                if (try rankedShardRequest(alloc, req)) |shard| {
-                    var pins = try routed.acquireOwnerRankedCohort(alloc, table_name, &prepared, shard, consistency);
-                    defer pins.deinit();
-                    // Local execution projects at hydration. The remote
-                    // owner projects at the wire boundary. Never apply a
-                    // positional path a second time on the merged page.
-                    var output = req;
-                    output.defer_stored_projection = false;
-                    return try routed.finishRankedQuery(alloc, table_name, output, group_ids, &pins, start_ns, delivery);
-                }
-            }
+            if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
                 if (routed.local_read_source == null and routed.distributed_router == null) {
                     if (try rankedShardRequest(alloc, req)) |shard| capture: {
@@ -8069,6 +8104,7 @@ pub const HostedProvisionedTableReadSource = struct {
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
         // resolve the same carrier once here and again for that retrieval.
+        if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, req, consistency, start_ns, delivery)) |page| return page;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -32276,6 +32312,56 @@ fn implementationTests() type {
 
         test "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" {
             const Owner = struct {
+                pub fn verifyDelivery(revoke: *bool, source: *ProvisionedTableReadSource, a: std.mem.Allocator, request: db_mod.types.SearchRequest) !void {
+                    var hosted = HostedProvisionedTableReadSource.init("", source.catalog, source.read_safety_barrier, source.distributed_router.?, source.distributed_executor.?);
+                    hosted.local_read_source = source.local_read_source;
+                    var ids = [_]u64{ 21, 34 };
+                    var routes: [2]table_catalog.CatalogGroupRoute = undefined;
+                    for (&routes, ids) |*route, id| route.* = .{ .group_id = id, .range_id = id, .identity_namespace = .{ .table_id = 7, .shard_id = id, .range_id = id } };
+                    var snapshot = table_catalog.RoutedSpanSnapshot{ .group_ids = &ids, .routes = &routes, .metadata_group_id = 1, .metadata_incarnation = null, .table_id = 7, .catalog_revision = 1, .topology_epoch = 5 };
+                    var span = ProvisionedTableReadSource.PreparedSpanRead{ .alloc = a, .group_ids = &ids, .routes = &routes, .metadata_group_id = 1, .metadata_incarnation = null, .table_id = 7, .catalog_revision = 1, .topology_epoch = 5, .activity = null, .full_ranked_span = true };
+                    var req = request;
+                    req.defer_stored_projection = req.include_stored;
+                    inline for (.{ false, true }) |via_host| {
+                        const reader = if (via_host) &hosted else source;
+                        const Sink = struct {
+                            fn start(raw: *anyopaque, _: usize) !void {
+                                const called: *bool = @ptrCast(raw);
+                                called.* = true;
+                                return error.UnexpectedDelivery;
+                            }
+                            fn write(_: *anyopaque, _: []const u8) !void {
+                                return error.UnexpectedDelivery;
+                            }
+                        };
+                        var started = false;
+                        revoke.* = true;
+                        try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
+                        try std.testing.expect(!started);
+                        revoke.* = false;
+                        var reply = (try ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, req, .stale, reader.monotonicNs(), null)) orelse return error.MissingRankedPage;
+                        defer reply.deinit(a);
+                        var body = try std.json.parseFromSlice(std.json.Value, a, reply.json, .{});
+                        defer body.deinit();
+                        const entry = body.value.object.get("responses").?.array.items[0].object;
+                        const observations = entry.get("shard_reads").?.array.items;
+                        try std.testing.expectEqual(2, observations.len);
+                        for (observations, ids, 1..) |observation, id, revision| {
+                            try std.testing.expectEqual(@as(i64, @intCast(id)), observation.object.get("group_id").?.integer);
+                            try std.testing.expectEqual(@as(i64, @intCast(revision)), observation.object.get("consistency").?.object.get("read_revision").?.integer);
+                            try std.testing.expect(observation.object.get("freshness").?.object.get("caught_up").?.bool);
+                        }
+                        const hits = entry.get("hits").?.object.get("hits").?.array.items;
+                        try std.testing.expectEqual(2, hits.len);
+                        for (hits) |hit| {
+                            const row: std.json.Value = hit.object.get("_source") orelse .null;
+                            if (req.include_stored) {
+                                try std.testing.expectEqual(1, row.object.count());
+                                try std.testing.expect(row.object.contains("n"));
+                            } else try std.testing.expect(row == .null);
+                        }
+                    }
+                }
                 pub fn acquire(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest, remote_first: bool) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
                     var ids = if (remote_first) [_]u64{ 34, 21 } else [_]u64{ 21, 34 };
                     var routes: [2]table_catalog.CatalogGroupRoute = undefined;
