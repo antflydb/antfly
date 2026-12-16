@@ -139,7 +139,12 @@ pub const Owner = struct {
         defer short.deinit();
         const captured: *Capture = @ptrCast(@alignCast(short.resource.ptr));
         try captured.fence.validate();
-        const read = try captured.fence.captureRanked(self.registry.alloc, .{ .table = value.table, .table_id = scope.table_id, .schema_version = if (scope.schema_version == 0) null else scope.schema_version, .request = value.query.req });
+        // The ranked lease outlives capture. Charge its reader allocations
+        // to the same stable budget as the immutable request it borrows.
+        const read = captured.fence.captureRanked(value.budget.allocator(), .{ .table = value.table, .table_id = scope.table_id, .schema_version = if (scope.schema_version == 0) null else scope.schema_version, .request = value.query.req }) catch |err| {
+            if (err == error.OutOfMemory and value.budget.allocationFailureIsLocal()) return error.RetainedReadAdmissionExceeded;
+            return err;
+        };
         errdefer read.deinit();
         if (scope.schema_version != 0 and read.schema_version != scope.schema_version) return error.SchemaVersionChanged;
         if (read.read_revision != read.target_revision) return error.CatalogGenerationChanged;
@@ -505,7 +510,9 @@ fn consumerTests() type {
                 }
                 const Read = Owner.Native.RankedRead;
 
-                fn captureRanked(ptr: *anyopaque, _: std.mem.Allocator, input: Owner.Native.RankedInput) !Read {
+                fn captureRanked(ptr: *anyopaque, a: std.mem.Allocator, input: Owner.Native.RankedInput) !Read {
+                    const allocation = try a.create(u8);
+                    defer a.destroy(allocation);
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqualStrings("rows", input.table);
                     try std.testing.expectEqualStrings("needle", input.request.full_text.?.match.text);
@@ -583,6 +590,19 @@ fn consumerTests() type {
             @memset(&body, 0);
             try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.rankedStats(scope, ranked, a, 0));
             const capture = (try owner.capture(scope, 1, route, "rows", deadline)).?;
+            {
+                var borrowed = try registry.borrow(ranked, scope, .ranked, time.monotonicNs());
+                const state: *Owner.Ranked = @ptrCast(@alignCast(borrowed.resource.ptr));
+                const limit = state.budget.limit;
+                state.budget.limit = state.budget.live;
+                borrowed.deinit();
+                try std.testing.expectError(error.RetainedReadAdmissionExceeded, owner.pinRanked(scope, ranked, capture));
+                var retry = try registry.borrow(ranked, scope, .ranked, time.monotonicNs());
+                defer retry.deinit();
+                const ready: *Owner.Ranked = @ptrCast(@alignCast(retry.resource.ptr));
+                try std.testing.expect(ready.read == null);
+                ready.budget.limit = limit;
+            }
             const revision = try owner.pinRanked(scope, ranked, capture);
             try std.testing.expectEqual(6, revision.read_revision);
             try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.pinRanked(scope, ranked, capture));

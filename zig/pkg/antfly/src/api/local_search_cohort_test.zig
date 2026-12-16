@@ -104,6 +104,7 @@ const WirePeer = struct {
     const reads = @import("antfly_local_sources").api_table_read_source;
     const rpc = @import("retained_read_rpc.zig");
     const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 5, .route = .{ .group_id = 34, .range_id = 34, .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
+    revoke_at_delivery: bool = false,
     reject_pin: bool = false,
     db: *db_mod.DB,
     lifetime: *registry.Registry,
@@ -135,7 +136,7 @@ const WirePeer = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         var packet = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
         defer packet.deinit();
-        const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = 1, .table_id = 7, .group_id = 34, .topology_revision = 5, .schema_version = 0 };
+        const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = if (self.revoke_at_delivery and packet.value.operation == .ranked_validate) 2 else 1, .table_id = 7, .group_id = 34, .topology_revision = 5, .schema_version = 0 };
         const bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
         errdefer a.free(bytes);
         const headers = try a.alloc(http.Header, 1);
@@ -266,6 +267,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
         narrow.include_all_fields = false;
         narrow.include_stored = include;
         narrow.fields = if (include) &.{"n"} else &.{};
+        try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, alloc, narrow);
         var view = try Owner.acquire(&coordinator, alloc, narrow, false);
         defer view.deinit();
         var meta_fields = query_api.QueryResponseMeta{};
