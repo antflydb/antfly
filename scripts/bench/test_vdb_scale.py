@@ -1,0 +1,103 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
+
+
+class ScaleTests(unittest.TestCase):
+    def records(self, *values):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "progress"
+        path.write_text(
+            "".join(
+                json.dumps(
+                    {
+                        "table": "replacement",
+                        "dense": {
+                            "dense_posting_frontier": dict(
+                                zip(
+                                    (
+                                        "durable",
+                                        "applied",
+                                        "searchable",
+                                        "consolidated",
+                                    ),
+                                    v,
+                                )
+                            )
+                        },
+                    }
+                )
+                + "\n"
+                for v in values
+            )
+        )
+        return path
+
+    def test_unknown_publication_is_not_zero(self):
+        rec = progress_summary(self.records((45, 45, None, 0), (64, 64, 64, 64)))
+        self.assertEqual(rec["searchable_advances"], 0)
+        self.assertEqual(rec["unknown_searchable"], 1)
+        self.assertIsNone(
+            progress_summary(self.records((45, 45, None, None)))[
+                "max_durable_searchable_gap"
+            ]
+        )
+
+    def test_frontier_debt(self):
+        rec = progress_summary(self.records((1, 1, 1, 1), (6, 5, 4, 1), (8, 8, 8, 8)))
+        self.assertEqual(rec["advances_ahead_of_consolidation"], 1)
+        self.assertEqual(rec["max_durable_searchable_gap"], 2)
+        for bad in [(2, 3, None, None), (2, 1, 2, 1), (2, 1, 1, 2)]:
+            with self.assertRaises(ValueError):
+                progress_summary(self.records(bad))
+
+    def test_acknowledgement_does_not_establish_visibility(self):
+        s = dict(
+            total_indexed=42,
+            query_visible_doc_count=42,
+            publication={"complete": True},
+            backfill_state="ready",
+        )
+        self.assertTrue(dense_ready(s, 42))
+        for change in [
+            dict(query_visible_doc_count=41),
+            dict(backfill_state="rebuilding"),
+            dict(dense_publish_pending=True),
+            dict(publication={}),
+        ]:
+            self.assertFalse(dense_ready(s | change, 42))
+
+    def test_log_scope(self):
+        p = self.records()
+        p.write_text(
+            "other written_bytes=10\ndense checkpoint handoff generation=2 completed_wait_ns=2000000 install_ns=500000 written_bytes=14\n"
+        )
+        s = checkpoint_summary(p)
+        self.assertEqual(s["written_bytes"], 14)
+        self.assertEqual(s["publication_wait_ms"]["max"], 2)
+        self.assertEqual(s["install_ms"]["max"], 0.5)
+
+    def test_mixed_document(self):
+        r = row(987, "abc")
+        self.assertEqual(r["_embeddings"], {"vec": "abc"})
+        self.assertIn("item987", r["body"])
+        self.assertEqual(r, row(987, "abc"))

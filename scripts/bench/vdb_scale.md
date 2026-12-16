@@ -1,0 +1,61 @@
+# Mixed indexing on VectorDBBench OpenAI 5M
+
+This is an Antfly lifecycle extension using the VectorDBBench OpenAI large
+dataset and public packed-vector interface. Results are distinct from stock
+leaderboard scores. The input is public and requires no OfficeQA material.
+
+Use a Linux Docker host or Docker Desktop with at least four CPUs and 8 GiB
+available to the container, a target-compatible static Linux Antfly binary,
+Python 3.12, numpy, pyarrow and httpx. Allow about 45 GB for the inputs
+and additional space for the database, WAL and temporary generations.
+The driver leaves a stopped container and an anonymous volume for diagnosis.
+Use a fresh output directory per invocation. Retain the JSON receipts and
+server log before releasing a completed trial volume.
+
+From scripts/bench run the following for each arm on an otherwise idle host.
+
+```sh
+python vdb_scale_inputs.py "$DATA"
+python vdb_scale.py --binary "$BIN" --dataset "$DATA" --output "$OUT/shipping" --arm shipping
+python vdb_scale.py --binary "$BIN" --dataset "$DATA" --output "$OUT/candidate" --arm candidate
+```
+
+Use `--preload 4096 --rows 32768` for a smoke test. Only the full five
+million rows support the provided ground truth. Keep both arms on one
+binary. Shipping sets no experimental flags. Candidate enables the
+serving residency, scan scheduling, source filter and exact cache settings
+listed in summary.json. Both use direct data volumes and loopback HTTP.
+There is no simulated device limit. Disk counters from /proc/1/io include
+all server work and cannot identify individual search reads.
+
+Each table gets one shard, a cosine external index and deterministic text.
+The fixed table contains the first 65,536 training vectors. The second
+table gets all 5M as fresh inserts in shuffled file order with sync_level
+write, packed little-endian float32 embeddings and batches of 128.
+Its text and dense workers share one write stream. The independent tables
+exercise shared-resource contention. This does not measure alias cutover
+or prove tenant isolation on a shared table.
+
+The client dispatches two serving probes per second with eight outstanding
+slots during insertion and catch-up. Each checks 100 ordered IDs against its
+own preload, with an additional lexical witness every eighth probe. The
+timing includes queueing and that lexical request. Compare ordered_sha256
+between arms. Check skips and errors alongside percentiles. The separate
+warm waves run 256 vector searches each with one or eight callers. Time
+spent serializing, reading inputs, probing progress and collecting metrics
+is included in wall-clock ingest throughput. Write latency covers individual
+batch requests. Full-scale recall uses the first 100 published neighbor IDs
+for each of 1,000 queries, with no synthetic term in the vector score.
+
+Inspect progress.jsonl for applied, durable, searchable and consolidated
+sequences, independent text progress, device space and successful row
+witnesses before consolidation. Unknown watermarks stay unknown. Search
+results on probe rows provide direct observations even if the exact
+sequence cannot be reported. The checkpoint summary covers both tables
+and both process lifetimes. Release criteria require checking the frontiers,
+resource costs and latency distributions in addition to driver completion.
+
+Restart checks cover a clean shutdown, an acknowledged primary ID, sampled
+document IDs across the load, final vector and lexical visibility, and the
+original ordered serving results. They complement crash tests. The restart
+timer includes Docker startup. Keep matched OfficeQA qualification separate.
