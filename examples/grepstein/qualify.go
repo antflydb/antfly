@@ -70,6 +70,8 @@ func (f ocrFailure) guidance() string {
 	}
 	var advice string
 	switch code {
+	case "DocumentUnresolved":
+		advice = "Inspect the source page and reader result before retrying. A larger token budget alone may leave this page unresolved"
 	case "ReadOutputTruncated":
 		advice = "Check execution.max_output_tokens_per_item against the reader limit. At the ceiling, inspect the page for repetition or try reviewed crops"
 	case "RenderWorkerMemoryLimitExceeded", "RenderBatchAdmissionExceeded":

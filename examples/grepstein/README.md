@@ -257,6 +257,7 @@ the failure page number is relative to the current document window.
 
 | Failure | First check |
 | --- | --- |
+| `DocumentUnresolved` | Review the page and the reader result. Count it as a failure even if a previous truncation warning disappeared. |
 | `ReadOutputTruncated` | Compare the execution budget with the reader ceiling. At the ceiling, inspect layout and repetition before another attempt. |
 | `RenderWorkerMemoryLimitExceeded` | Measure a single page with reduced concurrency. Distinguish scratch pressure from retained output. |
 | `RenderedPageOutputTooLarge` | Check the encoded attachment cap. Test `model_input` and compare text quality before changing render bounds. |
