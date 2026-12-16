@@ -286,9 +286,41 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
     )
     no_scratch = tmp_path / "scratch-unavailable"
     no_scratch.write_bytes(b"reserved")
-    assert inspect(rekeyed, "--keyring", new, "--staging-dir", no_scratch) == baseline
+
+    def check_rotated_archive(path, payload_cipher):
+        # Inspection describes the original plaintext inventory and the exact
+        # outer stream that a recovery operator must retain and decrypt.
+        ciphertext = path.read_bytes()
+        stream_id = frames(path)[0].hex()
+        protection = {
+            "cipher": payload_cipher,
+            "ciphertext_sha256": hashlib.sha256(ciphertext).hexdigest(),
+            "ciphertext_size_bytes": len(ciphertext),
+            "envelope_cipher": "xchacha20-poly1305",
+            "stream_id": stream_id,
+            "wrapping_key_id": "new",
+            "key_dependency": {
+                "version": 1,
+                "revision": 1,
+                "scope": "antfly/backup-stream-key/v1",
+                "role": "backup_stream",
+                "cipher": "xchacha20-poly1305",
+                "key_reference": "new",
+                "key_version": None,
+                "member": stream_id,
+                "recovery": "restore_and_read",
+            },
+        }
+        expected = {
+            **baseline,
+            "source": {**baseline["source"], "archive_protection": protection},
+        }
+        assert inspect(path, "--keyring", new, "--staging-dir", no_scratch) == expected
+
+    assert baseline["source"]["archive_protection"] is None
+    check_rotated_archive(rekeyed, "aes256-gcm")
     old.unlink()
-    assert inspect(rotated, "--keyring", new, "--staging-dir", no_scratch) == baseline
+    check_rotated_archive(rotated, "xchacha20-poly1305")
     assert no_scratch.read_bytes() == b"reserved"
 
     blob = bytearray(rotated.read_bytes())
