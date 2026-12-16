@@ -1296,7 +1296,8 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
                 .sql_publication_capture_work => return operations.callSqlPublication(&session, a, request, input),
-                .sql_publication_slot_control, .sql_publication_collection_ack, .sql_publication_advance => return retryUnapplied(&session, request, operations.callSqlPublication, .{ a, request, input }),
+                .sql_publication_slot_control => return retryUnapplied(&session, request, operations.callSqlPublication, .{ a, request, input }),
+                .sql_publication_collection_ack, .sql_publication_advance => return error.Forbidden,
                 .query_population_job => |job| return operations.callQueryPopulationJob(&session, a, request, job, self.query_population_jobs) catch |err| {
                     std.log.debug("QuePaxa SQL population job operation={s} error={s}", .{ @tagName(job), @errorName(err) });
                     return err;
@@ -2201,6 +2202,29 @@ pub fn ensureRestoreAdmissionReady(group: anytype) !void {
     session.restore_control = true;
     try session.ensureCatalogDecoderActivation(.{}, Catalog.restore_topology_version);
     try group.ensureRestorePlacementReady();
+}
+
+fn PublicationWorkerSource(comptime Group: type) type {
+    return struct {
+        group: *Group,
+        owner: @import("job_state.zig").WorkToken,
+
+        pub fn systemCatalog(self: @This(), a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const Adapter = AdapterFor(Group);
+            const operations = @import("../system_catalog/operations.zig");
+            var session = Adapter.CatalogMutation.init(self.group, request);
+            session.catalog_worker = self.owner;
+            return switch (input) {
+                .sql_publication_capture_work => operations.callSqlPublication(&session, a, request, input),
+                .sql_publication_collection_ack, .sql_publication_advance => retryUnapplied(&session, request, operations.callSqlPublication, .{ a, request, input }),
+                else => error.Forbidden,
+            };
+        }
+    };
+}
+
+pub fn publicationWorkerSource(group: anytype, owner: @import("job_state.zig").WorkToken) PublicationWorkerSource(@TypeOf(group.*)) {
+    return .{ .group = group, .owner = owner };
 }
 
 pub fn restoreStatusSource(group: anytype) @import("../api/http_server.zig").StatusSource {

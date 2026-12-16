@@ -96,6 +96,47 @@ pub const Driver = struct {
     execute: *const fn (*anyopaque, std.mem.Allocator, []const u8, Capture.Request, Context) anyerror!Receipt,
 };
 
+pub const OwnerOperation = enum {
+    capture,
+    collection,
+    outbox_page,
+
+    pub fn Result(comptime self: @This()) type {
+        return switch (self) {
+            .capture => Receipt,
+            .collection => Proofs.CollectionReceipt,
+            .outbox_page => []u8,
+        };
+    }
+};
+
+pub const RemoteOwner = struct {
+    const http = @import("../raft/transport/http_common.zig");
+
+    executor: http.RequestExecutor,
+    secret: ?[]const u8,
+    issuer: ?[]const u8,
+
+    pub fn call(self: @This(), a: std.mem.Allocator, uri: []const u8, group: u64, table: []const u8, comptime operation: OwnerOperation, request: anytype, context: Context) !operation.Result() {
+        const Cancellation = struct {
+            fn requested(raw: *const anyopaque) bool {
+                const token: *const local.api_operation.CancellationToken = @ptrCast(@alignCast(raw));
+                return token.isCancelled();
+            }
+        };
+        var client = @import("http_client.zig").ApiHttpClient.init(a, self.executor);
+        _ = client.withInternalServiceAuth(self.secret, self.issuer);
+        var cancellation: http.RequestCancellation = .{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
+        const remaining = (try context.remainingTimeoutMs()) orelse max_budget_ms;
+        const timeout = @min(remaining, max_budget_ms);
+        return switch (operation) {
+            .capture => client.fetchGroupPublicationCapture(uri, group, table, request, timeout, &cancellation),
+            .collection => client.fetchGroupControlReceipt(operation.Result(), uri, group, table, collection_suffix, max_collection_request_bytes, request, timeout, &cancellation),
+            .outbox_page => client.fetchGroupControlReceipt(operation.Result(), uri, group, table, outbox_page_suffix, max_collection_request_bytes, request, timeout, &cancellation),
+        };
+    }
+};
+
 /// Each tick advances at most one journal phase or physical control. Cursor
 /// movement before execution lets unavailable operations share the lane.
 pub fn step(backing: std.mem.Allocator, source: anytype, driver: Driver, after: *?installation.Address, context: Context) !void {

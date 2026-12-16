@@ -236,6 +236,15 @@ The metadata server verifies the executing slot and prefix before reading the
 applied journal. The journal holds the retry key and its admission window
 controls which operations can still be observed.
 
+The logical publication coordinator uses the committed catalog work
+assignment. A former owner cannot advance an installation or publish a
+collection receipt after handoff. Slot controls and disconnected
+subscription DDL retain journaled outcomes across restart. The public SQL
+suite creates an empty publication, cold-restarts the metadata majority,
+recovers the original receipt, and drops the publication through the
+recovered worker on both Raft and QuePaxa.
+[Distributed catalog test](../../e2e/antfly/test_system_catalog.py)
+
 When the compacted cut contains a decision for a slot, the voter drops bytes
 it held for other proposals bound to that slot. Catch-up from a donor
 checkpoint uses the donor's verified decisions to make the same check.

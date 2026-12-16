@@ -6364,21 +6364,7 @@ pub const ApiHttpServer = struct {
         return self.routedPublicationOwnerControl(a, request.access.table_name, .outbox_page, request, input);
     }
 
-    const PublicationOwnerRead = enum {
-        capture,
-        collection,
-        outbox_page,
-
-        fn Result(comptime self: @This()) type {
-            return switch (self) {
-                .capture => PublicationCaptureWorker.Receipt,
-                .collection => PublicationCaptureWorker.Proofs.CollectionReceipt,
-                .outbox_page => []u8,
-            };
-        }
-    };
-
-    fn routedPublicationOwnerControl(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, comptime kind: PublicationOwnerRead, request: anytype, input: api_operation.RequestContext) !kind.Result() {
+    fn routedPublicationOwnerControl(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, comptime kind: PublicationCaptureWorker.OwnerOperation, request: anytype, input: api_operation.RequestContext) !kind.Result() {
         const context = try input.platformDeadline();
         try context.ensureActive();
         const group = switch (kind) {
@@ -6406,24 +6392,12 @@ pub const ApiHttpServer = struct {
                 return execute(driver.ptr, a, table, request, context);
             },
             .remote => |remote| {
-                var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-                _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                const Cancellation = struct {
-                    fn requested(raw: *const anyopaque) bool {
-                        const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
-                        return token.isCancelled();
-                    }
+                const owner: PublicationCaptureWorker.RemoteOwner = .{
+                    .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
+                    .secret = self.cfg.internal_service_secret,
+                    .issuer = self.cfg.internal_service_issuer,
                 };
-                var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
-                const now = platform_time.monotonicNs();
-                const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
-                if (remaining == 0) return error.DeadlineExceeded;
-                const timeout: u32 = @intCast(@min(PublicationCaptureWorker.max_budget_ms, @max(@as(u64, 1), remaining / std.time.ns_per_ms)));
-                return switch (kind) {
-                    .capture => client.fetchGroupPublicationCapture(remote.base_uri, group, table, request, timeout, &cancellation),
-                    .collection => client.fetchGroupControlReceipt(kind.Result(), remote.base_uri, group, table, PublicationCaptureWorker.collection_suffix, PublicationCaptureWorker.max_collection_request_bytes, request, timeout, &cancellation),
-                    .outbox_page => client.fetchGroupControlReceipt(kind.Result(), remote.base_uri, group, table, PublicationCaptureWorker.outbox_page_suffix, PublicationCaptureWorker.max_collection_request_bytes, request, timeout, &cancellation),
-                };
+                return owner.call(a, remote.base_uri, group, table, kind, request, context);
             },
         }
     }

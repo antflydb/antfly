@@ -1852,6 +1852,40 @@ def test_distributed_sql_collation_catalog_survives_cold_majority(
         assert_absent("ci_text")
 
 
+@_replication_backends(auth_enabled=True)
+def test_distributed_empty_publication_survives_cold_catalog_owner(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer = cluster.data_api_urls[0]
+    publication = "qualification_publication"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        created = _execute_distributed_sql(
+            cluster, session, writer, f"CREATE PUBLICATION {publication} FOR ALL TABLES"
+        )["catalog_receipt"]
+        assert created["kind"] == "publication", created
+        committed = _committed_sql_catalog_receipt(
+            cluster, session, writer, created["recovery_token"]
+        )
+
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        survivor = cluster.data_api_urls[1]
+        recovered = _committed_sql_catalog_receipt(
+            cluster, session, survivor, created["recovery_token"]
+        )
+        assert recovered["object_id"] == committed["object_id"]
+        assert recovered["catalog_revision"] == committed["catalog_revision"]
+
+        dropped = _execute_distributed_sql(
+            cluster, session, survivor, f"DROP PUBLICATION {publication}"
+        )["catalog_receipt"]
+        retired = _committed_sql_catalog_receipt(
+            cluster, session, survivor, dropped["recovery_token"]
+        )
+        assert int(retired["catalog_revision"]) > int(committed["catalog_revision"])
+
+
 @both_replication_backends
 def test_distributed_sql_view_cascade_survives_cold_majority(
     three_by_three_backup_cluster,
