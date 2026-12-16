@@ -742,6 +742,12 @@ fn namedTextLists() !void {
     defer ranked.deinit();
     try std.testing.expect(first.held == null and second.held == null);
     {
+        // A query against another index combination on the same route
+        // must not invalidate the already proven alpha + beta pair.
+        var other = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5, .frontier = &witness });
+        defer other.deinit();
+    }
+    {
         try std.testing.expect(try right.executor.pauseWorker("beta"));
         defer right.executor.resumeWorker("beta");
         try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":79}" }}, .sync_level = .write });

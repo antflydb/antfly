@@ -1783,3 +1783,43 @@ compilers were active. The main Lite mixed workload achieved 64 writes
 per second on both paths. Read-only throughput fell by up to 19%,
 despite lower native ranking p99. Recheck admission and capture costs
 under quiet, matched load before drawing performance conclusions.
+
+### Direct query equivalence and overlapping text searches
+
+Both branches reproduced two failures in the stripped ranked suite
+before these changes. A second current search using alpha and primary
+overwrote the only evidence for alpha and beta. Once beta paused,
+acquisition returned IndexRebuilding even with the exact original pair
+still resident. Separately, the bound aggregation response omitted
+consistency for direct ranked expressions. Extending API eligibility to
+direct expressions exposed a second gate for direct dense KNN at the
+storage planner.
+
+The bound and local routes now dispatch through executeLocalStatement.
+Storage and control agree on the direct text shapes. Canonicalize a
+standalone dense KNN expression to the existing bounded vector lane
+before reduction planning. Keep named lists, mixed lanes and graph
+expansion on their own plans. The regression checks the response
+revision envelope, page size and reduction value for default and explicit
+published reads, including count-only text.
+
+Each table in a routing generation remembers up to four exact ordered
+publication digests in recency order. Release all acquisition fences
+before computing or checking the digest. Check cancellation during
+hashing and lock contention. Only a fully current observation admits a
+new digest. A lagging request may reuse an exact prior digest, never a
+combination of several observations. Each entry costs 32 bytes and
+retains no readers. A fifth distinct observation can still evict useful
+evidence. A cold coordinator, an unavailable reader, or such an eviction
+can still require a fresh coordinated cut to prove compatibility.
+
+Use the ranked cohort, retained snapshot and compiled read session suites
+with -Dstrip=true -j1, one invocation at a time.
+
+- [x] Both branches reproduced IndexRebuilding and missing consistency
+  before the fix. Both passed six ranked cases after the fix. Ten more
+  runs of the four bound cases per branch passed with no leaks or skips.
+- [x] The retained suite passed 12 cases on main and 15 on v0.3.x.
+- [ ] Verify the compiled read-session boundary and split benchmark costs.
+  Separate projection, reader release and final handoff in test builds.
+  Keep the combined cleanup measurement for older binary comparisons.

@@ -2009,9 +2009,12 @@ const LocalQueryExecution = struct {
 // Ask the storage owner for a complete statement before taking the
 // legacy cross-request lease. Only unsupported implicit shapes may fall back.
 fn tryStatementAggregations(db: *db_mod.DB, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?LocalQueryExecution {
-    if (req.aggregations_json.len == 0 or (req.full_text == null and req.full_text_queries.len == 0 and req.dense_queries.len == 0 and req.dense == null) or
-        (req.dense != null and (req.full_text != null or req.full_text_queries.len != 0 or req.dense_queries.len != 0)) or req.profile or
-        (req.limit == 0 and (req.dense_queries.len != 0 or req.dense != null))) return null;
+    if (req.aggregations_json.len == 0 or req.profile) return null;
+    const text = db_query_search.hasStatementText(req);
+    const dense = req.dense != null or req.query == .dense_knn;
+    if ((!text and req.dense_queries.len == 0 and !dense) or
+        (dense and (text or req.dense_queries.len != 0)) or
+        (req.limit == 0 and (req.dense_queries.len != 0 or dense))) return null;
     if (req.read_mode != null and req.read_mode != .published and req.read_mode != .at_least) return null;
     var captured = (try db.tryStatementAggregation(alloc, req)) orelse {
         if (req.read_mode != null) return error.UnsupportedQueryRequest;
@@ -2966,40 +2969,9 @@ pub const BoundTableReadSource = struct {
         var policy = try self.db.beginSearchPolicyLease();
         var transferred = false;
         defer if (!transferred) policy.release();
-        var execution: LocalQueryExecution = .{ .request = req, .result = undefined };
-        defer execution.releaseDb();
         const search_start_ns = if (phase_profile) platform_time.monotonicNs() else 0;
-        if (try tryStatementAggregations(self.db, alloc, search_req)) |statement| {
-            execution = statement;
-        } else if (req.aggregations_json.len != 0) {
-            execution.aggregation_lease = try self.db.beginQueryReadLease();
-            const captured = try execution.aggregation_lease.?.search(alloc, search_req);
-            execution.request = captured.request;
-            execution.result = captured.result;
-            execution.dense_profile = if (captured.dense_profile) |profile| mapDenseSearchProfile(profile) else null;
-        } else if (profiledDenseQuery(req)) |dense| {
-            const captured = try self.db.searchDenseProfiledWithCapturedRequest(alloc, dense.req, dense.query);
-            var response_req = req;
-            response_req.identity_read_generation = captured.request.identity_read_generation;
-            execution = .{
-                .request = response_req,
-                .result = captured.profiled.result,
-                .dense_profile = mapDenseSearchProfile(captured.profiled.profile),
-            };
-        } else if (req.profile) {
-            const profiled = try self.db.searchWithDenseProfile(alloc, search_req);
-            execution = .{
-                .request = profiled.request,
-                .result = profiled.result,
-                .dense_profile = if (profiled.dense_profile) |profile| mapDenseSearchProfile(profile) else null,
-            };
-        } else {
-            const captured = try self.db.searchWithCapturedRequest(alloc, search_req);
-            execution = .{
-                .request = captured.request,
-                .result = captured.result,
-            };
-        }
+        var execution = try executeLocalStatement(self.db, alloc, search_req);
+        defer execution.releaseDb();
         const search_ns = if (phase_profile) platform_time.monotonicNs() - search_start_ns else 0;
         execution.policy = policy;
         transferred = true;
@@ -32699,9 +32671,11 @@ fn implementationTests() type {
                 try std.testing.expectError(error.UnsupportedQueryRequest, tryStatementAggregations(&database, a, base));
                 try std.testing.expect(db_mod.DB.test_statement_reduction_error == null);
             }
-            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0, repeated: bool = false, multiple_text: bool = false };
+            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0, repeated: bool = false, multiple_text: bool = false, direct: bool = false };
             for ([_]Case{
                 .{ .text = true, .vector = false, .total = 5 },
+                .{ .text = true, .vector = false, .direct = true, .total = 5 },
+                .{ .text = true, .vector = false, .direct = true, .count_only = true, .total = 5 },
                 .{ .text = true, .vector = false, .multiple_text = true, .total = 105 },
                 .{ .text = true, .vector = true, .repeated = true, .multiple_text = true, .total = 105 },
                 .{ .text = true, .vector = false, .total = 5, .count_only = true },
@@ -32710,9 +32684,14 @@ fn implementationTests() type {
                 .{ .text = true, .vector = true, .repeated = true, .total = 105 },
                 .{ .text = true, .vector = true, .total = 105 },
                 .{ .text = false, .vector = true, .total = 100 },
+                .{ .text = false, .vector = true, .direct = true, .total = 100 },
                 .{ .text = false, .vector = true, .repeated = true, .total = 100 },
             }) |case| {
                 var req = base;
+                if (case.direct and case.text) {
+                    req.full_text = null;
+                    req.query = .{ .match = .{ .field = "body", .text = "archive" } };
+                }
                 req.offset = case.offset;
                 if (case.count_only) {
                     req.count_only = true;
@@ -32741,6 +32720,11 @@ fn implementationTests() type {
                     };
                     if (case.text) req.merge_config = .{ .strategy = .rrf, .rank_constant = 60 };
                 }
+                if (case.direct and case.vector) {
+                    req.index_name = "vec";
+                    req.query = .{ .dense_knn = req.dense_queries[0].query };
+                    req.dense_queries = &.{};
+                }
                 for ([_]bool{ false, true }) |explicit| {
                     req.read_mode = if (explicit) .published else null;
                     var response = (try source.source().query(a, "docs", req, .read_index)).?;
@@ -32748,7 +32732,12 @@ fn implementationTests() type {
                     const decoded = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
                     defer decoded.deinit();
                     const first = decoded.value.object.get("responses").?.array.items[0].object;
-                    try std.testing.expect(first.get("consistency") != null);
+                    if (first.get("consistency") == null) {
+                        if (case.direct and case.vector) return error.MissingDirectVectorConsistency;
+                        if (case.direct and case.count_only) return error.MissingDirectCountConsistency;
+                        if (case.direct) return error.MissingDirectTextConsistency;
+                        return error.MissingRankedConsistency;
+                    }
                     const total = first.get("aggregations").?.object.get("total").?.object.get("value").?;
                     try std.testing.expectEqual(case.total, switch (total) {
                         .float => total.float,

@@ -21,18 +21,25 @@ const std = @import("std");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const time = @import("antfly_platform").time;
 
-/// The immutable route owns one bounded witness, never a reader. An
+/// The immutable route owns bounded witnesses without pinning readers. An
 /// independently acquired lagging set is usable only if these exact native
 /// publications overlapped under all fences in an earlier current read.
 pub const Frontier = struct {
-    mutex: std.atomic.Mutex = .unlocked,
-    last: ?[32]u8 = null,
+    // A table can serve several independent text indexes. Keep a small
+    // MRU of complete cuts so one lookup does not evict every other shape.
+    // An eviction changes availability only. Never combine two witnesses.
+    const capacity = 4;
 
-    fn verify(self: *Frontier, readers: anytype) !void {
+    mutex: std.atomic.Mutex = .unlocked,
+    cuts: [capacity][32]u8 = undefined,
+    len: usize = 0,
+
+    fn verify(self: *Frontier, readers: anytype, opts: Options) !void {
         var digest = std.crypto.hash.Blake3.init(.{});
         var current = true;
         var complete = true;
         for (readers) |*entry| {
+            try opts.check();
             const p = entry.proof;
             current = current and p.read_revision == p.target_revision;
             if (p.publication == null or p.range_digest == null) {
@@ -51,11 +58,20 @@ pub const Frontier = struct {
         }
         var result: [32]u8 = undefined;
         digest.final(&result);
-        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        while (!self.mutex.tryLock()) {
+            try opts.check();
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
-        if (current) {
-            self.last = result;
-        } else if (self.last == null or !std.mem.eql(u8, &result, &self.last.?)) return error.IndexRebuilding;
+        const position = for (self.cuts[0..self.len], 0..) |*cut, i| {
+            if (std.mem.eql(u8, cut, &result)) break i;
+        } else blk: {
+            if (!current) return error.IndexRebuilding;
+            self.len = @min(self.len + 1, capacity);
+            break :blk self.len - 1;
+        };
+        if (position != 0) std.mem.copyBackwards([32]u8, self.cuts[1 .. position + 1], self.cuts[0..position]);
+        self.cuts[0] = result;
     }
 };
 
@@ -235,7 +251,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     try opts.check();
     releaseFences(fences, &held);
-    if (opts.frontier) |frontier| try frontier.verify(readers);
+    if (opts.frontier) |frontier| try frontier.verify(readers, opts);
     try opts.check();
     return .{ .alloc = alloc, .readers = readers };
 }
@@ -379,12 +395,12 @@ test "retained read client search cohort binds lag to validated publications on 
     var frontier = Frontier{};
     var state = Fixture{ .fault = .lost, .frontier = &frontier };
     try std.testing.expectError(error.ReadUnavailable, state.run(a));
-    try std.testing.expect(frontier.last == null);
+    try std.testing.expect(frontier.len == 0);
     state = .{ .fault = .stale, .frontier = &frontier };
     try std.testing.expectError(error.IndexRebuilding, state.run(a));
     state = .{ .frontier = &frontier };
     try state.run(a);
-    const expected = frontier.last.?;
+    const expected = frontier.cuts[0];
     // Change the current participant while its peer lags. Even identical
     // local sequences cannot prove that a replacement coexisted with it.
     for ([_]@FieldType(Fixture, "changed"){ .missing, .replaced, .identity, .bounds }) |change| {
@@ -392,8 +408,29 @@ test "retained read client search cohort binds lag to validated publications on 
         try std.testing.expectError(error.IndexRebuilding, state.run(a));
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
-        try std.testing.expectEqualSlices(u8, &expected, &frontier.last.?);
+        try std.testing.expectEqualSlices(u8, &expected, &frontier.cuts[0]);
     }
+    state = .{ .fault = .stale, .frontier = &frontier };
+    try state.run(a);
+    try std.testing.expectEqual(1, frontier.len);
+    for ([_]@FieldType(Fixture, "changed"){ .replaced, .bounds, .identity }) |change| {
+        state = .{ .frontier = &frontier, .changed = change };
+        try state.run(a);
+    }
+    try std.testing.expectEqual(Frontier.capacity, frontier.len);
+    state = .{ .frontier = &frontier, .fault = .stale };
+    try state.run(a);
+    try std.testing.expectEqualSlices(u8, &expected, &frontier.cuts[0]);
+    // A fifth complete observation only evicts the least recently used
+    // combination. It cannot certify a stale mix or retain any data.
+    const fresh = Proof{ .table_id = 7, .group_id = 10, .topology_epoch = 8, .schema_version = 9, .read_revision = 1231, .target_revision = 1231, .identity_generation = 10, .publication = @splat(11), .range_digest = @splat(10) };
+    const observation = [_]struct { proof: Proof }{.{ .proof = fresh }};
+    try frontier.verify(&observation, .{ .table_id = 7, .topology_epoch = 8 });
+    try std.testing.expectEqual(Frontier.capacity, frontier.len);
+    state = .{ .fault = .stale, .frontier = &frontier, .changed = .replaced };
+    try std.testing.expectError(error.IndexRebuilding, state.run(a));
+    try std.testing.expectEqual(0, state.held);
+    try std.testing.expectEqual(0, state.pinned);
     state = .{ .fault = .stale, .frontier = &frontier };
     try state.run(a);
 }

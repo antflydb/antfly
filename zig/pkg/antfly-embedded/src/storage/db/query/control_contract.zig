@@ -232,6 +232,36 @@ pub const DenseSearchProfile = struct {
     lookup_doc_key_hits: u32 = 0,
 };
 
+/// Shared conversion for the locked dispatcher and the statement reader.
+pub fn simpleTextQuery(query: types.Query) ?types.TextQuery {
+    return switch (query) {
+        .phrase => |phrase| .{ .phrase = .{
+            .field = phrase.field,
+            .terms = phrase.terms,
+            .max_edits = phrase.max_edits,
+            .auto_fuzzy = phrase.auto_fuzzy,
+            .boost = phrase.boost,
+        } },
+        .term => |term| .{ .term = .{
+            .field = term.field,
+            .term = term.term,
+            .boost = term.boost,
+        } },
+        .match => |match| .{ .match = .{
+            .field = match.field,
+            .text = match.text,
+            .analyzer = match.analyzer,
+            .boost = match.boost,
+        } },
+        else => null,
+    };
+}
+
+/// Recognize the same primary ranked shapes in execution and API admission.
+pub fn hasStatementText(req: types.SearchRequest) bool {
+    return req.full_text != null or req.full_text_queries.len != 0 or simpleTextQuery(req.query) != null;
+}
+
 pub fn isTextQuery(query: types.Query) bool {
     return switch (query) {
         .match_none, .match_all, .phrase, .multi_phrase, .term, .fuzzy, .numeric_range, .date_range, .doc_id, .bool_field, .geo_distance, .geo_bbox, .term_range, .ip_range, .geo_shape, .match, .match_phrase, .prefix, .wildcard, .regexp => true,
@@ -271,9 +301,18 @@ pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest 
         .match_all => {},
         else => return null,
     };
-    if (!isDefaultMatchAll(req.query)) return null;
     if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.expand_strategy != null) return null;
     if (req.dense != null or req.sparse != null) return null;
+    // The direct KNN spelling selects the same bounded vector window.
+    // Normalize before planning the reduction so it never widens to a scan.
+    if (req.query == .dense_knn and req.dense_queries.len == 0 and req.sparse_queries.len == 0) {
+        var next = req;
+        next.dense = req.query.dense_knn;
+        next.query = .{ .match_all = {} };
+        next.full_text = null;
+        return next;
+    }
+    if (!isDefaultMatchAll(req.query)) return null;
     if (req.dense_queries.len == 1 and req.sparse_queries.len == 0) {
         var next = req;
         next.index_name = req.dense_queries[0].index_name;
