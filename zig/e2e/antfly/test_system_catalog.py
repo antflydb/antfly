@@ -37,6 +37,7 @@ from conftest import (
 )
 from helpers import wait_until
 from test_backup_restore import (
+    _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
     _quepaxa_backend,
     _replication_backends,
@@ -281,12 +282,10 @@ def test_distributed_graph_and_saved_source_survive_cold_catalog(
             )
             return response.json() if response.content else None
 
-        created = call(
-            writer, "POST", f"/tables/{table}", {"num_shards": 1}, accepted=(200, 201)
-        )
-        call(
-            writer, "POST", f"/tables/{archive}", {"num_shards": 1}, accepted=(200, 201)
-        )
+        for name in (table, archive):
+            _create_cluster_table_when_admitted(
+                cluster, session, name, {"num_shards": 1}
+            )
         call(writer, "POST", graph_path, definition, accepted=(201,))
         original = call(reader, "GET", graph_path, accepted=(200,))
         assert original["revision"] == "1"
@@ -299,7 +298,6 @@ def test_distributed_graph_and_saved_source_survive_cold_catalog(
         assert call(reader, "PUT", graph_path, update, accepted=(409,))["code"] == (
             "CatalogGenerationChanged"
         )
-        cluster.table_ids[table] = int(created["table_id"])
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=60,
