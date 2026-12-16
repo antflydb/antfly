@@ -21381,11 +21381,15 @@ const SearchPolicy = struct {
 
 var search_policy: SearchPolicy = .{};
 var search_policy_loaded = std.atomic.Value(bool).init(false);
+var search_policy_init = std.atomic.Mutex.unlocked;
 
 fn ensureSearchPolicyLoaded() void {
     if (search_policy_loaded.load(.acquire)) return;
-    // Benign race: concurrent first callers recompute identical values from
-    // the environment before either publishes the flag.
+    // An identical second initializer still races with readers of the
+    // published policy. Serialize only the first environment lookup.
+    while (!search_policy_init.tryLock()) std.atomic.spinLoopHint();
+    defer search_policy_init.unlock();
+    if (search_policy_loaded.load(.acquire)) return;
     loadSearchPolicyEnv();
     search_policy_loaded.store(true, .release);
 }
@@ -28075,7 +28079,7 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
     try std.testing.expectEqual(@as(u32, 391), resolveSearchWidth(10, 1.0, testIndexStats(50_000, 879, 128)));
 
     // The ramp is geometric on both sides of the balanced anchor, monotonic,
-    // and the balanced effort lands at the calibrated mid fraction (~50% of
+    // and the balanced effort lands at the calibrated mid fraction (~70% of
     // the leaf ceiling).
     const w03 = resolveSearchWidth(10, 0.3, testIndexStats(50_000, 879, 128));
     const w05 = resolveSearchWidth(10, default_balanced_search_effort, testIndexStats(50_000, 879, 128));
@@ -28096,6 +28100,12 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
 
     try std.testing.expectEqual(@as(usize, 6), resolveRerankFactor(0.0));
     try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(default_balanced_search_effort));
+    try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(0.55));
+    try std.testing.expectEqual(@as(usize, 10), resolveRerankFactor(0.60));
+    const large = testIndexStats(2_000_000, 17_591, 128);
+    const balanced = resolveSearchWidth(100, resolvedSearchEffort(null), large);
+    const intermediate = resolveSearchWidth(100, 0.55, large);
+    try std.testing.expect(balanced < intermediate and intermediate < resolveSearchWidth(100, 0.60, large));
     try std.testing.expectEqual(@as(usize, 12), resolveRerankFactor(1.0));
 }
 
