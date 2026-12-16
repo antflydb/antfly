@@ -585,12 +585,18 @@ func TestGrepafDistributedPublishedRead(t *testing.T) {
 		}, "freshness": map[string]any{"target_revision": target, "caught_up": read == target}}
 	}
 	var calls atomic.Int32
+	var revokeDuringQuery, revoked atomic.Bool
 	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var q map[string]json.RawMessage
 		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` || !strings.Contains(string(q["filter_query"]), testSourceID) {
 			http.Error(w, "expected one scoped query", 400)
 			return
+		}
+		// Change access after the provider accepted the scoped request but
+		// before it returns valid hits and fresh per-shard evidence.
+		if revokeDuringQuery.Load() {
+			revoked.Store(true)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{
 			"status": 200, "shard_reads": []any{proof(19, 103, 105), proof(23, 8, 8)},
@@ -600,7 +606,12 @@ func TestGrepafDistributedPublishedRead(t *testing.T) {
 	defer native.Close()
 	target := IndexedTarget(NewCatalogRecord(b, "google_workspace", "r1", Permissions{}), PublishedTextClient{&Publisher{Endpoint: native.URL}}, "policy")
 	svc := &Service{token: strings.Repeat("s", 32)}
-	backend := rankedHTTPFixture{localManagement{svc}, Federation{Scope: "standalone-admin", Resolve: func(context.Context) ([]SearchTarget, error) { return []SearchTarget{target}, nil }}}
+	backend := rankedHTTPFixture{localManagement{svc}, Federation{Scope: "standalone-admin", Resolve: func(context.Context) ([]SearchTarget, error) {
+		if revoked.Load() {
+			return nil, nil
+		}
+		return []SearchTarget{target}, nil
+	}}}
 	handler := http.StripPrefix("/sources/v1", management.Handler(backend))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+svc.token {
@@ -610,14 +621,17 @@ func TestGrepafDistributedPublishedRead(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	defer server.Close()
-	for _, machine := range []bool{false, true} {
+	run := func(machine bool) ([]byte, error) {
 		args := []string{"--source", "drive", "--search", "protocol"}
 		if machine {
 			args = append(args, "--json")
 		}
 		cmd := exec.CommandContext(t.Context(), bin, args...)
 		cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
-		raw, err := cmd.CombinedOutput()
+		return cmd.CombinedOutput()
+	}
+	for _, machine := range []bool{false, true} {
+		raw, err := run(machine)
 		require.NoError(t, err, "%s", raw)
 		if !machine {
 			require.Contains(t, string(raw), "drive is catching up on 1 of 2 shards.")
@@ -636,4 +650,15 @@ func TestGrepafDistributedPublishedRead(t *testing.T) {
 		}, out.ShardFreshness)
 	}
 	require.Equal(t, int32(2), calls.Load())
+	revokeDuringQuery.Store(true)
+	for _, machine := range []bool{false, true} {
+		revoked.Store(false)
+		raw, err := run(machine)
+		require.Error(t, err)
+		require.True(t, revoked.Load())
+		require.NotContains(t, string(raw), "decision")
+		require.NotContains(t, string(raw), "shard_freshness")
+		require.NotContains(t, string(raw), "catching up")
+	}
+	require.Equal(t, int32(4), calls.Load())
 }
