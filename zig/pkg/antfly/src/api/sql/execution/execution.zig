@@ -4871,7 +4871,13 @@ fn committedMutationOutcome(body: []const u8) !catalog.MutationOutcome {
 fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
-    const Receipt = struct { code: ?[]const u8 = null, @"error": ?[]const u8 = null, status: ?[]const u8 = null, transaction_id: ?[]const u8 = null };
+    const Receipt = struct {
+        code: ?[]const u8 = null,
+        @"error": ?[]const u8 = null,
+        status: ?[]const u8 = null,
+        transaction_id: ?[]const u8 = null,
+        retryable: ?bool = null,
+    };
     var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch {
         // Legacy plain text has only a deliberately small exact whitelist.
         // A malformed/oversized JSON receipt must not lose an unknown-outcome
@@ -4893,15 +4899,18 @@ fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
             return .{ .err = error.SqlStatementReadUnavailable };
     }
     if (status == 503) if (parsed.value.code) |code| {
-        if ((std.mem.eql(u8, code, "transaction_precommit_read_unavailable") or
-            std.mem.eql(u8, code, "transaction_precommit_aborted")) and parsed.value.transaction_id == null and parsed.value.status == null)
-            return .{ .err = error.SqlStatementReadUnavailable };
+        if (parsed.value.transaction_id == null and (parsed.value.retryable orelse true)) {
+            if (parsed.value.status == null and std.mem.eql(u8, code, "transaction_precommit_read_unavailable"))
+                return .{ .err = error.SqlStatementReadUnavailable };
+            if (std.mem.eql(u8, code, "transaction_precommit_aborted")) {
+                const aborted = if (parsed.value.status) |state|
+                    (parsed.value.retryable orelse false) and std.mem.eql(u8, state, "aborted")
+                else
+                    true;
+                if (aborted) return .{ .err = error.SqlStatementReadUnavailable };
+            }
+        }
         if (std.mem.eql(u8, code, "constraint_activation_pending")) return .{ .err = error.SqlWriteCapacityUnavailable, .transaction_id = id };
-        // This marker is emitted only after a durable coordinator abort. An
-        // accompanying decision/transaction envelope still wins above or fails
-        // closed here; generic 503 bodies never authorize replay.
-        if (std.mem.eql(u8, code, "transaction_precommit_aborted") and parsed.value.transaction_id == null and parsed.value.status == null)
-            return .{ .err = error.SqlWriteCapacityUnavailable };
     };
     return .{ .err = definiteMutationFailure(status, parsed.value.@"error" orelse "") orelse error.SqlMutationOutcomeUnknown, .transaction_id = id };
 }
@@ -7053,7 +7062,7 @@ test "SQL no-op mutations authorize read and write before consulting catalog" {
     }
 }
 
-test "SQL unknown mutation keeps native reconciliation receipt without allocation" {
+test "SQL statement read admission preserves an unknown mutation receipt without allocation" {
     const committed_id = mutationTransactionId("{\"status\":\"committed_pending\",\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}");
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", &committed_id.?);
     try std.testing.expectEqual(null, mutationTransactionId("{\"transaction_id\":\"invalid\"}"));
@@ -7066,6 +7075,7 @@ test "SQL unknown mutation keeps native reconciliation receipt without allocatio
     try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(409, "{\"code\":\"integrity_topology_busy\",\"status\":\"unknown\"}").err);
     try std.testing.expectEqual(error.SqlStatementReadUnavailable, classifyMutationFailure(503, "{\"code\":\"transaction_precommit_read_unavailable\"}").err);
     try std.testing.expectEqual(error.SqlStatementReadUnavailable, classifyMutationFailure(503, "{\"code\":\"transaction_precommit_aborted\"}").err);
+    try std.testing.expectEqual(error.SqlStatementReadUnavailable, classifyMutationFailure(503, "{\"status\":\"aborted\",\"error\":\"transaction_precommit_aborted\",\"code\":\"transaction_precommit_aborted\",\"retryable\":true}").err);
     inline for (.{
         "{\"code\":\"transaction_precommit_read_unavailable\",\"status\":\"committed_pending\"}",
         "{\"code\":\"transaction_precommit_read_unavailable\",\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}",
@@ -7076,6 +7086,9 @@ test "SQL unknown mutation keeps native reconciliation receipt without allocatio
     inline for (.{
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"committed_pending\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"unknown\"}",
+        "{\"code\":\"transaction_precommit_aborted\",\"status\":\"aborted\",\"retryable\":false}",
+        "{\"code\":\"transaction_precommit_aborted\",\"status\":\"aborted\"}",
+        "{\"code\":\"transaction_precommit_aborted\",\"status\":\"aborted\",\"retryable\":true,\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"transaction_id\":\"invalid\"}",
     }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);
