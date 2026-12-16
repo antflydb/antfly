@@ -55184,7 +55184,7 @@ pub const DB = struct {
         while (true) {
             if (req.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
             if (req.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-            return self.searchWithCapturedRequestAndExecutionContextAttempt(alloc, req, exec_ctx, &accounting) catch |err| switch (err) {
+            return self.searchWithCapturedRequestAndExecutionContextAttempt(alloc, req, exec_ctx, &accounting, false) catch |err| switch (err) {
                 error.QueryReadRetry => {
                     try accounting.retry();
                     continue;
@@ -55194,12 +55194,27 @@ pub const DB = struct {
         }
     }
 
+    /// The coordinator can use its leased executor only if this owner
+    /// declines admission. Never interpret an execution error as a decline.
+    pub fn tryStatementAggregation(self: *DB, alloc: Allocator, req: types.SearchRequest) !?SearchWithCapturedRequestResult {
+        if (comptime storage_engine.enabled) return storage_engine.call("tryStatementAggregation", .{ self, alloc, req });
+        if (req.aggregations_json.len == 0) return null;
+        try db_query_search.checkSearchRequestDeadline(req);
+        var accounting = QueryRecoveryAccounting{};
+        defer accounting.elapsed.deinit(self.alloc);
+        return self.searchWithCapturedRequestAndExecutionContextAttempt(alloc, req, .{}, &accounting, true) catch |err| switch (err) {
+            error.StatementNotApplicable => return null,
+            else => return err,
+        };
+    }
+
     fn searchWithCapturedRequestAndExecutionContextAttempt(
         self: *DB,
         alloc: Allocator,
         req: types.SearchRequest,
         exec_ctx: types.ExecutionContext,
         accounting: *QueryRecoveryAccounting,
+        statement_only: bool,
     ) !SearchWithCapturedRequestResult {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
@@ -55215,6 +55230,7 @@ pub const DB = struct {
         try @import("privacy_read.zig").requireExpected(privacy_arena.allocator(), req.privacy_policy_version, privacy_policy);
         const protected = privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor;
         if (protected or (req.doc_value_aggregations_json.len != 0 and req.include_stored)) {
+            if (statement_only) return error.StatementNotApplicable;
             try self.lockApplySharedForPortableRuntime();
             defer self.core.unlockApplyShared();
             _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
@@ -55239,11 +55255,14 @@ pub const DB = struct {
                 // Legacy shapes keep their existing executor. Once the
                 // statement shape is admitted, missing visibility must never
                 // fall back to mixing current rows with older postings.
-                const captured: ?SearchWithCapturedRequestResult = self.searchPublishedText(alloc, req) catch |err| switch (err) {
+                var captured: ?RankedStatement = self.captureRankedStatement(alloc, req, null) catch |err| switch (err) {
                     error.UnsupportedQueryRequest => null,
                     else => return err,
                 };
-                if (captured) |result| return result;
+                if (captured) |*statement| {
+                    defer statement.deinit();
+                    return statement.search(alloc, req.distributed_text_stats);
+                }
             }
             if ((req.read_mode == .published or req.read_mode == .at_least) and text_read) {
                 if ((req.read_mode == .at_least) != (req.minimum_revision != null)) return error.InvalidQueryRequest;
@@ -55252,7 +55271,9 @@ pub const DB = struct {
                 if (req.read_mode == .at_least) bounded.execution_deadline_ns = deadline;
                 while (true) {
                     try db_query_search.checkSearchRequestDeadline(bounded);
-                    return self.searchPublishedText(alloc, bounded) catch |err| switch (err) {
+                    // Wait only for admission. Once a frontier has been selected,
+                    // never rerun a partially executed statement on a newer one.
+                    var statement = self.captureRankedStatement(alloc, bounded, null) catch |err| switch (err) {
                         error.IndexRebuilding => {
                             if (req.read_mode != .at_least) return err;
                             const remaining = deadline -| platform_time.monotonicNs();
@@ -55262,6 +55283,8 @@ pub const DB = struct {
                         },
                         else => return err,
                     };
+                    defer statement.deinit();
+                    return statement.search(alloc, bounded.distributed_text_stats);
                 }
             }
             const snapshot_input = directSingleVectorRequest(req) orelse req;
@@ -55272,6 +55295,7 @@ pub const DB = struct {
                 return .{ .request = response_req, .result = captured.result };
             };
         }
+        if (statement_only) return error.StatementNotApplicable;
         const bench_profile = benchQueryProfileEnabled();
         const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
         var generation_ns: u64 = 0;
@@ -61197,12 +61221,6 @@ pub const DB = struct {
         return statement;
     }
 
-    fn searchPublishedText(self: *DB, a: Allocator, req: types.SearchRequest) !SearchWithCapturedRequestResult {
-        var statement = try self.captureRankedStatement(a, req, null);
-        defer statement.deinit();
-        return self.executeRankedStatement(a, &statement, req.distributed_text_stats);
-    }
-
     fn captureRankedStatement(self: *DB, a: Allocator, req: types.SearchRequest, fence: ?*const StatementReadFence) !RankedStatement {
         const direct = db_query_search.simpleTextQuery(req.query);
         if (req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
@@ -61432,6 +61450,10 @@ pub const DB = struct {
         statement.releaseVector();
         try db_query_search.checkSearchRequestDeadline(request);
         if (aggregates.len != 0) {
+            if (builtin.is_test) if (test_statement_reduction_error) |err| {
+                test_statement_reduction_error = null;
+                return err;
+            };
             if (builtin.is_test) if (test_before_aggregation) |hook| hook.pause(hook.ctx);
             if (metrics_only) {
                 const plan = @import("../../api/aggregation_plan.zig");
@@ -61802,6 +61824,7 @@ pub const DB = struct {
     threadlocal var statement_trace: ?*StatementTrace = null;
 
     threadlocal var test_before_passage_expansion: @TypeOf(test_snapshot_before_scoring) = null;
+    pub threadlocal var test_statement_reduction_error: ?error{ UnsupportedQueryRequest, IndexRebuilding } = null;
     threadlocal var test_before_aggregation: @TypeOf(test_snapshot_before_scoring) = null;
     threadlocal var test_before_highlight: @TypeOf(test_snapshot_before_scoring) = null;
     pub threadlocal var test_snapshot_before_scoring: ?struct { ctx: *anyopaque, pause: *const fn (*anyopaque) void } = null;
@@ -138409,6 +138432,26 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             \\{"tags":{"type":"terms","field":"tag"}}
             ,
         };
+        {
+            // Simulate a reduction that discovers an unsupported input after
+            // ranking. An implicit read must never run a second executor.
+            var implicit = req;
+            implicit.read_mode = null;
+            defer DB.test_statement_reduction_error = null;
+            inline for (.{ error.UnsupportedQueryRequest, error.IndexRebuilding }, 0..) |failure, step| {
+                if (step == 1) {
+                    implicit.read_mode = .at_least;
+                    implicit.minimum_revision = 1;
+                }
+                DB.test_statement_reduction_error = failure;
+                if (db.search(a, implicit)) |unexpected| {
+                    var result = unexpected;
+                    defer result.deinit();
+                    return error.TestUnexpectedLegacyRetry;
+                } else |err| try std.testing.expectEqual(failure, err);
+                try std.testing.expect(DB.test_statement_reduction_error == null);
+            }
+        }
         {
             DB.test_before_aggregation = .{ .ctx = &cancel, .pause = abort.stop };
             defer DB.test_before_aggregation = null;

@@ -212,6 +212,7 @@ pub const VTable = struct {
     importCohortPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) Outcome(void),
     openRelationalReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     search: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(types.SearchResult),
+    tryStatementAggregation: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(?db.SearchWithCapturedRequestResult),
     searchWithCapturedRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(db.SearchWithCapturedRequestResult),
     preflightSearchRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest, max_work: u32) Outcome(@import("db/query/search_exec.zig").RuntimePreflightSummary),
     sourceVectorStats: *const fn (*DB) Outcome(?@import("vector_payload_store.zig").Stats),
@@ -691,7 +692,7 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 85 includes durable retry diagnostics and extraction receipt publication fencing.
 /// Version 86 carries resumable progress across repair result layouts.
 /// Version 87 adds optional, combined LSM status sampling.
-pub const descriptor_version: u32 = 87;
+pub const descriptor_version: u32 = 88;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
