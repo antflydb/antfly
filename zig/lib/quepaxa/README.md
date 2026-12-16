@@ -242,7 +242,9 @@ collection receipt after handoff. Slot controls and disconnected
 subscription DDL retain journaled outcomes across restart. The public SQL
 suite creates an empty publication, cold-restarts the metadata majority,
 recovers the original receipt, and drops the publication through the
-recovered worker on both Raft and QuePaxa.
+recovered worker on both Raft and QuePaxa. Publications backed by QuePaxa
+data shards still need certified data-owner receipts for capture and
+collection. Connected subscriptions still need their distributed apply path.
 [Distributed catalog test](../../e2e/antfly/test_system_catalog.py)
 
 When the compacted cut contains a decision for a slot, the voter drops bytes
@@ -952,6 +954,12 @@ checks that a replacement shard's source can finalize only after the catalog,
 source, and destination report decoder readiness. Run it from `zig/` with
 `make tla-check-quepaxa-split-placement`.
 
+The initial foreign-key suite passed on both engines with stripped
+ReleaseFast data and metadata servers from `f22a34c6e4`. The four cases
+cover pending parent support indexes, SQL identity counters, definition
+copy, and enforcement through a newly created partition.
+[Initial foreign-key tests](../../e2e/antfly/test_relational_integrity_recovery.py)
+
 The shared foreign-key merge suite recovers parent and published child
 shards after donor restart and recovers a lost release reply. Both backends
 preserve claims, references, and retained cascades during copy. They also
@@ -1215,7 +1223,8 @@ The hosted disjoint replacement test reserves a completely fresh compacted
 voter roster, rejects predecessor work tokens on the cold successor, and
 verifies exact retries through a retired API listener. After all predecessor
 processes stop, a late successor catches up from one compacted voter and
-commits a new write that survives a cold restart.
+commits a new write that survives a cold restart. Stripped ReleaseFast
+servers from `f22a34c6e4` passed this scenario with QRA4 compaction.
 [Hosted disjoint replacement](../../bench/consensus/README.md#quepaxa-voter-replacement)
 
 The repeated compacted replacement fixture races two catalog reservations for

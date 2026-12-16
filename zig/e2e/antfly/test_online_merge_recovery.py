@@ -2542,7 +2542,11 @@ def test_online_merge_moves_active_graph_index(
             )
             if response.status_code in (404, 503, 504):
                 return False
-            result = backups._check_response(response)
+            assert response.ok, (
+                f"graph query on voter {voter}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            result = response.json()
             graph = result["responses"][0].get("graph_results", {}).get("neighbors")
             if graph is None or {node["key"] for node in graph["nodes"]} != {expected}:
                 return False
