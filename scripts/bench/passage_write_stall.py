@@ -1120,6 +1120,7 @@ def scheduled_profile(samples):
     """Count observed stage timings, including successful reads spanning skipped arrivals."""
     skips = sorted(row["arrival_s"] for row in samples if "latency_ms" not in row)
     stages = {}
+    counts = {}
     overlapping = {}
     count = overlap_count = 0
     for row in samples:
@@ -1132,6 +1133,13 @@ def scheduled_profile(samples):
         count += 1
         overlap_count += int(overlap)
         for key, value in row.get("counters", {}).items():
+            if type(value) is int and key in (
+                "hbc_rerank_read_requests",
+                "hbc_rerank_read_mapped_requests",
+                "hbc_rerank_vector_block_hits",
+                "hbc_rerank_vector_physical_reads",
+            ):
+                counts.setdefault(key, []).append(value)
             if (
                 type(value) is int
                 and key.endswith("_ns")
@@ -1148,6 +1156,7 @@ def scheduled_profile(samples):
         successes=count,
         spanning_skips=overlap_count,
         stages_ns=stats(stages),
+        request_counts=stats(counts),
         spanning_stages_ns=stats(overlapping),
     )
 
@@ -1575,6 +1584,8 @@ def run(args):
             "HOT_POSTING_MIB",
             "HOT_ROW_CHUNKS",
             "SOURCE_BASE_FILTER",
+            "EXACT_CACHE",
+            "VECTOR_READ_PROFILE",
             "SMALL_POSTING_WRITEBACK",
             "PHASE_ADMISSION",
             "SCAN_ROTATION",
