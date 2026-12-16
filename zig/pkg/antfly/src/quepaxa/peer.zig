@@ -1455,8 +1455,10 @@ pub fn Peer(comptime Log: type) type {
                 var single: ?http.HttpResponse = null;
                 defer if (single) |*response| response.deinit(self.alloc);
                 if (content == null) {
+                    // Fetching this range has not changed the local WAL.
+                    // Retry temporary memory pressure on the next poll.
                     var got = self.fetchFollow(voter, slot, remaining) catch |err| switch (err) {
-                        error.Canceled, error.OutOfMemory => return err,
+                        error.Canceled => return err,
                         else => return .unavailable,
                     };
                     switch (got.message) {

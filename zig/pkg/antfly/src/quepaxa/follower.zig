@@ -191,7 +191,12 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
         fn follow(self: *Self, voter: usize) ?Peer.FollowStatus {
             if (self.failure.load(.acquire) != 0) return null;
             const status = self.peer.followUntil(voter, self.sink, self.entry_budget, &self.stopping) catch |err| {
-                if (err != error.Canceled) _ = self.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
+                if (err != error.Canceled and self.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic) == null) {
+                    const config = self.peer.log.config;
+                    std.log.warn("QuePaxa follower stopped group={d} voter={d} source={d} err={s}", .{
+                        config.group, config.node, config.members[voter], @errorName(err),
+                    });
+                }
                 return null;
             };
             if (status == .snapshot_required)
@@ -219,6 +224,9 @@ test "QuePaxa scheduled followers share bounded executor capacity across shards"
         pub const Config = struct { endpoints: [3][]const u8 };
         pub const FollowStatus = enum { idle, more, unavailable, sealed, snapshot_required };
         io: std.Io,
+        log: struct {
+            config: struct { group: u64 = 1, node: u64 = 1, members: [3]u64 = .{ 1, 2, 3 } } = .{},
+        } = .{},
 
         fn followUntil(_: *@This(), voter: usize, seen: *Counts, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
             return if (seen[voter].fetchAdd(1, .release) == 0) .idle else .sealed;
