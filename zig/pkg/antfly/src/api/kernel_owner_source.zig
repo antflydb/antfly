@@ -1803,6 +1803,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .vtable = &.{
                 .lookup = unsupportedTopLevelLookup,
                 .scan = unsupportedTopLevelScan,
+                .admit_statement_read_group_local_routed = admitStatementReadGroupRouted,
                 .open_frozen_relational_read_group_local_routed = openFrozenRelationalReadRouted,
                 .open_relational_read_group_local_routed = openRelationalReadRouted,
                 .try_statement_read_fence_group_local_routed = tryStatementReadFenceRouted,
@@ -10981,6 +10982,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .json = decoded.json, .version = response.version(), .expected_content_digest = response.expectedContentDigest(), .json_null_fields = decoded.json_null_fields };
         }
         return .{ .json = try a.dupe(u8, response.bytes()), .version = response.version(), .expected_content_digest = response.expectedContentDigest() };
+    }
+
+    fn admitStatementReadGroupRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8) !void {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        try self.validateRoutedRead(alloc, fence, group_id, table_name);
+        if (fence.route.execution == .native_local) {
+            var checked = fence;
+            try self.catalog.pinNativeParticipant(alloc, &checked, self.catalog.routeFenceDeadline(fence));
+        } else {
+            try self.prepareLookupRead(group_id, "", .{
+                .execution_deadline_ns = fence.admission_deadline_ns,
+                .execution_io = fence.admission_deadline_io,
+                .cancellation = fence.admission_cancellation,
+            }, .read_index);
+        }
+        try self.validateRoutedRead(alloc, fence, group_id, table_name);
     }
 
     fn lookupGroupLocalRouted(

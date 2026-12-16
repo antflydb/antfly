@@ -40,6 +40,7 @@ from conftest import (
     ready_index_status,
 )
 from cypher_qualification_retry import retry_allowed
+from helpers import wait_until
 
 three_by_three_backup_cluster = test_backup_restore.three_by_three_backup_cluster
 
@@ -130,6 +131,19 @@ def _cypher_public_endpoint(cluster):
         return cluster.data_urls[0]
     leader = urlsplit(cluster.metadata_leader_public_url())
     return f"{leader.scheme}://{leader.hostname}:{leader.port}"
+
+
+def _metadata_work_owner_index(cluster):
+    if cluster.backend == "raft":
+        leader = urlsplit(cluster.metadata_leader_public_url())
+        return cluster.metadata_admin_ports.index(leader.port)
+    owner = wait_until(
+        cluster.quepaxa_metadata_work_owner_once,
+        timeout_s=30,
+        ready_when=lambda index: index is not None,
+    )
+    assert owner is not None, cluster.debug_logs()
+    return owner
 
 
 @test_backup_restore._replication_backends(auth_enabled=True)
@@ -527,6 +541,7 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
         receipt(base)
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
     three_by_three_backup_cluster, progressive_openai_embedder
 ):
@@ -547,9 +562,8 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         "Basic "
         + base64.b64encode(f"admin:{AUTH_BOOTSTRAP_PASSWORD}".encode()).decode()
     )
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    base = f"{leader.scheme}://{leader.hostname}:{leader.port}"
-    owner_index = cluster.metadata_admin_ports.index(leader.port)
+    base = _cypher_public_endpoint(cluster)
+    owner_index = _metadata_work_owner_index(cluster)
     table = "cypher_commit_fault_" + uuid.uuid4().hex
     graph = table + "_graph"
     transaction_id = uuid.uuid4().hex
@@ -641,11 +655,14 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         created_graph = True
         readiness_deadline = time.monotonic() + 30
         while True:
-            readiness = call(
-                f"/graphs/{graph}/query",
-                {"query": "MATCH (n) RETURN n LIMIT 0"},
-                accepted=(200, 409, 503),
-            )
+            try:
+                readiness = call(
+                    f"/graphs/{graph}/query",
+                    {"query": "MATCH (n) RETURN n LIMIT 0"},
+                    accepted=(200, 409, 503),
+                )
+            except TimeoutError as error:
+                raise AssertionError(cluster.debug_logs()) from error
             if readiness.get("complete"):
                 break
             assert time.monotonic() < readiness_deadline, (
@@ -693,8 +710,7 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
                 )
             except (OSError, ConnectionError, TimeoutError):
                 pass
-        new_leader = urlsplit(cluster.metadata_leader_public_url())
-        base = f"{new_leader.scheme}://{new_leader.hostname}:{new_leader.port}"
+        base = _cypher_public_endpoint(cluster)
         deadline = time.monotonic() + 90
         while True:
             result = call(

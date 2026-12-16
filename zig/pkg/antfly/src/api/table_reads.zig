@@ -4539,20 +4539,34 @@ pub const ProvisionedTableReadSource = struct {
         return self.groupLocalSourceWithFence(fence).tryStatementReadFenceGroupLocal(alloc, group_id, table_name, opts, consistency);
     }
 
-    fn openCypherStatement(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
+    fn openCypherStatement(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        const time = @import("antfly_platform").time;
+        const now_ms = time.realtimeNs() / std.time.ns_per_ms;
+        if (request.expires_ms <= now_ms) return error.DeadlineExceeded;
+        const remaining_ns = (request.expires_ms - now_ms) *| std.time.ns_per_ms;
+        const lease_deadline = time.monotonicNs() +| remaining_ns;
+        const deadline = @min(request.deadline_ns orelse lease_deadline, lease_deadline);
+        var input = request;
+        // Route discovery, preflight and capture spend the same finite lease.
+        input.deadline_ns = deadline;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             return openCypherStatementAttempt(ptr, alloc, input) catch |err| {
-                if ((err != error.NotLeader and err != error.ReadUnavailable and err != error.Backpressured and err != error.StorageOwnerAdmissionPending and err != error.TopologyChanged) or attempt == 3) return err;
+                const unavailable = switch (err) {
+                    error.WriterLocked, error.StorageBusy => error.StorageReadTemporarilyUnavailable,
+                    error.NotLeader, error.ReadUnavailable, error.Backpressured, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable, error.TopologyChanged => err,
+                    else => return err,
+                };
+                if (attempt == 3) return unavailable;
                 // A rejected owner has exposed no rows. Release the entire
                 // failed cohort, refresh routes, and acquire fresh capabilities.
                 // Never reuse or replay a cursor or a graph mutation.
                 try input.cancellation.check();
-                if (input.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+                if (time.monotonicNs() >= deadline) return error.DeadlineExceeded;
                 // Rejected topology needs a fresh pinned generation.
                 if (err == error.TopologyChanged) continue;
-                const io = self.io_impl orelse return err;
+                const io = self.io_impl orelse return unavailable;
                 try io.backend.sleep(.fromMilliseconds(250), .awake);
                 continue;
             };
