@@ -209,6 +209,14 @@ def summarize_arm(root, expected, incremental):
             and restart[group]["count"] == 408,
             "wrong read count",
         )
+        # A self-consistent arm can still disagree with its paired control.
+        # Keep the complete-wave digest private to the comparison.
+        require(
+            isinstance(restart[group]["ordered"], str)
+            and restart[group]["ordered"]
+            and all(x["ordered"] == restart[group]["ordered"] for x in group_waves),
+            "ordered hits changed within arm or on restart",
+        )
         timings = distribution(x["latency"] for x in acks)
         written = applied["io"]["wbytes"] - start["io"]["wbytes"]
         require(written > 0, "missing device writes")
@@ -219,9 +227,8 @@ def summarize_arm(root, expected, incremental):
             write_s=timings,
             device_bytes_per_row=written / rows,
             retries=sum(x.get("write_retries", 0) for x in acks),
-            stable_order=all(
-                x["ordered"] == restart[group]["ordered"] for x in group_waves
-            ),
+            stable_order=True,
+            _order=restart[group]["ordered"],
             restart_qps=restart[group]["qps"],
             warm={
                 str(width): [
@@ -251,6 +258,8 @@ def contrast(control, candidate, groups):
     out = {}
     for group in groups:
         left, right = control[group], candidate[group]
+        if not left.get("_order") or left["_order"] != right.get("_order"):
+            raise ValueError("ordered hits differ between storage configurations")
         rates = {
             name: ratio(left[name], right[name])
             for name in ("ack_rows_s", "applied_rows_s", "device_bytes_per_row")
@@ -265,6 +274,18 @@ def contrast(control, candidate, groups):
             rates["warm_p95_" + width] = ratio(
                 max(t["p95_s"] for t in a), max(t["p95_s"] for t in b)
             )
+        rates["stable_across_arms"] = True
+        # Ratios are candidate / control. A five percent regression is
+        # already outside the strict release budget.
+        rates["outside_budget"] = [
+            key
+            for key in ("ack_rows_s", "applied_rows_s", "qps_1", "qps_8")
+            if rates[key] <= 0.95
+        ] + [
+            key
+            for key in ("write_p95", "warm_p95_1", "warm_p95_8")
+            if rates[key] >= 1.05
+        ]
         out[group] = rates
     return out
 
@@ -379,12 +400,16 @@ def main():
     groups = {"a": 290936, "b": 1095680}
     control = summarize_arm(paths.control, groups, False)
     candidate = summarize_arm(paths.incremental, groups, True)
+    ratios = contrast(control, candidate, groups)
+    for group in groups:
+        for arm in (control, candidate):
+            del arm[group]["_order"]
     print(
         json.dumps(
             dict(
                 control=control,
                 incremental=candidate,
-                incremental_over_control=contrast(control, candidate, groups),
+                incremental_over_control=ratios,
             ),
             allow_nan=False,
             indent=2,

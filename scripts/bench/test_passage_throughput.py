@@ -181,6 +181,14 @@ class Throughput(unittest.TestCase):
             self.assertEqual(ratios["qps_1"], 0.75)
             self.assertEqual(ratios["write_p95"], 2)
             self.assertEqual(ratios["qps_8"], 1)
+            self.assertEqual(ratios["outside_budget"], ["qps_1", "write_p95"])
+            candidate["a"]["_order"] = "different"
+            with self.assertRaisesRegex(ValueError, "between storage"):
+                contrast(result, candidate, ["a"])
+            restart["a"]["ordered"] = "different"
+            (root / "restart.json").write_text(json.dumps(restart))
+            with self.assertRaisesRegex(ValueError, "on restart"):
+                summarize_arm(root, {"a": 128}, True)
             self.assertEqual(result["a"]["device_bytes_per_row"], 16)
             self.assertEqual(result["a"]["ack_rows_s"], 128)
             self.assertEqual(result["a"]["applied_rows_s"], 64)
