@@ -5959,7 +5959,7 @@ pub const AntflyApiHandler = struct {
         const forwarding_context = forwarding orelse return textResponse(ctx, 400, "missing raft batch forwarding headers");
         const body = (try ctx.body()) orelse "";
         var input = batch_api.parseInternalBatchRequest(ctx.allocator, body) catch |err| return switch (err) {
-            error.InvalidBatchRequest => textResponse(ctx, 400, "invalid batch request"),
+            error.InvalidBatchRequest => textResponse(ctx, 400, internal_batch_forwarding.invalid_batch_body),
             error.ValueTooLong => textResponse(ctx, 413, "value too large"),
             else => textResponse(ctx, 500, "internal server error"),
         };
@@ -6006,7 +6006,7 @@ pub const AntflyApiHandler = struct {
         ) catch |err| return switch (err) {
             error.RetainedEffectsFull => retainedPressureResponse(ctx, true),
             error.HistoryFull => historyPressureResponse(ctx),
-            error.InvalidArgument => textResponse(ctx, 400, "invalid batch request"),
+            error.InvalidArgument => textResponse(ctx, 400, internal_batch_forwarding.invalid_batch_body),
             error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
             error.IdentifiedGraphRequired => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);

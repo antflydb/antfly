@@ -26,6 +26,14 @@ pub const VisibilityWait = struct {
         return .{ .ptr = self, .is_cancelled_fn = isCancelled };
     }
 
+    pub fn requestContext(self: *const VisibilityWait) @import("antfly_local_sources").api_operation.RequestContext {
+        return .{
+            .deadline_ns = self.clock.deadline_ns,
+            .deadline_io = self.clock.io,
+            .cancellation = self.token(),
+        };
+    }
+
     fn isCancelled(ptr: *const anyopaque) bool {
         const self: *const VisibilityWait = @ptrCast(@alignCast(ptr));
         return self.cancellation.isCancelled() or self.clock.cancellation.isCancelled() or self.expired();
@@ -39,7 +47,7 @@ pub const VisibilityWait = struct {
     pub fn classify(self: VisibilityWait, err: anyerror) anyerror {
         return switch (err) {
             error.Canceled, error.Cancelled, error.EnrichmentWaitCanceled => if (self.expired()) error.EnrichmentWaitTimeout else error.EnrichmentWaitCanceled,
-            error.Timeout, error.DeadlineExceeded => error.EnrichmentWaitTimeout,
+            error.Timeout, error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout => error.EnrichmentWaitTimeout,
             error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.EnrichmentWorkerFailed => err,
             error.StorageUnavailable,
             error.StorageReadTemporarilyUnavailable,

@@ -54,6 +54,7 @@ pub const outcome_not_proposed_v1 = "not-proposed-v1";
 /// catalog, topology, or storage could not admit this write before proposal.
 /// This is not evidence that its Raft leader route is unreachable.
 pub const admission_unavailable_body = "routed raft batch admission unavailable";
+pub const invalid_batch_body = "invalid batch request";
 pub const outcome_unknown_v1 = "unknown-v1";
 pub const outcome_committed_visibility_pending_v1 = "committed-visibility-pending-v1";
 pub const outcome_committed_repair_required_v1 = "committed-repair-required-v1";

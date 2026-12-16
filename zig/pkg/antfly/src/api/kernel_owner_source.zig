@@ -1505,6 +1505,43 @@ test "source owner deadlines normalize executor clock epochs without extending b
     try std.testing.expectEqual(native_context.deadline_ns, (try platformDeadlineContext(native_context)).deadline_ns);
 }
 
+test "source owner visibility wait bounds descriptor acquisition" {
+    const Fixture = struct {
+        deadline: u64,
+        captures: usize = 0,
+
+        fn capture(raw: *anyopaque, _: []const u8, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(@as(?u64, self.deadline), deadline);
+            self.captures += 1;
+            return .{ .metadata_group_id = 1, .catalog_revision = 1, .tables = &.{}, .ranges = &.{} };
+        }
+
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.UnbudgetedDescriptorFallback;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+    };
+    var fixture: Fixture = .{ .deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s };
+    var source = ProvisionedKernelOwnerSource.init(std.testing.allocator, "unused", .{
+        .ptr = &fixture,
+        .vtable = &.{
+            .admin_snapshot = Fixture.admin,
+            .free_admin_snapshot = Fixture.free,
+            .table_routing_snapshot = Fixture.capture,
+            .linearizable_table_routing_snapshot = Fixture.capture,
+            .free_routing_snapshot = Fixture.freeRouting,
+        },
+    }, read_gate.alreadyReadSafeBarrier());
+
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.waitForCurrentSyncGroupLocalWithContext(7, "rows", .enrichments, .{
+        .deadline_ns = fixture.deadline,
+    }));
+    try std.testing.expectError(error.DeadlineExceeded, source.waitForCurrentSyncGroupLocalWithContext(7, "rows", .enrichments, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(usize, 1), fixture.captures);
+}
+
 test "source owner routed admission preserves the fence clock" {
     const Fixture = struct {
         now: u64,
@@ -4704,6 +4741,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         sync_level: db_types.SyncLevel,
         cancellation: db_types.CancellationToken,
     ) !void {
+        return self.waitForCurrentSyncGroupLocalWithContext(group_id, table_name, sync_level, .{ .cancellation = cancellation });
+    }
+
+    pub fn waitForCurrentSyncGroupLocalWithContext(
+        self: *ProvisionedKernelOwnerSource,
+        group_id: u64,
+        table_name: []const u8,
+        sync_level: db_types.SyncLevel,
+        original: request_operation.RequestContext,
+    ) !void {
         switch (sync_level) {
             .propose, .write => return,
             .full_text, .enrichments, .full_index => {},
@@ -4715,6 +4762,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             .enrichments => .enrichments,
             .full_index => .full_index,
         };
+        const context = try platformDeadlineContext(original);
+        const cancellation = context.cancellation;
         var target: abi.SyncTarget = .{};
         const Slice = struct {
             outer: db_types.CancellationToken,
@@ -4725,15 +4774,20 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
         };
         while (true) {
-            try cancellation.check();
-            if (target.captured != 0 and platform_time.monotonicNs() >= target.deadline_ns) return error.Timeout;
+            try context.ensureActive();
+            const deadline = if (target.captured != 0)
+                @as(?u64, @min(target.deadline_ns, context.deadline_ns orelse std.math.maxInt(u64)))
+            else
+                context.deadline_ns;
+            if (deadline) |limit| if (platform_time.monotonicNs() >= limit) return error.Timeout;
+            const controls: ReadControls = .{ .execution_deadline_ns = deadline, .cancellation = cancellation };
             const complete = blk: {
                 // Owner transitions may be prerequisites of derived progress.
                 // Keep a fixed replay target, but never retain this lease for
                 // the entire visibility wait and block those transitions.
-                var lease = try self.acquireWithControls(group_id, table_name, .{ .cancellation = cancellation });
+                var lease = try self.acquireWithControls(group_id, table_name, controls);
                 defer lease.deinit();
-                const slice = Slice{ .outer = cancellation, .until = @min(platform_time.monotonicNs() +| 50 * std.time.ns_per_ms, if (target.captured != 0) target.deadline_ns else std.math.maxInt(u64)) };
+                const slice = Slice{ .outer = cancellation, .until = @min(platform_time.monotonicNs() +| 50 * std.time.ns_per_ms, deadline orelse std.math.maxInt(u64)) };
                 lease.owner().waitForSyncTargetWithCancellation(table_name, owner_sync_level, &target, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
                     // The storage owner preserves enrichment cancellation's
                     // typed identity across the native boundary. An expired
@@ -4745,7 +4799,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 break :blk true;
             };
             if (complete) return;
-            try cancellation.check();
+            try context.ensureActive();
             platform_time.sleepNs(std.time.ns_per_ms);
         }
     }

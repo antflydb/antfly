@@ -24279,7 +24279,7 @@ pub const DataServer = struct {
                     };
                     if (comptime linked_storage) {
                         const owner_source = self.ensureKernelOwnerSource() catch |err| return visibility.classify(err);
-                        owner_source.waitForCurrentSyncGroupLocalWithCancellation(group_id, table_name, proposal_req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
+                        owner_source.waitForCurrentSyncGroupLocalWithContext(group_id, table_name, proposal_req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);
                         // Publish a second status wake for the derived
                         // projection that the caller has observed.
                         self.write_source.publishStorageOwnerRuntimeStatusChange(alloc, group_id, table_name);

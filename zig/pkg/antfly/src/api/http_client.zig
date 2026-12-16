@@ -4571,6 +4571,11 @@ pub const ApiHttpClient = struct {
                     }
                 }
             }
+            if (resp.status == 400 and std.mem.eql(u8, resp.body, internal_batch_forwarding.invalid_batch_body)) {
+                if (outcome == null or std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1))
+                    return error.InvalidBatchRequest;
+                return error.RaftBatchWriteOutcomeUnknown;
+            }
             // Only a matching typed rejection proves a terminal validation
             // result. An unknown-outcome header above always takes precedence;
             // an unexpected HTTP status remains an ambiguous forwarded write.
@@ -7758,6 +7763,7 @@ fn consumerTests() type {
         test "api http client preserves committed visibility outcomes for forwarded raft batches" {
             const OutcomeExecutor = struct {
                 body: []const u8,
+                status: u16 = 202,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
@@ -7766,7 +7772,7 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.routed_batch_suffix));
-                    return .{ .status = 202, .body = try alloc.dupe(u8, self.body) };
+                    return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
                 }
             };
 
@@ -7789,6 +7795,18 @@ fn consumerTests() type {
             ));
             executor.body = "committed_repair_required";
             try std.testing.expectError(error.EnrichmentWorkerFailed, client.fetchGroupBatchWithForwarding(
+                "http://127.0.0.1:1",
+                7,
+                "docs",
+                "{}",
+                500,
+                forwarding,
+                null,
+                null,
+            ));
+            executor.status = 400;
+            executor.body = internal_batch_forwarding.invalid_batch_body;
+            try std.testing.expectError(error.InvalidBatchRequest, client.fetchGroupBatchWithForwarding(
                 "http://127.0.0.1:1",
                 7,
                 "docs",
