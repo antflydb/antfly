@@ -600,7 +600,43 @@ pub const Capture = struct {
 
 test "ordered artifact inventory input capture requires same transaction authority and distinguishes native clocks" {
     const Fake = struct {
+        const Cursor = struct {
+            const Row = struct { key: []const u8, value: []const u8 };
+            store: *const Store,
+            key: ?[]const u8 = null,
+
+            pub fn seekAtOrAfter(self: *@This(), lower: []const u8) !?Row {
+                return self.seek(lower, true);
+            }
+
+            pub fn next(self: *@This()) !?Row {
+                return self.seek(self.key orelse return null, false);
+            }
+
+            fn seek(self: *@This(), lower: []const u8, inclusive: bool) ?Row {
+                var best: ?Row = null;
+                var entries = self.store.values.iterator();
+                while (entries.next()) |entry| {
+                    const key = entry.key_ptr.*;
+                    const order = std.mem.order(u8, key, lower);
+                    if (order == .lt or (order == .eq and !inclusive)) continue;
+                    if (best) |row| if (std.mem.order(u8, key, row.key) != .lt) continue;
+                    best = .{ .key = key, .value = entry.value_ptr.* };
+                }
+                self.key = if (best) |row| row.key else null;
+                return best;
+            }
+
+            pub fn close(_: *@This()) void {}
+        };
+
+        const Store = @This();
         values: std.StringHashMap([]u8),
+
+        pub fn openPhysicalCursorAdapter(self: *const Store) !Cursor {
+            return .{ .store = self };
+        }
+
         pub fn delete(self: *@This(), key: []const u8) !void {
             if (self.values.fetchRemove(key)) |entry| {
                 std.testing.allocator.free(entry.key);
