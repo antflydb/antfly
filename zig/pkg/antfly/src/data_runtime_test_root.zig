@@ -3894,7 +3894,7 @@ const QuePaxaWorkHandoff = struct {
             manifest_digest = (try prepared.plan.admission.manifest(commit_version)).digest();
 
             scope_command = .{
-                .version = 1,
+                .version = 2,
                 .intent = .{
                     .version = 1,
                     .owner = owner,
@@ -3944,8 +3944,8 @@ const QuePaxaWorkHandoff = struct {
             .entry = .{ .term = scope_receipt.?.term, .index = scope_receipt.?.index },
             .minimum_applied_index = scope_receipt.?.index,
         });
-        // A version-one first bind requires an already strict scope. The
-        // ordered rejection must survive loss of the submitter and its reply.
+        // First bind requires a persisted producer closure. The ordered
+        // rejection must survive loss of the submitter and its reply.
         try std.testing.expectEqual(@as(@TypeOf(scope_outcome), .{ .rejected = .pending }), scope_outcome);
 
         const decision_request: decision_ops.Request = .{ .version = 1, .owner = owner, .transaction_id = txn_id, .minimum_applied_index = 1 };
@@ -4021,6 +4021,22 @@ const QuePaxaWorkHandoff = struct {
         try survivor.run();
         const repeated = try survivor.server.historyPublicationPort().read(a, fences[0], binding.table, publication, .{});
         try std.testing.expectEqualDeep(coordinator_result.publication, repeated.publication);
+
+        // The live quorum can close legacy producers and bind the original
+        // source scope using the decoder floor installed before the outage.
+        const closed = try survivor.server.submitSourceProducerClosureLocal(a, fences[0], binding.table, owner);
+        const closure = closed.outcome orelse return error.MissingSourceProducerClosure;
+        try std.testing.expect(closure.closure != null);
+        scope_receipt = null;
+        try voters[1].table_host.submitOrderedControl(a, fences[0], binding.table, .{ .source_scope = scope_command }, &scope_receipt);
+        const binding_receipt = scope_receipt orelse return error.MissingSourceScopeReceipt;
+        const bound = try survivor.server.recoverSourceScopeControlLocal(a, fences[0], binding.table, .{
+            .command = scope_command,
+            .entry = .{ .term = binding_receipt.term, .index = binding_receipt.index },
+            .minimum_applied_index = binding_receipt.index,
+        });
+        try std.testing.expect(bound == .applied);
+        try std.testing.expectEqualDeep(scope_command.intent.spec, (bound.applied.record orelse return error.MissingSourceScopeRecord).spec);
     }
 
     fn runRewriteDonor(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {

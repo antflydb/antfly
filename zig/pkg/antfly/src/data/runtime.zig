@@ -22591,11 +22591,22 @@ pub const DataServer = struct {
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
-        if (kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
-            return readQuePaxaHistoryOwner(alloc, &client, peers, fence, table, input, context, clock);
+        // Each read can independently establish quorum safety at a serving
+        // voter. Mutations retain the original single-target retry contract.
+        const observation_only = switch (kind) {
+            .control, .source_plan_control, .source_producer_control, .legacy_terminal_control, .source_scope_control, .source_retirement_control => false,
+            else => true,
+        };
+        if (quepaxa_history and observation_only and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+            return readQuePaxaHistory(alloc, &client, peers, observed.node, fence, table, kind, input, context, clock);
         const target = try self.historyRouteTarget(peers, group, quepaxa_history, observed);
         const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
         defer alloc.free(uri);
+        return fetchHistoryOperation(&client, uri, fence, table, kind, input, context);
+    }
+
+    fn fetchHistoryOperation(client: *antfly.public_api.ApiHttpClient, uri: []const u8, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, comptime kind: HistoryOperation, input: historyRequestType(kind), context: antfly.public_api.operation.RequestContext) !historyResultType(kind) {
+        const group = fence.route.group_id;
         return switch (kind) {
             .control => client.fetchGroupHistoryControl(uri, group, table, input, fence, context),
             .page => client.fetchGroupHistoryPage(uri, group, table, input, fence, context),
@@ -22622,7 +22633,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn readQuePaxaHistoryOwner(alloc: std.mem.Allocator, client: *antfly.public_api.ApiHttpClient, peers: *const ControlReadGeneration, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, input: historyRequestType(.owner), context: antfly.public_api.operation.RequestContext, clock: antfly.public_api.table_catalog.RoutingBudget) !historyResultType(.owner) {
+    fn readQuePaxaHistory(alloc: std.mem.Allocator, client: *antfly.public_api.ApiHttpClient, peers: *const ControlReadGeneration, local_node: u64, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, comptime kind: HistoryOperation, input: historyRequestType(kind), context: antfly.public_api.operation.RequestContext, clock: antfly.public_api.table_catalog.RoutingBudget) !historyResultType(kind) {
         const group = fence.route.group_id;
         const candidates = try peers.readingNodes(alloc, group);
         defer alloc.free(candidates);
@@ -22630,11 +22641,12 @@ pub const DataServer = struct {
         // serving voter to establish its own quorum proof for the same fence.
         for (candidates, 0..) |target, index| {
             try context.ensureActive();
+            if (target == local_node) continue;
             const uri = (try peers.nodeUri(alloc, target)) orelse continue;
             defer alloc.free(uri);
             var attempt = context;
             attempt.deadline_ns = catalogRoutingAttemptDeadline(clock.nowNs(), clock.deadline_ns.?, candidates.len - index);
-            return client.fetchGroupHistoryOwner(uri, group, table, input, fence, attempt) catch |err| switch (err) {
+            return fetchHistoryOperation(client, uri, fence, table, kind, input, attempt) catch |err| switch (err) {
                 error.ReadUnavailable, error.DeadlineExceeded => continue,
                 else => return err,
             };
@@ -61867,6 +61879,80 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 2), try peers.historyControlLeader(601, 1, 2, true));
             peers.groups.getPtr(601).?.nodes.clearRetainingCapacity();
             try std.testing.expectError(error.GroupLeaderUnavailable, peers.historyControlLeader(601, 1, 2, true));
+        }
+
+        test "data raft ordered history routing retries QuePaxa observations on another certified voter" {
+            const a = std.testing.allocator;
+            const metadata = antfly.metadata_api;
+            const http = antfly.common.http;
+            const history = @import("../api/artifact_history_operations.zig").wire;
+            const group_id = 601;
+            const fence: metadata.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .catalog_revision = 9,
+                .table_id = 7,
+                .topology_epoch = 4,
+                .route = .{ .group_id = group_id, .range_id = group_id, .identity_namespace = .{ .table_id = 7, .shard_id = group_id, .range_id = group_id } },
+            };
+            var namespace: [24]u8 = undefined;
+            std.mem.writeInt(u64, namespace[0..8], 7, .big);
+            std.mem.writeInt(u64, namespace[8..16], group_id, .big);
+            std.mem.writeInt(u64, namespace[16..24], group_id, .big);
+            const query: history.HistoryRead = .{ .namespace = namespace, .root_generation = 50, .after = 0 };
+            const Fake = struct {
+                namespace: [24]u8,
+                calls: usize = 0,
+                forbid: bool = false,
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(std.mem.endsWith(u8, request.uri, "/history/artifact-v1"));
+                    if (std.mem.startsWith(u8, request.uri, "http://first/")) {
+                        if (self.forbid) return .{ .status = 403 };
+                        return error.ConnectionRefused;
+                    }
+                    try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://second/"));
+                    var response: http.HttpResponse = .{ .status = 200 };
+                    errdefer response.deinit(alloc);
+                    response.content_type = try alloc.dupe(u8, "application/json");
+                    response.body = try std.json.Stringify.valueAlloc(alloc, history.HistoryObservation{
+                        .namespace = self.namespace,
+                        .root_generation = 50,
+                        .applied_index = 12,
+                        .latest = 0,
+                        .event = null,
+                    }, .{});
+                    response.headers = try alloc.alloc(http.Header, 1);
+                    response.headers[0] = .{ .name = &.{}, .value = &.{} };
+                    response.headers[0].name = try alloc.dupe(u8, metadata.catalog_route_fence_ack_header);
+                    response.headers[0].value = try alloc.dupe(u8, metadata.catalog_route_fence_ack_value);
+                    return response;
+                }
+            };
+            var peers: ControlReadGeneration = .{ .alloc = a };
+            defer peers.groups.deinit(a);
+            defer peers.nodes.deinit(a);
+            var group: ControlReadGeneration.Group = .{ .quepaxa_readable_count = 2, .backend = .quepaxa };
+            defer group.nodes.deinit(a);
+            try group.nodes.appendSlice(a, &.{ 11, 12 });
+            try peers.groups.put(a, group_id, group);
+            const first = group.nodes.items[ControlReadGeneration.quepaxaVoterOffset(group_id, 2)];
+            const second = if (first == 11) @as(u64, 12) else 11;
+            try peers.nodes.put(a, first, @constCast("http://first"));
+            try peers.nodes.put(a, second, @constCast("http://second"));
+            var fake: Fake = .{ .namespace = namespace };
+            var client = antfly.public_api.ApiHttpClient.init(a, .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } });
+            _ = client.withInternalServiceAuth("history-fallback-secret-long-enough", "history-fallback");
+            const clock: antfly.public_api.table_catalog.RoutingBudget = .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s };
+            const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = clock.deadline_ns };
+            const reply = try DataServer.readQuePaxaHistory(a, &client, &peers, 0, fence, "docs", .artifact_history, query, context, clock);
+            try std.testing.expectEqual(@as(?u64, 12), reply.applied_index);
+            try std.testing.expectEqual(@as(usize, 2), fake.calls);
+            fake.calls = 0;
+            fake.forbid = true;
+            try std.testing.expectError(error.Forbidden, DataServer.readQuePaxaHistory(a, &client, &peers, 0, fence, "docs", .artifact_history, query, context, clock));
+            try std.testing.expectEqual(@as(usize, 1), fake.calls);
         }
 
         test "data raft ordered history completion BEGIN cannot use the legacy activation floor" {
