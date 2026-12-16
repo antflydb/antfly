@@ -276,12 +276,14 @@ pub fn Server(comptime voters: usize) type {
             const catalog = catalog_http.catalogSource(group);
             var router = router_api.CatalogBackedGroupRouter.init(catalog, 0);
             const credentials = self.service_auth.primary;
+            var history_policy_cache: @import("../api/history_policy_provisioning.zig").Cache = .{};
             var delivery: @import("../api/hosted_completion.zig").Hosted = .{
                 .catalog = catalog,
                 .router = router.router(),
                 .executor = self.host.http.executor(),
                 .secret = credentials.secret,
                 .issuer = credentials.issuer,
+                .policy_cache = &history_policy_cache,
             };
             const authorizer: @import("antfly_local_sources").api_stored_destination_authorization.Authorizer = .{
                 .manager = config.user_manager,
@@ -300,6 +302,7 @@ pub fn Server(comptime voters: usize) type {
                     if (owner.generation != generation) {
                         generation = owner.generation;
                         cursors = .{ .{}, .{} };
+                        history_policy_cache = .{};
                     }
                     for (phases, &cursors) |phase, *cursor| {
                         const request: RequestContext = .{ .deadline_ns = time.monotonicNs() +| backfill.default_runtime_quantum_ns };
