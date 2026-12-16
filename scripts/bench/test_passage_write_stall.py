@@ -187,6 +187,25 @@ class CheckpointProfileTest(unittest.TestCase):
 
 
 class SourceProfileTest(unittest.TestCase):
+    def test_scan_attempts_distinguish_row_work_from_no_progress(self):
+        scan = "dense checkpoint delta scan generation=7 captured_wal_bytes="
+        result = checkpoint_profile(
+            [
+                scan + "0 source_values=64 written_rows=0 deferred_dirty=38",
+                scan + "0 source_values=0 written_rows=0",
+                scan + "0 source_values=0 written_rows=20",
+                scan + "8 source_values=2 written_rows=0",
+                scan + "0 source_values=-1 written_rows=0",
+                scan + "0 source_values=0",
+            ]
+        )["posting"]
+        self.assertEqual(result["empty_wal_scans"], 3)
+        self.assertEqual(result["empty_wal_no_work"], 1)
+        self.assertEqual(result["empty_wal_values_without_scan_rows"], 1)
+        self.assertEqual(result["empty_wal_rebuilt"], 1)
+        self.assertEqual(result["incomplete"], 2)
+        self.assertEqual(result["published"], 0)
+
     def test_worker_batches_and_published_bytes_are_independent(self):
         p = checkpoint_profile(
             [

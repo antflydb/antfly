@@ -155,6 +155,10 @@ def checkpoint_profile(lines):
         published_bytes=0,
         trimmed_row_bytes=0,
         trim_reports=0,
+        empty_wal_scans=0,
+        empty_wal_no_work=0,
+        empty_wal_values_without_scan_rows=0,
+        empty_wal_rebuilt=0,
         full_rewrites=0,
         canceled=0,
         failures=0,
@@ -164,6 +168,30 @@ def checkpoint_profile(lines):
     replay = dict(batches=0, documents=0, apply_ms=0, incomplete=0)
     incomplete = staged = installed = checkpoints = 0
     for line in lines:
+        # Count scan attempts separately from publications. A zero-WAL
+        # delta may legitimately repack row debt on an explicit idle turn.
+        if "dense checkpoint delta scan " in line:
+            fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+            try:
+                prefix = int(fields["captured_wal_bytes"])
+                values = int(fields["source_values"])
+                rows = int(fields["written_rows"])
+                if (
+                    min(prefix, values, rows) < 0
+                    or line.count("dense checkpoint delta scan ") != 1
+                    or "antfly_" in line
+                ):
+                    raise ValueError
+                if prefix == 0:
+                    posting["empty_wal_scans"] += 1
+                    if rows:
+                        posting["empty_wal_rebuilt"] += 1
+                    elif values:
+                        posting["empty_wal_values_without_scan_rows"] += 1
+                    else:
+                        posting["empty_wal_no_work"] += 1
+            except (ValueError, KeyError):
+                posting["incomplete"] += 1
         if "dense posting checkpoint " in line:
             # Independent aggregate counts. Generations are local to a
             # shard and can repeat after cancellation, so never join by ID.
