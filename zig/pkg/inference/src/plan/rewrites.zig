@@ -39,9 +39,93 @@ pub fn forConverted(backend: *const ops.ComputeBackend) []const Rewrite {
     const decoder = backend.vtable.regions.decoder;
     const slots = decoder.ensureLinearSlot != null and decoder.applyLinear != null;
     const heads = backend.vtable.rmsNormHeadsRope != null;
+    // Linear chains closed by a residual layer norm run as the backend's
+    // fused slot entries, as the eager encoders call them.
+    const norms = slots and decoder.ensureLayerNormSlot != null and decoder.applyLinearLayerNorm != null and decoder.applyFfnLayerNorm != null;
+    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_linear_rules);
+    if (norms) return &(layer_norm_rules ++ resident_linear_rules);
     if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules);
     if (slots) return &resident_linear_rules;
     return forBackend(backend);
+}
+
+/// Longest chains first: an FFN chain's tail is also a linear-add-norm.
+const layer_norm_rules = [_]Rewrite{
+    ffnLayerNormRule(.geluExact, .gelu_exact),
+    ffnLayerNormRule(.geluNew, .gelu_new),
+    ffnLayerNormRule(.relu, .relu),
+    ffnLayerNormRule(.silu, .silu),
+    .{
+        .name = "linear-add-layer-norm",
+        .pattern = &.{
+            .{ .op = .linear },
+            .{ .op = .add, .inputs = &.{.{ .from = 0 }} },
+            .{ .op = .layerNorm, .inputs = &.{.{ .from = 1 }} },
+        },
+        .apply = applyLinearLayerNorm,
+    },
+};
+
+/// `layerNorm(linear(activation(linear(x))) + r)`: the FFN block's
+/// `applyFfnLayerNorm`.
+fn ffnLayerNormRule(comptime activation_op: compute.Op, comptime kind: ops.DecoderRuntimeActivationKind) Rewrite {
+    return .{
+        .name = "ffn-layer-norm-" ++ @tagName(activation_op),
+        .pattern = &.{
+            .{ .op = .linear },
+            .{ .op = activation_op, .inputs = &.{.{ .from = 0 }} },
+            .{ .op = .linear, .inputs = &.{.{ .from = 1 }} },
+            .{ .op = .add, .inputs = &.{.{ .from = 2 }} },
+            .{ .op = .layerNorm, .inputs = &.{.{ .from = 3 }} },
+        },
+        .apply = struct {
+            fn apply(match: *const Match) anyerror!?ops.CT {
+                const first = try match.args(.linear, 0);
+                const second = try match.args(.linear, 2);
+                const add = try match.args(.add, 3);
+                const norm = try match.args(.layerNorm, 4);
+                const hidden: usize, const intermediate: usize = .{ first[5], first[6] };
+                if (second[5] != intermediate or second[6] != hidden or norm[4] != hidden) return null;
+                const backend = match.backend();
+                const first_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = first[2], .bias = first[3], .in_dim = hidden, .out_dim = intermediate, .prefer_dense_mirror = true })) orelse return null;
+                const second_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = second[2], .bias = second[3], .in_dim = intermediate, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
+                const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden })) orelse return null;
+                return backend.decoderRuntimeApplyFfnLayerNorm(&.{
+                    .first_linear_slot = first_slot,
+                    .second_linear_slot = second_slot,
+                    .layer_norm_slot = norm_slot,
+                    .input = first[1],
+                    .residual = add[2],
+                    .hidden_size = hidden,
+                    .intermediate_size = intermediate,
+                    .eps = norm[5],
+                    .activation = kind,
+                });
+            }
+        }.apply,
+    };
+}
+
+/// `layerNorm(linear(x) + r)`: an attention output block's
+/// `applyLinearLayerNorm`.
+fn applyLinearLayerNorm(match: *const Match) anyerror!?ops.CT {
+    const linear = try match.args(.linear, 0);
+    const add = try match.args(.add, 1);
+    const norm = try match.args(.layerNorm, 2);
+    const in_dim: usize, const hidden: usize = .{ linear[5], linear[6] };
+    if (norm[4] != hidden) return null;
+    const backend = match.backend();
+    const linear_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear[2], .bias = linear[3], .in_dim = in_dim, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
+    const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden })) orelse return null;
+    return backend.decoderRuntimeApplyLinearLayerNorm(&.{
+        .linear_slot = linear_slot,
+        .layer_norm_slot = norm_slot,
+        .input = linear[1],
+        .residual = add[2],
+        .in_dim = in_dim,
+        .hidden_size = hidden,
+        .eps = norm[5],
+    });
 }
 
 /// Rows below this stay on the backend's own linear (a matrix-vector shape

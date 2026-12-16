@@ -2462,14 +2462,26 @@ pub const unsupported_entries: []const []const u8 = blk: {
     break :blk names;
 };
 
-/// Entries that only attribute work (stage timing, counters) or pick a
-/// reduction the plan's frame already sets. Under `.fallback` they stay
-/// absent, which the backend wrappers treat as a no-op, instead of marking
-/// the forward unsupported and rerunning it eagerly.
+/// Entries that only attribute work (stage timing, counters), pick a
+/// reduction the plan's frame already sets, or open, flush and wait for the
+/// backend's own command frames, which a plan's segments already are.
+/// Under `.fallback` they stay absent, which the backend wrappers answer as
+/// a backend without frames (no-op, false), instead of marking the forward
+/// unsupported and rerunning it eagerly. `commands.submitFrame` and the
+/// activation-view handoff stay fallbacks: absent, they fail or would drop
+/// views the forward still owns.
 const pass_through_region_entries = [_][]const u8{
     "decoder.pushComputeRegion",
     "decoder.popComputeRegion",
     "decoder.setParallelRowKernels",
+    "commands.beginFrame",
+    "commands.hasActiveFrame",
+    "commands.hasSubmittedFrame",
+    "commands.flushActiveFrame",
+    "commands.submitAndWaitFrame",
+    "commands.waitSubmittedFrame",
+    "commands.cancelFrame",
+    "commands.setPipelinedFrames",
 };
 
 fn passesThrough(comptime name: []const u8) bool {
