@@ -83,6 +83,25 @@ The separate published-reader fixture measures a prebound executor, a new reader
 
 Production qualification must compare the same optimized build and corpus with the existing server path. Record throughput, p99, replay debt and convergence time, pinned bytes, RSS, disk usage and compaction backlog. Include cancellation, slow readers, source revocation, hybrid replacement and shard failure during acquisition. Confirm release of all previously acquired participants on failure.
 
+## Local statement measurements
+
+The main-based implementation at `3e788a7fb99eb9fb8afd56a7da9fd4e3acff15cb` and v0.3.x at `79f746fdf0b48c9cfe057c0a4b25736cef17f4e9` each passed 13 focused tests and 100 repetitions of the concurrent test with 48 queries per engine. During development, 11 pending reads in 30 main runs observed the following revision inside the transaction. A native journal check now rejects those candidates.
+
+One local Debug run with `-Dstrip=true -j2` measured 512 queries per row and path. Each cell lists queries per second, p99 milliseconds, completed writes and mismatches, in that order.
+
+| Branch | Primary | Workload | Locked executor | Native statement | Native peak lag |
+| --- | --- | --- | --- | --- | --- |
+| main | LSM | read only | 11532 / 0.126 / 0 / 0 | 12096 / 0.122 / 0 / 0 | 0 |
+| main | Lite | read only | 10287 / 0.178 / 0 / 0 | 10969 / 0.129 / 0 / 0 | 0 |
+| v0.3.x | LSM | read only | 11476 / 0.144 / 0 / 0 | 11543 / 0.157 / 0 / 0 | 0 |
+| v0.3.x | Lite | read only | 10027 / 0.137 / 0 / 0 | 10596 / 0.139 / 0 / 0 | 0 |
+| main | LSM | mixed | 538 / 4.419 / 414 / 469 | 344 / 7.653 / 2254 / 0 | 30 |
+| main | Lite | mixed | 1419 / 2.438 / 218 / 488 | 134 / 59.271 / 2738 / 0 | 22 |
+| v0.3.x | LSM | mixed | 564 / 4.649 / 395 / 471 | 517 / 5.317 / 1405 / 0 | 50 |
+| v0.3.x | Lite | mixed | 247 / 13.042 / 464 / 508 | 179 / 14.321 / 1004 / 0 | 21 |
+
+The locked comparison invokes the internal executor directly and can return stale or empty results. It bypasses the normal admission checks. Different writer progress and incorrect results limit timing comparisons. Compare fixed write rates on a larger corpus before drawing performance conclusions. The main Lite mixed tail needs investigation. These synthetic cases do not establish the cause of production errors.
+
 ## Activation checks
 
 - Cover missed replay boundaries during continuous writes and index replacement. Measure retained pages, obsolete files and delayed reader cleanup.
