@@ -1287,6 +1287,13 @@ the digest and submitted through the generic payload path, as the hosted
 peer did. The median elapsed time fell from 136.3 ms to 54.1 ms
 (2.52× local throughput).
 
+Five interleaved stripped ReleaseFast replay trials per build reopened
+a memory WAL with 1,200 committed 64 KiB windowed commands and verified
+every original receipt. Verifying the payload in the digest domain named
+by its WAL frame reduced median reopen time from 122.5 ms at
+`3feeb55981` to 52.3 ms at `9a5b254e6c` (2.34× replay throughput).
+The timing covers local verification and recovery without disk I/O.
+
 The stripped ReleaseFast `quepaxa-wal-test` suite passed all 13 tests.
 On Antfly's LSM WAL over the modeled device, persisting a predecessor
 decision and the next vote used one physical commit versus two when
