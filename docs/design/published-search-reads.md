@@ -43,6 +43,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify candidate limits on reopened readers and partial acquisition cleanup on uncached and cached roots.
 - [ ] Verify candidate limits and partial cleanup for remote owners.
 - [x] Check independent index sets during a concurrent replay stall.
+- [x] Apply parent key restrictions and structured filters together for a single asset or passage stream under replacement and replay lag.
 - [x] Highlight each named text list from its retained analyzer and hydrate excerpts after deletion on Lite and LSM.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
 - [x] Pin term statistics and identity visibility through deletion. Main `2d356d758f` and v0.3.x `6207f25673` passed 33 storage tests each and 30 additional rounds per engine and branch. The stripped reader suites also passed 74 and 71 cases respectively, including 200 extra statistics cases combined.
@@ -1100,3 +1101,20 @@ scalar revision across shards.
 
 Both branches passed five focused API cases, plus twelve additional
 runs of the two multi-owner cases each with zero leaks or failures.
+
+### Parent keys and derived hits
+
+Both branches rejected explicit published queries with public parent IDs
+on the asset and passage fixtures. Before the fix the focused storage
+suite passed 43 of 45 cases on each branch. A key restriction now resolves
+to ordinals in the statement's primary transaction. Structured filters
+use the matching primary index. The same include and exclude sets then
+constrain scoring and aggregation. Passage expansion uses the selected
+parent ordinal and the original posting reader.
+
+The regression uses duplicate and missing keys, overlapping restrictions,
+an empty positive list, an update during execution and paused replay. It
+checks labels and excerpts before replacement, at a lagging revision,
+and after the worker catches up. The two cases each cover Lite and LSM.
+Both branches passed 47 focused storage cases and twelve additional runs
+of the four parent-scope cases each, with zero leaks.
