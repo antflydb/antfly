@@ -1647,9 +1647,13 @@ test "windowed commands recheck the ordered slot and survive cold compaction" {
     try std.testing.expectError(error.RequestFromFuture, source.proposeWithPayload(base + 1, Log.windowedDigest(future, "future"), future, "future"));
     try std.testing.expectError(error.PrefixChanged, source.proposeWindowedAfter(base - 1, live_key, "live"));
     const proposed = (try source.proposeWindowedAfter(base, live_key, "live")).proposal;
-    try std.testing.expectEqual(base + 1, proposed.slot.index);
+    try std.testing.expectEqual(base + 1, proposed.pending.slot.index);
+    try std.testing.expectEqual(live_value, proposed.requested_value);
+    const competing = (try source.proposeWindowedAfter(base, live_key, "different")).proposal;
+    try std.testing.expectEqual(live_value, competing.pending.proposal.value);
+    try std.testing.expectEqual(Log.windowedDigest(live, "different"), competing.requested_value);
     try source.catchUp(2, try source.slot(base + 1), live_value, live, "live");
-    try std.testing.expectEqualDeep(Log.ConditionalProposal{ .committed = base + 1 }, try source.proposeWindowedAfter(base + 1, live_key, "live"));
+    try std.testing.expectEqualDeep(Log.WindowedProposal{ .committed = base + 1 }, try source.proposeWindowedAfter(base + 1, live_key, "live"));
     try std.testing.expectError(error.RequestConflict, source.proposeWindowedAfter(base + 1, live_key, "different"));
 
     const next_slot = try source.slot(base + 2);

@@ -1330,7 +1330,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn preparePayload(self: *Self, expected: u256, request: u128, data: []const u8) !?PreparedPayload {
-            const kind = try payloadKind(expected, request, data);
+            return self.prepareVerifiedPayload(try payloadKind(expected, request, data), expected, request, data);
+        }
+
+        /// The caller computed or verified the digest in this exact domain.
+        fn prepareVerifiedPayload(self: *Self, kind: PayloadKind, expected: u256, request: u128, data: []const u8) !?PreparedPayload {
             if (kind == .slot_bound) {
                 if (self.voter_compaction_cut) |cut| {
                     if (self.lostSlotBoundProposal(cut.index, request, expected)) return error.HistoricalSlot;
@@ -1429,11 +1433,16 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// Durably retain the bytes and bind a preferred proposal before it
         /// can be sent to any recorder.
         pub fn proposeWithPayload(self: *Self, index: u64, value: u256, request: u128, data: []const u8) !Proposal {
+            return self.proposePayload(index, value, request, data, null);
+        }
+
+        fn proposePayload(self: *Self, index: u64, value: u256, request: u128, data: []const u8, verified_kind: ?PayloadKind) !Proposal {
             try self.checkVoting();
             const id = try self.slot(index);
             try self.checkProposalSlot(index);
             try self.checkFrontier(index);
-            if (try self.preparePayload(value, request, data)) |pending| {
+            const kind = verified_kind orelse try payloadKind(value, request, data);
+            if (try self.prepareVerifiedPayload(kind, value, request, data)) |pending| {
                 var prepared = pending;
                 defer self.store.a.free(prepared.frame);
                 try self.checkPayloadSlot(prepared.payload, index);
@@ -1803,19 +1812,29 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         pub const ConditionalProposal = union(enum) { committed: u64, proposal: Proposal };
 
+        pub const WindowedProposal = union(enum) {
+            committed: u64,
+            proposal: struct { pending: Proposal, requested_value: u256 },
+        };
+
         /// Reuse a matching committed result, or retain a proposal at the
         /// exact next slot of the prefix that authorized a new mutation.
-        pub fn proposeWindowedAfter(self: *Self, prefix: u64, key: qp.WindowedKey, bytes: []const u8) !ConditionalProposal {
+        pub fn proposeWindowedAfter(self: *Self, prefix: u64, key: qp.WindowedKey, bytes: []const u8) !WindowedProposal {
             try key.requireScope(self.config.group, self.config.incarnation);
             if (self.committed < prefix) return error.PrefixChanged;
-            const value = windowedDigest(key.request, bytes);
             if (try self.committedWindowedRequest(key.request)) |original| {
-                if (original.value != value) return error.RequestConflict;
+                if (original.value != windowedDigest(key.request, bytes)) return error.RequestConflict;
                 return .{ .committed = original.index };
             }
             if (self.committed != prefix) return error.PrefixChanged;
             const next_index = try std.math.add(u64, prefix, 1);
-            return .{ .proposal = try self.proposeWithPayload(next_index, value, key.request, bytes) };
+            const value = windowedDigest(key.request, bytes);
+            // A previous invocation may already have bound the preferred
+            // value. The caller must compare the decision to this request.
+            return .{ .proposal = .{
+                .pending = try self.proposePayload(next_index, value, key.request, bytes, .windowed),
+                .requested_value = value,
+            } };
         }
 
         /// Resolve an application's logical retry identity from authenticated

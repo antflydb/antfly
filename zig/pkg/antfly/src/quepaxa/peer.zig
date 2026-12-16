@@ -1090,7 +1090,10 @@ pub fn Peer(comptime Log: type) type {
                 defer self.unlockAfterMutation(protection);
                 break :blk try self.log.proposeWindowedAfter(prefix, key, bytes);
             };
-            return self.finishAfter(started, Log.windowedDigest(key.request, bytes), random, max_rounds);
+            return switch (started) {
+                .committed => |index| index,
+                .proposal => |proposal| self.finishAfter(.{ .proposal = proposal.pending }, proposal.requested_value, random, max_rounds),
+            };
         }
 
         /// Propose an internal command identified by its exact position and
