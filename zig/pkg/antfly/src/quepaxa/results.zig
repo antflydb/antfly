@@ -251,9 +251,10 @@ pub const Results = struct {
         check: *const fn (*const anyopaque, u64, u64) anyerror!bool,
 
         pub fn fromLog(log: anytype) SnapshotExpiry {
+            const Log = @typeInfo(@TypeOf(log)).pointer.child;
             const Adapter = struct {
                 fn check(ptr: *const anyopaque, slot: u64, cut: u64) anyerror!bool {
-                    const source: @TypeOf(log) = @ptrCast(@alignCast(ptr));
+                    const source: *const Log = @ptrCast(@alignCast(ptr));
                     return source.windowedOutcomeExpiredAt(slot, cut);
                 }
             };
