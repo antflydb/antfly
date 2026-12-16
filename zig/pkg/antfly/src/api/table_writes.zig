@@ -29520,7 +29520,11 @@ fn commitStatelessBatchWithRetries(
         try cancellation.check();
         const outcome = commit_once(source, alloc, tables, sync_level, cancellation) catch |err| {
             const retryable = switch (err) {
-                error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged => true,
+                error.TopologyChanged,
+                error.PreDispatchDecisionAdmissionUnavailable,
+                error.PreDispatchCatalogGenerationChanged,
+                error.TransactionPrepareAbortedUnavailable,
+                => true,
                 else => false,
             };
             if (retry_conflicts and attempt + 1 < stateless_batch_max_attempts and retryable) {
@@ -35837,7 +35841,7 @@ fn consumerTests() type {
             });
             defer runtime.deinit();
             const tables = [_]distributed_txn.TableCommitRequest{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }};
-            for ([_]?anyerror{ null, error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged }) |failure| {
+            for ([_]?anyerror{ null, error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged, error.TransactionPrepareAbortedUnavailable }) |failure| {
                 var attempt = Attempt{ .backend_runtime = &runtime, .failure = failure };
                 clock = .{};
                 const result = (try commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &tables, .write, .none)).?;
@@ -35846,7 +35850,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(usize, 2), clock.calls);
                 try std.testing.expectEqual(@as(i96, 3 * std.time.ns_per_ms), clock.elapsed_ns);
             }
-            for ([_]anyerror{ error.CommitDecisionUnknown, error.RaftBatchWriteOutcomeUnknown, error.UnexpectedHttpStatus }) |failure| {
+            for ([_]anyerror{ error.CommitDecisionUnknown, error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.StorageReadTemporarilyUnavailable, error.UnexpectedHttpStatus }) |failure| {
                 var attempt = Attempt{ .backend_runtime = &runtime, .failure = failure };
                 clock = .{};
                 try std.testing.expectError(failure, commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &tables, .write, .none));
@@ -35861,6 +35865,11 @@ fn consumerTests() type {
             clock = .{};
             const conflict = (try commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &conditional, .write, .none)).?;
             try std.testing.expect(conflict == .conflict);
+            try std.testing.expectEqual(@as(usize, 1), attempt.calls);
+            try std.testing.expectEqual(@as(usize, 0), clock.calls);
+
+            attempt = .{ .backend_runtime = &runtime, .failure = error.TransactionPrepareAbortedUnavailable };
+            try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &conditional, .write, .none));
             try std.testing.expectEqual(@as(usize, 1), attempt.calls);
             try std.testing.expectEqual(@as(usize, 0), clock.calls);
         }
