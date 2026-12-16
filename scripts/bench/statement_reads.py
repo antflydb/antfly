@@ -23,6 +23,8 @@ import re
 from statistics import median
 import subprocess
 import sys
+import tempfile
+import time
 
 
 RESOURCES = (
@@ -100,6 +102,53 @@ def schedule(rounds, paired):
             yield index, "baseline"
 
 
+def disk_usage(root):
+    """Count allocated blocks once per inode, including database sidecars."""
+    seen = set()
+    total = 0
+    for directory, _, files in os.walk(root):
+        for name in files:
+            try:
+                st = os.stat(os.path.join(directory, name), follow_symlinks=False)
+            except FileNotFoundError:
+                # A replay or compaction worker retired this file.
+                continue
+            key = st.st_dev, st.st_ino
+            if key not in seen:
+                total += st.st_blocks * 512
+                seen.add(key)
+    return total
+
+
+def measure(command, env, log, path):
+    """Run one test process. Neither RSS nor disk peaks are per-case figures."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as root:
+        peak = samples = 0
+        with subprocess.Popen(
+            command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT
+        ) as child:
+            while True:
+                pid, status, usage = os.wait4(child.pid, os.WNOHANG)
+                if pid:
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                peak = max(peak, disk_usage(root))
+                samples += 1
+                time.sleep(0.05)
+            if child.returncode:
+                raise subprocess.CalledProcessError(child.returncode, command)
+        rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        remaining = disk_usage(root)
+        summary = (
+            f"rss_peak_bytes={rss} disk_sample_peak_bytes={peak} "
+            f"disk_final_bytes={remaining} samples={samples}"
+        )
+        path.with_suffix(".resources").write_text(summary + "\n")
+        print(summary, file=sys.stderr)
+        if not peak or not rss or remaining:
+            raise ValueError("missing resource samples or unreclaimed fixture files")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="built storage test executable")
@@ -118,7 +167,14 @@ def main():
         type=Path,
         help="alternate this previous executable with the candidate",
     )
+    parser.add_argument(
+        "--resources",
+        action="store_true",
+        help="isolate fixtures and sample allocated disk and process peak RSS",
+    )
     args = parser.parse_args()
+    if args.resources and sys.platform not in ("linux", "darwin"):
+        parser.error("--resources requires Linux or macOS")
     if args.rounds < 1 or args.rate < 0:
         parser.error("rounds must be positive and rate must be nonnegative")
     args.directory.mkdir(parents=True)
@@ -140,17 +196,17 @@ def main():
         path = args.directory / f"{prefix}round-{index}.log"
         print(path, file=sys.stderr, flush=True)
         with path.open("w") as log:
-            subprocess.run(
-                [
-                    binary.resolve(),
-                    "--suite-filter",
-                    "published text query pins one document generation",
-                ],
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=True,
-            )
+            command = [
+                binary.resolve(),
+                "--suite-filter",
+                "published text query pins one document generation",
+            ]
+            if args.resources:
+                measure(command, env, log, path)
+            else:
+                subprocess.run(
+                    command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True
+                )
         datasets[name].append(parse(path.read_text(), args.rate, args.buckets))
     for name, runs in datasets.items():
         if args.baseline:
