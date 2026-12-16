@@ -211,6 +211,59 @@ def fresh_search_requests(source):
                 yield name
 
 
+def classical_proof_operations(source):
+    """Track primitive verifier references, including imports renamed in the file."""
+    if "storage_db_root_signing_identity" not in source and "Ed25519" not in source:
+        return
+    if "verify" not in source and "Signature" not in source:
+        return
+    ts = tokens(source)
+    pairs = delimiter_pairs(ts)
+    skip = -1
+    owner = None
+    aliases = {
+        "storage_db_root_signing_identity": "root",
+        "Ed25519": "ed25519",
+    }
+    references = []
+    assignments = []
+    for i, token in enumerate(ts):
+        if i <= skip or token.kind != "identifier":
+            continue
+        if token.value == "test":
+            body = i + 1
+            if ts[body].kind == "string":
+                body += 1
+            if ts[body].value == "{":
+                skip = pairs[body]
+            continue
+        if token.value == "fn":
+            owner = ts[i + 1].value
+        if token.value in {"verify", "Signature"} and i >= 2 and ts[i - 1].value == ".":
+            references.append((owner, ts[i - 2].value, token.value))
+        if token.value == "const" and ts[i + 2].value == "=":
+            # Include simple namespace aliases and qualified imports. Declarations
+            # may refer to aliases later in the file.
+            j = i + 3
+            if ts[j].value == "@import":
+                j = pairs[j + 1]
+            while j + 1 < len(ts) and ts[j + 1].value == ".":
+                j += 2
+            if j + 1 < len(ts) and ts[j + 1].value == ";":
+                assignments.append((ts[i + 1].value, ts[j].value))
+    while True:
+        before = len(aliases)
+        for alias, target in assignments:
+            if target in aliases:
+                aliases.setdefault(alias, aliases[target])
+        if len(aliases) == before:
+            break
+    for owner, name, operation in references:
+        kind = aliases.get(name)
+        if (kind, operation) in {("root", "verify"), ("ed25519", "Signature")}:
+            yield owner, kind
+
+
 def raw_proof_operations(source):
     """Distinguish the four-argument primitive from receipt.verifyPq methods."""
     methods = {"verifyPq", "signWithContext", "verifyWithContext"}
@@ -293,6 +346,86 @@ def dependency_report_operations(source):
 
 
 class HybridProofPolicy(unittest.TestCase):
+    def test_classical_verifier_inventory(self):
+        # A new proof should use a registered family. Reviewing raw verifiers
+        # independently of PQ calls also catches new classical-only paths.
+        root = ROOT / "antfly/src"
+        observed = [
+            (path.relative_to(root).as_posix(), owner, kind)
+            for path in root.rglob("*.zig")
+            for owner, kind in classical_proof_operations(path.read_text())
+        ]
+        self.assertCountEqual(
+            observed,
+            [
+                ("data/managed_row_log.zig", "verifyPinned", "ed25519"),
+                ("metadata/fk_initial_retirement_auth.zig", "verifyEnrolled", "root"),
+                ("metadata/fk_initial_retirement_wire.zig", "verify", "ed25519"),
+                ("metadata/managed_replica_cohort.zig", "verify", "root"),
+                ("metadata/managed_table_file.zig", "verifyEnrollment", "root"),
+                ("metadata/managed_table_file.zig", "countersignRead", "root"),
+                *[("metadata/managed_table_file.zig", "verify", "root")] * 3,
+                ("metadata/native_primary_readiness.zig", "verifyEnrolled", "root"),
+                ("metadata/owner_root_attestation.zig", "verify", "root"),
+                ("metadata/quepaxa_split_cutover.zig", "verify", "root"),
+                ("metadata/quepaxa_successor_plan.zig", "verify", "root"),
+                (
+                    "metadata/replication_initialization_attestation.zig",
+                    "countersign",
+                    "root",
+                ),
+                (
+                    "metadata/replication_initialization_attestation.zig",
+                    "verify",
+                    "root",
+                ),
+                ("metadata/schema_validation/source_outbox.zig", "decode", "root"),
+                ("metadata/sql/relation_lifecycle/attestation.zig", "verify", "root"),
+                ("metadata/sql/relation_lifecycle/boot_wire.zig", "verify", "root"),
+                ("metadata/standalone_native_owner.zig", "validate", "root"),
+                ("metadata/store_root_attestation.zig", "verify", "root"),
+                ("metadata/store_root_enrollment.zig", "validate", "ed25519"),
+                (
+                    "raft/transport/managed_checkpoint_activation.zig",
+                    "verify",
+                    "ed25519",
+                ),
+                *[
+                    ("raft/transport/managed_cohort.zig", function, "root")
+                    for function in (
+                        "acceptOpen",
+                        "acceptCheckpointActivation",
+                        "acceptRotationReadiness",
+                        "requestRotationReadiness",
+                        "acceptEnvelope",
+                        "acceptRowActivation",
+                        "establish",
+                        "collectRowActivation",
+                    )
+                ],
+                ("raft/transport/managed_snapshot_peer.zig", "verify", "ed25519"),
+                ("replication/return_readiness.zig", "verify", "root"),
+            ],
+        )
+
+    def test_classical_verifier_aliases_and_test_blocks(self):
+        source = """
+            const root = keys;
+            const keys = @import("sources").storage_db_root_signing_identity;
+            const ed = std.crypto.sign.Ed25519;
+            test "fixture" { try root.verify(key, payload, signature); }
+            fn accept() !void {
+                const check = root.verify;
+                try ed.Signature.fromBytes(sig).verify(message, key);
+                try local.storage_db_root_signing_identity.verify(key, payload, sig);
+                try unrelated.verify(payload);
+            }
+        """
+        self.assertEqual(
+            list(classical_proof_operations(source)),
+            [("accept", "root"), ("accept", "ed25519"), ("accept", "root")],
+        )
+
     def test_new_server_proofs_use_shared_codecs(self):
         root = ROOT / "antfly/src"
         direct = []

@@ -141,6 +141,12 @@ inventory.
   rollback to an older reporter or protocol. Historical verification must
   use the accepted record's policy. Test each new family before and after
   activation and after a cold reopen.
+  The [architecture checks](../scripts/ci/test_zig_scratch_policy.py)
+  inventory direct root verification and Ed25519 signature references in
+  server code, including simple namespace aliases. Review additions against
+  the shared proof registry and test actual historical policy enforcement.
+  A source reference alone cannot establish whether a verifier also requires
+  a post-quantum signature.
   The `GroupFloor` registry binds each group-wide proof requirement to its
   catalog key, marker bytes and minimum decoder. CDC bootstrap, source
   receipts, initial child receipts and signed native restore manifests
