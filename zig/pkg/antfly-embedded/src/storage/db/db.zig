@@ -61070,10 +61070,12 @@ pub const DB = struct {
         }
 
         fn backgroundReader(self: *TextStatement, scoped: types.SearchRequest) aggregations_mod.StatementText {
-            const primary = self.primaryReader();
+            // Derived hits reduce once per parent. Count background
+            // documents and terms on that same ordinal domain.
+            const primary = if (self.parent_source) |*scope| scope else &self.primaryReader().source;
             return .{
-                .snapshot = primary.source.snapshot,
-                .analysis = &primary.source.text_analysis,
+                .snapshot = primary.snapshot,
+                .analysis = &primary.text_analysis,
                 .scope = if (scoped.resolved_doc_filter) |raw| @ptrCast(@alignCast(raw)) else null,
             };
         }
@@ -61082,7 +61084,7 @@ pub const DB = struct {
             return .{
                 .identity_read_generation = self.generation,
                 .text_analysis = domain[0].analysis,
-                .statement_texts = if (self.asset == null) domain else &.{},
+                .statement_texts = if (self.asset == null or self.parent_source != null) domain else &.{},
             };
         }
 
@@ -61266,6 +61268,7 @@ pub const DB = struct {
         direct: bool,
         project: bool,
         policy: ?row_policy_gate_mod.Gate.Lease = null,
+        aggregates: []const aggregations_mod.SearchAggregationRequest,
         scope: ?doc_set.ResolvedDocFilter = null,
 
         fn releaseVector(statement: *@This()) void {
@@ -61415,7 +61418,7 @@ pub const DB = struct {
 
         fn checkBackground(statement: *@This()) !void {
             const reader = &statement.reader;
-            if (reader.asset != null) return error.UnsupportedQueryRequest;
+            if (reader.asset != null and reader.parent_source == null) return error.UnsupportedQueryRequest;
             if (reader.peers.len != 0 and (!hasBackgroundAnchor(reader.request) or reader.primaryReader().source.selected_field != null))
                 return error.UnsupportedQueryRequest;
         }
@@ -61828,6 +61831,9 @@ pub const DB = struct {
         if (term != .term and term != .phrase and term != .match) return error.UnsupportedQueryRequest;
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
+        // Identify all required readers before acquiring the apply boundary.
+        const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
+        const background = !aggregations_mod.supportsStatementRows(aggregates);
         if (fence != null) {
             // Never park behind an apply owner while holding other shards.
             try self.enforcePortableRuntimeGate();
@@ -61842,7 +61848,7 @@ pub const DB = struct {
         var reader = if (multi_text) blk: {
             if (ttlDurationNs(self) != 0 or try @import("privacy_read.zig").capture(self, arena.allocator()) != null) return error.UnsupportedQueryRequest;
             break :blk try self.captureTextLists(a, &arena, req, false);
-        } else try self.beginTextStatementLocked(a, &arena, req, selected, term);
+        } else try self.beginTextStatementLocked(a, &arena, req, selected, term, background);
         errdefer reader.release();
         var frontier = VectorFrontier{ .reader = &reader, .target = reader.target, .generation = reader.generation, .needs_visibility = reader.needs_visibility };
         const vectors: []VectorPin = if (hybrid) self.captureStatementVectors(a, &arena, req, selected, term, &frontier) catch |err| retry: {
@@ -61866,7 +61872,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .reader = reader, .arena = arena, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats) !SearchWithCapturedRequestResult {
@@ -61881,11 +61887,12 @@ pub const DB = struct {
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         var request = reader.request;
         request.distributed_text_stats = term_stats;
-        const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), request.aggregations_json);
+        const aggregates = statement.aggregates;
         const background = !aggregations_mod.supportsStatementRows(aggregates);
-        if (background) try statement.checkBackground();
-        if (background and (term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)))
-            return error.UnsupportedQueryRequest;
+        if (background) {
+            if (term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)) return error.UnsupportedQueryRequest;
+            try statement.checkBackground();
+        }
         var scoped = try statement.scopedRequest(background);
         scoped.distributed_text_stats = term_stats;
         if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
@@ -62031,7 +62038,7 @@ pub const DB = struct {
         return .{ .request = request, .result = result };
     }
 
-    fn beginTextStatementLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery) !TextStatement {
+    fn beginTextStatementLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, background: bool) !TextStatement {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.admitted = platform_time.monotonicNs();
         };
@@ -62063,7 +62070,7 @@ pub const DB = struct {
         errdefer statement.release();
         statement.asset = try arena.allocator().dupe(u8, asset);
         statement.passages = passages;
-        if (req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) {
+        if (background or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) {
             var primary = req.primary_text_index_name;
             if (primary == null) {
                 for (self.core.index_manager.text_indexes.items) |*candidate| {
@@ -62073,7 +62080,7 @@ pub const DB = struct {
                 }
             }
             const parent_entry = self.core.textIndexEntry(primary orelse return error.UnsupportedQueryRequest) orelse return error.UnsupportedQueryRequest;
-            if (!parent_entry.coversPrimaryDocuments() or try self.core.textIndexIsChunkBacked(a, parent_entry.config.name)) return error.UnsupportedQueryRequest;
+            if (parent_entry.isPrivacyProjection() or !parent_entry.coversPrimaryDocuments() or try self.core.textIndexIsChunkBacked(a, parent_entry.config.name)) return error.UnsupportedQueryRequest;
             var scope = try self.captureTextReaderLocked(a, arena, req, parent_entry.config.name, .match_all, .{ .parent = statement.revision });
             defer scope.release();
             if (scope.revision != statement.revision or scope.generation != statement.generation) return error.IndexRebuilding;
@@ -138597,7 +138604,7 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
     try db.batch(.{ .writes = &.{
         .{ .key = "doc:drop", .value = "{\"body\":\"alpha alpha alpha\",\"source_id\":\"other\",\"doc_type\":\"source_item\"}" },
         .{ .key = "doc:wrong", .value = "{\"body\":\"alpha alpha\",\"source_id\":\"wanted\",\"doc_type\":\"other\"}" },
-        .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha launch ") else "alpha launch") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"before\",\"metadata\":{\"label\":\"before\"}}" },
+        .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha launch ") else "alpha launch") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"amber\",\"metadata\":{\"label\":\"amber\"}}" },
     }, .sync_level = .enrichments });
     try db.runUntilIdle();
     const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc:keep", "asset", "units");
@@ -138637,7 +138644,7 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
             const hook = if (chunks) &DB.test_before_passage_expansion else &DB.test_snapshot_before_scoring;
             hook.* = .{ .ctx = self, .pause = pause };
             defer hook.* = null;
-            self.outcome = verify(self.db, self.request, "before", "alpha launch");
+            self.outcome = verify(self.db, self.request, "amber", "alpha launch");
         }
         fn verify(database: *DB, query: types.SearchRequest, label: []const u8, text: []const u8) !void {
             var result = try database.search(a, query);
@@ -138689,8 +138696,33 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
     var worker = try contract.parseQueryRequest(a, null, "docs", wire);
     defer worker.deinit(a);
     try std.testing.expect(request.aggregations_json.len != 0);
-    try Scenario.verify(&db, request, "before", "alpha launch");
-    try Scenario.verify(&db, worker.req, "before", "alpha launch");
+    const Population = struct {
+        fn verify(database: *DB, base: types.SearchRequest, expected: i64, label: []const u8) !void {
+            var req = base;
+            req.aggregations_json =
+                \\{"labels":{"type":"significant_terms","field":"label"}}
+            ;
+            var response = try database.search(a, req);
+            defer response.deinit();
+            try std.testing.expectEqual(1, response.statement_aggregations.len);
+            const sig = response.statement_aggregations[0];
+            var metadata = try std.json.parseFromSlice(std.json.Value, a, sig.metadata_json.?, .{});
+            defer metadata.deinit();
+            try std.testing.expectEqual(expected, metadata.value.object.get("fg_doc_count").?.integer);
+            try std.testing.expectEqual(expected, metadata.value.object.get("bg_doc_count").?.integer);
+            try std.testing.expectEqual(1, sig.buckets.len);
+            try std.testing.expectEqualStrings(label, std.mem.trim(u8, sig.buckets[0].key_json, "\""));
+            try std.testing.expectEqual(@as(?i64, 1), sig.buckets[0].bg_count);
+        }
+    };
+    try Population.verify(&db, request, 1, "amber");
+    var all_parents = request;
+    all_parents.filter_query_json = "";
+    try Population.verify(&db, all_parents, 3, "amber");
+    all_parents.exclude_doc_ids = &.{"doc:drop"};
+    try Population.verify(&db, all_parents, 2, "amber");
+    try Scenario.verify(&db, request, "amber", "alpha launch");
+    try Scenario.verify(&db, worker.req, "amber", "alpha launch");
     // Public document keys identify parents, never the internal artifact
     // keys. Intersect them with the primary predicate before collecting
     // passages or their aggregate buckets.
@@ -138699,10 +138731,10 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
         keyed.filter_doc_ids_positive = true;
         keyed.filter_doc_ids = &.{ "doc:drop", "doc:keep", "doc:keep", "missing" };
         keyed.exclude_doc_ids = &.{"doc:wrong"};
-        try Scenario.verify(&db, keyed, "before", "alpha launch");
+        try Scenario.verify(&db, keyed, "amber", "alpha launch");
         keyed.filter_query_json = "";
         keyed.exclude_doc_ids = &.{"doc:drop"};
-        try Scenario.verify(&db, keyed, "before", "alpha launch");
+        try Scenario.verify(&db, keyed, "amber", "alpha launch");
         for ([_]bool{ false, true }) |empty| {
             if (empty) keyed.filter_doc_ids = &.{} else keyed.exclude_doc_ids = &.{ "doc:drop", "doc:keep" };
             var none = try db.search(a, keyed);
@@ -138795,13 +138827,13 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
         defer reader.release.set(std.testing.io);
         try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
         try db.batch(.{ .writes = &.{
-            .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha replacement ") else "alpha replacement") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"after\",\"metadata\":{\"label\":\"after\"}}" },
+            .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha replacement ") else "alpha replacement") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"cobalt\",\"metadata\":{\"label\":\"cobalt\"}}" },
         }, .sync_level = .enrichments });
         try db.runUntilIdle();
     }
     try std.testing.expect(!reader.timed_out);
     try reader.outcome;
-    try Scenario.verify(&db, request, "after", "alpha replacement");
+    try Scenario.verify(&db, request, "cobalt", "alpha replacement");
     const published = db.core.nextDerivedSequence();
     {
         try std.testing.expect(try db.executor.pauseWorker("unit_text"));
@@ -138809,8 +138841,9 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
         try db.batch(.{ .writes = &.{
             .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha final ") else "alpha final") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"final\",\"metadata\":{\"label\":\"final\"}}" },
         }, .sync_level = .write });
-        try Scenario.verify(&db, request, "after", "alpha replacement");
-        try Scenario.verify(&db, combined, "after", "alpha replacement");
+        try Scenario.verify(&db, request, "cobalt", "alpha replacement");
+        try Scenario.verify(&db, combined, "cobalt", "alpha replacement");
+        try Population.verify(&db, combined, 1, "cobalt");
         var lag = try db.search(a, combined);
         defer lag.deinit();
         try std.testing.expectEqual(published, lag.read_revision.?);
