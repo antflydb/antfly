@@ -1652,6 +1652,7 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
         "slot_name": pg_cdc_source["slot_name"],
         "publication_name": pg_cdc_source["publication_name"],
         "require_exact_cutover": True,
+        "on_delete": [{"op": "$delete_document"}],
     }
     with requests.Session() as session:
         session.headers["Connection"] = "close"
@@ -1689,7 +1690,25 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
         assert wait_until(lambda: has_name("user-2", "Robert"), timeout_s=80), (
             cluster.debug_logs()
         )
-        assert has_name("user-1", "Alice")
+        cdc._run_psql(f"delete from {provider} where id = 'user-2';")
+
+        def deleted():
+            for url in cluster.data_api_urls[:2]:
+                documents = f"{url}/tables/{table}/documents"
+                try:
+                    removed = session.get(f"{documents}/user-2", timeout=3)
+                    survivor = session.get(f"{documents}/user-1", timeout=3)
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if (
+                    removed.status_code == 404
+                    and survivor.status_code == 200
+                    and survivor.json().get("name") == "Alice"
+                ):
+                    return True
+            return False
+
+        assert wait_until(deleted, timeout_s=80), cluster.debug_logs()
 
 
 @backups.both_replication_backends
