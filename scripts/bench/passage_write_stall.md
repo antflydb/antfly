@@ -7509,3 +7509,41 @@ in a window with ten skips, versus 5,958 of 31,583 across six windows
 without skips. Those samples cannot identify the operation that evicted
 a page or count physical device requests. The timed ingestion comparison
 and the capped qualification remain separate gates.
+
+#### Protect repeatedly searched postings during ingestion
+
+The Linux experiment `ANTFLY_EXPERIMENT_HOT_POSTING_MIB` accepts a
+process-wide ceiling of 1 to 256 MiB. Absence, zero or an invalid value
+keeps ordinary mapped scans. Compare unset, 64, 128 and 256 with the
+same writer policy and fixed four-bit corpus. Keep the serving and
+replacement indexes in the same process. Record warmup, first access,
+second access (promotion), repeated reads and memory after retirement
+separately. Include held readers across publication.
+
+Only resolved native search handles can populate copies. The first
+search borrows the mapping. A later search can authenticate and decode
+a private copy using the existing single-entry decoder. Concurrent
+callers can continue using the mapping. Projection-bearing entries and
+entries larger than 1 MiB stay mapped. Both slot tables and copied bytes
+are charged in whole pages across active and retiring directories.
+No page locking or additional permissions are needed. The budget is
+for these allocations only. Kernel cache, mappings, other indexes and
+allocator bookkeeping are separate. Query-scoped filters still run
+against the original generation. Each entry stays allocated until its
+directory retires, so an already full budget can deny a successor until
+the last old reader exits. Measure this explicitly before enabling it.
+
+Run `zig build lib-vectorindex-test -Dtest-filter='hot posting copies'`
+and `zig build antfly-cold-split-test` in `zig/`. The tests race eight
+callers, check distinct generations under budget pressure, reject
+damaged promotion data, and verify that a new transaction cannot reuse
+a stale handle. A valid old transaction must still see its original IDs.
+
+The pre-experiment incremental trial at `68dca20dc9` sampled Linux page
+residency with mincore every five seconds. Across the first 133 complete
+intervals with scheduled arrivals, mean end-of-interval residency for
+the serving base and delta was 55.9% and 52.7% in the 82 intervals with
+skips, versus 82.7% and 83.6% in the other 51. This association does
+not establish which operation reclaimed the pages or whether protected
+copies improve end-to-end throughput. Keep the release gate on scheduled
+arrivals, scope, rankings, sustained ingestion and replacement catch-up.
