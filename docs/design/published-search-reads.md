@@ -1820,6 +1820,33 @@ with -Dstrip=true -j1, one invocation at a time.
   before the fix. Both passed six ranked cases after the fix. Ten more
   runs of the four bound cases per branch passed with no leaks or skips.
 - [x] The retained suite passed 12 cases on main and 15 on v0.3.x.
-- [ ] Verify the compiled read-session boundary and split benchmark costs.
+- [x] Verify the compiled read-session boundary and split benchmark costs.
   Separate projection, reader release and final handoff in test builds.
   Keep the combined cleanup measurement for older binary comparisons.
+
+On main and v0.3.x all seven compiled client checks and 47 storage
+tests passed per branch. Repeat the process-level run above with
+`--rounds 2` using the instrumented binaries. The test checks that
+each native query's three intervals sum to its original cleanup time.
+The parser also accepts older logs. Production builds omit the probes.
+
+| Branch | Engine | Load | Native QPS | p99 ms | Projection µs | Release µs | Handoff µs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| main | LSM | read | 6987.5 | 0.362 | 2.5 | 93 | 4.5 |
+| main | Lite | read | 6800.5 | 0.3805 | 2.5 | 100 | 4.5 |
+| main | LSM | mixed | 3207 | 1.098 | 4 | 181.5 | 6.5 |
+| main | Lite | mixed | 2032.5 | 1.716 | 15 | 186 | 7 |
+| v0.3.x | LSM | read | 6444.5 | 0.3415 | 3 | 104 | 5 |
+| v0.3.x | Lite | read | 6013 | 0.461 | 3 | 131.5 | 5 |
+| v0.3.x | LSM | mixed | 3706 | 1.141 | 4 | 201.5 | 7 |
+| v0.3.x | Lite | mixed | 3075.5 | 2.1285 | 4 | 184.5 | 8.5 |
+
+Stage columns are independent medians of p99, so do not add them.
+Release includes execution scratch destruction, snapshot release, the
+statement arena and policy lease. Projection includes the final check
+inside execution. Handoff includes the outer policy check. Mixed
+workloads achieved 65–98.5 writes/sec against a target of 100 under
+ambient load. All four runs had zero native mismatches and zero remaining
+fixture bytes. Peak RSS was 87,293,952 bytes on main and 83,329,024 on
+v0.3.x. Isolate allocator and reader costs in an optimized build before
+changing the resource lifetime contract.
