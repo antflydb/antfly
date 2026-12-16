@@ -10485,16 +10485,30 @@ owner, boot and enrolled key in the accepting transaction. A retry can
 re-attest the same physical effect without changing the generation digest.
 Raft positions keep their existing representation.
 
-The [local Raft test](e2e/antfly/test_sql_boot_enrollment.py) checked the
-enrolled owner hint before and after restart, added a reference to an
-empty unlogged child with `ALTER TABLE`, observed physical range
-enforcement across adoption, and retired a separate unlogged table.
-Catalog-wide enforcement remains unqualified. In separate runs the
-catalog still reported `validating` when the range reported `enforced`,
-and dropping the referencing child timed out. With an existing row the
-worker waited at child installation. Inline `CREATE UNLOGGED TABLE ...
-REFERENCES` waited for hidden child provisioning before parent signing.
-These operations need independent completion checks before rollout.
+At decoder 344 a single unlogged child can retire its old read layout
+in the same catalog transaction that records the final foreign-key
+coverage acknowledgment. Metadata checks the locked table and range
+definitions, the child installation receipt and the full parent roster.
+A changed owner, an earlier migration or an independent index change
+precludes this path. Raft placement progress still governs replicated
+table layouts.
+
+Decoder 345 adds a durable metadata decision for activation pages that
+span multiple tables and include an unlogged participant. Each page
+pins its participants' generation and schema version. Only the current
+locked child can admit backfill against a transitioning read layout.
+The registry records the prepared decision before commit and retains
+the participants until delivery completes. A single native table still
+uses its local atomic write.
+
+The [local Raft test](e2e/antfly/test_sql_boot_enrollment.py) added an FK
+with `ALTER TABLE` to both an empty unlogged child and one with an
+existing valid row. Both runs verified the enrolled owner hint, catalog
+and range enforcement, and child contents before and after clean
+adoption. Both dropped the child and a separate unlogged table.
+Inline `CREATE UNLOGGED TABLE ... REFERENCES` still needs qualification.
+The earlier run waited for hidden child provisioning before parent
+signing. These tests do not cover QuePaxa or a crash during activation.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

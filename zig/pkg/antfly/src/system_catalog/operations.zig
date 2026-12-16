@@ -2705,7 +2705,9 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
     // The full generation lifecycle shares one decoder floor, including
     // recovery commands which do not repeat the immutable plan.
     const ordinary = if (command.plan != null and command.plan.?.sql_drop != null) protocol.sql_drop_generation_version else protocol.fk_generation_column_addition_version;
-    const required = @max(ordinary, fkGenerationProofMinimum(command.source_receipt, command.parent_receipt));
+    const finalization: u16 = if (command.plan != null and command.plan.?.nativeReadLayoutTransition()) protocol.native_fk_finalization_version else 0;
+    if (finalization != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, finalization);
+    const required = @max(ordinary, finalization, fkGenerationProofMinimum(command.source_receipt, command.parent_receipt));
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();

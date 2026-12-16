@@ -129,7 +129,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
         // The native reader may diagnose an individually oversized source
         // row before projecting it. Its failure envelope retains the exact
         // original checkpoint and never advances source coverage.
-        try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, null, parsed.value.command, progress.failure, control);
+        try recordFailure(alloc, reader, writer, tables, table_name, parsed.value.rows, null, parsed.value.command, progress.failure, control);
         return .progressed;
     }
     const phase: planner.BackfillPhase = switch (parsed.value.phase) {
@@ -157,7 +157,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
         if (err == error.TransactionTooLarge and budget.shrink(parsed.value.rows.len)) return .shrink;
         if (err == error.TransactionTooLarge or deterministicValidationFailure(err)) {
             if (budget.shrink(parsed.value.rows.len)) return .shrink;
-            try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, null, parsed.value.command, @errorName(err), control);
+            try recordFailure(alloc, reader, writer, tables, table_name, parsed.value.rows, null, parsed.value.command, @errorName(err), control);
             return .progressed;
         }
         return err;
@@ -180,11 +180,11 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
         source.relational_activation.?.next = try activation.encodeCommandProgress(prepared.arena.allocator(), parsed.value.command, failed);
     }
     try control.ensureActive();
-    const outcome = writer.commitBatchWithCancellation(alloc, requests, .write, control.cancellation) catch |err| {
+    const outcome = commitActivation(alloc, writer, tables, requests, control.cancellation) catch |err| {
         if (err == error.TransactionTooLarge and budget.shrink(parsed.value.rows.len)) return .shrink;
         if (err == error.TransactionTooLarge or deterministicValidationFailure(err)) {
             if (budget.shrink(parsed.value.rows.len)) return .shrink;
-            try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, &prepared, parsed.value.command, @errorName(err), control);
+            try recordFailure(alloc, reader, writer, tables, table_name, parsed.value.rows, &prepared, parsed.value.command, @errorName(err), control);
             return .progressed;
         }
         return err;
@@ -195,7 +195,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
             if (conflict.reason) |reason| switch (reason) {
                 .unique_constraint_violation, .foreign_key_parent_missing => {
                     if (budget.shrink(parsed.value.rows.len)) return .shrink;
-                    try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, &prepared, parsed.value.command, @tagName(reason), control);
+                    try recordFailure(alloc, reader, writer, tables, table_name, parsed.value.rows, &prepared, parsed.value.command, @tagName(reason), control);
                     return .progressed;
                 },
                 else => {},
@@ -206,7 +206,22 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
     return .progressed;
 }
 
-pub fn recordFailure(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, table: []const u8, rows: []const planner.BackfillRow, prepared: ?*planner.Prepared, command: activation.Command, failure: []const u8, control: RequestContext) !void {
+// Preserve the planning snapshot for every participant, including parent
+// guards on failed pages. The coordinator compares each descriptor against
+// its fresh routing cut before admitting a native write.
+pub fn commitActivation(alloc: Allocator, writer: writes.TableWriteSource, tables: []const records.TableRecord, requests: []contract.TableCommitRequest, cancellation: CancellationToken) !?contract.CommitOutcome {
+    for (requests) |*request| {
+        const persistence = for (tables) |table| {
+            if (std.mem.eql(u8, table.name, request.table_name)) break table.sql_persistence;
+        } else return error.CatalogGenerationChanged;
+        if (request.sql_persistence != null and !std.meta.eql(request.sql_persistence, persistence)) return error.SqlRelationOwnerChanged;
+        if (persistence) |descriptor| try descriptor.requireConnectionOwner(null);
+        request.sql_persistence = persistence;
+    }
+    return writer.commitBatchWithCancellation(alloc, requests, .write, cancellation);
+}
+
+pub fn recordFailure(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, tables: []const records.TableRecord, table: []const u8, rows: []const planner.BackfillRow, prepared: ?*planner.Prepared, command: activation.Command, failure: []const u8, control: RequestContext) !void {
     if (rows.len == 0) return error.ConstraintActivationChanged;
     const missing_parent = std.mem.eql(u8, failure, "ForeignKeyParentMissing") or std.mem.eql(u8, failure, "foreign_key_parent_missing");
     const diagnostic = missing_parent and (prepared == null or prepared.?.backfill_partial);
@@ -249,7 +264,7 @@ pub fn recordFailure(alloc: Allocator, reader: reads.TableReadSource, writer: wr
         count += 1;
     }
     try control.ensureActive();
-    const outcome = (try writer.commitBatchWithCancellation(alloc, requests[0..count], .write, control.cancellation)) orelse return error.ConstraintActivationUnavailable;
+    const outcome = (try commitActivation(alloc, writer, tables, requests[0..count], control.cancellation)) orelse return error.ConstraintActivationUnavailable;
     switch (outcome) {
         .committed => {},
         .conflict => return error.ConstraintActivationChanged,

@@ -7591,7 +7591,8 @@ pub const ApiHttpServer = struct {
         const mode = try std.json.parseFromSlice(struct { storage_mode: ?@FieldType(schema_mod.ParsedTableSchema, "storage_mode") = null }, self.alloc, table.schema_json, .{ .ignore_unknown_fields = true });
         defer mode.deinit();
         if ((mode.value.storage_mode orelse .document) != .relational) return;
-        _ = try @import("relational_activation_worker.zig").runPage(self.alloc, reader, writer, snapshot.tables, snapshot.ranges, snapshot.ranges[next]);
+        const activation_worker = @import("relational_activation_worker.zig");
+        _ = try activation_worker.runPage(self.alloc, reader, activation_worker.activationWriter(self), snapshot.tables, snapshot.ranges, snapshot.ranges[next]);
         // This read only proposes a GC page. Owner apply rechecks namespace,
         // progress and scanned values before deleting anything. A stale empty
         // response simply leaves discovery to the next scheduled pass.

@@ -35774,6 +35774,28 @@ pub const ApplyStore = struct {
         if (try relation_reconciliation.readSourceRevision(txn, group_id) != 0) try relation_reconciliation.advanceSource(txn, group_id);
     }
 
+    fn finalizeNativeFkLayoutTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, publication: fk_generation_publication.Publication) !void {
+        const plan = publication.plan;
+        if (publication.phase != .published or !plan.nativeReadLayoutTransition()) return;
+        // Keep pre-activation command replay byte-for-byte unchanged.
+        _ = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_fk_finalization_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return,
+            else => return err,
+        };
+        // Recheck the complete receipt roster and the locked descriptor cut
+        // before retiring the old read layout in the same terminal commit.
+        try publication.validate(self.alloc);
+        try self.validateFkGenerationCutTxn(txn, group_id, plan, true);
+        var finalized = try metadata_table_manager.cloneTable(self.alloc, plan.child_after);
+        defer metadata_table_manager.freeTable(self.alloc, finalized);
+        try @import("../schema_migration_finalization.zig").apply(self.alloc, &finalized);
+        var key_buf: [160]u8 = undefined;
+        const key = try tableKeyForGroup(&key_buf, group_id, finalized.table_id);
+        var prepared = (try self.prepareTableRecordWithIdentityHintsTxnMode(txn, group_id, key, finalized, true, .{}, &.{})) orelse return error.GenerationPublicationChanged;
+        defer prepared.deinit(self.alloc);
+        try self.writePreparedTableRecordTxn(txn, group_id, key, prepared);
+    }
+
     fn applyFkGenerationPublicationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -35878,6 +35900,7 @@ pub const ApplyStore = struct {
                 }
             }
         }
+        try self.finalizeNativeFkLayoutTxn(txn, group_id, publication);
         if (publication.phase == .published or publication.phase == .canceled) try self.setFkGenerationTableLocksTxn(txn, group_id, publication.plan, false);
         const encoded = try std.json.Stringify.valueAlloc(alloc, publication, .{});
         if (encoded.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication;
@@ -57514,7 +57537,19 @@ pub const ApplyStore = struct {
                 }
                 phase = .table;
                 const table = (try self.getTableByNameTxn(a, txn, group, participant.table_name)) orelse return error.CatalogGenerationChanged;
-                if (table.table_id != participant.route.table_id or table.read_schema_json.len != 0 or table.storage_migration != null) return error.CatalogGenerationChanged;
+                if (table.table_id != participant.route.table_id or table.storage_migration != null) return error.CatalogGenerationChanged;
+                if (table.read_schema_json.len != 0) {
+                    // Backfill must run while the old layout is still visible.
+                    // Only the locked child of this live installation may do
+                    // so, and the version check below still fences the page.
+                    if (identity.kind != .relational_activation or participant.schema_version == null) return error.CatalogGenerationChanged;
+                    const lock = (try @import("../table_lifecycle_lock.zig").read(txn, group, table.table_id)) orelse return error.CatalogGenerationChanged;
+                    if (lock.kind != .generation) return error.CatalogGenerationChanged;
+                    const installation = try self.fkOwnerPublicationTxn(a, txn, group, table.table_id, lock.id);
+                    if (installation.phase != .installing_child or !std.mem.eql(u8, &installation.plan.id, &lock.id) or
+                        !installation.plan.historical_reference_coverage or !metadata_table_manager.tableDefinitionsEqual(installation.plan.child_after, table))
+                        return error.CatalogGenerationChanged;
+                }
                 phase = .binding;
                 const binding = (try system_catalog_storage.getBindingForStorage(a, txn, group, participant.table_name)) orelse return error.CatalogGenerationChanged;
                 defer binding.deinit();

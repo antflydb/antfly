@@ -265,7 +265,8 @@ def _boot_observation(metadata_url, table_id=None, *, node=2):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(populated):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
     try:
@@ -318,6 +319,10 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
             server,
             "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, parent_id BIGINT)",
         )
+        expected = [["7"]] if populated else []
+        if populated:
+            inserted = _sql(server, "INSERT INTO raft_child VALUES (1, 7)")
+            assert inserted["rows_affected"] == 1
         added = _sql(
             server,
             "ALTER TABLE raft_child ADD CONSTRAINT fk_raft_parent "
@@ -334,7 +339,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
 
         assert wait_until(published, timeout_s=30), (added, server.debug_logs())
 
-        def range_enforced():
+        def fully_enforced():
             response = requests.get(
                 server.api_url + "/tables/raft_child/constraints/status",
                 auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
@@ -342,11 +347,16 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
             )
             if not response.ok:
                 return False
-            ranges = response.json().get("ranges", [])
-            return len(ranges) == 1 and ranges[0]["state"] == "enforced"
+            status = response.json()
+            ranges = status.get("ranges", [])
+            return (
+                status.get("state") == "enforced"
+                and len(ranges) == 1
+                and ranges[0]["state"] == "enforced"
+            )
 
-        assert wait_until(range_enforced, timeout_s=30), server.debug_logs()
-        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == []
+        assert wait_until(fully_enforced, timeout_s=30), server.debug_logs()
+        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == expected
 
         # Observe the signed clean drain on the still-running metadata process.
         server.data_proc.send_signal(signal.SIGTERM)
@@ -369,15 +379,14 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
         adopted = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
         assert adopted["kind"] == "adopted" and adopted["version"] == 2
         assert adopted["boot_generation"] == second["generation"]
-        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == []
-        assert wait_until(range_enforced, timeout_s=30), server.debug_logs()
+        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == expected
+        assert wait_until(fully_enforced, timeout_s=30), server.debug_logs()
         assert _sql(server, "SELECT id FROM raft_retire")["rows"] == [["9"]]
-        dropped = _sql(server, "DROP TABLE raft_retire")
 
-        def retired():
+        def retired(name):
             response = requests.post(
                 server.api_url + "/sql",
-                json={"statement": "SELECT id FROM raft_retire"},
+                json={"statement": f"SELECT id FROM {name}"},
                 auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
                 timeout=5,
             )
@@ -385,7 +394,12 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
                 response.status_code == 400 and response.json().get("code") == "42P01"
             )
 
-        assert wait_until(retired, timeout_s=35), (dropped, server.debug_logs())
+        for name in ("raft_child", "raft_retire"):
+            dropped = _sql(server, f"DROP TABLE {name}")
+            assert wait_until(lambda name=name: retired(name), timeout_s=35), (
+                dropped,
+                server.debug_logs(),
+            )
         assert (
             adopted["binding"]["physical_root_incarnation"]
             == original["binding"]["physical_root_incarnation"]

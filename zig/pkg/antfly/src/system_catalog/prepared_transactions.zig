@@ -26,7 +26,7 @@ pub const max_named = local.storage_transactions.max_external_prepared_transacti
 pub const max_session_commits = 128;
 pub const max_replication_transactions = 128;
 pub const max_active = max_named + max_session_commits + max_replication_transactions;
-pub const Kind = enum { named, session_commit, replication, graph_commit };
+pub const Kind = enum { named, session_commit, replication, graph_commit, relational_activation };
 pub const ReplicationReference = local.api_replication_source_reference.Reference;
 const ReplicationPermit = local.api_replication_source_apply.Permit;
 const ReplicationAck = local.api_replication_source_apply.AckCompletion;
@@ -267,6 +267,7 @@ pub const Identity = struct {
 
     pub fn minimumDecoderVersion(self: Identity) u16 {
         const protocol = @import("../metadata/topology_protocol.zig");
+        if (self.kind == .relational_activation) return protocol.relational_activation_commit_version;
         if (self.kind == .graph_commit) return protocol.graph_external_commit_version;
         if (self.history_completion != null) return protocol.sql_external_completion_version;
         if (self.catalog_participant != null) return protocol.sql_catalog_completion_version;
@@ -290,7 +291,7 @@ pub const Identity = struct {
         return local.storage_pessimistic_lock_authority.preparedLease(.{ .home = .metadata, .group = group, .incarnation = incarnation }, self.database_id, self.session.?.owner_node_id, .{ .operation = decision_owner.operation_id, .admission = decision_owner.admission_digest });
     }
     pub fn autoCommit(self: Identity) bool {
-        return self.kind == .session_commit or self.kind == .graph_commit;
+        return self.kind == .session_commit or self.kind == .graph_commit or self.kind == .relational_activation;
     }
 
     pub fn requiresConnectionDecoder(self: Identity) bool {
@@ -335,7 +336,9 @@ pub const Identity = struct {
         if (self.session) |session| try session.validate();
         try validateGid(self.gid);
         if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or self.session.?.connection_id == null)) return error.InvalidCatalogMutation;
-        if (self.kind == .graph_commit and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
+        if (self.kind == .relational_activation and (self.principal.kind != .bootstrap or self.native_service != null or
+            self.commit_sync_level != .write or !std.mem.eql(u8, &self.txn_id, &self.operation_id))) return error.InvalidCatalogMutation;
+        if ((self.kind == .graph_commit or self.kind == .relational_activation) and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
             self.history_completion != null or self.catalog_participant != null))
             return error.InvalidCatalogMutation;
         if (self.autoCommit() and self.commit_sync_level == .propose) return error.InvalidCatalogMutation;
@@ -366,6 +369,23 @@ pub const Identity = struct {
             }
         }
         try writer.endObject();
+    }
+
+    // Activation pages have no SQL connection or durable session receipt.
+    // The external registry owns their decision until every participant has
+    // acknowledged it, including retirement of a lost native generation.
+    fn validateActivationCohort(self: Identity, participants: []const Participant) !void {
+        if (self.kind != .relational_activation) return;
+        if (participants.len < 2) return error.InvalidCatalogMutation;
+        var native = false;
+        for (participants) |part| {
+            if (part.schema_version == null or part.sql_locks != null or part.dag != null or part.publication_capture != null) return error.InvalidCatalogMutation;
+            if (part.route.route.execution == .native_local) {
+                if (part.route.route.execution.native_local.kind != .unlogged or part.route.native_participant == null) return error.InvalidCatalogMutation;
+                native = true;
+            }
+        }
+        if (!native) return error.InvalidCatalogMutation;
     }
 
     fn validateHistoryCohort(self: Identity, participants: []const Participant) !void {
@@ -977,6 +997,7 @@ pub const Record = struct {
     pub fn validate(self: Record, a: A) !void {
         if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
         try self.identity.validate();
+        try self.identity.validateActivationCohort(self.participants);
         try self.identity.validateHistoryCohort(self.participants);
         for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
             if (self.identity.kind != .graph_commit or
@@ -1880,6 +1901,7 @@ fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !voi
     try (Owner{ .metadata_incarnation = request.identity.metadata_incarnation, .operation_id = request.identity.operation_id, .admission_digest = @splat(1), .expires_at_unix_ns = request.identity.expires_at_unix_ns }).requireFreshVoteAt(request.admitted_at_ns);
     if (request.participants.len > max_participants) return error.CatalogCommandTooLarge;
     for (request.participants) |participant| try participant.validate(request.identity.metadata_incarnation);
+    try request.identity.validateActivationCohort(request.participants);
     try request.identity.validateHistoryCohort(request.participants);
 }
 
@@ -2108,7 +2130,7 @@ fn changeCount(a: A, txn: anytype, writes: *std.ArrayListUnmanaged(Write), delet
 fn kindFamily(kind: Kind) []const u8 {
     return switch (kind) {
         .named => "named_active",
-        .session_commit, .graph_commit => "session_active",
+        .session_commit, .graph_commit, .relational_activation => "session_active",
         .replication => "replication_active",
     };
 }
@@ -2116,7 +2138,7 @@ fn kindFamily(kind: Kind) []const u8 {
 fn kindMaximum(kind: Kind) u64 {
     return switch (kind) {
         .named => max_named,
-        .session_commit, .graph_commit => max_session_commits,
+        .session_commit, .graph_commit, .relational_activation => max_session_commits,
         .replication => max_replication_transactions,
     };
 }
@@ -2829,6 +2851,42 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     const parts = [_]Participant{ .{ .table_name = "u", .route = route }, .{ .table_name = "p", .route = permanent } };
     const identity: Identity = .{ .gid = "survives_crash", .database_id = 1, .principal = .bootstrap, .txn_id = @splat(2), .operation_id = @splat(3), .metadata_incarnation = epoch, .begin_timestamp = 10, .expires_at_unix_ns = 1000, .plan_digest = try planDigest("[]"), .manifest_digest = try manifestDigest(a, &parts, epoch) };
     var record: Record = .{ .identity = identity, .participants = &parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+    {
+        var activation_parts = parts;
+        for (&activation_parts) |*part| part.schema_version = 2;
+        var activation_identity = identity;
+        activation_identity.manifest_digest = try manifestDigest(a, &activation_parts, epoch);
+        activation_identity.kind = .relational_activation;
+        activation_identity.gid = "";
+        activation_identity.operation_id = activation_identity.txn_id;
+        try std.testing.expectEqual(@import("../metadata/topology_protocol.zig").relational_activation_commit_version, activation_identity.minimumParticipantDecoderVersion(&activation_parts));
+        const activation_record: Record = .{ .identity = activation_identity, .participants = &activation_parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+        try activation_record.validate(a);
+        const admission: Mutation = .{
+            .admission = .{ .nonce = activation_identity.operation_id, .head = 0 },
+            .incarnation = @splat(0x11),
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .database_id = 1,
+            .operation = .{ .admit = .{ .identity = activation_identity, .participants = &activation_parts, .admitted_at_ns = 10 } },
+        };
+        try admission.validate();
+        const activation_owner = try activation_identity.owner(a);
+        const checkpoint = try std.json.Stringify.valueAlloc(a, activation_record, .{});
+        var recovered = try std.json.parseFromSliceLeaky(Record, a, checkpoint, .{});
+        try recovered.validate(a);
+        try std.testing.expect(recoveryDecision(recovered, 2000) == .commit);
+        try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, recovered, recovered.revision, activation_owner, .{ .abort = 11 }));
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .commit = .{ .version = 12, .sync_level = .write } });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .activate = 3 });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .resolve = 3 });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .handoff);
+        try std.testing.expect(recovered.phase == .retired and recovered.decision.?.status == .committed);
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(&.{ activation_parts[1], activation_parts[1] }));
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(activation_parts[0..1]));
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(&parts));
+        activation_identity.gid = "not-a-session";
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validate());
+    }
     var dag_parts = parts;
     dag_parts[1].dag = .{ .role = .authority, .domains = &.{@splat(9)} };
     const dag_digest = try manifestDigest(a, &dag_parts, epoch);

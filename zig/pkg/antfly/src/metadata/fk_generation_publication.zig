@@ -353,6 +353,23 @@ pub const Plan = struct {
     object_rename_guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard = null,
     catalog_coverage: CatalogCoverage = .legacy,
 
+    // Native owners do not emit Raft placement progress. Their install
+    // attestation covers this one layout transition, never a separate index
+    // migration or an outstanding predecessor.
+    pub fn nativeReadLayoutTransition(self: Plan) bool {
+        const before = self.child_before;
+        const after = self.child_after;
+        const owner = before.sql_persistence orelse return false;
+        return owner.kind == .unlogged and std.meta.eql(before.sql_persistence, after.sql_persistence) and
+            self.historical_reference_coverage and self.sql_drop == null and self.table_retirement == null and
+            self.child_ranges.len == 1 and before.read_schema_json.len == 0 and before.schema_json.len != 0 and
+            std.mem.eql(u8, after.read_schema_json, before.schema_json) and
+            before.full_text_read_index == null and after.full_text_read_index == null and
+            std.mem.eql(u8, before.indexes_json, after.indexes_json) and
+            std.mem.eql(u8, before.lake_index_catalog_json, after.lake_index_catalog_json) and
+            std.mem.eql(u8, before.sql_native_indexes_json, after.sql_native_indexes_json);
+    }
+
     /// Proposal-time only: old committed plans still replay under their exact
     /// identities, but an old producer must not admit a new CHECK-blind job.
     /// New producers take the zero-allocation fast path.
@@ -2081,6 +2098,36 @@ test "system catalog schema reader table FK discovery includes child and all par
         try std.testing.expect(initial.readerPublicationRequired());
         parents[0] = prior;
     }
+}
+
+test "native FK layout retirement requires one unchanged owner and no independent migration" {
+    const owner: records.RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(3), .data_generation = 1 };
+    const plan: Plan = .{
+        .id = @splat(1),
+        .historical_reference_coverage = true,
+        .child_before = .{ .table_id = 1, .name = "child", .sql_persistence = owner, .schema_json = "before" },
+        .child_after = .{ .table_id = 1, .name = "child", .sql_persistence = owner, .schema_json = "after", .read_schema_json = "before" },
+        .child_catalog_before_b64 = "",
+        .child_ranges = &.{.{ .table_id = 1, .group_id = 2, .range_id = 2, .start_key = "" }},
+        .child_fences = &.{},
+        .parents = &.{},
+    };
+    try std.testing.expect(plan.nativeReadLayoutTransition());
+    var changed = plan;
+    changed.child_after.sql_persistence.?.data_generation += 1;
+    try std.testing.expect(!changed.nativeReadLayoutTransition());
+    changed = plan;
+    changed.child_before.read_schema_json = "older";
+    try std.testing.expect(!changed.nativeReadLayoutTransition());
+    changed = plan;
+    changed.child_after.indexes_json = "changed";
+    try std.testing.expect(!changed.nativeReadLayoutTransition());
+    changed = plan;
+    changed.historical_reference_coverage = false;
+    try std.testing.expect(!changed.nativeReadLayoutTransition());
+    changed = plan;
+    changed.child_ranges = &.{};
+    try std.testing.expect(!changed.nativeReadLayoutTransition());
 }
 
 test "FK generation publication rejects an unbound or empty plan" {

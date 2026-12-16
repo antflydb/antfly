@@ -465,6 +465,37 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
+    def test_activation_and_repair_retry_share_native_owner_binding(self):
+        # A retry must preserve the same storage owner as the initial page.
+        # Direct writer calls skip the descriptor check in commitActivation.
+        api = ROOT / "antfly-embedded/src/api"
+        writers = {
+            "batch",
+            "commitBatch",
+            "commitBatchWithCancellation",
+            "commit_batch",
+            "commit_batch_with_cancellation",
+        }
+        direct = [
+            (path.name, owner, method)
+            for pattern in (
+                "relational_activation*.zig",
+                "relational_constraint_recovery*.zig",
+            )
+            for path in api.glob(pattern)
+            for owner, method in operations(path.read_text(), writers)
+        ]
+        self.assertCountEqual(
+            direct,
+            [
+                (
+                    "relational_activation_worker.zig",
+                    "commitActivation",
+                    "commitBatchWithCancellation",
+                )
+            ],
+        )
+
     def test_rotation_admission_and_replay_share_decoder_requirements(self):
         root = ROOT / "antfly/src/metadata"
         versions = {

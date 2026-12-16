@@ -547,7 +547,11 @@ pub const index_ack_pq_version: u16 = 341;
 pub const replication_receipts_mldsa87_version: u16 = 342;
 /// Native parent and source receipts for FK generation and retirement.
 pub const fk_generation_pq_version: u16 = 343;
-pub const current_version: u16 = fk_generation_pq_version;
+// Terminal native FK receipts can retire the transient read layout.
+pub const native_fk_finalization_version: u16 = 344;
+// Registry-owned relational activation pages may include native participants.
+pub const relational_activation_commit_version: u16 = 345;
+pub const current_version: u16 = relational_activation_commit_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
