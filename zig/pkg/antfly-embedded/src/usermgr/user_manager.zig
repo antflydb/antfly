@@ -1713,6 +1713,23 @@ pub const UserManager = struct {
         return self.credentialSnapshotUnlocked(username, key);
     }
 
+    /// Resolve the owner and all restrictions of an authenticated stored
+    /// statement grant. Capture revision before checking the grant signature
+    /// and pass the same revision to confirmReadRevision before delivery.
+    pub fn producerReadSnapshot(self: *UserManager, revision: u64, principal: []const u8) !ValidatedApiKey {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (self.authorization_revision.load(.acquire) != revision) return error.Forbidden;
+        if (std.mem.startsWith(u8, principal, "basic:"))
+            return self.credentialSnapshotUnlocked(principal["basic:".len..], null);
+        if (!std.mem.startsWith(u8, principal, "api-key:")) return error.Forbidden;
+        const key_id = principal["api-key:".len..];
+        const record = self.api_keys.get(key_id) orelse return error.Forbidden;
+        return self.credentialSnapshotUnlocked(record.key.username, key_id);
+    }
+
     /// Linearize a completed read against local policy writes. Do not hold
     /// the mutation mutex across catalog I/O. Time alone may expire a key
     /// even if there has been no change to the authorization revision.
@@ -3358,6 +3375,46 @@ test "row filter null api keys carry no durable restriction and single filters b
     try std.testing.expect(filter.allocation == null);
     try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"a\"}}", filter.json);
     try std.testing.expect(filter.json.ptr == restricted[0].filter.ptr);
+}
+
+test "usermgr.producer read snapshot fences policy changes between grant, execution and delivery" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var permission = try Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try manager.createUser("alice", "secret", &.{permission});
+    defer user.deinit(a);
+    var filter = try RowFilterEntry.initOwned(a, "docs", "{\"term\":{\"tenant\":\"a\"}}");
+    defer filter.deinit(a);
+    var key = try manager.createApiKey("alice", "producer", &.{permission}, &.{filter}, null);
+    defer key.deinit(a);
+    const principal = try std.fmt.allocPrint(a, "api-key:{s}", .{key.key.key_id});
+    defer a.free(principal);
+    const revision = manager.authorization_revision.load(.acquire);
+    try std.testing.expectError(error.Forbidden, manager.producerReadSnapshot(revision, "service:catalog"));
+    for ([_][]const u8{ "basic:alice", principal }, 0..) |credential, n| {
+        var snapshot = try manager.producerReadSnapshot(revision, credential);
+        defer snapshot.deinit(a);
+        try std.testing.expectEqualStrings("alice", snapshot.username);
+        try std.testing.expectEqual(user.instance_id, snapshot.user_instance_id);
+        try std.testing.expectEqual(n, snapshot.row_filter.len);
+        try manager.confirmReadRevision(revision, snapshot.username, snapshot.user_instance_id, credential);
+    }
+    try manager.setRowFilter("alice", "*", filter.filter);
+    try std.testing.expectError(error.Forbidden, manager.producerReadSnapshot(revision, principal));
+    try std.testing.expectError(error.Forbidden, manager.confirmReadRevision(revision, "alice", user.instance_id, principal));
+    const updated = manager.authorization_revision.load(.acquire);
+    var fresh = try manager.producerReadSnapshot(updated, principal);
+    defer fresh.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), fresh.row_filter.len);
+    try manager.deleteApiKey("alice", key.key.key_id);
+    try std.testing.expectError(error.Forbidden, manager.confirmReadRevision(updated, fresh.username, fresh.user_instance_id, principal));
+    try std.testing.expectError(error.Forbidden, manager.producerReadSnapshot(manager.authorization_revision.load(.acquire), principal));
 }
 
 test "inherited row filters preserve large same-scope policy boundaries" {

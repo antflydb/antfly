@@ -10490,7 +10490,7 @@ pub const AntflyApiHandler = struct {
     /// `/sql` endpoint, run synchronously on the caller's thread, with that
     /// identity's table permissions and row policies and no write authority.
     /// Returns the `/sql` response JSON (`{columns, rows, ...}`).
-    pub fn executeContextSqlRead(server: *ApiHttpServer, alloc: std.mem.Allocator, identity: *?AuthenticatedIdentity, deadline_ns: u64, statement: []const u8, parameters: []const std.json.Value, database: []const u8, namespace: []const u8, limit: usize) ![]u8 {
+    pub fn executeContextSqlRead(server: *ApiHttpServer, alloc: std.mem.Allocator, read: *ApiHttpServer.ProducerRead, statement: []const u8, parameters: []const std.json.Value, database: []const u8, namespace: []const u8, limit: usize) ![]u8 {
         {
             var compiled = sql_compiler.compile(alloc, statement, .{}) catch return error.InvalidContextSourcesConfig;
             defer compiled.deinit();
@@ -10498,28 +10498,8 @@ pub const AntflyApiHandler = struct {
         }
         const io = server.sharedApiIo() orelse return error.SqlConnectionUnavailable;
         var preparation = server.sql_preparation_admission.tryAcquireLease() orelse return error.SqlWriteCapacityUnavailable;
-        var context: operation_contract.RequestContext = .{};
-        context.deadline_ns = deadline_ns;
-        context.row_policy_credential = identity;
-        context.forbid_managed_field_decryption = true;
-        context.table_read_authorization = .{
-            .ptr = identity,
-            .allows = struct {
-                fn allowed(ptr: *const anyopaque, table: []const u8) bool {
-                    const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(ptr));
-                    const authenticated = admitted.* orelse return true;
-                    return http_server_mod.permissionsAllow(authenticated.permissions, .table, table, .read);
-                }
-            }.allowed,
-        };
-        context.table_write_authorization = .{
-            .ptr = identity,
-            .allows = struct {
-                fn denied(_: *const anyopaque, _: []const u8) bool {
-                    return false;
-                }
-            }.denied,
-        };
+        const identity = &read.identity;
+        const context = read.context();
         var completion: @import("../pgwire/completion.zig").Completion = .{};
         defer completion.deinit(alloc);
         var job = SQLJob{

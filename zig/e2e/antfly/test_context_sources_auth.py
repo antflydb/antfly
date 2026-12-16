@@ -47,6 +47,7 @@ from test_auth import (  # noqa: F401 - pytest fixtures
 from test_context_sources import (  # noqa: F401 - pytest fixtures
     _enrichment,
     _statement,
+    _statement_containing,
     echo_generator,
 )
 
@@ -1779,6 +1780,86 @@ def test_artifact_vector_search_requires_source_access(
     assert removed.status_code in (200, 204), removed.text
     _as(api, "vector_reader", "vector_reader")
     assert_search_allowed()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("shards", [1, NUM_SHARDS])
+def test_statement_producer_uses_current_owner_and_api_key_filters(
+    shards,
+    stateful_auth_api: AuthApi,  # noqa: F811
+    echo_generator,  # noqa: F811
+):
+    api = stateful_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("orgs", "people"):
+        api.create_table(table, {"num_shards": shards})
+    api.batch_write(
+        "orgs",
+        {
+            "inserts": {
+                f"org:{org}:{tier}": {
+                    "org": org,
+                    "tier": tier,
+                    "title": f"{org.title()} {tier.title()}",
+                }
+                for org in ("alpha", "beta")
+                for tier in ("gold", "silver")
+            },
+            "sync_level": "full_index",
+        },
+    )
+    api.post(
+        "/graphs/org_graph",
+        {"labels": [{"name": "Org", "table": "orgs"}], "relationships": []},
+    )
+    _create_user(
+        api,
+        "writer",
+        [("people", "admin"), ("orgs", "read"), ("org_graph", "read", "graph")],
+    )
+    policy = "/auth/v1/users/writer/row-filters/orgs"
+    api.put(policy, {"term": {"tier": "gold"}})
+    key = api.post(
+        "/auth/v1/users/writer/api-keys",
+        {
+            "name": "statement-reader",
+            "row_filter": {"orgs": {"term": {"org": "alpha"}}},
+        },
+    )
+    api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
+    statements = {
+        "sql": {"statement": "SELECT _id FROM orgs ORDER BY _id"},
+        "cypher": {"graph": "org_graph", "query": "MATCH (o:Org) RETURN o"},
+    }
+    for language, statement in statements.items():
+        source = {"query": {"table": "orgs", language: statement}, "fields": ["title"]}
+        registered = api.put(
+            f"/tables/people/artifacts/org_{language}/enrichment",
+            _enrichment(echo_generator, {"orgs": source}),
+        )
+        assert registered["context_sources"]["orgs"]["reason"] == language
+
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def check(key, expected, denied):
+        start = len(echo_generator.inputs)
+        api.batch_write(
+            "people",
+            {"inserts": {key: {"body": key}}, "sync_level": "enrichments"},
+        )
+        for language in statements:
+            assert _wait_until(
+                _statement_containing(api, "people", key, f"org_{language}", expected),
+                timeout=60,
+            ), api._server.debug_logs()
+        for prompt in echo_generator.inputs[start:]:
+            assert denied not in prompt and "Beta" not in prompt
+        assert not echo_generator.errors
+
+    check("person:1", "Alpha Gold", "Alpha Silver")
+    api.put(policy, {"term": {"tier": "silver"}})
+    api._server.restart()
+    check("person:2", "Alpha Silver", "Alpha Gold")
 
 
 def test_context_sources_honor_auth_and_row_policies(

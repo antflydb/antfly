@@ -23539,49 +23539,87 @@ pub const ApiHttpServer = struct {
         if (!instantiatesTemplate(try std.json.parseFromSliceLeaky(std.json.Value, a, template.string, .{}), parts.parameters)) return error.StoredDestinationAuthorizationInvalid;
         const payload = try parts.payloadAlloc(a, owner_table_id, template.string);
         const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
-        try authorizer.authorize(a, principal.string, &.{}, payload, signature.string);
+        const manager = self.cfg.user_manager;
+        const revision = if (manager) |users| users.authorization_revision.load(.acquire) else 0;
+        try authorizer.verifySignature(a, principal.string, payload, signature.string);
         try parts.requireReadOnly(a);
-        var identity: ?AuthenticatedIdentity = null;
-        defer if (identity) |*value| value.deinit(self.alloc);
-        if (!std.mem.eql(u8, principal.string, stored_destination_authorization.auth_disabled_principal))
-            identity = try self.durablePrincipalIdentity(principal.string);
-        const deadline_ns = platform_time.monotonicNs() +| context_statement_timeout_ns;
-        switch (kind) {
-            .cypher => {
-                var context: api_operation.RequestContext = .{};
-                context.deadline_ns = deadline_ns;
-                context.row_policy_credential = &identity;
-                context.forbid_managed_field_decryption = true;
+        var read = try ProducerRead.init(self.alloc, manager, revision, principal.string);
+        defer read.deinit(self.alloc);
+        const context = read.context();
+        const result = switch (kind) {
+            .cypher => blk: {
                 const body = try std.json.Stringify.valueAlloc(a, .{ .query = parts.statement, .parameters = parts.parameters }, .{});
                 var diagnostic: @import("cypher").compiler.Diagnostic = .{};
                 var outcome: @import("graph_execution.zig").WriteOutcome = .not_started;
-                return @import("graph_execution.zig").execute(alloc, self, &identity, context, parts.scope, body, &diagnostic, &outcome);
+                break :blk try @import("graph_execution.zig").execute(alloc, self, &read.identity, context, parts.scope, body, &diagnostic, &outcome);
             },
-            .sql => {
-                // The row limit is an admission bound (a larger result fails,
-                // never truncates); the host caps members at the source limit.
-                return @import("httpx_handler.zig").AntflyApiHandler.executeContextSqlRead(self, alloc, &identity, deadline_ns, parts.statement, parts.parameters.array.items, parts.database, parts.namespace, 4096);
-            },
+            // The row limit is an admission bound. Never truncate the source set.
+            .sql => try @import("httpx_handler.zig").AntflyApiHandler.executeContextSqlRead(self, alloc, &read, parts.statement, parts.parameters.array.items, parts.database, parts.namespace, 4096),
+        };
+        errdefer {
+            std.crypto.secureZero(u8, result);
+            alloc.free(result);
         }
+        try read.confirm();
+        return result;
     }
 
-    /// The live identity of a durable `basic:` or `api-key:` principal:
-    /// current permissions, row policies, and (for users) roles.
-    fn durablePrincipalIdentity(self: *ApiHttpServer, principal: []const u8) !AuthenticatedIdentity {
-        const manager = self.cfg.user_manager orelse return error.StoredDestinationAuthorizationRevoked;
-        const basic = std.mem.startsWith(u8, principal, "basic:");
-        if (!basic and !std.mem.startsWith(u8, principal, "api-key:")) return error.StoredDestinationCredentialUnsupported;
-        const username = if (basic) principal["basic:".len..] else principal;
-        const permissions = if (basic) try manager.getPermissionsForUser(username) else try manager.effectiveApiKeyPermissions(principal["api-key:".len..]);
-        defer freePermissions(manager.alloc, permissions);
-        const filters = try manager.durableCredentialRowFilters(principal);
-        defer freeRowFilters(manager.alloc, filters);
-        const roles: []const []const u8 = if (basic) try manager.getRolesForUser(username) else &.{};
-        defer if (basic) freeOwnedStrings(manager.alloc, @constCast(roles));
-        var identity = try cloneAuthenticatedIdentity(self.alloc, username, principal, permissions, filters, "{}", roles);
-        if (basic) identity.live_user_manager = manager;
-        return identity;
-    }
+    /// SQL and Cypher use one authorization snapshot and a common release
+    /// fence. The owner identity is used for revalidation only. An API key
+    /// must not acquire the owner's interactive SQL roles or decrypt rights.
+    pub const ProducerRead = struct {
+        identity: ?AuthenticatedIdentity = null,
+        authority: ?usermgr.ValidatedApiKey = null,
+        manager: ?*usermgr.UserManager = null,
+        revision: u64 = 0,
+        deadline_ns: u64,
+
+        fn init(alloc: std.mem.Allocator, manager: ?*usermgr.UserManager, revision: u64, principal: []const u8) !ProducerRead {
+            var read: ProducerRead = .{ .deadline_ns = platform_time.monotonicNs() +| context_statement_timeout_ns };
+            if (std.mem.eql(u8, principal, stored_destination_authorization.auth_disabled_principal)) return read;
+            const users = manager orelse return error.StoredDestinationAuthorizationRevoked;
+            read.manager = users;
+            read.revision = revision;
+            read.authority = try users.producerReadSnapshot(revision, principal);
+            errdefer read.deinit(alloc);
+            const current = read.authority.?;
+            const basic = std.mem.startsWith(u8, principal, "basic:");
+            read.identity = try cloneAuthenticatedIdentity(alloc, if (basic) current.username else principal, principal, current.permissions, current.row_filter, "{}", if (basic) current.roles else &.{});
+            if (basic) read.identity.?.live_user_manager = users;
+            return read;
+        }
+
+        fn deinit(self: *ProducerRead, alloc: std.mem.Allocator) void {
+            if (self.identity) |*value| value.deinit(alloc);
+            if (self.authority) |*value| value.deinit(self.manager.?.alloc);
+        }
+
+        pub fn context(self: *ProducerRead) api_operation.RequestContext {
+            return .{
+                .deadline_ns = self.deadline_ns,
+                .row_policy_credential = &self.identity,
+                .forbid_managed_field_decryption = true,
+                .table_read_authorization = .{ .ptr = &self.identity, .allows = allowsRead },
+                .table_write_authorization = .{ .ptr = &self.identity, .allows = denyWrite },
+            };
+        }
+
+        fn allowsRead(ptr: *const anyopaque, table: []const u8) bool {
+            const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(ptr));
+            const authenticated = admitted.* orelse return true;
+            return permissionsAllow(authenticated.permissions, .table, table, .read);
+        }
+
+        fn denyWrite(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+
+        fn confirm(self: *ProducerRead) !void {
+            try self.context().ensureActive();
+            const authority = self.authority orelse return;
+            try self.manager.?.confirmReadRevision(self.revision, authority.username, authority.user_instance_id, self.identity.?.credential_principal);
+        }
+    };
 
     fn conjoinJson(a: std.mem.Allocator, left: std.json.Value, right: std.json.Value) !std.json.Value {
         var items = std.json.Array.init(a);

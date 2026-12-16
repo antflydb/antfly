@@ -4229,6 +4229,23 @@ Suppose `patients.notes` requires a decrypt grant. A user who can search for “
 
 Exclude protected fields from indexing, enrichment and external model calls by default. An owner who authorizes a use must specify which producer can read the plaintext and which principals may query or retrieve the output. Carry the policy through chunks, embeddings, graph edges, snippets, caches and indexes built from multiple artifact streams. Enforce it before returning matches, counts or highlights. A rebuild or alias swap must enforce the same policy as the original index. [Artifact-backed indexes](../docs/guides/artifact-indexes.mdx)
 
+Background SQL and Cypher producers share a read-only request context.
+For authenticated declarations the server captures the local authorization
+revision before checking the signed statement. It then resolves the current
+permissions and row filters under the user manager's mutation lock. An API
+key must satisfy both its own filters and its owner's filters. After query
+execution the server checks the deadline, revision, owner instance and
+credential validity before releasing the result to the producer. A failed
+check discards the result. This check covers statement execution only.
+Publication and later reads of a generated artifact need their own checks.
+
+On stripped Debug CLI `cd321c8acd56`, the one- and three-shard tests
+registered SQL and Cypher producers with a key restricted to one organization.
+The owner's tier filter changed between writes. After restart both producers
+sent only rows matching the key and the updated tier to the generator.
+The user-manager tests separately covered a revision change during admission
+and key deletion before delivery.
+
 Background SQL and Cypher context reads run with managed-field decryption
 disabled. Managed SQL rejects a protected projection during binding, and
 managed point-read admission checks the same restriction before issuing a
