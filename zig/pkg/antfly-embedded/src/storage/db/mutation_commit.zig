@@ -420,6 +420,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) return error.PreparedGenerationChanged;
             if (openModeRequiresReadOnlyBackends(S.ownerField(self, "open_mode").*)) return error.ReadOnly;
             if (!opts.bypass_replication_write_gate and self.denseRepairWriteBackpressured()) return error.DenseRepairBackpressure;
+            if (S.ownerField(self, "core").*.index_manager.resource_manager) |manager| {
+                // Soft delay before apply admission only. Never wait for a
+                // replay frontier after committing the caller's primary WAL.
+                if (manager.storage_io.enabled and
+                    opts.transaction_resolution == null and !opts.bypass_replication_write_gate and
+                    S.ownerField(self, "executor").*.backlogThrottleTargetSequence() != null)
+                {
+                    sleepNs(manager.storage_io.ingestDelayNs());
+                    if (opts.preparation_context) |context| try context.check();
+                }
+            }
             var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
             defer if (replication_mutation) |*lease| lease.release();
             if (!opts.bypass_replication_write_gate) try self.ensureDurableReplicationStartupBarrier();

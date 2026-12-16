@@ -40645,6 +40645,20 @@ pub const DB = struct {
                 item.backfill_progress = @min(item.backfill_progress, 0.999);
                 item.dense_vector_projection_pending = true;
             }
+            item.dense_posting_frontier = null;
+            if (item.kind == .dense_vector) {
+                if (self.core.denseIndex(item.name)) |entry| {
+                    if (entry.index.postingFrontier()) |frontier| {
+                        item.dense_posting_frontier = .{
+                            .durable = frontier.durable,
+                            .applied = frontier.applied,
+                            .searchable = if (item.dense_vector_projection_pending or item.repair_degraded or
+                                frontier.applied != item.replay_applied_sequence) null else frontier.searchable,
+                            .consolidated = frontier.consolidated,
+                        };
+                    }
+                }
+            }
             for (item.source_replay) |*source| {
                 source.published_sequence = @max(source.published_sequence, item.replay_applied_sequence);
                 source.target_sequence = @max(source.target_sequence, source.published_sequence);
@@ -45073,15 +45087,11 @@ pub const DB = struct {
             result.request.identity_read_generation = captured.request.identity_read_generation;
             return result;
         };
-        const access_start = platform_time.monotonicNs();
-        const search_access = self.beginDenseSearchAccess(req);
-        const access_ns = platform_time.monotonicNs() - access_start;
-        defer self.endDenseSearchAccess(search_access);
-        var external_work = DenseExternalWork.init(self, search_access, accounting);
-        external_work.activate();
-        defer external_work.deinit();
-        try self.enforcePortableRuntimeGate();
-        const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
+        var read = try SearchReadTransaction.beginGuarded(self, alloc, req, accounting, false, true);
+        read.activate();
+        defer read.deinit();
+        const snapshot_req = read.guarded.request;
+        const access_ns = read.guarded.wait_ns;
         var dense_profile: db_query_search.DenseSearchProfile = .{};
         const result = try self.searchLockedWithExecutionContextImpl(alloc, snapshot_req, .{}, true, &dense_profile);
         dense_profile.db_access_wait_ns = access_ns;
@@ -45260,13 +45270,10 @@ pub const DB = struct {
         const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
         try @import("privacy_read.zig").requireExpected(privacy_arena.allocator(), req.privacy_policy_version, privacy_policy);
         if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) {
-            try self.lockApplySharedForPortableRuntime();
-            defer self.core.unlockApplyShared();
-            _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
-            var external_work = DenseExternalWork.init(self, .apply_shared, accounting);
-            external_work.activate();
-            defer external_work.deinit();
-            const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
+            var read = try SearchReadTransaction.beginGuarded(self, alloc, req, accounting, true, false);
+            read.activate();
+            defer read.deinit();
+            const snapshot_req = read.guarded.request;
             return .{ .request = snapshot_req, .result = try self.searchLockedWithExecutionContext(alloc, snapshot_req, exec_ctx) };
         }
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
@@ -45280,23 +45287,14 @@ pub const DB = struct {
         }
         const bench_profile = benchQueryProfileEnabled();
         const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        var generation_ns: u64 = 0;
-        var lock_wait_ns: u64 = 0;
         var locked_search_ns: u64 = 0;
-        const lock_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        const search_access = self.beginDenseSearchAccess(req);
-        if (bench_profile) lock_wait_ns = platform_time.monotonicNs() - lock_start_ns;
-        defer self.endDenseSearchAccess(search_access);
-        var external_work = DenseExternalWork.init(self, search_access, accounting);
-        external_work.activate();
-        defer external_work.deinit();
-        // beginDenseSearchAccess either owns apply-shared or a catalog lease
-        // drained by portable activation. Validate only after that ownership is
-        // established so publication cannot slip between the check and use.
-        try self.enforcePortableRuntimeGate();
-        const generation_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
-        if (bench_profile) generation_ns = platform_time.monotonicNs() - generation_start_ns;
+        var txn = try SearchReadTransaction.beginGuarded(self, alloc, req, accounting, false, bench_profile);
+        txn.activate();
+        defer txn.deinit();
+        const search_access = txn.guarded.work.access;
+        const lock_wait_ns = txn.guarded.wait_ns;
+        const generation_ns = txn.guarded.generation_ns;
+        const snapshot_req = txn.guarded.request;
         const search_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
         const result = try self.searchLockedWithExecutionContext(alloc, snapshot_req, exec_ctx);
         if (bench_profile) {
@@ -50320,78 +50318,178 @@ pub const DB = struct {
         return null;
     }
 
-    pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
-        if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
+    /// Owned by the statement, including fusion, hydration and authority
+    /// checks. Use a detached bundle when all input lifetimes are proven.
+    /// Other shapes keep native admission and provider retry accounting.
+    const SearchReadTransaction = union(enum) {
+        pinned: DetachedSearchRead,
+        guarded: struct {
+            work: DenseExternalWork,
+            request: types.SearchRequest,
+            wait_ns: u64,
+            generation_ns: u64,
+        },
+
+        fn beginGuarded(db: *DB, alloc: Allocator, req: types.SearchRequest, accounting: *QueryRecoveryAccounting, force_shared: bool, profile: bool) !SearchReadTransaction {
+            const start = if (profile) platform_time.monotonicNs() else 0;
+            const access = if (force_shared) access: {
+                try db.lockApplySharedForPortableRuntime();
+                break :access DenseSearchAccess.apply_shared;
+            } else db.beginDenseSearchAccess(req);
+            errdefer db.endDenseSearchAccess(access);
+            const wait = if (profile) platform_time.monotonicNs() -| start else 0;
+            try db.enforcePortableRuntimeGate();
+            if (force_shared) _ = try @import("privacy_read.zig").requirePublished(db, alloc, req);
+            const before_generation = if (profile) platform_time.monotonicNs() else 0;
+            const request = try db.searchRequestAtCurrentIdentityGeneration(req);
+            return .{ .guarded = .{
+                .work = DenseExternalWork.init(db, access, accounting),
+                .request = request,
+                .wait_ns = wait,
+                .generation_ns = if (profile) platform_time.monotonicNs() -| before_generation else 0,
+            } };
+        }
+
+        // activate and deinit must use the same stack address.
+        fn activate(read: *@This()) void {
+            switch (read.*) {
+                .pinned => |*pin| pin.snapshot.activate(),
+                .guarded => |*guard| guard.work.activate(),
+            }
+        }
+
+        fn deinit(read: *@This()) void {
+            switch (read.*) {
+                .pinned => |*pin| {
+                    pin.snapshot.deactivate();
+                    pin.deinit();
+                },
+                .guarded => |*guard| {
+                    const db = guard.work.db;
+                    const access = guard.work.access;
+                    guard.work.deinit();
+                    db.endDenseSearchAccess(access);
+                },
+            }
+            read.* = undefined;
+        }
+    };
+
+    /// One statement owns its catalog lease, primary read transaction,
+    /// ANN and exact-vector readers, lowered text/field predicates and schema.
+    /// Acquire under shared apply. Activate only at the final address.
+    const DetachedSearchRead = struct {
+        db: *DB,
+        snapshot: index_manager_mod.IndexManager.DenseReadSnapshot,
+        scope: AlgebraicDocFilterRequest,
+        request: types.SearchRequest,
+        schema_view: ?schema_registry_mod.SchemaView,
+        metric_name: []const u8,
+        admission_started: u64,
+        admitted: u64,
+
+        fn decline(reason: []const u8) ?DetachedSearchRead {
+            _ = declineDenseSnapshot(reason);
+            return null;
+        }
+
+        fn deinit(read: *DetachedSearchRead) void {
+            if (read.schema_view) |*view| view.release();
+            read.scope.deinit();
+            read.snapshot.deinit();
+            read.db.endPublishedDenseSearch();
+        }
+    };
+
+    fn beginSearchRead(self: *DB, alloc: Allocator, req: types.SearchRequest, include_profile: bool) !?DetachedSearchRead {
         // Only the frozen filter experiment requires the owner-bound
         // selection in searchRequestWithAlgebraicDocFilterAlloc. Snapshot
         // lowering consumes the predicate before that binding can run.
-        if (builtin.is_test and db_query_search.passage_filter != null) return declineDenseSnapshot("frozen_filter_fixture");
+        if (builtin.is_test and db_query_search.passage_filter != null) return DetachedSearchRead.decline("frozen_filter_fixture");
         const manager = self.async_context.resource_manager orelse return null;
         const structured_scope = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.doc_filter_bindings.len != 0;
         const document_scope = req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0;
         if (!manager.dense_query_snapshot and !(manager.dense_scoped_query_snapshot and (structured_scope or document_scope))) return null;
         if (snapshotDenseRequestBlocker(req)) |field| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot blocking_field={s}", .{field});
-            return declineDenseSnapshot("request");
+            return DetachedSearchRead.decline("request");
         }
         const admission_started = if (include_profile) platform_time.monotonicNs() else 0;
         lockApplyShared(self);
-        var apply_held = true;
-        defer if (apply_held) self.core.unlockApplyShared();
-        if (!self.beginPublishedDenseSearch()) return declineDenseSnapshot("catalog");
-        defer self.endPublishedDenseSearch();
+        var transferred = false;
+        defer self.core.unlockApplyShared();
+        if (!self.beginPublishedDenseSearch()) return DetachedSearchRead.decline("catalog");
+        defer if (!transferred) self.endPublishedDenseSearch();
         // Bind the actual policy under the same catalog lease as the index.
         // A zero transport version alone never proves eligibility.
         var privacy_arena = std.heap.ArenaAllocator.init(alloc);
         defer privacy_arena.deinit();
         const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
-        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return declineDenseSnapshot("privacy_policy");
+        try @import("privacy_read.zig").requireExpected(privacy_arena.allocator(), req.privacy_policy_version, privacy_policy);
+        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return DetachedSearchRead.decline("privacy_policy");
         const admitted = if (include_profile) platform_time.monotonicNs() else 0;
         // Publication can close admission while this query waits for apply.
         // Recheck under the same fence as the ordinary dense search path.
         try self.enforcePortableRuntimeGate();
-        if (ttlDurationNs(self) != 0) return declineDenseSnapshot("ttl");
+        if (ttlDurationNs(self) != 0) return DetachedSearchRead.decline("ttl");
         const entry = (try denseIndexCallback(self, req.index_name)) orelse return error.IndexNotFound;
-        if (entry.memberBacked() or entry.embedding_names.len != 0) return declineDenseSnapshot("result_shape");
+        if (entry.memberBacked() or entry.embedding_names.len != 0) return DetachedSearchRead.decline("result_shape");
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
-        const summary = self.core.identity_visibility.summary orelse return declineDenseSnapshot("identity_summary");
-        if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return declineDenseSnapshot("visibility");
+        const summary = self.core.identity_visibility.summary orelse return DetachedSearchRead.decline("identity_summary");
+        if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return DetachedSearchRead.decline("visibility");
         const pin_primary = req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
-        var captured = (try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, self.core.nextDerivedSequence(), pin_primary)) orelse return declineDenseSnapshot("generation_bundle");
-        defer captured.deinit();
+        var captured = (try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, self.core.nextDerivedSequence(), pin_primary)) orelse return DetachedSearchRead.decline("generation_bundle");
+        defer if (!transferred) captured.deinit();
         // Resolve indexed policy/field predicates against this catalog and
         // primary cut. Only fully lowered, owned operands may cross unlock.
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
-        defer scope.deinit();
+        defer if (!transferred) scope.deinit();
         if (structured_scope) {
             if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
-                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
-                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
+                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return DetachedSearchRead.decline("filter_lifecycle");
+                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return DetachedSearchRead.decline("filter_residual");
             } else {
                 // Ordinary tables lower structured predicates through the text
                 // index. Resolve both sides under apply, retaining only owned
                 // document sets. Named bindings require the algebraic planner.
                 if (snapshot_req.doc_filter_bindings.len != 0 or snapshot_req.require_algebraic_filter_resolution)
-                    return declineDenseSnapshot("filter_index");
-                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return declineDenseSnapshot("filter_residual");
+                    return DetachedSearchRead.decline("filter_index");
+                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return DetachedSearchRead.decline("filter_residual");
             }
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
-                return declineDenseSnapshot("filter_residual");
+                return DetachedSearchRead.decline("filter_residual");
         }
         try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
         var schema_view = if (req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
-        defer if (schema_view) |*view| view.release();
-        // Every mutable input is now captured; index lifetime remains protected
-        // by the catalog lease until result metadata is fully materialized.
-        self.core.unlockApplyShared();
-        apply_held = false;
+        defer if (!transferred) if (schema_view) |*view| view.release();
+        transferred = true;
+        return .{
+            .db = self,
+            .snapshot = captured,
+            .scope = scope,
+            .request = snapshot_req,
+            .schema_view = schema_view,
+            .metric_name = entry.config.name,
+            .admission_started = admission_started,
+            .admitted = admitted,
+        };
+    }
+
+    pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
+        if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
+        var txn: SearchReadTransaction = .{ .pinned = (try self.beginSearchRead(alloc, req, include_profile)) orelse return null };
+        const read = &txn.pinned;
+        const captured = &read.snapshot;
+        const snapshot_req = read.request;
+        const scope = &read.scope;
+        const schema_view = read.schema_view;
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
-        captured.activate();
-        defer captured.deactivate();
-        var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
+        txn.activate();
+        defer txn.deinit();
+        var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .snapshot = captured, .identity_generation = snapshot_req.identity_read_generation.? };
         if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot captured=1 source_sequence={d} native_only={}", .{ captured.ann.sourceSequence(), captured.source.snapshot_native_only });
-        const metric_name = entry.config.name;
+        const metric_name = read.metric_name;
         const started = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .vector, platform_time.monotonicNs() -| started);
         if (include_profile) {
@@ -50414,8 +50512,8 @@ pub const DB = struct {
                     else => return err,
                 };
             }
-            result.profile.db_access_wait_ns = admitted -| admission_started;
-            result.profile.request_prepare_ns = started -| admitted;
+            result.profile.db_access_wait_ns = read.admitted -| read.admission_started;
+            result.profile.request_prepare_ns = started -| read.admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
             result.profile.search_route = if (captured.source.snapshot_native_only) "hbc_snapshot_native" else "hbc_snapshot";
             return .{ .request = snapshot_req, .result = result.result, .dense_profile = result.profile };

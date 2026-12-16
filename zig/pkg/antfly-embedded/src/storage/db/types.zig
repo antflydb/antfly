@@ -4868,6 +4868,12 @@ pub const DBIndexStats = struct {
     /// both the HBC generation and its shared exact-vector projection validate
     /// at one source boundary; mixed-shard aggregation reports the least
     /// advanced observed phase.
+    dense_posting_frontier: ?struct {
+        durable: u64,
+        applied: u64,
+        searchable: ?u64,
+        consolidated: ?u64,
+    } = null,
     dense_native_storage_phase: DenseNativeStoragePhase = .legacy,
     enrichment_failed: bool = false,
     repair_degraded: bool = false,

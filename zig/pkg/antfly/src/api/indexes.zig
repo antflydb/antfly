@@ -2283,6 +2283,7 @@ const AggregatedIndexStatus = struct {
     backfill_active: bool = false,
     backfill_progress: f64 = 0.0,
     dense_vector_projection_pending: bool = false,
+    dense_posting_frontier: @FieldType(db_mod.types.DBIndexStats, "dense_posting_frontier") = null,
     dense_native_storage_phase: db_mod.types.DenseNativeStoragePhase = .legacy,
     enrichment_failed: bool = false,
     repair_degraded: bool = false,
@@ -2903,6 +2904,8 @@ fn aggregateIndexStatusIndexed(
             continue;
         }
         materialization_count += 1;
+        // Source sequences are shard-local. Do not add unrelated clocks.
+        aggregate.dense_posting_frontier = if (materialization_count == 1) item.dense_posting_frontier else null;
         aggregate.dense_native_storage_phase = if (materialization_count == 1)
             item.dense_native_storage_phase
         else
@@ -3016,6 +3019,7 @@ fn aggregateIndexStatusIndexed(
     // shard has no phase proof, so the distributed view must not inherit a
     // more advanced phase from the shards that happened to answer.
     if (@as(u64, @intCast(materialization_count)) != aggregate.expected_group_count) {
+        aggregate.dense_posting_frontier = null;
         aggregate.dense_native_storage_phase = .legacy;
     }
     // The public publication target is a whole-index proof. A sum over only
@@ -4329,6 +4333,17 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         try appendIntValue(alloc, out, replay_applied_sequence);
         try out.appendSlice(alloc, ",\"dense_replay_target_sequence\":");
         try appendIntValue(alloc, out, replay_target_sequence);
+        if (item.dense_posting_frontier) |frontier| {
+            try out.appendSlice(alloc, ",\"dense_posting_frontier\":{\"durable\":");
+            try appendIntValue(alloc, out, frontier.durable);
+            try out.appendSlice(alloc, ",\"applied\":");
+            try appendIntValue(alloc, out, frontier.applied);
+            try out.appendSlice(alloc, ",\"searchable\":");
+            if (frontier.searchable) |seq| try appendIntValue(alloc, out, seq) else try out.appendSlice(alloc, "null");
+            try out.appendSlice(alloc, ",\"consolidated\":");
+            if (frontier.consolidated) |seq| try appendIntValue(alloc, out, seq) else try out.appendSlice(alloc, "null");
+            try out.appendSlice(alloc, "}");
+        }
         try out.appendSlice(alloc, ",\"dense_publish_pending\":");
         try out.appendSlice(alloc, if (catch_up_active or replay_catch_up_required or artifact_publish_pending or vector_projection_pending) "true" else "false");
         try out.appendSlice(alloc, ",\"dense_vector_projection_pending\":");
@@ -5799,6 +5814,7 @@ fn consumerTests() type {
                 .name = "visual",
                 .kind = .dense_vector,
                 .dense_native_storage_phase = .native_authoritative,
+                .dense_posting_frontier = .{ .durable = 8, .applied = 8, .searchable = 8, .consolidated = 5 },
             }};
             var indexes_b = [_]db_mod.types.DBIndexStats{.{
                 .name = "visual",
@@ -5810,12 +5826,15 @@ fn consumerTests() type {
                 .{ .group_id = 2, .metadata = .{ .source = .remote_store, .freshness = .fresh }, .stats = .{ .index_count = 1, .indexes = indexes_b[0..] } },
             };
 
+            const single = aggregateIndexStatus(runtimes[0..1], "visual", &.{1}, 0) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(5, single.dense_posting_frontier.?.consolidated.?);
             const aggregate = aggregateIndexStatus(&runtimes, "visual", &.{ 1, 2 }, 0) orelse
                 return error.TestUnexpectedResult;
             try std.testing.expectEqual(
                 db_mod.types.DenseNativeStoragePhase.native_building,
                 aggregate.dense_native_storage_phase,
             );
+            try std.testing.expect(aggregate.dense_posting_frontier == null);
             const missing_shard = aggregateIndexStatus(&runtimes, "visual", &.{ 1, 2, 3 }, 0) orelse
                 return error.TestUnexpectedResult;
             try std.testing.expectEqual(

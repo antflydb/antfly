@@ -5088,13 +5088,19 @@ fn runPositionalReadBatchProfiled(
         p.batches += @intFromBool(requests.len != 0);
         p.requests += requests.len;
     }
+    const IoBudget = resource_manager_mod.StorageIo;
+    const io_class = IoBudget.current;
     const selected_io = if (resource_manager) |manager| (if (manager.dense_read_inline) null else maybe_io) else maybe_io;
     const io = selected_io orelse {
         const start = if (stats != null) time.monotonicNs() else 0;
         defer if (stats) |p| {
             p.caller_ns += time.monotonicNs() - start;
         };
-        for (requests) |*request| try run(context, request);
+        for (requests) |*request| {
+            var permit = IoBudget.acquireFor(resource_manager, io_class);
+            defer permit.release();
+            try run(context, request);
+        }
         return;
     };
     if (requests.len < 2) {
@@ -5102,7 +5108,11 @@ fn runPositionalReadBatchProfiled(
         defer if (stats) |p| {
             p.caller_ns += time.monotonicNs() - start;
         };
-        for (requests) |*request| try run(context, request);
+        for (requests) |*request| {
+            var permit = IoBudget.acquireFor(resource_manager, io_class);
+            defer permit.release();
+            try run(context, request);
+        }
         return;
     }
 
@@ -5110,10 +5120,11 @@ fn runPositionalReadBatchProfiled(
         m.dense_read_adaptive orelse (Request == ExactReadRequest and context.adaptiveMappedExactReads(requests))
     else
         false;
-    const completed = if (adaptive)
-        try adaptiveReadPrefix(context, requests, run, readWindowClock, stats)
-    else
-        0;
+    const completed = if (adaptive) prefix: {
+        var permit = IoBudget.acquireFor(resource_manager, io_class);
+        defer permit.release();
+        break :prefix try adaptiveReadPrefix(context, requests, run, readWindowClock, stats);
+    } else 0;
     if (adaptive) {
         if (completed == requests.len) {
             if (stats) |p| p.adaptive_inline_batches += 1;
@@ -5130,6 +5141,7 @@ fn runPositionalReadBatchProfiled(
         requests: []Request,
         next: std.atomic.Value(usize) = .init(0),
         manager: ?*resource_manager_mod.ResourceManager,
+        class: IoBudget.Class,
         profiled: bool,
         cold_mapped: bool,
         worker_wall_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -5149,6 +5161,8 @@ fn runPositionalReadBatchProfiled(
             while (true) {
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
+                var permit = IoBudget.acquireFor(work.manager, work.class);
+                defer permit.release();
                 if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
                     // Only hint after real reads crossed the adaptive latency
                     // threshold. Hot batches finish inline without system calls.
@@ -5159,7 +5173,7 @@ fn runPositionalReadBatchProfiled(
             }
         }
     };
-    var work: Work = .{ .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
+    var work: Work = .{ .class = io_class, .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
     var group = std.Io.Group.init;
     // Drain all tasks even if the caller is cancelled while doing its share:
     // request buffers and the stack-owned queue must never escape this call.
