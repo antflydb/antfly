@@ -3869,17 +3869,20 @@ const RowCheckpointSchedule = struct {
     const quiet_ns = 2 * std.time.ns_per_s;
     const Phase = enum { ingest, idle };
     last_commit: AtomicU64 = .init(0),
-    last_start: AtomicU64 = .init(0),
+    last_checkpoint_activity: AtomicU64 = .init(0),
 
-    fn due(self: *const @This(), phase: Phase, at: u64, ingest: u64, idle: u64) bool {
+    fn due(self: *const @This(), phase: Phase, at: u64, ingest: u64, idle: u64, delta_count: usize) bool {
         // Existing structural and deletion pressure always bypasses pacing.
         if (ingest == 0) return true;
         const commit = self.last_commit.load(.acquire);
         if (phase == .idle and (commit == 0 or at -| commit >= quiet_ns))
             return idle <= at;
-        if (ingest > at) return false;
-        const started = self.last_start.load(.acquire);
-        return started == 0 or at -| started >= (posting_rows.Policy{}).max_age_ns;
+        // At the chain limit even one overdue leaf can force a full base
+        // rewrite. During ingestion let the independent WAL trigger pay
+        // for it. Real idle turns and structural pressure still bypass this.
+        if (delta_count >= managedPostingMaxDeltaSegments or ingest > at) return false;
+        const activity = self.last_checkpoint_activity.load(.acquire);
+        return activity == 0 or at -| activity >= (posting_rows.Policy{}).max_age_ns;
     }
 };
 
@@ -10625,7 +10628,7 @@ pub const HBCIndex = struct {
             };
         }
         self.experimental_posting_checkpoint_build = build;
-        self.row_checkpoint_schedule.last_start.store(nowNs(), .release);
+        self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s}", .{
             build.segment_generation,
@@ -10738,6 +10741,9 @@ pub const HBCIndex = struct {
         defer prepared.deinit();
         const install_started_ns = nowNs();
         try self.installPreparedExperimentalPostingCheckpointRebasedTail(posting_store, &prepared, build.rebase_source orelse build.source_generation, build.staged_readers, build.staged_rebase);
+        // A slow build may itself exceed the entire age interval. Do not
+        // start another optional repack immediately after installing it.
+        self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         std.log.info("dense checkpoint handoff generation={} sequence={} kind={s} completed_wait_ns={} prepare_ns={} install_ns={} written_bytes={} retained_bytes={}", .{
             build.segment_generation,                 build.covered_source_sequence,                     @tagName(build.kind),
             prepare_started_ns -| build.completed_ns, install_started_ns -| prepare_started_ns,          nowNs() -| install_started_ns,
@@ -10972,7 +10978,7 @@ pub const HBCIndex = struct {
         }
         const wal_due = shouldStartExperimentalPostingCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            posting_store.checkpoint != null and (wal_due or self.rowRepackDue(.ingest)))
+            posting_store.checkpoint != null and (wal_due or self.rowRepackDue(.ingest, posting_store.deltaSegmentCount())))
         {
             if (!try self.startPostingCheckpointFor(posting_store, null, if (wal_due) .wal else .row_ingest)) {
                 // A deferred live build still owns its retry policy. Only
@@ -11025,7 +11031,7 @@ pub const HBCIndex = struct {
         // WAL traffic arrives. That build still yields to foreground work.
         const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle)))
+            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount())))
         {
             const trigger: CheckpointTrigger = if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
             _ = try self.startPostingCheckpointFor(posting_store, null, trigger);
@@ -19138,11 +19144,11 @@ pub const HBCIndex = struct {
         return .{ .rabit = try snapshot.materialize(self.alloc) };
     }
 
-    fn rowRepackDue(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase) bool {
+    fn rowRepackDue(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase, delta_count: usize) bool {
         const generation = @constCast(self).retainCurrentExperimentalPostingReadGeneration() orelse return false;
         defer generation.release();
         if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return false;
-        return self.row_checkpoint_schedule.due(phase, nowNs(), generation.row_ingest_deadline_ns, generation.row_debt_deadline_ns);
+        return self.row_checkpoint_schedule.due(phase, nowNs(), generation.row_ingest_deadline_ns, generation.row_debt_deadline_ns, delta_count);
     }
 
     fn storeNativePostingRows(self: *HBCIndex, txn: anytype, node_id: u64, qs: *const QuantizedSet) !bool {
@@ -33939,17 +33945,34 @@ test "native posting row debt is revision scoped oldest first and bounded" {
         last = 100 + i * (std.time.ns_per_s / 10);
         schedule.last_commit.store(last, .release);
         for ([_]RowCheckpointSchedule.Phase{ .ingest, .idle }) |phase| {
-            if (schedule.due(phase, last, early.ingestDeadline(), early.deadline())) {
+            if (schedule.due(phase, last, early.ingestDeadline(), early.deadline(), managedPostingMaxDeltaSegments - 1)) {
                 starts += 1;
-                schedule.last_start.store(last, .release);
+                schedule.last_checkpoint_activity.store(last, .release);
             }
         }
     }
     try std.testing.expectEqual(3, starts);
-    try std.testing.expect(!schedule.due(.idle, last + RowCheckpointSchedule.quiet_ns - 1, early.ingestDeadline(), early.deadline()));
-    try std.testing.expect(schedule.due(.idle, last + RowCheckpointSchedule.quiet_ns, early.ingestDeadline(), early.deadline()));
-    try std.testing.expect(schedule.due(.ingest, last, 0, 0));
-    try std.testing.expect(schedule.due(.idle, last, 0, 0));
+    try std.testing.expect(!schedule.due(.idle, last + RowCheckpointSchedule.quiet_ns - 1, early.ingestDeadline(), early.deadline(), managedPostingMaxDeltaSegments - 1));
+    try std.testing.expect(schedule.due(.idle, last + RowCheckpointSchedule.quiet_ns, early.ingestDeadline(), early.deadline(), managedPostingMaxDeltaSegments - 1));
+    // A source commit just arrived with overdue age debt and no recent
+    // checkpoint. Neither the ingest turn nor an interleaved idle worker
+    // should force a max-chain rewrite for age alone.
+    const published = last + 105 * std.time.ns_per_s;
+    schedule.last_checkpoint_activity.store(published, .release);
+    schedule.last_commit.store(published, .release);
+    try std.testing.expect(!schedule.due(.ingest, published, 1, 1, 1));
+    try std.testing.expect(!schedule.due(.idle, published, 1, 1, 1));
+    try std.testing.expect(schedule.due(.ingest, published, 0, 0, 1));
+    try std.testing.expect(schedule.due(.ingest, published + (posting_rows.Policy{}).max_age_ns, 1, 1, 1));
+    schedule.last_commit.store(last, .release);
+    schedule.last_checkpoint_activity.store(0, .release);
+    for ([_]RowCheckpointSchedule.Phase{ .ingest, .idle }) |phase| {
+        try std.testing.expect(schedule.due(phase, last, 1, 1, managedPostingMaxDeltaSegments - 1));
+        try std.testing.expect(!schedule.due(phase, last, 1, 1, managedPostingMaxDeltaSegments));
+        try std.testing.expect(schedule.due(phase, last, 0, 0, managedPostingMaxDeltaSegments));
+    }
+    try std.testing.expect(schedule.due(.idle, last + RowCheckpointSchedule.quiet_ns, 1, 1, managedPostingMaxDeltaSegments));
+    try std.testing.expect(shouldStartExperimentalPostingCheckpoint(managedPostingFullCheckpointWalBytes, managedPostingMaxDeltaSegments));
     try std.testing.expect(shouldStartExperimentalPostingCheckpoint(managedPostingDeltaCheckpointWalBytes, 0));
     burst.chunks = 17;
     burst.runs = 17;
