@@ -6831,6 +6831,13 @@ pub const IndexManager = struct {
         return pin.primary.forkStatementRead();
     }
 
+    pub fn refreshVectorCohort(self: *IndexManager, entry: *DenseIndex) void {
+        if (entry.cohort_until.load(.acquire) == 0) return;
+        var pair = entry.acquireStatement(null) orelse return;
+        defer pair.release(entry);
+        self.refreshHybridCohort(pair.text);
+    }
+
     // Callers hold catalog admission. Only active multi-index readers
     // request a common cut. Exchange references under a short lock and
     // release displaced readers after unlocking.
@@ -6846,7 +6853,7 @@ pub const IndexManager = struct {
             const until = entry.cohort_until.load(.acquire);
             if (until == 0 or until < text.revision) continue;
             slots.ensureUnusedCapacity(self.alloc, 1) catch return;
-            const pair = entry.acquireHybrid(text.binding.instance) orelse return;
+            const pair = entry.acquireStatement(if (text.snapshot != null) text.binding.instance else null) orelse return;
             slots.appendAssumeCapacity(.{ .entry = entry, .pair = pair });
             if (pair.text.snapshot != text.snapshot or pair.text.revision != text.revision or
                 pair.text.identity != text.identity or !std.meta.eql(pair.text.binding, text.binding)) return;

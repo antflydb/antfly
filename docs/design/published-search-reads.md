@@ -27,7 +27,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify key inclusion, exclusion and explicit empty scope during independent vector replay, including aggregation.
 - [x] Verify multiple vector lists with one text reader, including duplicate physical indexes, independent replay and pressure.
 - [x] Verify the pending primary enrollment race and repeat mixed reads on both engines.
-- [ ] Cover standalone multi-vector queries, multiple text indexes, unit grouping, background statistics and joins with compatible readers.
+- [x] Verify standalone multi-vector capture on both engines during replay, with key filtering, aggregation, offsets and minimum revisions.
+- [ ] Cover multiple text indexes, unit grouping, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [ ] Verify candidate limits, allocation failures and cleanup of partially built results.
@@ -678,3 +679,32 @@ After keeping the vector mapping transaction, all 38 storage tests
 passed on each branch. The same binaries passed 50 additional rounds per
 branch with `--suite-filter "published text query pins multiple vector lists"`
 (100 Lite and 100 LSM executions total, zero failures and leaks).
+
+## Standalone queries with multiple vector lists
+
+The initial regressions at main `f12ddaea74` and v0.3.x `f0fa61412b`
+received no read revision on either engine. Each uses two physical
+indexes and three named queries without a full-text index. The left
+worker advances first, before demand for the next revision is recorded.
+The right worker stays paused. During lag, every list must use revision
+1 and report target 2. After the last worker completes, the owner must
+publish revision 2 before another query arrives. The sum over unique
+candidate keys changes from 12 to 22. A single fused hit cannot supply
+the full reduction domain.
+
+Vector-only statements use the hybrid acquisition and scoring code.
+Each vector reader retains its own mapping transaction. A common
+primary transaction supplies row visibility, projection and reduction.
+The text reader is optional and can supply structured predicates.
+A minimum revision bounds admission waiting. A missing or incompatible
+component cannot be replaced by a fresh read partway through scoring.
+
+The first implementation passed the lagged search but missed publication
+on both engines and branches. The final completion now revisits requested
+peers that finished before the query registered demand. Both branches
+passed 40 storage tests and four ranked API cases. Each also passed 25
+repeat rounds with both the standalone and hybrid multiple-vector tests
+(200 executions across branches). These included empty and nonempty key
+sets, projected second pages and a bounded minimum-revision timeout.
+The API case checks duplicate lists on a single physical index. Distinct
+physical indexes were tested directly in storage.
