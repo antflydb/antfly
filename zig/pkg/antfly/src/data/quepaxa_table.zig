@@ -2507,7 +2507,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .cancellation = cancellation,
             };
             if (comptime linked_storage) {
-                const owner = self.apply.kernel_owner_source orelse return error.RaftBatchWriteOutcomeUnknown;
+                const owner = self.apply.kernel_owner_source orelse return error.EnrichmentRetryInProgress;
                 owner.waitForCurrentSyncGroupLocalWithCancellation(group, table, req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
                 source.publishStorageOwnerRuntimeStatusChange(a, group, table);
             } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, visibility.token()) catch |err| return visibility.classify(err);

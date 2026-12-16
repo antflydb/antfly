@@ -14,6 +14,7 @@
 // limitations under the License.
 
 //! Bound the visibility wait for an already-applied shard write.
+const std = @import("std");
 const types = @import("antfly_local_sources").storage_db_types;
 const catalog = @import("../api/table_catalog.zig");
 
@@ -38,9 +39,21 @@ pub const VisibilityWait = struct {
     pub fn classify(self: VisibilityWait, err: anyerror) anyerror {
         return switch (err) {
             error.Canceled, error.Cancelled, error.EnrichmentWaitCanceled => if (self.expired()) error.EnrichmentWaitTimeout else error.EnrichmentWaitCanceled,
-            error.Timeout => error.EnrichmentWaitTimeout,
+            error.Timeout, error.DeadlineExceeded => error.EnrichmentWaitTimeout,
             error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.EnrichmentWorkerFailed => err,
-            else => error.RaftBatchWriteOutcomeUnknown,
+            error.StorageUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.StorageBusy,
+            error.StorageOwnerAdmissionPending,
+            error.StorageKernelOwnerTransitionRequired,
+            error.StorageKernelOwnerUnavailable,
+            error.ResourceBudgetExceeded,
+            error.OutOfMemory,
+            => error.EnrichmentRetryInProgress,
+            else => {
+                std.log.warn("applied write visibility requires repair err={s}", .{@errorName(err)});
+                return error.EnrichmentWorkerFailed;
+            },
         };
     }
 };

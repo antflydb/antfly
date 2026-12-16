@@ -56,6 +56,16 @@ pub const linked_owner_fixture = @import("api/linked_owner_test_fixture.zig");
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
 
+test "data runtime reports committed visibility when the storage owner is unavailable" {
+    const VisibilityWait = @import("data/visibility_wait.zig").VisibilityWait;
+    var wait: VisibilityWait = .{ .clock = .{}, .cancellation = .none };
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentRetryInProgress), wait.classify(error.StorageKernelOwnerTransitionRequired));
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentRetryInProgress), wait.classify(error.StorageOwnerAdmissionPending));
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentWorkerFailed), wait.classify(error.Corrupted));
+    wait.clock.deadline_ns = 0;
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentWaitTimeout), wait.classify(error.Cancelled));
+}
+
 test "data runtime commit requirements activate prepared effects before source admission" {
     const protocol = @import("common/data_raft_protocol.zig");
     const direct: @import("antfly_local_sources").storage_db_selected_root.db.types.BatchRequest = .{ .commit_requires = .direct_enrichments };
