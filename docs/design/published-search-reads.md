@@ -75,15 +75,35 @@ Run from the Zig directory.
 zig build query-contract-test -Dstrip=true -j3
 ANTFLY_BENCH_PUBLISHED_READS=1 zig build antfly-storage-db-text-query-test -Dstrip=true -j3
 ANTFLY_BENCH_STATEMENT=1 zig build antfly-storage-db-text-query-test -Dstrip=true -j3
+ANTFLY_BENCH_STATEMENT=1 ANTFLY_STATEMENT_WRITES_PER_SECOND=200 zig build antfly-storage-db-text-query-test -Dstrip=true -j3
 ```
 
-The statement fixture runs the embedded DB and threaded replay worker against the default LSM and an external Lite primary with sync disabled. One writer swaps the selected term and payload between two documents in a single batch. Each native query must report a monotonic revision, return exactly one hit, select the ID implied by that revision and hydrate the matching payload. The test waits for replay convergence after stopping the writer. Benchmark mode runs 512 queries per configuration and compares the previous locked executor with the normal statement path. The locked executor supplies no revision proof, so its mismatch count checks only cardinality and payload. Throughput includes validation and writer startup and shutdown. Per-query latency excludes validation. Writes vary because the writer runs without pacing.
+The statement fixture runs the embedded DB and threaded replay worker against the default LSM and an external Lite primary with sync disabled. One writer swaps the selected term and payload between two documents in a single batch. Each native query must report a monotonic revision, return exactly one hit, select the ID implied by that revision and hydrate the matching payload. The test waits for replay convergence after stopping the writer. Benchmark mode runs 512 unpaced or 4,096 paced queries per configuration and compares the previous locked executor with the normal statement path. The locked executor supplies no revision proof, so its mismatch count checks only cardinality and payload. Throughput includes validation and writer startup and shutdown. Per-query latency excludes validation. The optional write rate caps the start frequency of batches. Slow commits never cause catch-up bursts. The writer reports actual batches per second. Stage times describe the query at the p99 rank in admission, acquisition, search including hydration, and cleanup order.
 
 The separate published-reader fixture measures a prebound executor, a new reader per query and a concurrent writer. The writer makes 128 primary updates with a replay boundary every eight updates. It changes a stored value outside the indexed term. A reader remains pinned during this run. The earlier replacement case deletes a posting between ranking and hydration. Each sample checks the hydrated value against its pinned revision. The peak charge is a pool counter. These timings are neither baseline server measurements nor disk or RSS measurements.
 
 Production qualification must compare the same optimized build and corpus with the existing server path. Record throughput, p99, replay debt and convergence time, pinned bytes, RSS, disk usage and compaction backlog. Include cancellation, slow readers, source revocation, hybrid replacement and shard failure during acquisition. Confirm release of all previously acquired participants on failure.
 
-## Local statement measurements
+## Statement measurements with background text merging
+
+The main benchmark at `674524ac4dba889215b53c3c33208a522d1383fa` and v0.3.x benchmark at `3e5ede35d41e171d48fe1a3900c3794c188975df` explicitly enable the production text merge worker. Test builds disable this worker by default. An earlier paced run accumulated over 7,000 segment files for two documents on main before it was stopped. Each configuration now starts with a fresh database. This also removes any effect of the previous path warming or fragmenting the index.
+
+In one local Debug run with `-Dstrip=true -j2` and the 200 batch/s cap, each cell lists queries per second, p99 milliseconds, measured writer batches per second, and mismatches in 4,096 queries. Lite uses a native primary with sync disabled. The previous internal executor bypasses readiness admission, so it can return empty or inconsistent results. Compare rates with that caveat.
+
+| Branch | Primary | Workload | Locked executor | Native statement |
+| --- | --- | --- | --- | --- |
+| main | LSM | read only | 11692 / 0.136 / 0 / 0 | 11944 / 0.108 / 0 / 0 |
+| main | Lite | read only | 10689 / 0.147 / 0 / 0 | 11069 / 0.129 / 0 / 0 |
+| v0.3.x | LSM | read only | 10919 / 0.255 / 0 / 0 | 11870 / 0.106 / 0 / 0 |
+| v0.3.x | Lite | read only | 9975 / 0.140 / 0 / 0 | 10553 / 0.135 / 0 / 0 |
+| main | LSM | mixed | 5842 / 1.161 / 192 / 2505 | 7030 / 0.668 / 193 / 0 |
+| main | Lite | mixed | 2879 / 0.991 / 115 / 2107 | 3630 / 0.556 / 118 / 0 |
+| v0.3.x | LSM | mixed | 4298 / 1.340 / 191 / 3013 | 6956 / 0.650 / 195 / 0 |
+| v0.3.x | Lite | mixed | 3103 / 2.096 / 190 / 2987 | 5690 / 1.256 / 188 / 0 |
+
+The native mixed runs finished with one or two active segments, 112–133 completed merges, no failed merges and at most two revisions of observed lag. Replay converged after stopping the writer. The separate unpaced 512-query native Lite runs measured 0.780 ms p99 on main and 6.808 ms on v0.3.x. The latter sample spent 6.153 ms entering the read. A deferred directory sync warning on v0.3.x during teardown requires separate durability testing. Neither fixture establishes a physical retention bound or production performance.
+
+## Earlier statement measurements without background text merging
 
 The main-based implementation at `3e788a7fb99eb9fb8afd56a7da9fd4e3acff15cb` and v0.3.x at `79f746fdf0b48c9cfe057c0a4b25736cef17f4e9` each passed 13 focused tests and 100 repetitions of the concurrent test with 48 queries per engine. During development, 11 pending reads in 30 main runs observed the following revision inside the transaction. A native journal check now rejects those candidates.
 
