@@ -17917,7 +17917,7 @@ pub const ApiHttpServer = struct {
         complete.include_all_fields = true;
         const projected = opts.fields.len != 0;
         const selection = @import("antfly_local_sources").storage_db_query_projection.buildFieldSelectionPlan(opts.fields, opts.include_all_fields).special;
-        const storage_projection = selection.all_artifacts or selection.all_chunks or selection.all_embeddings;
+        const storage_projection = selection.any();
         complete.include_primary_digest = storage_projection;
         var row = (try self.lookupWithReadinessRetry(alloc, source, table, key, complete, consistency, context)) orelse return null;
         var retain_row = false;
