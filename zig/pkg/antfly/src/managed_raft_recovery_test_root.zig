@@ -15,6 +15,10 @@
 
 test {
     _ = @import("metadata/storage/apply_store.zig");
+    _ = @import("metadata/native_restore_acceptance.zig");
+    _ = @import("metadata/sql/relation_lifecycle/target_images.zig");
+    _ = @import("metadata/sql/relation_lifecycle/restore_terminal.zig");
+    _ = @import("metadata/sql/relation_lifecycle/unpublished_retirement.zig");
     _ = @import("metadata/service.zig");
     _ = @import("metadata/managed_table_birth.zig");
     _ = @import("metadata/managed_table_file.zig");

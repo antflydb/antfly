@@ -718,11 +718,10 @@ fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proo
     var buf: [192]u8 = undefined;
     const bytes = try reader.get(try enrollment.key(&buf, group, proof.identity.store_id, proof.identity.root_incarnation));
     if (bytes.len > 1024) return error.InvalidCatalogRecord;
-    var identity = try std.json.parseFromSlice(enrollment.Identity, alloc, bytes, .{});
-    defer identity.deinit();
-    if (!identity.value.matchesClaim(proof.identity)) return error.InvalidCatalogRecord;
+    const identity = proof.identity.confirmedIdentity(alloc, bytes) catch |err|
+        return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
     const hybrid_proof = @import("../hybrid_proof.zig");
-    const public = try hybrid_proof.retainedVerifier(reader, group, identity.value, encoded != null);
+    const public = try hybrid_proof.retainedVerifier(reader, group, identity, encoded != null);
     hybrid_proof.requireVerifier(encoded, public) catch return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };

@@ -125,11 +125,18 @@ pub const Identity = struct {
     /// Compare a linearizable administrative enrollment response to the exact
     /// identity selected independently by the caller's current catalog.
     pub fn requireEnrolled(self: Identity, a: std.mem.Allocator, bytes: []const u8) !void {
+        _ = try self.confirmedIdentity(a, bytes);
+    }
+
+    /// Return a value copy from the pinned catalog. A historical claim can
+    /// predate enrollment, so only the catalog can supply the verifier ID.
+    pub fn confirmedIdentity(self: Identity, a: std.mem.Allocator, bytes: []const u8) !Identity {
         if (bytes.len == 0 or bytes.len > 4096) return error.StoreRootEnrollmentChanged;
         const confirmed = std.json.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 4096 }) catch |err|
             return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
         defer confirmed.deinit();
         if (!confirmed.value.matchesClaim(self)) return error.StoreRootEnrollmentChanged;
+        return confirmed.value;
     }
 
     /// Construct a range owner only after confirming the exact current store

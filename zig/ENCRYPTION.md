@@ -53,8 +53,25 @@ verify recovery from a retained copy after rotation.
   use the accepted record's policy. Test each new family before and after
   activation and after a cold reopen.
 
+Historical proof readers use
+[`Identity.confirmedIdentity`](pkg/antfly/src/metadata/store_root_enrollment.zig)
+to match the original physical claim to a catalog row in the same read view.
+A classical claim can predate enrollment. If the receipt requires a
+countersignature, [`lookupVerifier`](pkg/antfly/src/metadata/hybrid_proof.zig)
+checks the complete ML-DSA-87 public key against that row's fingerprint.
+Copy the verifier before reading a detached signature because the next
+catalog read can reuse the buffer. Keep each format's original activation
+record and commitment checks.
+
+Native restore, native readiness, SQL bindings, managed files and cohorts,
+and relational index receipts use this lookup. Native mount digests also
+check the identity row for each voter before including the key fingerprint.
+This adds one catalog read per voter when deriving a mount digest. The digest
+format and the enrolled keys stay unchanged.
+
 The [architecture checks](../scripts/ci/test_zig_scratch_policy.py) cover
-these storage and query adapters and direct index signature operations.
+these storage and query adapters, direct index signature operations and
+metadata access to physical verifier rows.
 The [candidate CLI checks](../scripts/test_key_dependency.py) exercise
 the reporting contract. These checks cover specific integrations.
 Broader backend and operator coverage remains open.

@@ -3188,13 +3188,8 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             if (cached_enrollment == null or !cached_enrollment.?.matchesClaim(signed.proof.identity)) {
                 const enrolled_bytes = try optionalGet(txn, try root_enrollment.key(&buf, group, signed.proof.identity.store_id, signed.proof.identity.root_incarnation)) orelse return error.InvalidCatalogRecord;
                 if (enrolled_bytes.len > 1024) return error.InvalidCatalogRecord;
-                var enrolled = std.json.parseFromSlice(root_enrollment.Identity, a, enrolled_bytes, .{}) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return error.InvalidCatalogRecord,
-                };
-                defer enrolled.deinit();
-                if (!enrolled.value.matchesClaim(signed.proof.identity)) return error.InvalidCatalogRecord;
-                cached_enrollment = enrolled.value;
+                cached_enrollment = signed.proof.identity.confirmedIdentity(a, enrolled_bytes) catch |err|
+                    return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
             }
             const verifier = try hybrid_proof.retainedVerifier(txn, group, cached_enrollment.?, signed.mldsa87 != null);
             signed.requireVerifier(verifier) catch return error.InvalidCatalogRecord;

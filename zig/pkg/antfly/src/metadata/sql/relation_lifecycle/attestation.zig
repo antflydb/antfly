@@ -208,12 +208,12 @@ pub const SignedBinding = struct {
         if (raw.len > 4096) return error.InvalidSqlRelationPersistence;
         var scratch: [8192]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const enrolled = try std.json.parseFromSliceLeaky(enrollment.Identity, fixed.allocator(), raw, .{});
-        if (!enrolled.matchesClaim(identity)) return error.StoreRootEnrollmentChanged;
-        const id = enrolled.pq_key_id orelse return error.StoreRootEnrollmentChanged;
-        const bytes = try requiredBytes(reader, try enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation));
-        // The next reader access can invalidate the borrowed key row.
-        const public = (try @import("../../hybrid_proof.zig").enrolledKey(id, bytes)).*;
+        const enrolled = try identity.confirmedIdentity(fixed.allocator(), raw);
+        // Copy before fetching the detached signature from the same reader.
+        const public = (@import("../../hybrid_proof.zig").lookupVerifier(reader, group, enrolled) catch |err| switch (err) {
+            error.NotFound => return error.InvalidSqlRelationPersistence,
+            else => return err,
+        }).*;
         const sig = try requiredBytes(reader, try self.proofKey(&buf));
         if (sig.len != @sizeOf(signing.PqSignature)) return error.InvalidSqlRelationPersistence;
         try self.verifyPq(&public, sig[0..@sizeOf(signing.PqSignature)]);

@@ -226,13 +226,20 @@ pub fn requireBinding(binding: ?Binding, trusted: ?*const keys.PqPublicKey) !voi
 /// hybrid signature is present, the exact retained verifier is mandatory.
 pub fn retainedVerifier(reader: anytype, group: u64, identity: enrollment.Identity, hybrid: bool) !?*const keys.PqPublicKey {
     if (!hybrid) return null;
-    const id = identity.pq_key_id orelse return error.InvalidCatalogRecord;
-    var buf: [256]u8 = undefined;
-    const raw = reader.get(try enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation)) catch |err| switch (err) {
-        error.NotFound => return error.InvalidCatalogRecord,
+    return lookupVerifier(reader, group, identity) catch |err| switch (err) {
+        error.NotFound, error.StoreRootEnrollmentChanged => return error.InvalidCatalogRecord,
         else => return err,
     };
-    return enrolledKey(id, raw) catch return error.InvalidCatalogRecord;
+}
+
+/// Require the exact verifier of an already confirmed physical identity.
+/// Callers own their activation floor and map missing rows to format errors.
+/// The returned bytes are borrowed until the reader's next operation.
+pub fn lookupVerifier(reader: anytype, group: u64, identity: enrollment.Identity) !*const keys.PqPublicKey {
+    const id = identity.pq_key_id orelse return error.StoreRootEnrollmentChanged;
+    var buf: [256]u8 = undefined;
+    const raw = try reader.get(try enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation));
+    return enrolledKey(id, raw);
 }
 
 test "relational index publication and other enrolled proof policies preserve durable floors across upgrades" {

@@ -172,17 +172,15 @@ pub const Acceptance = struct {
         const claim = self.proof.identity;
         var buf: [256]u8 = undefined;
         const raw = try reader.get(try enrollment.key(&buf, group, claim.store_id, claim.root_incarnation));
-        if (raw.len == 0 or raw.len > 4096) return error.InvalidRestoreStaging;
-        var parsed = try std.json.parseFromSlice(enrollment.Identity, a, raw, .{});
-        defer parsed.deinit();
-        if (!parsed.value.matchesClaim(claim)) return error.InvalidRestoreStaging;
-        const key_id = parsed.value.pq_key_id orelse return error.InvalidRestoreStaging;
+        const confirmed = claim.confirmedIdentity(a, raw) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRestoreStaging;
+        const key_id = confirmed.pq_key_id orelse return error.InvalidRestoreStaging;
         const required = try reader.get(try enrollment.nativeRestorePqRequiredKey(&buf, group, claim.store_id, claim.root_incarnation));
         if (!std.mem.eql(u8, required, &key_id)) return error.InvalidRestoreStaging;
-        const public = try reader.get(try enrollment.pqKey(&buf, group, claim.store_id, claim.root_incarnation));
-        if (public.len != @sizeOf(signing.PqPublicKey) or !std.crypto.timing_safe.eql(Digest, key_id, signing.pqKeyId(public[0..@sizeOf(signing.PqPublicKey)])))
-            return error.InvalidRestoreStaging;
-        try self.verifyPq(public[0..@sizeOf(signing.PqPublicKey)]);
+        const public = @import("hybrid_proof.zig").lookupVerifier(reader, group, confirmed) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => return error.InvalidRestoreStaging,
+            else => return err,
+        };
+        try self.verifyPq(public);
     }
 
     /// Old receipts keep their logical completion ID. The extended form binds
@@ -365,7 +363,7 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     const Reader = struct {
         rows: []const struct { key: []const u8, value: []const u8 },
 
-        fn get(self: @This(), key: []const u8) ![]const u8 {
+        pub fn get(self: @This(), key: []const u8) ![]const u8 {
             for (self.rows) |row| if (std.mem.eql(u8, key, row.key)) return row.value;
             return error.NotFound;
         }
@@ -402,6 +400,13 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     const missing_activation: Reader = .{ .rows = &.{ rows.rows[0], rows.rows[2], rows.rows[3] } };
     try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, missing_activation, group));
     replacement[1] = rows.rows[1];
+    try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, Reader{ .rows = replacement[0..2] }, group));
+    replacement[2].value = pq_public[0 .. pq_public.len - 1];
+    try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
+    replacement[0].value = successor_bytes;
+    replacement[2] = rows.rows[2];
+    try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
+    replacement[0] = rows.rows[0];
     replacement[2].value = &successor_public;
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     try receipt.verifyRetainedPq(a, Reader{ .rows = &.{} }, group);

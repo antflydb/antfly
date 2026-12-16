@@ -212,6 +212,48 @@ def fresh_search_requests(source):
 
 
 class HybridProofPolicy(unittest.TestCase):
+    def test_metadata_verifier_rows_are_owned_by_enrollment_and_proof_readers(self):
+        # Only enrollment writes, optional-row consistency checks and the
+        # shared verifier reader should address the physical key directly.
+        root = ROOT / "antfly/src/metadata"
+        direct = []
+        fixtures = {
+            "testIndexAckActivation",
+            "testTerminalReopen",
+            "testRetainedCancellation",
+            "testArchiveAcceptance",
+        }
+        for path in root.rglob("*.zig"):
+            source = path.read_text()
+            if "pqKey" not in source:
+                continue
+            ts = tokens(source)
+            pairs = delimiter_pairs(ts)
+            skip = -1
+            function = None
+            for i, token in enumerate(ts):
+                if i <= skip:
+                    continue
+                if token.value == "fn":
+                    function = ts[i + 1].value
+                if token.value == "test" or (
+                    token.value == "fn" and function in fixtures
+                ):
+                    start = pairs[i + 2] + 1 if token.value == "fn" else i + 1
+                    body = next(j for j in range(start, len(ts)) if ts[j].value == "{")
+                    skip = pairs[body]
+                if token.value == "pqKey" and i and ts[i - 1].value == ".":
+                    direct.append((path.relative_to(root).as_posix(), function))
+        self.assertCountEqual(
+            direct,
+            [
+                ("hybrid_proof.zig", "lookupVerifier"),
+                ("storage/apply_store.zig", "enrolledKeyRowTxn"),
+                ("storage/apply_store.zig", "applyStoreRootEnrollmentTxn"),
+                ("storage/apply_store.zig", "validateSnapshotRootEnrollment"),
+            ],
+        )
+
     def test_index_adapters_use_the_shared_signature_and_activation_policy(self):
         # Discover new adapters too. Family-specific payloads belong here,
         # direct ML-DSA operations and activation thresholds belong in metadata.

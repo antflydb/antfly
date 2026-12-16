@@ -27564,6 +27564,14 @@ pub const ApplyStore = struct {
         return plan.requiredVersion();
     }
 
+    // Managed records distinguish a missing enrollment ID from a missing
+    // verifier for an already enrolled root.
+    fn managedVerifier(reader: anytype, group: u64, confirmed: store_root_enrollment.Identity) !*const StoreRootSigning.PqPublicKey {
+        if (confirmed.pq_key_id == null) return error.InvalidCatalogRecord;
+        return @import("../hybrid_proof.zig").lookupVerifier(reader, group, confirmed) catch |err|
+            return if (err == error.NotFound) error.StoreRootEnrollmentChanged else err;
+    }
+
     // A previously committed classical voter may have enrolled a verifier
     // later. Hybrid evidence must always verify against the historical root.
     fn verifyRetainedCohortProofs(a: std.mem.Allocator, reader: anytype, group: u64, plan: managed_cohort.Cohort) !void {
@@ -27571,13 +27579,9 @@ pub const ApplyStore = struct {
         for (plan.replicas) |*replica| {
             const authority = replica.identity;
             const enrolled = (try relationOptional(reader, try store_root_enrollment.key(&key, group, authority.store_id, authority.root_incarnation))) orelse return error.InvalidCatalogRecord;
-            try authority.requireEnrolled(a, enrolled);
+            const confirmed = try authority.confirmedIdentity(a, enrolled);
             if (replica.mldsa87 == null) continue;
-            const parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, a, enrolled, .{});
-            defer parsed.deinit();
-            const id = parsed.value.pq_key_id orelse return error.InvalidCatalogRecord;
-            const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, authority.store_id, authority.root_incarnation));
-            try replica.verifyPq(plan.scope, try @import("../hybrid_proof.zig").enrolledKey(id, raw));
+            try replica.verifyPq(plan.scope, try managedVerifier(reader, group, confirmed));
         }
     }
 
@@ -30516,13 +30520,9 @@ pub const ApplyStore = struct {
         const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
         const enrollment = (try relationOptional(reader, try store_root_enrollment.key(&key, group, identity.store_id, identity.root_incarnation))) orelse return error.InvalidCatalogRecord;
-        try identity.requireEnrolled(a, enrollment);
+        const confirmed = try identity.confirmedIdentity(a, enrollment);
         if (entry.hasHybridInstallation() or entry.hasHybridRotationProofs()) {
-            const enrolled = try std.json.parseFromSlice(store_root_enrollment.Identity, a, enrollment, .{});
-            defer enrolled.deinit();
-            const id = enrolled.value.pq_key_id orelse return error.InvalidCatalogRecord;
-            const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, identity.store_id, identity.root_incarnation));
-            const verifier = try @import("../hybrid_proof.zig").enrolledKey(id, raw);
+            const verifier = try managedVerifier(reader, group, confirmed);
             if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
             try entry.verifyHybridRotationProofs(a, verifier);
         }
@@ -73473,6 +73473,17 @@ test "native primary readiness commits exact enrolled voters through Raft and su
             try source.nativePrimaryPlanTxn(a, &txn, group, other_group),
         };
     };
+    {
+        // A correctly sized key from a different voter cannot define the
+        // enrollment digest, even before the mount receipts are collected.
+        var txn = try source.store.beginWriteTxn();
+        defer txn.abort();
+        _ = try plans[0].mountEnrollment(&txn);
+        var key: [256]u8 = undefined;
+        const other = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_roots[1].seed)).public_key.toBytes();
+        try txn.put(try store_root_enrollment.pqKey(&key, group, store_ids[0], roots[0].root_incarnation), &other);
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plans[0].mountEnrollment(&txn));
+    }
     var receipts: [plans.len][nodes.len]native_readiness.Receipt = undefined;
     for (plans, &receipts) |plan, *group_receipts| {
         for (group_receipts, nodes, store_ids, roots, &pq_roots) |*receipt, node, store_id, root, *pq|
