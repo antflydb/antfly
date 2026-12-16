@@ -314,9 +314,21 @@ def run(a):
     binary = a.binary.resolve(strict=True)
     from vdb_scale_inputs import MANIFEST, digest, stage
 
+    oracle = getattr(a, "prefix_oracle", None)
     if a.rows == N:
+        if oracle:
+            raise ValueError("full run uses published neighbors")
         stage(a.dataset)
+    elif oracle:
+        stage(a.dataset, max(a.preload, a.rows))
     q = queries(a.dataset)
+    if oracle:
+        data = json.loads(oracle.read_text())
+        if data["rows"] != a.rows or data["manifest"] != digest(MANIFEST):
+            raise ValueError("wrong prefix oracle")
+        if any(len(ids) != 100 or len(set(ids)) != 100 for ids in data["neighbors"]):
+            raise ValueError("invalid neighbors")
+        q = [(v, ids) for (v, _), ids in zip(q, data["neighbors"], strict=True)]
     args = arm_args(a.arm)
     receipt = {
         "container": name,
@@ -328,7 +340,8 @@ def run(a):
         "batch": a.batch,
         "complete": False,
         "full": a.rows == N,
-        "input_manifest_sha256": digest(MANIFEST) if a.rows == N else None,
+        "input_manifest_sha256": digest(MANIFEST) if a.rows == N or oracle else None,
+        "oracle_sha256": digest(oracle) if oracle else None,
         "driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "acknowledged": 0,
     }
@@ -522,7 +535,7 @@ def run(a):
         rows = 0
         batch = {}
         started = clock()
-        mark = started
+        previous_ack = mark = started
         for key, v in training(a.dataset, count):
             if not 0 <= key < N or seen[key]:
                 raise ValueError("duplicate ID")
@@ -536,7 +549,16 @@ def run(a):
             if result.get("errors"):
                 raise RuntimeError("batch errors")
             if table == "replacement":
-                writes.append((clock() - t) * 1000)
+                ack = clock()
+                writes.append((ack - t) * 1000)
+                if count > 250000 and rows - len(batch) <= count - 250000 < rows:
+                    # Start at the last complete batch boundary before the tail.
+                    tail_begin = previous_ack
+                    tail_rows = count - rows + len(batch)
+                previous_ack = ack
+                if count > 250000 and rows == count:
+                    receipt["tail_rows"] = tail_rows
+                    receipt["tail_rows_per_s"] = tail_rows / (ack - tail_begin)
                 receipt["acknowledged"] = rows
                 if (
                     rows == count
@@ -581,8 +603,6 @@ def run(a):
         "--publish",
         "127.0.0.1::8080",
         "-v",
-        f"{binary}:/antfly:ro",
-        "-v",
         "/data",
         *args,
         "python:3.12-alpine",
@@ -600,6 +620,7 @@ def run(a):
         "/data/db",
     )
     try:
+        run_cmd("cp", str(binary), name + ":/antfly")
         start()
         wait(lambda: call("") is not None, 60)
         for table in TABLES:
@@ -718,7 +739,7 @@ def run(a):
         receipt["warm_after"] = warm()
         receipt["serving_status"] = status("serve")
         receipt["replacement_status"] = status("replacement")
-        if a.rows == N:
+        if a.rows == N or oracle:
             lat = []
             total = 0
             for vec, truth in q:
@@ -783,6 +804,7 @@ if __name__ == "__main__":
     )
     p.add_argument("--rows", type=int, default=N)
     p.add_argument("--preload", type=int, default=65536)
+    p.add_argument("--prefix-oracle", type=Path)
     p.add_argument("--batch", type=int, default=128)
     a = p.parse_args()
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):
