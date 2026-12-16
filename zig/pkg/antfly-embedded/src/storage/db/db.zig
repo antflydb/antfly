@@ -50647,16 +50647,24 @@ pub const DB = struct {
                 hit.stored_data = null;
                 return true;
             }
-            const raw = try @import("artifact_chunk_generation.zig").readMember(a, &self.txn, unit) orelse return false;
+            const bytes = try self.readVerifiedUnit(a, unit, fingerprint) orelse return false;
+            const public = try RankedStatement.projectOwnedRow(a, req, unit, bytes);
+            a.free(hit.stored_data.?);
+            hit.stored_data = public;
+            return true;
+        }
+
+        fn readVerifiedUnit(self: *@This(), a: Allocator, unit: []const u8, fingerprint: []const u8) !?[]u8 {
+            const raw = try @import("artifact_chunk_generation.zig").readMember(a, &self.txn, unit) orelse return null;
             var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidChunkArtifact;
             const actual = parsed.value.object.get(hierarchy_navigation_unit_fingerprint_field) orelse return error.InvalidChunkArtifact;
             if (actual != .string or !std.mem.eql(u8, fingerprint, actual.string)) return error.IndexRebuilding;
-            const public = try RankedStatement.projectOwnedRow(a, req, unit, try hierarchy_navigation.publicArtifactPayloadAlloc(a, raw));
-            a.free(hit.stored_data.?);
-            hit.stored_data = public;
-            return true;
+            // Parsed strings may borrow the immutable member. Drop the
+            // private entries and let the parse arena reclaim its own data.
+            for (hierarchy_navigation.public_internal_fields) |field| _ = parsed.value.object.fetchOrderedRemove(field);
+            return try std.json.Stringify.valueAlloc(a, parsed.value, .{});
         }
 
         fn attachAsset(self: *@This(), a: Allocator, hit: *types.SearchHit, name: []const u8) !void {
@@ -51362,11 +51370,6 @@ pub const DB = struct {
         }
 
         fn collectUnitRows(a: Allocator, output: Allocator, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *const types.SearchResult, owners: anytype) ![]aggregations_mod.SearchAggregationResult {
-            var full = req;
-            full.hierarchy_grouped_matches = false;
-            full.include_stored = true;
-            full.include_all_fields = true;
-            full.fields = &.{};
             const Metric = aggregations_mod.NumericMetric;
             const numeric = Metric.supports(requests);
             const metrics = try a.alloc(Metric, if (numeric) requests.len else 0);
@@ -51374,23 +51377,28 @@ pub const DB = struct {
             @memset(metrics, .{});
             // Numeric reductions only keep one unit body at a time. Other
             // reducers own their full domain until the final bucket pass.
-            const rows = try a.alloc(types.SearchHit, if (numeric) 1 else result.hits.len);
+            const rows = try a.alloc(types.SearchHit, if (numeric) 0 else result.hits.len);
             defer a.free(rows);
             var used: usize = 0;
-            defer for (rows[0..used]) |*row| row.deinit(a);
+            defer for (rows[0..used]) |row| a.free(row.stored_data.?);
             for (result.hits) |hit| {
                 try db_query_search.checkSearchRequestDeadline(req);
-                const row = &rows[used];
-                row.* = try hit.clone(a);
-                used += 1;
-                for (owners) |*owner| {
-                    if (try owner.value.hydrateShardUnit(a, row, full)) break;
+                const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
+                const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, ref.document_id, ref.name, ref.unit_id orelse return error.InvalidChunkArtifact);
+                defer a.free(unit);
+                const fingerprint = try db_query_result_shape.groupedUnitRevisionEnvelopeFingerprint(a, hit.stored_data orelse return error.InvalidChunkArtifact);
+                defer a.free(fingerprint);
+                const stored = for (owners) |*owner| {
+                    try db_query_search.checkSearchRequestDeadline(req);
+                    if (try owner.value.reader.readVerifiedUnit(a, unit, fingerprint)) |bytes| break bytes;
                 } else return error.IndexRebuilding;
                 if (numeric) {
-                    const stored = row.stored_data orelse return error.IndexRebuilding;
+                    defer a.free(stored);
                     for (requests, metrics) |request, *metric| try metric.add(a, request.field, stored);
-                    row.deinit(a);
-                    used = 0;
+                } else {
+                    // Borrow ranking data only for this synchronous reduction.
+                    rows[used] = .{ .id = hit.id, .score = hit.score, .stored_data = stored };
+                    used += 1;
                 }
             }
             try db_query_search.checkSearchRequestDeadline(req);
