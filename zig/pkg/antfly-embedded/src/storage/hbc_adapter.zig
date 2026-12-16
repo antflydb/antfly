@@ -5570,8 +5570,9 @@ fn yieldExperimentalCheckpointForForeground(
     if (pacing) |worker| if (worker.stop.load(.acquire)) return error.Canceled;
     const manager = resource_manager orelse return;
     const worker = pacing orelse {
-        // Synchronous callers retain their existing admission policy.
-        while (manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) platform.time.yieldBriefly();
+        // A required synchronous publication may itself be holding up
+        // a reader. Never wait for a completely idle database here.
+        manager.yieldOptionalMaintenanceForForegroundQuery();
         return;
     };
     if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
@@ -28773,6 +28774,30 @@ test "shutdown cancels an optional posting checkpoint even when WAL pressure for
     try std.testing.expectError(error.Canceled, yieldExperimentalCheckpointForForeground(&manager, &forced));
     // A synchronous publication retains the caller's own cancellation policy.
     try yieldExperimentalCheckpointForForeground(&manager, null);
+}
+
+test "independent maintenance synchronous checkpoint cannot wait for its own reader" {
+    const Probe = struct {
+        done: std.Io.Event = .unset,
+        manager: *resource_manager_mod.ResourceManager,
+        fn run(self: *@This()) void {
+            yieldExperimentalCheckpointForForeground(self.manager, null) catch unreachable;
+            self.done.set(std.testing.io);
+        }
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.beginForegroundQuery();
+    var probe = Probe{ .manager = &manager };
+    const thread = std.Thread.spawn(.{}, Probe.run, .{&probe}) catch |err| {
+        manager.finishForegroundQuery();
+        return err;
+    };
+    defer {
+        manager.finishForegroundQuery();
+        thread.join();
+    }
+    try probe.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
 }
 
 test "independent maintenance keeps a small posting checkpoint moving after foreground traffic resumes" {

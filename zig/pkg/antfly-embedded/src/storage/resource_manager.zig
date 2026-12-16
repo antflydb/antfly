@@ -1127,6 +1127,15 @@ pub const StorageIo = struct {
     mutex: std.atomic.Mutex = .unlocked,
     lanes: [3]Lane = .{ .{}, .{}, .{} },
 
+    // Advisory only. The text and LSM planners may hold their own
+    // admission locks, so they must never queue behind a device permit.
+    // Count only actual waiting reads, never a checkpoint waiting on itself.
+    waiting_reads: std.atomic.Value(u32) = .init(0),
+
+    pub fn readPressure(self: *const StorageIo) bool {
+        return self.enabled and self.waiting_reads.load(.monotonic) != 0;
+    }
+
     fn limit(self: *StorageIo, class: Class) u32 {
         const queries = &self.lanes[@backingInt(Class.interactive)];
         return switch (class) {
@@ -1144,6 +1153,7 @@ pub const StorageIo = struct {
             while (lane.active < self.limit(class)) {
                 const waiter = lane.queue.pop() orelse break;
                 lane.queued -= 1;
+                if (class != .checkpoint) _ = self.waiting_reads.fetchSub(1, .monotonic);
                 lane.active += 1;
                 lane.wait_ns +|= platform_time.monotonicNs() -| waiter.payload;
                 waiter.handoff.publish();
@@ -1163,6 +1173,7 @@ pub const StorageIo = struct {
             var waiter: Queue.Waiter = .{ .payload = platform_time.monotonicNs(), .handoff = .{ .io = io } };
             lane.queue.enqueue(&waiter);
             lane.queued += 1;
+            if (class != .checkpoint) _ = self.waiting_reads.fetchAdd(1, .monotonic);
             lane.waits +|= 1;
             self.mutex.unlock();
             waiter.handoff.wait(stop) catch {
@@ -1174,6 +1185,7 @@ pub const StorageIo = struct {
                     const removed = lane.queue.remove(&waiter);
                     std.debug.assert(removed);
                     lane.queued -= 1;
+                    if (class != .checkpoint) _ = self.waiting_reads.fetchSub(1, .monotonic);
                 }
                 self.dispatch();
                 return error.Canceled;
@@ -1249,6 +1261,7 @@ test "storage io reservations preserve replay and interactive progress under che
         if (platform_time.monotonicNs() -| start > 2 * std.time.ns_per_s) return error.MissingReplayWaiter;
         platform_time.yieldBriefly();
     }
+    try std.testing.expect(io.readPressure());
     // Releasing foreground demand must wake the queued replay reader
     // without first draining the active replay or checkpoint.
     for (&readers) |*r| r.release();
@@ -1257,6 +1270,7 @@ test "storage io reservations preserve replay and interactive progress under che
     var next = try io.acquire(.replay, null, null);
     next.release();
     try std.testing.expectEqual(std.time.ns_per_ms, io.ingestDelayNs());
+    try std.testing.expect(!io.readPressure());
 }
 
 pub const ResourceManager = struct {
@@ -1993,6 +2007,7 @@ pub const ResourceManager = struct {
     }
 
     pub fn shouldDeferOptionalMaintenanceForForegroundTraffic(self: *const ResourceManager) bool {
+        if (self.storage_io.readPressure()) return true;
         if (self.foreground_query_sessions.load(.acquire) != 0) return true;
         return platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire) or
             self.shouldDeferPostingRefreshForForegroundWrites();
@@ -2012,6 +2027,7 @@ pub const ResourceManager = struct {
     pub fn yieldOptionalMaintenanceForForegroundQuery(self: *const ResourceManager) void {
         const deadline_ns = platform_time.monotonicNs() +| foreground_query_compaction_yield_max_ns;
         while (self.shouldDeferOptionalMaintenanceForForegroundTraffic()) {
+            if (self.physical_maintenance_stopping.load(.acquire)) return;
             if (platform_time.monotonicNs() >= deadline_ns) return;
             platform_time.yieldBriefly();
         }

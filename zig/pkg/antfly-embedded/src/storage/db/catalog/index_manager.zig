@@ -1930,6 +1930,7 @@ pub const IndexManager = struct {
         // per attempt after such a failure so the next merge builds faster
         // and has a narrower window to accumulate deltas in, and let it grow
         // back on success so steady state is unaffected.
+        merge_io_deferred: bool = false, // guarded by apply_mutex
         merge_segment_cap: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
 
         /// Default projections retain a native identity for every primary row,
@@ -27287,6 +27288,18 @@ pub const IndexManager = struct {
         const snap = entry.persistent.acquireSnapshot();
         defer snap.release();
         if (snap.segments.len < 2) return null;
+        const pressure = snap.segments.len > activeTextMergePolicy().max_segments_per_tier;
+        // Recheck before touching deletion maps or reserving buffers.
+        // Preserve the pending bit and let a producer at its cap run.
+        // Even a continuously busy device must not starve consolidation.
+        // Skip at most one planning turn per index.
+        if (!pressure and !entry.merge_io_deferred) if (self.resource_manager) |manager| {
+            if (manager.storage_io.readPressure()) {
+                entry.merge_io_deferred = true;
+                return error.ResourceBudgetExceeded;
+            }
+        };
+        entry.merge_io_deferred = false;
         const now_ns = platform_time.monotonicNs();
 
         var infos = std.ArrayListUnmanaged(merger_mod.SegmentInfo).empty;
@@ -52497,6 +52510,14 @@ test "text merge resource pressure defers background merges" {
     const pending_stats = manager.textMergeStats();
     try std.testing.expect(pending_stats.pending_bytes > 1);
 
+    resource_manager.storage_io.enabled = true;
+    resource_manager.storage_io.waiting_reads.store(1, .monotonic);
+    const entry = &manager.text_indexes.items[0];
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.beginTextMergeTaskForEntry(entry));
+    var urgent = (try manager.beginTextMergeTaskForEntry(entry)) orelse return error.TestUnexpectedResult;
+    manager.cancelTextMergeTask(&urgent);
+    urgent.deinit(alloc);
+    resource_manager.storage_io.waiting_reads.store(0, .monotonic);
     var maybe_task = try manager.beginTextMergeTask();
     if (maybe_task) |*task| {
         manager.cancelTextMergeTask(task);
