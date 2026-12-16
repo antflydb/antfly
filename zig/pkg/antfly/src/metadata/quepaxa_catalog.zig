@@ -784,6 +784,16 @@ pub fn Group(comptime Peer: type) type {
             return self.proposeAfterWithAuthority(cut, request_id, command, true);
         }
 
+        /// This worker recovers by reading its durable state and taking a new
+        /// cut. A slot-bound proposal preserves that fence and requires no
+        /// permanent consensus receipt for an internal attempt identifier.
+        pub fn applyObservedWork(self: *Self, token: jobs.WorkToken, expected: ?ReadCut, command: storage.TransitionCommand) !void {
+            const cut = try self.readWorkCut(token);
+            if (expected) |observed| if (!std.meta.eql(cut, observed)) return error.PrefixChanged;
+            try self.validateUserProposal(cut.index, command, true);
+            try self.applyObservedAfter(cut, command);
+        }
+
         fn requireWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut) !void {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
@@ -791,6 +801,11 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
+            try self.validateUserProposal(prefix, command, owns_work);
+            return self.proposeAt(prefix, request_id, command);
+        }
+
+        fn validateUserProposal(self: *Self, prefix: ?u64, command: storage.TransitionCommand, owns_work: bool) !void {
             if (command == .remove_job_state_if_matches or
                 (command == .compare_and_set_job_state and jobs.isAgentStateKey(command.compare_and_set_job_state.key)))
             {
@@ -805,7 +820,6 @@ pub fn Group(comptime Peer: type) type {
                     try @import("schema_validation/ledger.zig").requiresCoordinatorAuthority(self.peer.alloc, bytes)) return error.NotLeader,
                 else => {},
             }
-            return self.proposeAt(prefix, request_id, command);
         }
 
         pub fn ensureJobStateReady(self: *Self) !void {

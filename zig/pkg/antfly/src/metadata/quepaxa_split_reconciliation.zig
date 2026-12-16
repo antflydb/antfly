@@ -71,8 +71,6 @@ pub const Reconciler = struct {
         const observation = (try observeSource(client, source_voters, record)) orelse return;
         const status = observation.value.status;
         const decision = controller.planSplit(record, observation.value);
-        const cfg_random: std.Random.IoSource = .{ .io = group.peer.io };
-        const random = cfg_random.interface();
 
         const needs_destination = decision.action == .bootstrap_split_destination or
             decision.action == .catch_up_split_destination or decision.next_phase == .finalizing or
@@ -101,8 +99,7 @@ pub const Reconciler = struct {
             const activation = try group.store.topologyActivation(cut.group);
             if (activation == null or activation.?.version < floor) {
                 const bytes = try std.json.Stringify.valueAlloc(a, group.topologyActivation(floor), .{});
-                const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .activate_topology_protocol = bytes });
-                _ = try group.waitForApplied(receipt);
+                try group.applyObservedWork(work, null, .{ .activate_topology_protocol = bytes });
                 return;
             }
         }
@@ -114,8 +111,7 @@ pub const Reconciler = struct {
             {
                 var next = record;
                 next.phase = decision.next_phase;
-                const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .upsert_split_transition = next });
-                _ = try group.waitForApplied(receipt);
+                try group.applyObservedWork(work, null, .{ .upsert_split_transition = next });
                 // Data owners admit each action against the committed phase.
                 return;
             }
@@ -146,8 +142,7 @@ pub const Reconciler = struct {
             .source = source_quorum,
             .destination = destination_quorum,
         }, .{});
-        const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .publish_quepaxa_split = bytes });
-        _ = try group.waitForApplied(receipt);
+        try group.applyObservedWork(work, null, .{ .publish_quepaxa_split = bytes });
     }
 };
 
@@ -181,12 +176,10 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
         defer arena.deinit();
         const source = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, admission.record.source_group_id, null, snapshot.placement_intents)) orelse continue;
         try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
-        const entropy: std.Random.IoSource = .{ .io = group.peer.io };
-        const receipt = try group.publishWorkAfter(work, cut.?, entropy.interface().int(u128) | 1, .{ .admit_split_transition = .{
+        try group.applyObservedWork(work, cut.?, .{ .admit_split_transition = .{
             .expected_source_epoch = admission.expected_source_epoch,
             .record = admission.record,
         } });
-        _ = try group.waitForApplied(receipt);
         return;
     }
     return admitAutomaticMerge(group, work, cut.?, plan.merge_upserts, planner);
@@ -206,10 +199,8 @@ fn admitAutomaticMerge(
 
         // A driver can roll back an ineligible donor and release its
         // queued record before the next planner scan.
-        const entropy: std.Random.IoSource = .{ .io = group.peer.io };
-        const receipt = try group.publishWorkAfter(work, cut, entropy.interface().int(u128) | 1, .{ .upsert_merge_transition = record });
+        try group.applyObservedWork(work, cut, .{ .upsert_merge_transition = record });
         try planner.recordAutomaticMergeAttempt(record);
-        _ = try group.waitForApplied(receipt);
         return;
     }
 }

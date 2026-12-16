@@ -249,9 +249,7 @@ pub fn Adapter(comptime Group: type) type {
         }
 
         fn publish(self: *Self, cut: catalog.ReadCut, mutation: command.TransitionCommand) !void {
-            const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
-            const receipt = try self.group.publishWorkAfter(self.work, cut, entropy.interface().int(u128) | 1, mutation);
-            _ = try self.group.waitForApplied(receipt);
+            try self.group.applyObservedWork(self.work, cut, mutation);
         }
 
         fn io(ptr: *anyopaque) !std.Io {

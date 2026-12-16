@@ -2447,6 +2447,7 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     try std.testing.expectEqualStrings("lease_expired", expired.value.state.reset_reason);
     try std.testing.expectError(error.NotLeader, first.publishWork(initial, 1, command));
     try std.testing.expectError(error.NotLeader, second.publishWork(initial, 1, command));
+    try std.testing.expectError(error.NotLeader, first.applyObservedWork(initial, before_handoff, command));
     try std.testing.expectError(error.NotLeader, first_jobs.put(key, running, initial.generation));
     try std.testing.expectError(error.NotLeader, second_jobs.put(key, running, initial.generation));
     const recovered = try second_jobs.load(tmp);
@@ -2476,6 +2477,16 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const published = (try second_store.getTable(tmp, group, 7)) orelse return error.MissingTable;
     try std.testing.expectEqualStrings("owned", published.name);
 
+    const observed_command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 9, .name = "observed_work" } };
+    const work_cut = try first.readWorkCut(handback);
+    const request_count = first.peer.log.indexedRequestCount();
+    try first.applyObservedWork(handback, work_cut, observed_command);
+    try std.testing.expectEqual(request_count, first.peer.log.indexedRequestCount());
+    try std.testing.expectError(error.PrefixChanged, first.applyObservedWork(handback, work_cut, observed_command));
+    try std.testing.expectEqual(work_cut.index + 1, (try second.readCut()).index);
+    const observed = (try second_store.getTable(tmp, group, 9)) orelse return error.MissingTable;
+    try std.testing.expectEqualStrings("observed_work", observed.name);
+
     cluster.stop(0);
     cluster.stop(1);
     try cluster.recover(1);
@@ -2488,6 +2499,8 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     try std.testing.expectEqual(recovered_catalog.peer.log.config.node, recovered_owner.node);
     try std.testing.expect(recovered_owner.generation > handback.generation);
     try std.testing.expectError(error.NotLeader, recovered_catalog.publishWork(handback, 2, command));
+    const recovered_observed = (try second_store.getTable(tmp, group, 9)) orelse return error.MissingTable;
+    try std.testing.expectEqualStrings("observed_work", recovered_observed.name);
     try std.testing.expectEqualStrings(running, (try recovered_jobs.get(tmp, key)).?);
     const stale_digest: [32]u8 = @splat(0);
     try std.testing.expect(!try recovered_jobs.deleteMatching(key, &stale_digest, recovered_owner.generation));
