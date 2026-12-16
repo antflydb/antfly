@@ -47,6 +47,17 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
 }
 
+test "windowed batch rejections preserve terminal retry semantics across callbacks" {
+    const failures = [_]anyerror{ error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope };
+    for (failures, 1242..) |failure, detail| {
+        const wire = statusFromError(failure);
+        try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(wire));
+        try std.testing.expectEqual(failure, errorFromStableName(@errorName(failure)).?);
+    }
+}
+
 test "artifact seed rejections keep their identity across runtime callbacks" {
     for ([_]anyerror{ error.InvalidArtifactSeed, error.UnknownArtifactSeed, error.ArtifactSeedNotAccepted, error.ArtifactSeedDocumentNotFound, error.ArtifactSeedSourceBindingRequired, error.ArtifactSeedConflict, error.ArtifactSeedMissing, error.ArtifactSeedSourceMismatch }) |err| {
         const transported = statusFromError(err);
@@ -1346,6 +1357,9 @@ pub const Detail = enum(c_int) {
     identified_graph_required = 1239,
     foreign_key_generation_publication_required = 1240,
     unsupported_sql_shape = 1241,
+    request_expired = 1242,
+    request_from_future = 1243,
+    wrong_request_scope = 1244,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2427,6 +2441,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
         error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
+        error.RequestExpired => status(.conflict, .request_expired),
+        error.RequestFromFuture => status(.conflict, .request_from_future),
+        error.WrongRequestScope => status(.conflict, .wrong_request_scope),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -3784,6 +3801,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
         .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",
+        .request_expired => "RequestExpired",
+        .request_from_future => "RequestFromFuture",
+        .wrong_request_scope => "WrongRequestScope",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",

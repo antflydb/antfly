@@ -6191,7 +6191,7 @@ pub const ReplicatedBatcher = struct {
             []const u8,
             db_mod.types.BatchRequest,
             db_mod.types.CancellationToken,
-            @import("antfly_local_sources").api_operation.ShardWriteIdentity,
+            u128,
         ) anyerror!void = null,
         /// Deliver ordered transaction evidence to a participant, including
         /// across disjoint voter sets. Unknown outcomes return to the caller
@@ -6203,6 +6203,16 @@ pub const ReplicatedBatcher = struct {
             []const u8,
             db_mod.types.BatchRequest,
             db_mod.types.CancellationToken,
+        ) anyerror!void = null,
+        batch_group_windowed: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            metadata_api.CatalogRouteFence,
+            []const u8,
+            db_mod.types.BatchRequest,
+            db_mod.types.CancellationToken,
+            u128,
+            [32]u8,
         ) anyerror!void = null,
     };
 
@@ -6252,11 +6262,17 @@ pub const ReplicatedBatcher = struct {
         cancellation: db_mod.types.CancellationToken,
         identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !void {
-        const fn_ptr = self.vtable.batch_group_identified orelse return error.IdentifiedBatchUnsupported;
         try fence.validate();
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
+        if (identity.windowed_incarnation) |incarnation| {
+            const fn_ptr = self.vtable.batch_group_windowed orelse return error.IdentifiedBatchUnsupported;
+            return BoundaryAbi.call("batch_group_windowed", self.boundary_dispatch, fn_ptr, .{
+                self.ptr, alloc, fence, table_name, req, cancellation, identity.id, incarnation,
+            });
+        }
+        const fn_ptr = self.vtable.batch_group_identified orelse return error.IdentifiedBatchUnsupported;
         return BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
-            self.ptr, alloc, fence, table_name, req, cancellation, identity,
+            self.ptr, alloc, fence, table_name, req, cancellation, identity.id,
         });
     }
 

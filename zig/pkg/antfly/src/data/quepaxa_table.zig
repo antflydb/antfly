@@ -823,12 +823,22 @@ pub const TableHost = struct {
             .batch_group_local = missingFence,
             .batch_group_routed_with_cancellation = routed,
             .batch_group_identified = routedIdentified,
+            .batch_group_windowed = routedWindowed,
         } };
     }
 
-    fn routedIdentified(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, identity: operation.ShardWriteIdentity) anyerror!void {
+    fn routedIdentified(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
-        return self.batchRoutedIdentity(alloc, fence, table, req, cancellation, identity);
+        return self.batchIdentified(alloc, fence, table, req, cancellation, id);
+    }
+
+    fn routedWindowed(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128, incarnation: [32]u8) anyerror!void {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        return self.batchWindowed(alloc, fence, table, req, cancellation, .{
+            .group = fence.route.group_id,
+            .incarnation = incarnation,
+            .request = id,
+        });
     }
 
     pub fn batchRoutedIdentity(self: *TableHost, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, identity: operation.ShardWriteIdentity) !void {

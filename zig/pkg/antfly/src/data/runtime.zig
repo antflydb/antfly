@@ -15037,6 +15037,7 @@ pub const DataServer = struct {
                 .batch_group_with_cancellation = localRaftBatchGroupWithCancellation,
                 .batch_group_routed_with_cancellation = batchGroupRoutedWithCancellation,
                 .batch_group_identified = batchGroupIdentified,
+                .batch_group_windowed = batchGroupWindowed,
                 .batch_group_participant = batchGroupParticipant,
                 .batch_group_local = localRaftBatchGroupLocal,
                 .batch_group_local_with_cancellation = localRaftBatchGroupLocalWithCancellation,
@@ -20572,9 +20573,39 @@ pub const DataServer = struct {
         table_name: []const u8,
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
-        identity: antfly.public_api.operation.ShardWriteIdentity,
+        id: u128,
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.batchGroupWithIdentity(alloc, fence, table_name, req, cancellation, .{ .group = fence.route.group_id, .id = id });
+    }
+
+    fn batchGroupWindowed(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        id: u128,
+        incarnation: [32]u8,
+    ) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.batchGroupWithIdentity(alloc, fence, table_name, req, cancellation, .{
+            .group = fence.route.group_id,
+            .id = id,
+            .windowed_incarnation = incarnation,
+        });
+    }
+
+    fn batchGroupWithIdentity(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        identity: antfly.public_api.operation.ShardWriteIdentity,
+    ) !void {
         if (fence.route.execution != .replicated) return error.IdentifiedBatchUnsupported;
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
         const transport_identity: antfly.public_api.internal_batch_forwarding.RequestIdentity = .{

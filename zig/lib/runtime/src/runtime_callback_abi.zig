@@ -451,3 +451,15 @@ test "time series callback transport canonicalizes aggregation query failures" {
         try std.testing.expectError(case.expected, TestBoundary.callRemote("query", TestBoundary.local_dispatch, &Callbacks.query, .{&case.original}));
     }
 }
+
+test "windowed retry rejections survive foreign callback dispatch" {
+    const callbacks = struct {
+        fn write(failure: *const anyerror) anyerror!void {
+            return failure.*;
+        }
+    };
+    const TestBoundary = Boundary(struct { write: *const fn (*const anyerror) anyerror!void });
+    for ([_]anyerror{ error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope }) |failure| {
+        try std.testing.expectError(failure, TestBoundary.callRemote("write", TestBoundary.local_dispatch, &callbacks.write, .{&failure}));
+    }
+}
