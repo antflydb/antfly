@@ -961,10 +961,20 @@ Decode, chat prompt, same tokens with and without
 | Gemma 4 E4B | 61.7–62.0 | 69.7–70.2 | 69.8–70.1 |
 
 A4B is unchanged (79–80 tok/s at 128 tokens): its projections and head
-have their own kernels. E2B is still about 7% behind. Its per-layer
-embedding projection reads a 55 MB F32 copy of a weight the GGUF stores
-in F16, and its small projections no longer gain from the row form (the
-QKV entry ties it).
+have their own kernels. E2B is still about 7% behind. It launches about 827
+kernels a decode token (242 norms, 197 projections, about 300 small
+quantize and elementwise kernels), so the gap is kernel count, not
+projection bandwidth. The single-row Q/K/V entry is bit-identical and level
+on E2B. Two cheaper reads were measured and not taken:
+- Keeping the per-layer embedding projection in F16, as the GGUF stores
+  it, instead of an F32 copy (27.5 against 55 MB a token): E2B 118.8–119.4
+  against 117.2–117.3 tokens per second, E4B 70.7 against 69.7. It changes
+  E2B's greedy text from the eighth token, away from the text that matches
+  llama.cpp.
+- The fused RMS norm and q8_1 quantize (E4B's `rms_q8_1_2560`, opt-in): +1.5%
+  on E4B without graph replay, same tokens. It allocates per call, so it
+  declines under capture, and a 1536-wide form for E2B would need E2B's
+  norm tree and quantizer bit for bit.
 
 **A4B on the planned step.** Routing stays on the device: `moeSelectRoutesTensor`
 writes route ids and weights as tensors and `moeRoutedExperts` consumes
