@@ -1219,6 +1219,16 @@ def test_gcs_fleet_reconciles_bucket_and_object_revisions(
         ("local", lambda r: r["copies"][0].update(expected_sha256="aa" * 32)),
         ("ebs", lambda r: r.update(snapshots=[])),
         ("ebs", lambda r: r.update(ebs_default_uses_retiring_key=True)),
+        ("ebs", lambda r: r.update(ebs_default_kms_key_arn=None)),
+        ("ebs", lambda r: r.update(ebs_default_kms_key_arn="alias/current")),
+        ("ebs", lambda r: r.update(ebs_default_key_reference="alias/aws/ebs")),
+        (
+            "ebs",
+            lambda r: r.update(
+                ebs_default_key_reference="arn:aws:kms:us-west-2:111111111111:key/previous"
+            ),
+        ),
+        ("s3", lambda r: r.update(bucket_key_arn="alias/current")),
         ("ebs", lambda r: r["snapshots"][0].update(kms_key_arn=None)),
         ("vaults", lambda r: r["vaults"][0].update(recovery_points=[])),
         ("view", lambda r: r.update(vaults=[])),
@@ -1244,6 +1254,23 @@ def test_version_three_rejects_incomplete_reports_with_valid_digests(
     assert result["status"] == evidence.UNVERIFIED
     assert scope in result["fleet"]["unverified_scopes"]
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_fleet_recognizes_aws_managed_ebs_default(inventories, resolved):
+    _, reports, write, now = inventories
+    prefix = "arn:aws:kms:us-west-2:111111111111:"
+    reports["ebs"].update(
+        ebs_default_key_reference=(prefix if resolved else "") + "alias/aws/ebs",
+        ebs_default_kms_key_arn=prefix + "key/abcdef" if resolved else None,
+    )
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR, result
+    default = manifest_scopes(result)["ebs"]["resources"][-1]
+    assert default["resource"] == {"default": "ebs"}
+    assert [component["key_reference"] for component in default["components"]] == (
+        [prefix + "key/abcdef"] if resolved else []
+    )
 
 
 def test_version_three_requires_inventory_and_rechecks_its_digest(inventories):
@@ -5302,6 +5329,9 @@ def test_compute_fleet_metadata_and_cross_scope_keys(compute_plan):
         lambda r: r["copies"].pop(),
         lambda r: r["copies"][1].update(id="555"),
         lambda r: r["copies"][1].update(kms_key_name=None),
+        lambda r: r["copies"][1].update(
+            kms_key_name="projects/cryptoKeyVersions/locations/us/keyRings/r/cryptoKeys/other"
+        ),
         lambda r: r["copies"][1].update(
             kms_key_name="projects/123/locations/us/keyRings/r/cryptoKeys/other"
         ),

@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from recovery.retirement_targets import (
+    GCS as AUDIT,
     KMS_KEY,
     NUMBER,
     RetirementTargets,
@@ -39,7 +40,6 @@ from verify_retained_backup_keys import (
     unique_fields,
 )
 
-AUDIT = "gcs-retirement"
 SCOPE = ("project_number", "bucket", "prefix")
 COPY_FIELDS = "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"
 

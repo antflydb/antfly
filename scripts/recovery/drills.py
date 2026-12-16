@@ -28,9 +28,9 @@ from verify_retained_backup_keys import (
     current_generations,
     managed_dependencies,
     recovery_generation,
-    unique_fields,
 )
 
+from recovery.evidence import VerificationError, unique_fields
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
     managed_table_inventory,
@@ -40,10 +40,6 @@ from recovery.key_dependency import (
     EnvelopeDependency,
     descriptor_fields,
 )
-
-
-class VerificationError(Exception):
-    pass
 
 
 def remaining_seconds(deadline):

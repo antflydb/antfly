@@ -64,6 +64,7 @@ from recovery.evidence import (
     timestamp,
     voter_key_index,
 )
+from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.native import native_probes, replay_native
 from recovery.snapshots import (
     EBS,
@@ -86,7 +87,6 @@ from recovery.rolling import (
 )
 from recovery.key_dependency import (
     EnvelopeDependency,
-    KeyDependency,
     descriptor_fields,
     require_descriptors,
     native_archive_descriptors,
@@ -94,13 +94,14 @@ from recovery.key_dependency import (
 from recovery.retirement_targets import (
     RetirementTargets,
     KMS_KEY as GCS_KMS_KEY,
+    KMS_KEY_ARN,
     NUMBER as GCS_NUMBER,
-    kms_dependency,
+    provider_dependencies,
+    S3,
 )
 from verify_aws_storage_encryption import (
     VerificationError,
     backup_vault_inventory,
-    ebs_retirement_inventory,
     s3_retirement_inventory,
     S3_KMS_ALGORITHMS,
 )
@@ -155,7 +156,6 @@ from verify_retained_backup_keys import (
 )
 
 LOCAL = "retained-backup-keys"
-S3 = "s3-retirement"
 ACCOUNT_SCOPE = ("account_id", "region", "audit_principal")
 SCOPE_FIELDS = {
     LOCAL: ("repository_roots", "directory_envelope_roots"),
@@ -522,19 +522,7 @@ class FleetEvidence:
         if self.receipts is not None:
             self.receipts.register(row)
 
-    def provider(self, mode, references, **resource):
-        components = []
-        for index, key in enumerate(references):
-            if key is None:
-                continue
-            role = "associated" if index else "kms"
-            if "default" in resource:
-                role = "default"
-            version = None
-            if mode in (GCP_DISK, GCS):
-                provider = kms_dependency(key, bucket_default=role == "default")
-                key, version = provider.key_reference, provider.key_version
-            components.append(KeyDependency(mode, role, key, key_version=version))
+    def provider(self, components, **resource):
         self._observe(components, resource)
 
     def _observe(self, components, resource, **metadata):
@@ -543,12 +531,7 @@ class FleetEvidence:
         matches, unresolved = set(), set()
         rows = [] if self.resources is not None else None
         for component in components:
-            if component.scope in (GCS, GCP_DISK):
-                used, unknown = self.targets.provider(
-                    component, bucket_default=component.role == "default"
-                )
-            else:
-                used, unknown = self.targets.application((component.key_reference,))
+            used, unknown = self.targets.match(component)
             matches.update(used)
             unresolved.update(unknown)
             if rows is not None:
@@ -958,17 +941,28 @@ def local_status(report, scope, keys, ciphers, fleet):
 def cloud_status(mode, report, keys, ciphers, fleet):
     targets = RetirementTargets(keys)
 
-    def selected(row, references, *, dependencies=None, **resource):
-        if fleet:
-            if dependencies is None:
-                fleet.provider(mode, references, **resource)
-            else:
-                fleet.components(dependencies, digest=row.get("sha256"), **resource)
-        expected = keys.intersection(
-            reference for reference in references if reference is not None
+    def provider(references, *, require_version=False, **resource):
+        # Match the approved scope and the wider fleet independently against
+        # the same observed uses. Neither set of targets implies the other.
+        components = provider_dependencies(
+            mode, references, default="default" in resource
         )
-        if string_set(row["required_retiring_keys"]) != expected:
+        if require_version and any(c.key_version is None for c in components):
+            raise ValueError("unverified Compute Engine key version")
+        if fleet:
+            fleet.provider(components, **resource)
+        return targets.match_all(components)
+
+    def selected(row, references, **resource):
+        expected, unknown = provider(references, **resource)
+        if unknown or string_set(row["required_retiring_keys"]) != expected:
             raise ValueError("cloud retirement key evidence is inconsistent")
+        return bool(expected)
+
+    def default_in_use(key, kind):
+        expected, unknown = provider([key], default=kind)
+        if unknown:
+            raise ValueError("unresolved default key evidence")
         return bool(expected)
 
     matches = []
@@ -987,9 +981,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                 )
                 for row in rows
             )
-        if fleet:
-            fleet.provider(mode, [report["ebs_default_kms_key_arn"]], default="ebs")
-        matches.append(report["ebs_default_kms_key_arn"] in keys)
+        matches.append(default_in_use(report["ebs_default_kms_key_arn"], "ebs"))
     elif mode == VAULTS:
         vaults = evidence_rows(report["vaults"])
         string_set([vault["vault_arn"] for vault in vaults])
@@ -1036,14 +1028,15 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                     not in report["completed_snapshot_scopes"]
                 )
                 or (key is None and report["require_cmek"])
-                or (
-                    key is not None
-                    and report["require_key_versions"]
-                    and "/cryptoKeyVersions/" not in key
-                )
             ):
                 raise ValueError("unverified Compute Engine resource or key version")
-            matched, unresolved = targets.cloud(key)
+            matched, unresolved = provider(
+                [key],
+                require_version=report["require_key_versions"],
+                project=report["project"],
+                resource=path,
+                id=copy["id"],
+            )
             if (
                 unresolved
                 or copy["unresolved_retiring_keys"] != []
@@ -1051,9 +1044,6 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             ):
                 raise ValueError("inconsistent Compute Engine key evidence")
             matches.append(bool(matched))
-            fleet.provider(
-                mode, [key], project=report["project"], resource=path, id=copy["id"]
-            )
     elif mode == GCS:
         if report["incomplete_reasons"] != []:
             raise ValueError("GCS generation coverage is incomplete")
@@ -1070,8 +1060,8 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             not identity[0].startswith(report["prefix"]) for identity in identities
         ):
             raise ValueError("duplicate or out-of-scope GCS generation evidence")
-        matched, unresolved = targets.cloud(
-            report["bucket_default_kms_key_name"], bucket_default=True
+        matched, unresolved = provider(
+            [report["bucket_default_kms_key_name"]], default="bucket"
         )
         if (
             unresolved
@@ -1081,12 +1071,6 @@ def cloud_status(mode, report, keys, ciphers, fleet):
         ):
             raise ValueError("GCS bucket default key evidence is inconsistent")
         matches.append(bool(matched))
-        if fleet:
-            fleet.provider(
-                mode,
-                [report["bucket_default_kms_key_name"]],
-                default="bucket",
-            )
         for copy in copies:
             if (
                 "metageneration" in copy
@@ -1096,15 +1080,12 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                 and (type(copy["size_bytes"]) is not int or copy["size_bytes"] < 0)
             ):
                 raise ValueError("invalid GCS generation metadata")
-            if fleet:
-                fleet.provider(
-                    mode,
-                    [copy["kms_key_name"]],
-                    name=copy["name"],
-                    generation=copy["generation"],
-                    state=copy["state"],
-                )
-            matched, unresolved = targets.cloud(copy["kms_key_name"])
+            matched, unresolved = provider(
+                [copy["kms_key_name"]],
+                name=copy["name"],
+                generation=copy["generation"],
+                state=copy["state"],
+            )
             if (
                 unresolved
                 or copy["unresolved_retiring_keys"] != []
@@ -1119,8 +1100,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             raise ValueError("duplicate S3 version evidence")
         if fleet:
             string_set([report["bucket_key_arn"]])
-            fleet.provider(mode, [report["bucket_key_arn"]], default="bucket")
-        matches.append(report["bucket_key_arn"] in keys)
+        matches.append(default_in_use(report["bucket_key_arn"], "bucket"))
         for copy in copies:
             if (
                 "object_encryption" in copy
@@ -1138,18 +1118,19 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             used = bool(ciphers & dependencies.ciphers)
             if copy["uses_retiring_archive_cipher"] is not used:
                 raise ValueError("S3 retirement cipher evidence is inconsistent")
-            matches.extend(
-                (
-                    selected(
-                        copy,
-                        dependencies.keys,
-                        dependencies=dependencies,
-                        object_key=copy["object_key"],
-                        version_id=copy["version_id"],
-                    ),
-                    used,
+            # S3 archive evidence also includes application envelopes.
+            # Its wire verdict uses the exact IDs returned by the archive.
+            if fleet:
+                fleet.components(
+                    dependencies,
+                    digest=copy.get("sha256"),
+                    object_key=copy["object_key"],
+                    version_id=copy["version_id"],
                 )
-            )
+            expected = keys.intersection(dependencies.keys)
+            if string_set(copy["required_retiring_keys"]) != expected:
+                raise ValueError("cloud retirement key evidence is inconsistent")
+            matches.extend((bool(expected), used))
     return DEPENDENCY if any(matches) else CLEAR
 
 
@@ -1508,6 +1489,16 @@ def match_inventory(entry, report, raw, directory_paths=None, *, snapshot_paths=
             if mode == EBS
             else ("bucket_key_arn", "bucket_default_uses_retiring_key")
         )
+        if mode == EBS:
+            # Older inventory reports omitted the reference for direct ARNs.
+            validate_default_key(
+                report.get("ebs_default_key_reference", report[key]),
+                report[key],
+                scope["account_id"],
+                scope["region"],
+            )
+        elif not isinstance(report[key], str) or not KMS_KEY_ARN.fullmatch(report[key]):
+            raise ValueError("invalid S3 default key ARN")
         if report[flag] is not (report[key] in entry["retiring_keys"]):
             raise ValueError("inconsistent default key dependency")
     if mode == EBS:

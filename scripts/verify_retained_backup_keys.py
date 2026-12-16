@@ -39,7 +39,7 @@ from recovery.archives import (
     managed_table_inventory,
     validate_archive_metadata,
 )
-from recovery.evidence import file_generation
+from recovery.evidence import file_generation, unique_fields
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
     RAFT_SNAPSHOT_OWNER,
@@ -158,13 +158,6 @@ PARTIAL_CIPHER_FORMATS = (
     "raft_snapshot",
     "directory_key",
 )
-
-
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("repeated JSON field")
-    return fields
 
 
 def native_primary_owner_groups(shards):

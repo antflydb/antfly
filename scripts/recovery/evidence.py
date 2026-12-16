@@ -21,6 +21,17 @@ from datetime import UTC, datetime
 from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS
 
 
+class VerificationError(Exception):
+    """Provider or recovery evidence could not be verified."""
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("repeated JSON field")
+    return fields
+
+
 def timestamp(value):
     if not isinstance(value, str) or not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value

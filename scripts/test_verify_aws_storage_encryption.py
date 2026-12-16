@@ -358,6 +358,48 @@ class AwsEncryptionTest(unittest.TestCase):
             )
             self.assertEqual((status, report["status"]), (0, "verified_clear"))
 
+            # Match each role independently. A hit on one resource must
+            # never mask a missed dependency on another.
+            for key, volume_keys, snapshot_keys, default_used in (
+                (old, [old], [], False),
+                (current, [], [current], False),
+                (associated, [], [associated], False),
+                (aws_default, [], [], True),
+            ):
+                with self.subTest(key=key):
+                    status, report, _ = run([key])
+                    self.assertEqual(
+                        (status, report["status"]), (1, "retirement_dependency")
+                    )
+                    self.assertEqual(
+                        report["volumes"][0]["required_retiring_keys"], volume_keys
+                    )
+                    self.assertEqual(
+                        report["snapshots"][0]["required_retiring_keys"], snapshot_keys
+                    )
+                    self.assertIs(report["ebs_default_uses_retiring_key"], default_used)
+
+            # Empty non-arrays cannot prove absence of associated keys,
+            # even if the expected inventory also omits associated keys.
+            no_associated = {
+                **inventory,
+                "snapshots": [{"snapshot_id": snapshot_id, "kms_key_arn": current}],
+            }
+            for malformed in ({}, "", [None], [{"KmsKeyId": current}]):
+                with self.subTest(associated=malformed):
+                    status, report, _ = run(
+                        [associated],
+                        manifest=json.dumps(no_associated),
+                        changes={
+                            ("ec2", "describe-snapshots"): {
+                                "Snapshots": [
+                                    {**snapshot, "AssociatedKmsKeys": malformed}
+                                ]
+                            }
+                        },
+                    )
+                    self.assertEqual((status, report), (2, {"status": "unverified"}))
+
             for case, changes, second_pass in (
                 (
                     "unlisted volume",

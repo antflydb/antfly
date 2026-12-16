@@ -26,7 +26,12 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from recovery.snapshots import GCP_DISK as AUDIT
-from recovery.retirement_targets import KMS_KEY, NUMBER, RetirementTargets
+from recovery.retirement_targets import (
+    KMS_KEY,
+    NUMBER,
+    RetirementTargets,
+    provider_dependencies,
+)
 from verify_gcs_retirement import gcs_access_token
 from verify_retained_backup_keys import (
     audit_timestamp,
@@ -160,17 +165,44 @@ def list_resources(get, base, collection, snapshot_scopes):
                     yield scope, item
 
 
-def kms_name(item, field):
+def resource_key(item, field):
+    """Keep an absent provider key distinct from an incomplete CMEK wrapper."""
     if field not in item:
-        return None
+        return None, None
     wrapper = item[field]
     if (
         not isinstance(wrapper, dict)
-        or not KMS_KEY.fullmatch(wrapper.get("kmsKeyName", ""))
+        or not isinstance(wrapper.get("kmsKeyName"), str)
         or {"sha256", "rawKey", "rsaEncryptedKey"}.intersection(wrapper)
     ):
         raise ValueError("unknown disk or snapshot encryption")
-    return wrapper["kmsKeyName"]
+    name = wrapper["kmsKeyName"]
+    (dependency,) = provider_dependencies(AUDIT, [name])
+    return name, dependency
+
+
+def verified_key(item, detail, field):
+    """A detail read can refine a listed key family, never replace a version."""
+    _, listed = resource_key(item, field)
+    name, observed = resource_key(detail, field)
+    if (
+        detail["id"] != item["id"]
+        or detail["status"] != "READY"
+        or item["status"] != "READY"
+        or (
+            listed is not None
+            and (
+                observed is None
+                or observed.key_reference != listed.key_reference
+                or (
+                    listed.key_version is not None
+                    and listed.key_version != observed.key_version
+                )
+            )
+        )
+    ):
+        raise ValueError("unstable Compute Engine resource")
+    return name, observed
 
 
 def audit(
@@ -204,37 +236,24 @@ def audit(
                     # Resource GET may expose the exact version omitted from a list.
                     detail = get(path, {"fields": "id,name,selfLink,status," + field})
                     check_resource(detail, path)
-                    listed = kms_name(item, field)
-                    key = kms_name(detail, field)
-                    if (
-                        detail["id"] != item["id"]
-                        or detail["status"] != "READY"
-                        or item["status"] != "READY"
-                        or (
-                            listed
-                            and not (
-                                key == listed
-                                or (
-                                    key
-                                    and key.startswith(listed + "/cryptoKeyVersions/")
-                                )
-                            )
-                        )
-                    ):
-                        raise ValueError("unstable Compute Engine resource")
-                    matched, unknown = targets.cloud(key)
+                    key, dependency = verified_key(item, detail, field)
+                    matched, unknown = (
+                        targets.match(dependency)
+                        if dependency is not None
+                        else (set(), set())
+                    )
                     row.update(
                         kms_key_name=key,
-                        required_retiring_keys=matched,
-                        unresolved_retiring_keys=unknown,
+                        required_retiring_keys=sorted(matched),
+                        unresolved_retiring_keys=sorted(unknown),
                     )
                     if unknown or (
-                        key
+                        dependency is not None
                         and require_key_versions
-                        and "/cryptoKeyVersions/" not in key
+                        and dependency.key_version is None
                     ):
                         problems.append("kms_key_version_unresolved")
-                    if not key and require_cmek:
+                    if dependency is None and require_cmek:
                         problems.append("cmek_required")
                 except ERRORS:
                     problems.append("resource_verification_failed:" + resource)

@@ -20,6 +20,7 @@ from copy import deepcopy
 import pytest
 
 import verify_gcp_disk_retirement as disks
+from recovery.key_dependency import KeyDependency
 
 BASE = "/compute/v1/projects/tenant-a/"
 ZONE = "zones/us-west1-b"
@@ -133,6 +134,48 @@ def test_single_retained_dependency(provider, resource):
     run(2, FAMILY + "-other", "--require-key-versions")
 
 
+@pytest.mark.parametrize("field", ["diskEncryptionKey", "snapshotEncryptionKey"])
+def test_resource_key_can_refine_a_family_without_losing_version_identity(field):
+    listed = dict(id="75", status="READY")
+    detail = dict(listed, **{field: {"kmsKeyName": NEW}})
+    assert disks.verified_key(listed, listed, field) == (None, None)
+    expected = KeyDependency(disks.AUDIT, "kms", FAMILY, key_version="2")
+    assert disks.verified_key(listed, detail, field) == (NEW, expected)
+    listed[field] = {"kmsKeyName": FAMILY}
+    assert disks.verified_key(listed, detail, field) == (NEW, expected)
+    assert disks.verified_key(detail, detail, field) == (NEW, expected)
+
+
+@pytest.mark.parametrize("field", ["diskEncryptionKey", "snapshotEncryptionKey"])
+@pytest.mark.parametrize(
+    "observed", [None, FAMILY, OLD, FAMILY + "-other/cryptoKeyVersions/2"]
+)
+def test_listing_version_must_survive_detail_read(field, observed):
+    listed = dict(id="75", status="READY")
+    detail = listed.copy()
+    listed[field] = {"kmsKeyName": NEW}
+    if observed is not None:
+        detail[field] = {"kmsKeyName": observed}
+    with pytest.raises(ValueError, match="unstable Compute Engine resource"):
+        disks.verified_key(listed, detail, field)
+
+
+def test_compute_report_preserves_sorted_target_names_and_wire_fields(provider):
+    _, _, _, run = provider
+    report = run(1, NEW, "--retiring-key", FAMILY)
+    assert all(
+        row
+        == dict(
+            resource=row["resource"],
+            id=row["id"],
+            kms_key_name=NEW,
+            required_retiring_keys=[FAMILY, NEW],
+            unresolved_retiring_keys=[],
+        )
+        for row in report["copies"]
+    )
+
+
 def test_uncertain_project_alias_and_google_managed_keys(provider):
     _, data, _, run = provider
     run(2, NEW.replace("/123/", "/other-id/"))
@@ -155,6 +198,7 @@ def test_uncertain_project_alias_and_google_managed_keys(provider):
         {"diskEncryptionKey": None},
         {"diskEncryptionKey": {"sha256": "unknown"}},
         {"diskEncryptionKey": {"kmsKeyName": "bogus"}},
+        {"diskEncryptionKey": {"kmsKeyName": None}},
         {"diskEncryptionKey": {"kmsKeyName": FAMILY + "-other"}},
         {"error": {}},
     ],

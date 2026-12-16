@@ -36,7 +36,20 @@ from recovery.drills import (
     remaining_seconds,
     verify_recovery_archive,
 )
+from recovery.ebs import (
+    associated_snapshot_keys,
+    ebs_inventory_entries,
+    ebs_retirement_inventory,
+    retirement_report as ebs_retirement_report,
+)
 from recovery.key_dependency import descriptor_fields
+from recovery.retirement_targets import (
+    KMS_KEY_ARN,
+    RetirementTargets,
+    S3,
+    provider_dependencies,
+)
+from recovery.snapshots import VAULTS
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
     audit_timestamp,
@@ -206,7 +219,6 @@ def verify_restored_volume(
 
 
 S3_KMS_ALGORITHMS = {"aws:kms", "aws:kms:dsse"}
-KMS_KEY_ARN = re.compile(r"arn:[^:]+:kms:[^:]+:[0-9]{12}:key/[^/\s]+")
 
 
 def complete_aws_listing(report, *fields):
@@ -218,80 +230,6 @@ def complete_aws_listing(report, *fields):
     if len(present) != 1 or not isinstance(report[present[0]], list):
         raise VerificationError("invalid AWS inventory listing")
     return report[present[0]]
-
-
-def ebs_inventory_entries(rows, kind, id_field, key_field, associated_keys):
-    if not isinstance(rows, list):
-        raise VerificationError("expected an EBS inventory array")
-    entries = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            raise VerificationError("invalid EBS inventory entry")
-        identity, key = row[id_field], row[key_field]
-        associated = associated_keys(row)
-        if (
-            not isinstance(identity, str)
-            or not re.fullmatch(rf"{kind}-(?:[0-9a-f]{{8}}|[0-9a-f]{{17}})", identity)
-            or identity in entries
-            or (
-                key is not None
-                and (not isinstance(key, str) or not KMS_KEY_ARN.fullmatch(key))
-            )
-            or not isinstance(associated, list)
-            or any(
-                not isinstance(item, str) or not KMS_KEY_ARN.fullmatch(item)
-                for item in associated
-            )
-            or len(set(associated)) != len(associated)
-            or key in associated
-            or (associated and key is None)
-        ):
-            raise VerificationError("invalid or duplicate EBS resource or KMS key")
-        entries[identity] = (key, tuple(sorted(associated)))
-    return entries
-
-
-def ebs_retirement_inventory(raw, account, region):
-    document = json.loads(raw, object_pairs_hook=unique_fields)
-    if (
-        not isinstance(document, dict)
-        or document.keys()
-        != {"version", "account_id", "region", "volumes", "snapshots"}
-        or type(document["version"]) is not int
-        or document["version"] != 1
-        or (document["account_id"], document["region"]) != (account, region)
-    ):
-        raise VerificationError(
-            "expected a version 1 EBS inventory for the exact account and Region"
-        )
-
-    def rows(group, id_field, extra=()):
-        entries = document[group]
-        required = {id_field, "kms_key_arn"}
-        if not isinstance(entries, list) or any(
-            not isinstance(row, dict)
-            or not required <= row.keys() <= required.union(extra)
-            for row in entries
-        ):
-            raise VerificationError("invalid EBS retirement inventory entries")
-        return entries
-
-    return (
-        ebs_inventory_entries(
-            rows("volumes", "volume_id"),
-            "vol",
-            "volume_id",
-            "kms_key_arn",
-            lambda _: [],
-        ),
-        ebs_inventory_entries(
-            rows("snapshots", "snapshot_id", ("associated_kms_key_arns",)),
-            "snap",
-            "snapshot_id",
-            "kms_key_arn",
-            lambda row: row.get("associated_kms_key_arns", []),
-        ),
-    )
 
 
 def ebs_default_key(request, account, region):
@@ -387,9 +325,7 @@ def verify_ebs_retirement(request, args):
             "snap",
             "SnapshotId",
             "KmsKeyId",
-            lambda row: [
-                entry["KmsKeyId"] for entry in row.get("AssociatedKmsKeys", [])
-            ],
+            associated_snapshot_keys,
         )
         recycled_snapshots = complete_aws_listing(
             request("ec2", "list-snapshots-in-recycle-bin"),
@@ -426,37 +362,12 @@ def verify_ebs_retirement(request, args):
             "EBS inventory or audit identity changed during verification"
         )
 
-    def report(entries, id_field):
-        return [
-            {
-                id_field: resource_id,
-                "kms_key_arn": key,
-                "associated_kms_key_arns": list(associated),
-                "required_retiring_keys": sorted(
-                    retiring.intersection((key, *associated))
-                ),
-            }
-            for resource_id, (key, associated) in sorted(entries.items())
-        ]
-
-    volume_report = report(volumes, "volume_id")
-    snapshot_report = report(snapshots, "snapshot_id")
-    default_in_use = default[1] in retiring
-    in_use = default_in_use or any(
-        entry["required_retiring_keys"] for entry in (*volume_report, *snapshot_report)
-    )
     return {
-        "status": "retirement_dependency" if in_use else "verified_clear",
+        **ebs_retirement_report(volumes, snapshots, default, retiring),
         "account_id": args.account_id,
         "region": args.region,
         "audit_principal": identity["Arn"],
         "inventory_sha256": hashlib.sha256(raw).hexdigest(),
-        "retiring_keys": sorted(retiring),
-        "ebs_default_key_reference": default[0],
-        "ebs_default_kms_key_arn": default[1],
-        "ebs_default_uses_retiring_key": default_in_use,
-        "volumes": volume_report,
-        "snapshots": snapshot_report,
     }
 
 
@@ -725,13 +636,20 @@ def verify_backup_vault_retirement(request, args):
             "backup vault inventory or audit identity changed during verification"
         )
 
-    retiring = set(args.retiring_key)
+    targets = RetirementTargets(args.retiring_key)
+
+    def required(key):
+        matches, unknown = targets.match_all(provider_dependencies(VAULTS, (key,)))
+        if unknown:
+            raise VerificationError("unresolved vault key reference")
+        return sorted(matches)
+
     reports = []
     in_use = False
     for arn, vault in sorted(vaults.items()):
         points = []
         for point_arn, point in sorted(vault["recovery_points"].items()):
-            matched = sorted(retiring.intersection((point["kms_key_arn"],)))
+            matched = required(point["kms_key_arn"])
             in_use |= bool(matched)
             points.append(
                 {
@@ -740,7 +658,7 @@ def verify_backup_vault_retirement(request, args):
                     "required_retiring_keys": matched,
                 }
             )
-        matched = sorted(retiring.intersection((vault["kms_key_arn"],)))
+        matched = required(vault["kms_key_arn"])
         in_use |= bool(matched)
         reports.append(
             {
@@ -756,7 +674,7 @@ def verify_backup_vault_retirement(request, args):
         "region": args.region,
         "audit_principal": identity["Arn"],
         "inventory_sha256": hashlib.sha256(raw).hexdigest(),
-        "retiring_keys": sorted(retiring),
+        "retiring_keys": sorted(targets.keys),
         "vaults": reports,
     }
 
@@ -1129,7 +1047,12 @@ def verify_s3_retirement(audit, recover, args):
             f"{len(copies.keys() - versions.keys())} absent from S3)"
         )
     identity = recovery_identity(recover, args.recovery_role_id)
-    default_in_use = args.bucket_key_arn in retiring_keys
+    used, unresolved = RetirementTargets(retiring_keys).match_all(
+        provider_dependencies(S3, (args.bucket_key_arn,), default=True)
+    )
+    if unresolved:
+        raise VerificationError("unresolved S3 default key reference")
+    default_in_use = bool(used)
     in_use = default_in_use
     results = []
     with tempfile.TemporaryDirectory(

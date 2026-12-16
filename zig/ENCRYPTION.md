@@ -11126,6 +11126,22 @@ documents and temporary destination keys differ. S3 storage encryption is
 compared per bucket, object key and version, so separate copies can use
 different KMS settings.
 
+The [retirement target index](../scripts/recovery/retirement_targets.py)
+matches provider dependencies for individual audits and fleet reports.
+Compute Engine disk and snapshot details can supply a missing version for
+the same Cloud KMS key. A changed family or a missing or changed listed
+version makes the evidence incomplete. A versioned policy requires an
+explicit version component. An object generation or snapshot ID cannot
+supply the key version.
+
+EBS and S3 inventory reconciliation requires immutable default key ARNs.
+The [EBS verifier](../scripts/recovery/ebs.py) also recognizes the reserved
+AWS-managed default. A resolved alias must identify the audited account
+and region. An unprovisioned default must explicitly report
+`alias/aws/ebs` and no target. A missing or malformed associated key
+blocks EBS snapshot verification. These checks use local provider fixtures.
+Hosted recovery still requires independent evidence.
+
 Rerun older S3 audits that lack the authenticated stream ID in `object_id` before
 using them in version 3 through 7 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
