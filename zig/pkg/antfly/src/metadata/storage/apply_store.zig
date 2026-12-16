@@ -43988,6 +43988,42 @@ pub const ApplyStore = struct {
         projection: MetadataSnapshotProjection,
         key: MetadataSnapshotKey,
     };
+    // Keep each durable protocol floor in both full snapshots and the
+    // incremental snapshots of every transition that can advance it.
+    const FloorCapture = struct {
+        projection: MetadataSnapshotProjection,
+        writers: []const std.meta.Tag(TransitionCommand),
+
+        fn forFloor(comptime floor: GroupFloor) FloorCapture {
+            return switch (floor) {
+                .replication_bootstrap => .{ .projection = .replication_bootstrap_pq_floor, .writers = &.{.apply_sql_prepared_transaction} },
+                .initial_child => .{ .projection = .initial_child_pq_floor, .writers = &.{.apply_fk_initial_create} },
+                .signed_manifest => .{ .projection = .native_restore_manifest_floor, .writers = &.{ .upsert_restore_job, .create_restore_job } },
+            };
+        }
+
+        fn maskFor(tag: std.meta.Tag(TransitionCommand)) MetadataSnapshotProjectionMask {
+            var mask: MetadataSnapshotProjectionMask = 0;
+            inline for (comptime std.meta.tags(GroupFloor).*) |floor| {
+                const capture = comptime forFloor(floor);
+                inline for (capture.writers) |writer| {
+                    if (tag == writer) mask |= metadataSnapshotProjectionBit(capture.projection);
+                }
+            }
+            return mask;
+        }
+    };
+
+    const floor_projections = blk: {
+        var entries: [GroupFloor.all.len]MetadataSnapshotProjectionDescriptor = undefined;
+        for (std.meta.tags(GroupFloor), &entries) |floor, *entry| {
+            const capture = FloorCapture.forFloor(floor);
+            if (capture.writers.len == 0) @compileError("missing snapshot writer for " ++ @tagName(floor));
+            entry.* = .{ .projection = capture.projection, .key = .{ .point = floor.descriptor().key } };
+        }
+        break :blk entries;
+    };
+
     const metadata_snapshot_projections = [_]MetadataSnapshotProjectionDescriptor{
         .{ .projection = .sql_notifications, .key = .{ .prefix = @import("../../system_catalog/sql_notifications.zig").prefixForGroup } },
         .{ .projection = .sql_lock_scopes, .key = .{ .prefix = SqlLocks.scopePrefixForGroup } },
@@ -43995,9 +44031,7 @@ pub const ApplyStore = struct {
         .{ .projection = .sql_lock_connections, .key = .{ .prefix = SqlLocks.connectionPrefixForGroup } },
         .{ .projection = .sql_lock_ledger, .key = .{ .prefix = SqlLocks.ledgerPrefixForGroup } },
         .{ .projection = .sql_prepared_transactions, .key = .{ .prefix = @import("../../system_catalog/prepared_transactions.zig").prefixForGroup } },
-        .{ .projection = .replication_bootstrap_pq_floor, .key = .{ .point = replication_bootstrap_floor.key } },
-        .{ .projection = .initial_child_pq_floor, .key = .{ .point = initial_child_floor.key } },
-        .{ .projection = .native_restore_manifest_floor, .key = .{ .point = signed_manifest_floor.key } },
+    } ++ floor_projections ++ [_]MetadataSnapshotProjectionDescriptor{
         .{ .projection = .sql_publication_decision_journal, .key = .{ .prefix = @import("../../system_catalog/replication/decision_journal.zig").groupPrefix } },
         .{ .projection = .schema_validation, .key = .{ .prefix = schema_validation.prefix } },
         .{ .projection = .schema_validation_dependency, .key = .{ .prefix = @import("../schema_validation/dependencies.zig").prefixForGroup } },
@@ -44122,7 +44156,7 @@ pub const ApplyStore = struct {
     /// classes that must survive a metadata Raft snapshot. Adding a command
     /// without classifying its durable output is therefore a compile error.
     fn transitionCommandProjectionMask(tag: std.meta.Tag(TransitionCommand)) MetadataSnapshotProjectionMask {
-        const mask = switch (tag) {
+        const mask = FloorCapture.maskFor(tag) | switch (tag) {
             .apply_transaction_sessions => metadataSnapshotProjectionBit(.transaction_sessions),
             .comment_column => metadataSnapshotProjectionBit(.sql_column_identities),
             .comment_object => metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations),
@@ -44177,7 +44211,7 @@ pub const ApplyStore = struct {
             .apply_store_report_baseline => metadataSnapshotProjectionBit(.store) | metadataSnapshotProjectionBit(.store_report_cursor) | metadataSnapshotProjectionBit(.store_report_baseline) | metadataSnapshotProjectionBit(.store_report_generation),
             .apply_sql_graph_preparation => metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.metadata_incarnation),
             .apply_sql_lock_scope => metadataSnapshotProjectionBit(.sql_notifications) | metadataSnapshotProjectionBit(.system_catalog) | (metadataSnapshotProjectionBit(.sql_lock_scopes) | metadataSnapshotProjectionBit(.sql_lock_work) | metadataSnapshotProjectionBit(.sql_lock_connections) | metadataSnapshotProjectionBit(.sql_lock_ledger)),
-            .apply_sql_prepared_transaction => metadataSnapshotProjectionBit(.replication_bootstrap_pq_floor) | metadataSnapshotProjectionBit(.sql_publication_decision_journal) | metadataSnapshotProjectionBit(.sql_notifications) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.sql_prepared_transactions) | (metadataSnapshotProjectionBit(.sql_lock_scopes) | metadataSnapshotProjectionBit(.sql_lock_work) | metadataSnapshotProjectionBit(.sql_lock_connections) | metadataSnapshotProjectionBit(.sql_lock_ledger)) |
+            .apply_sql_prepared_transaction => metadataSnapshotProjectionBit(.sql_publication_decision_journal) | metadataSnapshotProjectionBit(.sql_notifications) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.sql_prepared_transactions) | (metadataSnapshotProjectionBit(.sql_lock_scopes) | metadataSnapshotProjectionBit(.sql_lock_work) | metadataSnapshotProjectionBit(.sql_lock_connections) | metadataSnapshotProjectionBit(.sql_lock_ledger)) |
                 metadataSnapshotProjectionBit(.restore_staging) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) |
                 metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.catalog_revision) |
                 metadataSnapshotProjectionBit(.relation_source) | metadataSnapshotProjectionBit(.relation_names) |
@@ -44204,7 +44238,7 @@ pub const ApplyStore = struct {
                 metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_candidates) | metadataSnapshotProjectionBit(.relation_live),
             .apply_sql_completion_reference => metadataSnapshotProjectionBit(.sql_completion_reference),
             .apply_fk_generation_publication => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_generation_publication) | metadataSnapshotProjectionBit(.fk_generation_work) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
-            .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision) | metadataSnapshotProjectionBit(.initial_child_pq_floor),
+            .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision),
             .reserve_agent_placement => metadataSnapshotProjectionBit(.job_state),
             .initialize_metadata_incarnation => metadataSnapshotProjectionBit(.metadata_incarnation) |
                 metadataSnapshotProjectionBit(.catalog_revision),
@@ -44265,8 +44299,8 @@ pub const ApplyStore = struct {
             .upsert_reconcile_lease, .remove_reconcile_lease => metadataSnapshotProjectionBit(.reconcile_lease),
             .upsert_shuffle_join_lease, .remove_shuffle_join_lease => metadataSnapshotProjectionBit(.shuffle_join_lease),
             .upsert_restore_job => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference) |
-                metadataSnapshotProjectionBit(.native_primary_canceled_restore) | metadataSnapshotProjectionBit(.native_primary_canceled_restore_pending) | metadataSnapshotProjectionBit(.native_restore_manifest_floor),
-            .create_restore_job => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.native_restore_manifest_floor),
+                metadataSnapshotProjectionBit(.native_primary_canceled_restore) | metadataSnapshotProjectionBit(.native_primary_canceled_restore_pending),
+            .create_restore_job => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .create_restore_job_with_staging => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.restore_staging),
             .compare_and_set_job_state, .remove_job_state_if_matches => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
@@ -74943,6 +74977,9 @@ test "metadata raft apply store snapshot key registry covers every durable proje
     inline for (std.meta.tags(std.meta.Tag(TransitionCommand))) |tag| {
         const mask = ApplyStore.transitionCommandProjectionMask(tag);
         try std.testing.expect(mask != 0);
+        try std.testing.expectEqual(tag == .apply_sql_prepared_transaction, (mask & ApplyStore.metadataSnapshotProjectionBit(.replication_bootstrap_pq_floor)) != 0);
+        try std.testing.expectEqual(tag == .apply_fk_initial_create, (mask & ApplyStore.metadataSnapshotProjectionBit(.initial_child_pq_floor)) != 0);
+        try std.testing.expectEqual(tag == .upsert_restore_job or tag == .create_restore_job, (mask & ApplyStore.metadataSnapshotProjectionBit(.native_restore_manifest_floor)) != 0);
         command_mask |= mask;
     }
     try std.testing.expectEqual(descriptor_mask, command_mask);
