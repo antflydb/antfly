@@ -742,6 +742,79 @@ def test_unique_claims_follow_automatic_split_after_cold_majority(
         )
 
 
+@backups._replication_backends(auth_enabled=True, automatic_split_bytes=32 * 1024)
+def test_automatically_split_initial_fk_child_keeps_references(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "split_parent", "initial_fk_split_child"
+    child_schema = _schema(parent)
+    child_schema["foreign_keys"][0]["not_valid"] = True
+    child_schema["document_schemas"]["row"]["schema"]["properties"]["payload"] = {
+        "type": "string"
+    }
+    rows = {
+        f"child:{index:03d}": {
+            "id": 17,
+            "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
+        }
+        for index in range(64)
+    }
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        for table, schema in ((parent, _schema()), (child, child_schema)):
+            backups._create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1, "schema": schema}
+            )
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            ), cluster.debug_logs()
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, inserts={"parent": {"id": 17}}
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, child, inserts=rows, timeout_s=90
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(child, shard_count=2),
+            timeout_s=180,
+        ), cluster.debug_logs()
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+        # This key addresses the new right range and must still enlist the
+        # correct parent owner before it can publish a child.
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"z:orphan": {"id": 999}},
+            "ForeignKeyParentMissing",
+            offline_data=(2,),
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, deletes=("parent",), offline_data=(2,)
+        )
+
+        def cascade_complete():
+            try:
+                return all(
+                    session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    ).status_code
+                    == 404
+                    for key in ("child:000", "child:063")
+                )
+            except requests.RequestException:
+                return False
+
+        assert wait_until(cascade_complete, timeout_s=45), cluster.debug_logs()
+
+
 @backups._replication_backends(auth_enabled=True)
 def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster

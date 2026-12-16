@@ -55989,10 +55989,16 @@ pub const ApplyStore = struct {
             try stagingGet(txn, try nativeReturnCutoverKey(&key, group, proof.source_group_id)) != null) return null;
         var source_genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, group, proof.source_group_id)) orelse return null;
         defer source_genesis.deinit();
-        if (source_genesis.value.table_id != table_id or source_genesis.value.restore_reservation != null or source_genesis.value.fk_reservation != null)
+        if (source_genesis.value.table_id != table_id or source_genesis.value.restore_reservation != null)
             return null;
         const source_raw = (try stagingGet(txn, try rangeKeyForGroup(&key, group, proof.source_group_id))) orelse return null;
         const source = try decodeRangeRecord(a, source_raw);
+        if (source_genesis.value.fk_reservation) |fk| {
+            // An initially private child retains its genesis after release.
+            // The public range and consumed reservation authorize later splits.
+            if (source.range_id != fk.range_id or fk.child_table_id != table_id or
+                try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, proof.source_group_id)) != null) return null;
+        }
         const split_key = split.split_key orelse return null;
         if (source.table_id != table_id or source.split_attempt_epoch != proof.attempt_epoch or
             !rangeMatchesTransitionIdentity(source, split.table_contract.source_identity) or

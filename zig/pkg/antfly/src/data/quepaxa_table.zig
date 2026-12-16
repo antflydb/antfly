@@ -2291,14 +2291,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     },
                 }
             } else if (req.split_transition) |command| {
-                if (self.split_authority == null or self.binding.native_first or self.binding.fk_reservation != null or
-                    self.binding.restore_binding != null or work_token == null or proposal_receipt != null or identity != null or
+                if (self.split_authority == null or self.binding.native_first or self.binding.restore_binding != null or
+                    work_token == null or proposal_receipt != null or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol or
                     !std.meta.eql(req, types.BatchRequest{ .split_transition = command, .sync_level = .write }))
                     return error.UnsupportedTableCommand;
             } else if (req.split_checkpoint) |ack| {
-                if (self.split_authority == null or self.binding.native_first or self.binding.fk_reservation != null or
-                    self.binding.restore_binding != null or work_token == null or proposal_receipt != null or identity != null or
+                if (self.split_authority == null or self.binding.native_first or self.binding.restore_binding != null or
+                    work_token == null or proposal_receipt != null or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol or ack.kind != .source_ack or
                     ack.source_group_id != group or ack.range_start.len != 0 or ack.range_end.len != 0 or ack.history_policy != null or
                     !std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .split_checkpoint = ack })) return error.UnsupportedTableCommand;
@@ -2397,7 +2397,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         return error.UnsupportedTableCommand;
                     try local.storage_db_relational_integrity_topology_contract.validateBackupControlBatch(req);
                 } else if (control.fence.role == .split_source) {
-                    if (work_token == null or identity != null or self.binding.fk_reservation != null or self.binding.restore_binding != null or
+                    if (work_token == null or identity != null or self.binding.restore_binding != null or
                         fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.ShardWorkChanged;
                     if (!std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .relational_topology = control }) or
                         !std.meta.eql(control, TopologyCommand{ .action = control.action, .fence = control.fence }))
@@ -3052,7 +3052,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = self.peer.log.config.group;
             const table = self.binding.table;
-            if (self.binding.native_first or self.binding.restore_binding != null or self.binding.fk_reservation != null or !self.publicServing())
+            if (self.binding.native_first or self.binding.restore_binding != null or !self.publicServing())
                 return error.UnsupportedTableCommand;
             if (record.source_group_id != group or !std.mem.eql(u8, record.table_contract.table_name, table) or
                 fence.route.group_id != group or fence.route.execution != .replicated or fence.table_id != self.binding.table_id or
@@ -3181,7 +3181,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = self.peer.log.config.group;
             const table = self.binding.table;
-            if (self.binding.native_first or self.binding.restore_binding != null or self.binding.fk_reservation != null or !self.publicServing())
+            if (self.binding.native_first or self.binding.restore_binding != null or !self.publicServing())
                 return error.UnsupportedTableCommand;
             if (record.source_group_id != group or fence.route.group_id != group or fence.route.execution != .replicated or
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
