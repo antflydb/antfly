@@ -409,3 +409,47 @@ func TestActivityTime(t *testing.T) {
 		require.Equal(t, want, activityTime([]byte(raw), "m"))
 	}
 }
+
+func TestRankedGenerationRetry(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	var revision atomic.Uint64
+	var changes atomic.Int32
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			json.NewEncoder(w).Encode(map[string]any{"config": plan.Indexes[0].Config, "status": map[string]any{"readiness": map[string]any{"queryable": true, "complete": true, "published_revision": revision.Load()}}})
+			return
+		}
+		if changes.Add(-1) >= 0 {
+			revision.Add(1)
+		}
+		var query map[string]json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&query) != nil || !strings.Contains(string(query["filter_query"]), testSourceID) {
+			http.Error(w, "unscoped", 400)
+			return
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"live_read":true,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"k","_source":{"source":{"uri":"gdrive://adr","path":"Decision record"}},"hierarchy":{"matches":[{"_source":{"$":"first match"}}]}}]}}]}`)
+	}))
+	defer native.Close()
+	until := time.Now().Add(time.Minute).Unix()
+	rec := NewCatalogRecord(Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}, ProviderGoogleDrive, "revision", Permissions{})
+	f := Federation{Scope: "caller", Resolve: func(context.Context) ([]SearchTarget, error) {
+		return []SearchTarget{IndexedTarget(rec, &Publisher{Endpoint: native.URL}, "policy")}, nil
+	}}
+	pg, err := f.RankedCatalog(t.Context(), 100, "")
+	require.NoError(t, err)
+	req := management.RankedRequest{Text: "replication", Revision: pg.Revision, Sources: []string{testSourceID}}
+	for _, n := range []int32{0, 1, 2} {
+		changes.Store(n)
+		out, err := f.RankedSearch(t.Context(), req)
+		if n == 2 {
+			require.Equal(t, management.Failure(503, "all_sources_failed"), err)
+			require.Empty(t, out.Hits)
+			require.Zero(t, changes.Load())
+		} else {
+			require.NoError(t, err)
+			require.Len(t, out.Hits, 1)
+			require.Equal(t, int32(-1), changes.Load())
+		}
+	}
+}

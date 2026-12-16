@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -193,8 +194,37 @@ func (p *Publisher) Search(ctx context.Context, binding Binding, request SearchR
 	return SearchIndexed(ctx, p, binding, request)
 }
 
+var errSearchIndexIncomplete = errors.New("native search index is incomplete")
+var errSearchGenerationChanged = errors.New("native search generation changed during retrieval")
+
+func transientSearchObservation(err error) bool {
+	var conflict interface{ AntflySearchGenerationConflict() bool }
+	return errors.Is(err, errSearchIndexIncomplete) || errors.Is(err, errSearchGenerationChanged) ||
+		(errors.As(err, &conflict) && conflict.AntflySearchGenerationConflict())
+}
+
 // SearchIndexed shares the native generation and publication checks with hosted clients.
 func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
+	// A concurrent write can invalidate the observation or race the query.
+	// Retry a single full read under the same deadline, never a partial result.
+	response, err := searchIndexedOnce(ctx, p, binding, request)
+	if err == nil || !transientSearchObservation(err) {
+		return response, err
+	}
+	timer := time.NewTimer(75 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return searchIndexedOnce(ctx, p, binding, request)
+	}
+}
+
+func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx = scopedSearchContext(ctx, binding)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
@@ -227,7 +257,7 @@ func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, 
 			return [32]byte{}, err
 		}
 		if !index.Status.Readiness.Complete || !index.Status.Readiness.Queryable {
-			return [32]byte{}, fmt.Errorf("native search index is incomplete")
+			return [32]byte{}, errSearchIndexIncomplete
 		}
 		encoded, err := json.Marshal([]any{index.Config, index.Status.fence})
 		return sha256.Sum256(encoded), err
@@ -248,7 +278,7 @@ func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, 
 		return nil, fmt.Errorf("source access expired during retrieval")
 	}
 	if before != after {
-		return nil, fmt.Errorf("native search generation changed during retrieval")
+		return nil, errSearchGenerationChanged
 	}
 	consistency, err := SearchConsistency(response)
 	if err != nil {
