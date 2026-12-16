@@ -365,19 +365,30 @@ pub fn Release(comptime Grant: type) type {
     return struct {
         grant: ?Grant,
         original: ?response.Delivery = null,
-        stream: enum { idle, started, failed } = .idle,
+        stream: enum { idle, started, consumed, failed } = .idle,
+        expected: usize = 0,
+        written: usize = 0,
 
         const Self = @This();
 
         pub fn wrap(self: *Self, requested: ?response.Delivery) ?response.Delivery {
             if (self.grant == null) return requested;
-            var sink = requested orelse return null;
-            self.original = sink;
-            sink.ptr = self;
-            sink.start_fn = start;
-            sink.write_fn = write;
-            if (sink.typed_result != null) sink.typed_result = .{ .ptr = self, .consume = typed };
-            if (sink.native_graph_result != null) sink.native_graph_result = .{ .ptr = self, .consume = graph };
+            const original = requested orelse return null;
+            self.original = original;
+            // New delivery channels must declare how authority travels with
+            // them. Only producer-side preparation and limits pass through.
+            var sink: response.Delivery = undefined;
+            const Field = std.meta.FieldEnum(response.Delivery);
+            inline for (comptime std.meta.tags(Field).*) |field| {
+                @field(sink, @tagName(field)) = switch (field) {
+                    .ptr => self,
+                    .start_fn => start,
+                    .write_fn => write,
+                    .typed_result => if (original.typed_result != null) .{ .ptr = self, .consume = typed } else null,
+                    .native_graph_result => if (original.native_graph_result != null) .{ .ptr = self, .consume = graph } else null,
+                    .prefer_retained_snapshot, .max_bytes, .preparation_bytes, .spill_io, .consume_columns, .hydrator => @field(original, @tagName(field)),
+                };
+            }
             return sink;
         }
 
@@ -388,6 +399,7 @@ pub fn Release(comptime Grant: type) type {
             try self.grant.?.revalidate();
             const sink = self.original.?;
             try sink.start_fn(sink.ptr, size);
+            self.expected = size;
             self.stream = .started;
         }
 
@@ -397,33 +409,48 @@ pub fn Release(comptime Grant: type) type {
             // start may block on the transport. Recheck after it and after
             // every subsequent pause before releasing more result bytes.
             errdefer self.stream = .failed;
+            if (bytes.len > self.expected - self.written) return error.QueryDeliveryFailed;
             if (bytes.len != 0) try self.grant.?.revalidate();
             const sink = self.original.?;
             try sink.write_fn(sink.ptr, bytes);
+            self.written += bytes.len;
+        }
+
+        // A borrowed result is one synchronous handoff. A denied grant or
+        // failed consumer must not fall back to another sink on this admission.
+        fn consume(self: *Self, comptime field: []const u8, value: anytype) !void {
+            if (self.stream != .idle) return error.Forbidden;
+            self.stream = .failed;
+            try self.grant.?.revalidate();
+            const sink = @field(self.original.?, field).?;
+            try sink.consume(sink.ptr, value);
+            self.stream = .consumed;
         }
 
         fn typed(ctx: *anyopaque, view: response.ResultView) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.stream == .failed) return error.Forbidden;
-            try self.grant.?.revalidate();
-            const sink = self.original.?.typed_result.?;
-            try sink.consume(sink.ptr, view);
+            try self.consume("typed_result", view);
         }
 
         fn graph(ctx: *anyopaque, results: []const types.GraphSearchResult) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.stream == .failed) return error.Forbidden;
-            try self.grant.?.revalidate();
-            const sink = self.original.?.native_graph_result.?;
-            try sink.consume(sink.ptr, results);
+            try self.consume("native_graph_result", results);
         }
 
         pub fn finish(self: *const Self, alloc: std.mem.Allocator, value: response.QueryResponse) !response.QueryResponse {
             var result = value;
             errdefer result.deinit(alloc);
-            if (self.stream == .failed) return error.Forbidden;
-            if (result.delivered_bytes == null) {
-                if (self.grant) |grant| try grant.revalidate();
+            const grant = self.grant orelse return result;
+            switch (self.stream) {
+                .failed => return error.Forbidden,
+                .idle => {
+                    if (result.delivered_bytes != null) return error.QueryDeliveryFailed;
+                    try grant.revalidate();
+                },
+                .started, .consumed => {
+                    if (result.json.len != 0 or result.delivered_bytes != self.expected or
+                        self.written != self.expected) return error.QueryDeliveryFailed;
+                },
             }
             return result;
         }
@@ -480,16 +507,41 @@ test "artifact graph expansion checks release before every owned or synchronous 
     const refused = denied.wrap(gate.original).?;
     try std.testing.expectError(error.Forbidden, refused.start_fn(refused.ptr, 2));
     try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "{}"));
-    try std.testing.expectError(error.Forbidden, row.consume(row.ptr, view));
-    try std.testing.expectError(error.Forbidden, relation.consume(relation.ptr, &.{}));
     try std.testing.expectError(error.Forbidden, gate.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    try std.testing.expectError(error.QueryDeliveryFailed, gate.finish(a, .{ .json = &.{}, .delivered_bytes = 0 }));
+    for ([_]bool{ false, true }) |native| {
+        allowed = false;
+        var attempt = Release(Access){ .grant = gate.grant };
+        const delivery = attempt.wrap(gate.original).?;
+        const t = delivery.typed_result.?;
+        const g = delivery.native_graph_result.?;
+        if (native) {
+            try std.testing.expectError(error.Forbidden, g.consume(g.ptr, &.{}));
+        } else {
+            try std.testing.expectError(error.Forbidden, t.consume(t.ptr, view));
+        }
+        allowed = true;
+        try std.testing.expectError(error.Forbidden, g.consume(g.ptr, &.{}));
+        try std.testing.expectError(error.Forbidden, t.consume(t.ptr, view));
+        try std.testing.expectError(error.Forbidden, delivery.start_fn(delivery.ptr, 2));
+        try std.testing.expectError(error.Forbidden, attempt.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    }
     try std.testing.expectEqual(0, wire.calls + typed.calls + graph.calls);
-    allowed = true;
+    for ([_]bool{ false, true }) |native| {
+        var attempt = Release(Access){ .grant = gate.grant };
+        const delivery = attempt.wrap(gate.original).?;
+        const t = delivery.typed_result.?;
+        const g = delivery.native_graph_result.?;
+        if (native) try g.consume(g.ptr, &.{}) else try t.consume(t.ptr, view);
+        try std.testing.expectError(error.Forbidden, g.consume(g.ptr, &.{}));
+        try std.testing.expectError(error.Forbidden, t.consume(t.ptr, view));
+        try std.testing.expectError(error.QueryDeliveryFailed, attempt.finish(a, .{ .json = try a.dupe(u8, "{}"), .delivered_bytes = 0 }));
+        _ = try attempt.finish(a, .{ .json = &.{}, .delivered_bytes = 0 });
+    }
     try std.testing.expectError(error.Forbidden, refused.start_fn(refused.ptr, 2));
     try sink.start_fn(sink.ptr, 2);
     try sink.write_fn(sink.ptr, "{");
-    try row.consume(row.ptr, view);
-    try relation.consume(relation.ptr, &.{});
+    try std.testing.expectError(error.QueryDeliveryFailed, gate.finish(a, .{ .json = &.{}, .delivered_bytes = 2 }));
     allowed = false;
     try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "}"));
     // A new admission must start a new result, even if access is restored.
@@ -502,4 +554,50 @@ test "artifact graph expansion checks release before every owned or synchronous 
     try std.testing.expectEqual(2, wire.calls);
     try std.testing.expectEqual(1, typed.calls);
     try std.testing.expectEqual(1, graph.calls);
+}
+
+test "artifact graph expansion accepts only completed handoffs and preserves producer limits" {
+    const Grant = struct {
+        pub fn revalidate(_: @This()) !void {}
+    };
+    const Sink = struct {
+        fn start(_: *anyopaque, _: usize) !void {}
+        fn write(_: *anyopaque, _: []const u8) !void {}
+        fn reject(_: *anyopaque, _: response.ResultView) !void {
+            return error.BrokenPipe;
+        }
+    };
+    const a = std.testing.allocator;
+    var sink: Sink = .{};
+    const original = response.Delivery{
+        .ptr = &sink,
+        .start_fn = Sink.start,
+        .write_fn = Sink.write,
+        .typed_result = .{ .ptr = &sink, .consume = Sink.reject },
+        .max_bytes = 1024,
+        .preparation_bytes = 128,
+        .consume_columns = true,
+    };
+    var gate = Release(Grant){ .grant = .{} };
+    const out = gate.wrap(original).?;
+    try std.testing.expect(out.consume_columns and out.native_graph_result == null);
+    try std.testing.expectEqual(original.max_bytes, out.max_bytes);
+    try std.testing.expectEqual(original.preparation_bytes, out.preparation_bytes);
+    try out.start_fn(out.ptr, 2);
+    try out.write_fn(out.ptr, "{");
+    try out.write_fn(out.ptr, "}");
+    _ = try gate.finish(a, .{ .json = &.{}, .delivered_bytes = 2 });
+
+    var overflow = Release(Grant){ .grant = .{} };
+    const oversized = overflow.wrap(original).?;
+    try oversized.start_fn(oversized.ptr, 1);
+    try std.testing.expectError(error.QueryDeliveryFailed, oversized.write_fn(oversized.ptr, "{}"));
+    try std.testing.expectError(error.Forbidden, oversized.write_fn(oversized.ptr, "{"));
+
+    var rejected = Release(Grant){ .grant = .{} };
+    const delivery = rejected.wrap(original).?;
+    const target = delivery.typed_result.?;
+    try std.testing.expectError(error.BrokenPipe, target.consume(target.ptr, .{ .result = .{ .took = 0, .status = 200 } }));
+    try std.testing.expectError(error.Forbidden, delivery.start_fn(delivery.ptr, 2));
+    try std.testing.expectError(error.Forbidden, rejected.finish(a, .{ .json = &.{}, .delivered_bytes = 0 }));
 }

@@ -31,7 +31,9 @@ after every planned voter store has been rewrapped and audited. The
 order, per-group quorum and successor key availability. On resume it derives
 the earlier restart decision from the pinned roster and the corresponding
 prefix of verified receipts. The saved checkpoint must match that decision,
-including its next voter, scope, required keys and readiness set. Progress output
+including its next voter, scope, required keys and readiness set.
+The checkpoint's `voter_key_index` maps successor keys to audited live
+stores and restart positions, including voters still awaiting recovery. Progress output
 always withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
 
@@ -112,7 +114,10 @@ inventory.
   and rejects expired API keys. A concurrent policy write on that manager
   can reject the result even if it concerns another user. Catalog and
   storage reads remain separate from this local revision check.
-  A failed stream cannot resume after a regrant.
+  Each guarded query releases one owned result, one typed or native graph
+  result, or one stream. A failed callback cannot resume after a regrant
+  or switch to another delivery path. The coordinator checks the declared
+  byte count against the completed writes before accepting stream completion.
   Revocation cannot retract bytes already delivered or interrupt an in-flight
   sink call. Rechecking between writes adds policy lookups and can repeat
   catalog reads for artifact and graph sources.
