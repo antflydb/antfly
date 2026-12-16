@@ -17,6 +17,7 @@
 """Run a deterministic public-API dense catch-up trial in a fresh directory."""
 
 import argparse
+from bisect import bisect_left
 import hashlib
 import heapq
 import json
@@ -1115,6 +1116,42 @@ def exhaustive_recall(paths, queries, phases):
     return result
 
 
+def scheduled_profile(samples):
+    """Count observed stage timings, including successful reads spanning skipped arrivals."""
+    skips = sorted(row["arrival_s"] for row in samples if "latency_ms" not in row)
+    stages = {}
+    overlapping = {}
+    count = overlap_count = 0
+    for row in samples:
+        if row.get("error") or "latency_ms" not in row:
+            continue
+        start = row["arrival_s"] + row.get("dispatch_delay_ms", 0) / 1000
+        end = row["arrival_s"] + row["latency_ms"] / 1000
+        i = bisect_left(skips, start)
+        overlap = i < len(skips) and skips[i] < end
+        count += 1
+        overlap_count += int(overlap)
+        for key, value in row.get("counters", {}).items():
+            if (
+                type(value) is int
+                and key.endswith("_ns")
+                and not key.startswith("route_estimated_")
+            ):
+                stages.setdefault(key, []).append(value)
+                if overlap:
+                    overlapping.setdefault(key, []).append(value)
+
+    def stats(data):
+        return {k: dict(count=len(v), **summary(v)) for k, v in sorted(data.items())}
+
+    return dict(
+        successes=count,
+        spanning_skips=overlap_count,
+        stages_ns=stats(stages),
+        spanning_stages_ns=stats(overlapping),
+    )
+
+
 def schedule_reads(
     server,
     queries,
@@ -1888,6 +1925,15 @@ def run(args):
                 restart_offset = stream.tell()
                 stream.seek(0)
                 receipt["source_catalog_profile"] = source_catalog_profile(stream)
+        if scoring_end > scoring_start:
+            with scoring_log.open("rb") as stream:
+                stream.seek(scoring_start)
+                receipt["build_row_cache"] = row_cache(
+                    line.decode(errors="replace")
+                    for line in stream
+                    if b"antfly_bench_row_scoring" in line
+                    and stream.tell() <= scoring_end
+                )
         server.start(wait_for_catalog=False)
         receipt["restart_probes"] = {}
         last_batch = json.loads(build[-1].read_bytes())["inserts"]
@@ -1920,15 +1966,6 @@ def run(args):
             receipt["posting_lifetimes"] = posting_lifetimes(
                 receipt["checkpoint_profile"], receipt["restart_checkpoint_profile"]
             )
-        if scoring_end > scoring_start:
-            with scoring_log.open("rb") as stream:
-                stream.seek(scoring_start)
-                receipt["build_row_cache"] = row_cache(
-                    line.decode(errors="replace")
-                    for line in stream
-                    if b"antfly_bench_row_scoring" in line
-                    and stream.tell() <= scoring_end
-                )
         if getattr(args, "require_row_scoring", False):
             check_row_cache(
                 receipt.get("build_row_cache", dict(leaves=0, resident=0)),
@@ -1979,6 +2016,7 @@ def run(args):
             ):
                 receipt[name] = {
                     "arrivals": len(samples),
+                    "profile": scheduled_profile(samples),
                     "errors": sum(
                         bool(r["error"]) and "latency_ms" in r for r in samples
                     ),

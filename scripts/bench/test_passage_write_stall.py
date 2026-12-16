@@ -266,6 +266,38 @@ class SourceProfileTest(unittest.TestCase):
 
 
 class WarmTest(unittest.TestCase):
+    def test_scheduled_profile_excludes_queued_time_and_counts_each_read_once(self):
+        from passage_write_stall import scheduled_profile
+
+        rows = [dict(arrival_s=n, error="skipped") for n in (1, 1.5)]
+        rows.extend(
+            [
+                dict(
+                    arrival_s=0,
+                    latency_ms=1600,
+                    counters=dict(
+                        hbc_search_ns=17,
+                        search_route="x",
+                        route_estimated_exact_work_ns=101,
+                    ),
+                ),
+                dict(arrival_s=0, latency_ms=1000, counters=dict(hbc_search_ns=9)),
+                dict(arrival_s=0, dispatch_delay_ms=1600, latency_ms=1700),
+                dict(
+                    arrival_s=0,
+                    latency_ms=1900,
+                    error="bad",
+                    counters=dict(hbc_search_ns=999),
+                ),
+            ]
+        )
+        data = scheduled_profile(rows)
+        self.assertEqual((data["successes"], data["spanning_skips"]), (3, 1))
+        self.assertEqual(data["stages_ns"]["hbc_search_ns"]["count"], 2)
+        self.assertNotIn("route_estimated_exact_work_ns", data["stages_ns"])
+        self.assertEqual(data["spanning_stages_ns"]["hbc_search_ns"]["max"], 17)
+        self.assertEqual(data["spanning_stages_ns"]["hbc_search_ns"]["count"], 1)
+
     def test_catalog_profile_keeps_retries_and_rejects_incomplete_pairs(self):
         from passage_write_stall import source_catalog_profile
 

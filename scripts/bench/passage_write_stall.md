@@ -7983,3 +7983,22 @@ Use `--filtered --preload 65536 --rows 131072 --batch 128 --dims 768 --profile-r
 Read percentiles include catch-up, at two scheduled arrivals per second. Every arm acknowledged 1,024 batches, observed the last insert at rank one before restart, verified 262,144 rows after restart and exited cleanly both times. All 478 scheduled build reads completed with the expected ordered results. Filtered serving recall@10 was 199/320 in each arm. Synthetic cohorts do not exercise tenant credentials.
 
 The 75–80% reduction in concurrent read p95 came with 15.4% and 5.3% lower insertion throughput. Neither pair meets the less-than-5% throughput regression target. Process read volume rose from 2.17 to 2.21 GB in A and 1.67 to 2.62 GB in B. Protection can shift pressure to other work. These are process totals and cannot identify which files paid that cost. Keep row protection opt-in.
+
+### Base segment membership during ingestion
+
+The source store checks each submitted digest against its WAL and immutable segments. An unfiltered base can require a mapped lookup for each absent digest even after a delta adds filters for its own segments. With `ANTFLY_EXPERIMENT_SOURCE_BASE_FILTER=1` the writable store prepares membership even for base-only catalogs within the existing 4 MiB catalog allowance. A negative probe skips the segment. Positive probes still use the authoritative lookup, including tombstones. Retained segments reuse the existing bits. A missing filter keeps the full lookup.
+
+On v0.3.x `8b17420f08`, repeat the previous native-row workload with the filter off during preparation. In an initial trial the unprotected, unfiltered control skipped 6 of 258 arrivals. Its successful read p95 was 1,187 ms and maximum was 6,973 ms. The driver stopped after that control. All rows recovered and the replacement reached rank one, but this run failed continued serving.
+
+A separate four-arm run used a fresh preload verified across all four arms. Rows follow execution order. Preparation p95 covers logged intervals between source preparation and reservation, excluding the WAL sync. Segments and resident hits come from server counters. The first arm had a much slower serving and ingestion window than its immediate successor. The table reports one observation per combination.
+
+| Protect rows | Filter base | Inserts/s | Preparation p95 ms | Write p95 ms | Read p95 / p99 ms | Catch-up s | Document restart ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Yes | Yes | 1,875 | 1.82 | 94.4 | 63.1 / 393.4 | 6.17 | 239 |
+| Yes | No | 2,694 | 1.86 | 61.4 | 21.4 / 28.2 | 2.65 | 111 |
+| No | No | 2,456 | 2.62 | 73.3 | 193.2 / 482.5 | 3.28 | 113 |
+| No | Yes | 2,697 | 0.65 | 61.1 | 105.8 / 138.2 | 2.72 | 112 |
+
+The base-only 128-segment catalog used 99,784 filter bytes and took 0.18–0.25 ms to prepare with filtering enabled. The last arm had one incomplete preparation trace. Both protected arms served 95% of native row scans from resident copies. All 473 scheduled build arrivals completed with the expected ordering, each serving control scored 229/320 against exhaustive filtered L2 at ten, and every arm reached rank one without restart and verified all 262,144 rows after restart. The host was shared. The variation across trials precludes recommending either optimization as a default.
+
+For subsequent trials, `during_build.profile` separates stage distributions from the subset of successful requests whose dispatch-to-completion intervals span at least one skipped arrival. Each request contributes at most once to each distribution. A skipped arrival has no measured latency. Timing counters can overlap, and estimates are excluded. The harness retains native row counts even when a missed scheduled read fails the run.
