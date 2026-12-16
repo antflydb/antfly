@@ -32,14 +32,16 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify mixed multi-text and vector search on a single owner, both replay orders and multiple named lists in API responses.
 - [x] Verify cancellation while waiting to acquire the joint publication lock.
 - [x] Qualify per-list statistics, field projection and highlighting with two named indexes on fenced resident shards.
-- [ ] Cover distributed unit grouping, joins and nonresident readers.
+- [x] Cover nonresident local text owners with stable storage for statement readers.
+- [ ] Cover distributed unit grouping, joins and remote readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
 - [x] Verify cancellation during statistics merge and cleanup on every allocation failure. Four API cases and twelve extra resident repetitions passed on each branch.
 - [x] Verify scoped significant terms on named text lists with an explicit complete primary reader on each shard.
 - [x] Check the aggregate candidate limit across resident owners and cleanup after the second owner rejects admission.
-- [ ] Verify candidate limits and partial cleanup for remote owners and nonresident readers.
+- [x] Verify candidate limits on reopened readers and partial acquisition cleanup on uncached and cached roots.
+- [ ] Verify candidate limits and partial cleanup for remote owners.
 - [x] Check independent index sets during a concurrent replay stall.
 - [x] Highlight each named text list from its retained analyzer and hydrate excerpts after deletion on Lite and LSM.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
@@ -1067,3 +1069,34 @@ mode. No trace ties this particular ordering to a hosted 503.
 Run `zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all`
 in each Zig tree. Both passed 45 cases. The eight multi-index tests also
 passed twelve consecutive runs on each branch (192 cases, no leaks).
+
+### Provisioned local readers
+
+A full-span ranked request now uses the same route-bound owner selection
+as point reads. Each shard contributes a resident lease, a cached lease
+or a freshly opened read-only database. The coordinator checks the route
+namespace, acquires every owner before taking fences, and releases every
+statement pin before returning any lease. The per-shard owner fits in six
+machine words. An uncached database has a separate stable allocation.
+A failed allocation closes the database. The generation used for a
+replica cache key only identifies its root. The primary and index
+sequence proof still comes from each shard's storage transaction.
+
+Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`.
+The checks include reopening two writers read-only at unequal revisions,
+rejecting an aggregate that exceeds the cross-shard candidate limit,
+reusing the same pins, rejecting a local-only filter before opening a
+shard, and cleaning up a first lease when the second route is invalid.
+They also run the routed query uncached, on cache fill and on cache reuse.
+These checks do not exercise remote transport or a running Cloud cluster.
+
+Execution compares the requested group IDs with the entire acquired list
+before reading statistics. Truncated, duplicated or reordered groups fail
+before any reduction. Scoring, numeric paging and background statistics
+then address those readers by position, removing the repeated linear
+search for each group. The provisioned fixture encodes the resulting
+response and checks a published view and freshness per group with no
+scalar revision across shards.
+
+Both branches passed five focused API cases, plus twelve additional
+runs of the two multi-owner cases each with zero leaks or failures.

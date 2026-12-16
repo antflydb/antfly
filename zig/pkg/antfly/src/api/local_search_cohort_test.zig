@@ -79,16 +79,22 @@ pub fn rankedAggregation() !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
+    try checkOwnerPair(false);
+    try checkOwnerPair(true);
+}
 
+fn checkOwnerPair(reopen: bool) !void {
     const alloc = std.testing.allocator;
     var left_path = try TestDirectory.init("ranked-cohort-left");
     defer left_path.cleanup();
     var right_path = try TestDirectory.init("ranked-cohort-right");
     defer right_path.cleanup();
     var left = try db_mod.DB.open(alloc, left_path.path(), .{ .ttl_cleanup = .{ .enabled = false } });
-    defer left.close();
+    var left_open = true;
+    defer if (left_open) left.close();
     var right = try db_mod.DB.open(alloc, right_path.path(), .{ .ttl_cleanup = .{ .enabled = false } });
-    defer right.close();
+    var right_open = true;
+    defer if (right_open) right.close();
     for ([_]*db_mod.DB{ &left, &right }) |db| {
         try db.setSchemaJson(alloc,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
@@ -107,6 +113,18 @@ pub fn rankedAggregation() !void {
     // This raises only the right-hand sequence. Local sequence numbers
     // are incomparable, even for an instantaneously captured statement.
     try right.batch(.{ .writes = &.{.{ .key = "w", .value = "{\"body\":\"other\",\"n\":92}" }}, .sync_level = .full_index });
+    // An immutable root has no writer from which to borrow a reader.
+    // Its durable primary and index must prove the same local frontier.
+    if (reopen) {
+        left.close();
+        left_open = false;
+        right.close();
+        right_open = false;
+        left = try db_mod.DB.open(alloc, left_path.path(), .{ .open_mode = .query_readonly });
+        left_open = true;
+        right = try db_mod.DB.open(alloc, right_path.path(), .{ .open_mode = .query_readonly });
+        right_open = true;
+    }
     const shard: db_mod.types.SearchRequest = .{
         .index_name = "text",
         .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
@@ -129,10 +147,12 @@ pub fn rankedAggregation() !void {
     defer ranked.deinit();
     try std.testing.expect(first.held == null and second.held == null);
 
-    // Both writes and replay finish before statistics, scoring, hydration
-    // or aggregation. Only the two old rows are valid for this statement.
-    try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
-    try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":80}" }}, .sync_level = .full_index });
+    if (!reopen) {
+        // Both writes and replay finish before statistics, scoring, hydration
+        // or aggregation. Only the two old rows are valid for this statement.
+        try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
+        try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":80}" }}, .sync_level = .full_index });
+    }
     const right_stats = try (try ranked.reader(ids[1])).textStats(alloc);
     defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(alloc, right_stats);
     try std.testing.expectEqual(1, right_stats.len);
@@ -143,6 +163,16 @@ pub fn rankedAggregation() !void {
     req.aggregations_json =
         \\{"total":{"type":"sum","field":"n"}}
     ;
+    // Reject the second candidate before exposing partial metrics or
+    // observations. The very same pinned readers must remain usable.
+    var rejected: query_api.QueryResponseMeta = .{};
+    defer rejected.deinit(alloc);
+    for ([_][]const u64{ ids[0..1], &.{ ids[0], ids[0] }, &.{ ids[1], ids[0] } }) |changed| {
+        try std.testing.expectError(error.CatalogGenerationChanged, @import("table_reads.zig").executeRankedCohort(alloc, changed, req, &ranked, &rejected));
+    }
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, @import("table_reads.zig").executeRankedCohortBounded(alloc, &ids, req, &ranked, &rejected, 1));
+    try std.testing.expectEqual(0, rejected.shard_reads.len);
+    try std.testing.expectEqual(0, rejected.aggregation_results.len);
     var meta: query_api.QueryResponseMeta = .{};
     defer meta.deinit(alloc);
     var result = try @import("table_reads.zig").executeRankedCohort(alloc, &ids, req, &ranked, &meta);

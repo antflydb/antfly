@@ -1820,13 +1820,29 @@ const PhysicalLocalQueryDbOwner = union(enum) {
         alloc: std.mem.Allocator,
     },
     cached: PhysicalProvisionedTableReadCache.Lease,
-    owned: db_mod.DB,
+    owned: struct {
+        value: *db_mod.DB,
+        alloc: std.mem.Allocator,
+    },
+
+    // Keep an opened DB stationary across transfers into a result or a
+    // cohort. Resident and cached leases need only their own small slot.
+    // Ownership transfers on entry, including allocation failure.
+    fn takeOpened(alloc: std.mem.Allocator, opened: db_mod.DB) !@This() {
+        const ptr = alloc.create(db_mod.DB) catch |err| {
+            var abandoned = opened;
+            abandoned.close();
+            return err;
+        };
+        ptr.* = opened;
+        return .{ .owned = .{ .value = ptr, .alloc = alloc } };
+    }
 
     fn db(self: *@This()) *db_mod.DB {
         return switch (self.*) {
             .resident => |*resident| resident.lease.db,
             .cached => |*cached| cached.db,
-            .owned => |*owned| owned,
+            .owned => |owned| owned.value,
         };
     }
 
@@ -1834,7 +1850,10 @@ const PhysicalLocalQueryDbOwner = union(enum) {
         switch (self.*) {
             .resident => |*resident| resident.lease.release(resident.alloc),
             .cached => |*cached| cached.release(),
-            .owned => |*owned| owned.close(),
+            .owned => |owned| {
+                owned.value.close();
+                owned.alloc.destroy(owned.value);
+            },
         }
         self.* = undefined;
     }
@@ -1939,7 +1958,7 @@ fn provisionedLocalQueryDbOwnerPinned(
             .{ .backend_runtime = backend_runtime },
             identity_namespace,
         );
-        return .{ .owned = db };
+        return LocalQueryDbOwner.takeOpened(alloc, db);
     }
 }
 
@@ -3556,7 +3575,7 @@ pub const ProvisionedTableReadSource = struct {
 
     const LocalRankedCohort = if (control_only_storage_sources) void else struct {
         alloc: std.mem.Allocator,
-        owners: []ResidentDbLease,
+        owners: []LocalQueryDbOwner,
         pins: @import("search_cohort.zig").Cohort(db_mod.DB.RankedStatement),
 
         pub fn reader(self: *@This(), group_id: u64) !*db_mod.DB.RankedStatement {
@@ -3565,7 +3584,7 @@ pub const ProvisionedTableReadSource = struct {
 
         pub fn deinit(self: *@This()) void {
             self.pins.deinit();
-            for (self.owners) |*owner| owner.release(self.alloc);
+            for (self.owners) |*owner| owner.deinit();
             self.alloc.free(self.owners);
             self.* = undefined;
         }
@@ -3588,11 +3607,12 @@ pub const ProvisionedTableReadSource = struct {
         const Group = @import("local_search_cohort.zig").Group(db_mod.DB, db_mod.types.SearchRequest);
         const count = prepared.routes.len;
         if (count == 0 or count != prepared.group_ids.len) return error.CatalogGenerationChanged;
-        const resident = self.resident_db orelse return error.UnsupportedQueryRequest;
-        const owners = try alloc.alloc(ResidentDbLease, count);
+        if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(req)) return error.InvalidQueryRequest;
+        try validateResolvedDocFilterForGroups(alloc, self.catalog, table_name, prepared.group_ids, req);
+        const owners = try alloc.alloc(LocalQueryDbOwner, count);
         errdefer alloc.free(owners);
         var opened: usize = 0;
-        errdefer for (owners[0..opened]) |*owner| owner.release(alloc);
+        errdefer for (owners[0..opened]) |*owner| owner.deinit();
         const groups = try alloc.alloc(Group, count);
         defer alloc.free(groups);
         const participants = try alloc.alloc(sc.Participant(db_mod.DB.RankedStatement), count);
@@ -3606,14 +3626,25 @@ pub const ProvisionedTableReadSource = struct {
             if (route.group_id != group_id or namespace.table_id != prepared.table_id or
                 namespace.range_id != route.range_id) return error.CatalogGenerationChanged;
             generations[i] = self.visibleRootGeneration(group_id);
-            owners[i] = (try resident.leaseGroup(alloc, table_name, group_id, generations[i], .{
-                .read_activity_held = prepared.activity != null,
-            })) orelse return error.UnsupportedQueryRequest;
+            // The route supplies the identity namespace for all three kinds
+            // of owner. Release the owners only after their statement pins.
+            owners[i] = try provisionedLocalQueryDbOwnerPinned(
+                self.resident_db,
+                self.cache,
+                self.replica_root_dir,
+                self.catalog,
+                alloc,
+                group_id,
+                generations[i],
+                self.backend_runtime,
+                table_name,
+                prepared.activity != null,
+                namespace,
+            );
             opened += 1;
-            try validateOpenedProvisionedDbIdentityNamespace(owners[i].db, namespace);
             var reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
             try reads.reads.prepareSearchWithConsistency(group_id, req, .stale);
-            groups[i] = .{ .db = owners[i].db, .request = &req, .group_id = group_id, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch };
+            groups[i] = .{ .db = owners[i].db(), .request = &req, .group_id = group_id, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch };
             participants[i] = groups[i].participant();
         }
         var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
@@ -5659,7 +5690,7 @@ pub const ProvisionedTableReadSource = struct {
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         try rejectPreRerankHitGraph(req);
         if (comptime !control_only_storage_sources) {
-            if (group_ids.len > 1 and routed.local_read_source == null and routed.resident_db != null and prepared.full_ranked_span) {
+            if (group_ids.len > 1 and routed.local_read_source == null and routed.distributed_router == null and prepared.full_ranked_span) {
                 if (try rankedShardRequest(alloc, req)) |shard| capture: {
                     var ranked = routed.acquireLocalRankedCohort(alloc, table_name, &prepared, shard) catch |err| switch (err) {
                         error.UnsupportedQueryRequest => break :capture,
@@ -10581,6 +10612,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const candidate_limit = @min(requested_limit, aggregationFullResultBudget());
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
+    const readers = try ranked.orderedReaders(group_ids);
     // Merge only corresponding lists across shards. Two logical lists can
     // target the same field, even on indexes with different analyzers.
     const Stats = []const distributed_stats_mod.TextFieldStats;
@@ -10593,10 +10625,10 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     for (terms, 0..) |*list, component| {
         var collected: usize = 0;
         defer for (fields[0..collected]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
-        const selected = try (try ranked.reader(group_ids[0])).componentField(component);
-        for (group_ids, 0..) |id, i| {
+        const selected = try readers[0].value.componentField(component);
+        for (readers, 0..) |*entry, i| {
             try checkQueryDeadline(req);
-            const pin = try ranked.reader(id);
+            const pin = &entry.value;
             const field = try pin.componentField(component);
             if ((selected == null) != (field == null) or !std.mem.eql(u8, selected orelse "", field orelse "")) return error.CatalogGenerationChanged;
             fields[i] = try pin.componentStats(alloc, component);
@@ -10617,9 +10649,9 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const supports_numeric = db_mod.aggregations.NumericMetric.supports(requests);
     var numeric = false;
     var total: usize = 0;
-    for (group_ids, 0..) |id, i| {
+    for (readers, 0..) |*entry, i| {
         try checkQueryDeadline(req);
-        const pin = try ranked.reader(id);
+        const pin = &entry.value;
         identities[i] = pin.identity();
         const page = try pin.searchComponents(alloc, terms);
         results[i] = page.result;
@@ -10649,9 +10681,9 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         if (merged.total_hits_relation != .exact or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
         var page = try db_mod.DB.RankedStatement.NumericPage.init(alloc, requests, merged.hits);
         defer page.deinit();
-        for (group_ids, results) |id, *shard| {
+        for (readers, results) |*entry, *shard| {
             try checkQueryDeadline(req);
-            try (try ranked.reader(id)).foldNumericPage(req, requests, shard, &page);
+            try entry.value.foldNumericPage(req, requests, shard, &page);
         }
         try checkQueryDeadline(req);
         meta.aggregation_results = try page.finish(requests);
@@ -10667,7 +10699,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         defer alloc.free(domains);
         for (domains, 0..) |*domain, i| {
             try checkQueryDeadline(req);
-            domain.* = try (try ranked.reader(group_ids[i])).backgroundDomain();
+            domain.* = try readers[i].value.backgroundDomain();
         }
         meta.aggregation_results = try db_mod.aggregations.reduceStatementRows(alloc, requests, merged, .{
             .statement_texts = domains,
@@ -14163,7 +14195,7 @@ fn queryLocalDetailed(
     } else {
         const identity_namespace = try requireTableIdentityNamespaceForGroup(alloc, catalog, table_name, group_id);
         const db = try openProvisionedQueryDbForTableWithCache(alloc, path, catalog, table_name, null, null, lsm_root_generation, null, runtime_cfg, identity_namespace);
-        return try queryDbDetailed(read_safety_barrier, alloc, group_id, .{ .owned = db }, req, consistency, table_name, runtime_cfg);
+        return try queryDbDetailed(read_safety_barrier, alloc, group_id, try LocalQueryDbOwner.takeOpened(alloc, db), req, consistency, table_name, runtime_cfg);
     }
 }
 
@@ -14199,8 +14231,9 @@ fn queryDbDetailed(
             }
             break :retained opened;
         };
+        const replacement = try LocalQueryDbOwner.takeOpened(alloc, retained);
         owner.deinit();
-        owner = .{ .owned = retained };
+        owner = replacement;
         db = owner.db();
     }
     if (try tryStatementAggregations(db, alloc, req)) |statement| {
@@ -32976,6 +33009,115 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u64, 7001), statuses.items[0].group_id);
             try std.testing.expectEqual(@as(u64, 42), statuses.items[0].stats.doc_count);
             try std.testing.expectEqualStrings("snapshot_idx", statuses.items[0].stats.indexes[0].name);
+        }
+
+        test "aggregation completeness preserves global ranked reads on nonresident roots" {
+            const alloc = std.testing.allocator;
+            try std.testing.expect(@sizeOf(LocalQueryDbOwner) <= 6 * @sizeOf(usize));
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/cohort", .{tmp.sub_path});
+            {
+                const opened = try db_mod.DB.open(alloc, path, .{});
+                var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+                try std.testing.expectError(error.OutOfMemory, LocalQueryDbOwner.takeOpened(failing.allocator(), opened));
+            }
+            for ([_]u64{ 7001, 7002 }) |id| {
+                const group_path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, path, id);
+                defer alloc.free(group_path);
+                var db = try db_mod.DB.open(alloc, group_path, .{
+                    .identity_namespace = .{ .table_id = 7, .shard_id = id, .range_id = id },
+                });
+                defer db.close();
+                try db.addIndex(.{ .name = "full_text_index_v0", .kind = .full_text, .config_json = "{}" });
+                try db.batch(.{ .writes = &.{.{ .key = if (id == 7001) "a" else "z", .value = "{\"body\":\"archive\"}" }}, .sync_level = .full_index });
+            }
+            const FakeCatalog = struct {
+                fn iface() table_catalog.CatalogSource {
+                    return .{
+                        .ptr = undefined,
+                        .vtable = &.{
+                            .admin_snapshot = adminSnapshot,
+                            .free_admin_snapshot = freeAdminSnapshot,
+                            .routing_snapshot = table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
+                            .linearizable_routing_snapshot = table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
+                            .free_routing_snapshot = table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
+                        },
+                    };
+                }
+
+                fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+                    return .{
+                        .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                        .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .placement_role = "data", .indexes_json = "{\"full_text_index_v0\":{\"type\":\"full_text\"}}" }})[0..]),
+                        .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{
+                            .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = "m" },
+                            .{ .group_id = 7002, .table_id = 7, .start_key = "m", .end_key = null },
+                        })[0..]),
+                        .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
+                        .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
+                        .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
+                        .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
+                    };
+                }
+
+                fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+            };
+
+            var cache = ProvisionedTableReadCache.init(alloc);
+            defer cache.deinit();
+            var source = ProvisionedTableReadSource.init(path, FakeCatalog.iface(), raft_mod.read_gate.alreadyReadSafeBarrier());
+            const req = db_mod.types.SearchRequest{ .index_name = "full_text_index_v0", .full_text = .{ .match = .{ .field = "body", .text = "archive" } }, .limit = 2 };
+            for ([_]bool{ false, true, true }) |cached| {
+                if (cached) source.cache = &cache;
+                var prepared = try source.prepareRoutedSpanRead(alloc, "docs", "", "", .{ .search = req }, .stale, readPreparationKindForQuery(req));
+                defer prepared.deinit();
+                try std.testing.expectEqual(2, prepared.group_ids.len);
+                const shard = (try rankedShardRequest(alloc, req)) orelse return error.ExpectedRankedRequest;
+                var local_only = shard;
+                var sentinel: u8 = 0;
+                local_only.resolved_doc_filter = &sentinel;
+                const hits_before = cache.hit_count.load(.monotonic);
+                try std.testing.expectError(error.UnsupportedQueryRequest, source.acquireLocalRankedCohort(alloc, "docs", &prepared, local_only));
+                try std.testing.expectEqual(hits_before, cache.hit_count.load(.monotonic));
+                {
+                    const second = prepared.group_ids[1];
+                    defer prepared.group_ids[1] = second;
+                    prepared.group_ids[1] = prepared.group_ids[0];
+                    try std.testing.expectError(error.CatalogGenerationChanged, source.acquireLocalRankedCohort(alloc, "docs", &prepared, shard));
+                    // The second route failed after the first owner opened.
+                    // No workers use this private cache between acquisitions.
+                    try std.testing.expectEqual(0, cache.activeLeaseCountForTableLocked("docs"));
+                }
+                var held = try source.acquireLocalRankedCohort(alloc, "docs", &prepared, shard);
+                defer held.deinit();
+                var meta: query_api.QueryResponseMeta = .{};
+                defer meta.deinit(alloc);
+                var result = try executeRankedCohort(alloc, prepared.group_ids, req, &held.pins, &meta);
+                defer result.deinit();
+                try std.testing.expectEqual(2, meta.shard_reads.len);
+                try std.testing.expectEqual(2, result.hits.len);
+                var response = try query_api.encodeQueryResponsesWithDelivery(alloc, "docs", req, meta, result, null);
+                defer response.deinit(alloc);
+                var body = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+                defer body.deinit();
+                const item = body.value.object.get("responses").?.array.items[0].object;
+                try std.testing.expect(!item.contains("consistency") and !item.contains("freshness"));
+                const proofs = item.get("shard_reads").?.array.items;
+                try std.testing.expectEqual(2, proofs.len);
+                for (proofs, prepared.group_ids) |proof, id| {
+                    try std.testing.expectEqual(@as(i64, @intCast(id)), proof.object.get("group_id").?.integer);
+                    const view = proof.object.get("consistency").?.object;
+                    try std.testing.expectEqualStrings("published", view.get("mode").?.string);
+                    try std.testing.expectEqualStrings("full_text_index_v0", view.get("index").?.string);
+                    const fresh = proof.object.get("freshness").?.object;
+                    try std.testing.expectEqual(view.get("read_revision").?.integer, fresh.get("target_revision").?.integer);
+                    try std.testing.expect(fresh.get("caught_up").?.bool);
+                }
+            }
+            try std.testing.expect(cache.hit_count.load(.monotonic) >= 3);
+            try std.testing.expectEqual(0, cache.activeLeaseCountForTableLocked("docs"));
         }
 
         test "provisioned table read source rejects uncertified point reads and permits explicit stale reads" {

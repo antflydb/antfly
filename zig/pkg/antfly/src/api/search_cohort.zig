@@ -85,6 +85,16 @@ pub fn Cohort(comptime Pin: type) type {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
 
+        /// Every phase must see the entire original cover exactly once.
+        /// Validate it once before scoring, then use positional lookups.
+        pub fn orderedReaders(self: *@This(), groups: []const u64) ![]Reader(Pin) {
+            if (groups.len != self.readers.len) return error.CatalogGenerationChanged;
+            for (groups, self.readers) |group, entry| {
+                if (group != entry.proof.group_id) return error.CatalogGenerationChanged;
+            }
+            return self.readers;
+        }
+
         pub fn reader(self: *@This(), group_id: u64) !*Pin {
             for (self.readers) |*entry| if (entry.proof.group_id == group_id) return &entry.value;
             return error.CatalogGenerationChanged;
