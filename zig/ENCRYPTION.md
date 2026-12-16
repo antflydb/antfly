@@ -4343,6 +4343,27 @@ that admitted the query. The stripped macOS arm64 CLI `3a8d76f1fbb7`
 passed the five projection, row-image and ranked cases in one run.
 The remaining context-source case hit a Raft readiness timeout during
 a write in that run and passed when rerun in isolation.
+
+The [context authorization suite](e2e/antfly/test_context_sources_auth.py)
+also runs against split servers with separate Raft primary, apply,
+snapshot transfer and WAL keyrings. Select `-k encrypted-raft` with the
+packaged CLI. After shutdown the fixture verifies the wrapping key,
+owner and unique store ID for each primary, change journal, apply store
+and WAL, including the root apply store. It scans the replica for raw
+source titles. This check cannot establish protection for every encoded
+representation, temporary file or transferred snapshot. Encrypted host
+volumes remain required.
+
+The ranked descendant case has a protocol-dependent limitation. Portable
+snapshot support activates the inherited audience checks before the first
+publication. The ranked input does not establish the full set of indirect
+sources. The original artifact remains available to the unrestricted
+reader, but the descendant and its dependency report are withheld even
+from the administrator. Granting access to the declared tables or
+removing a row filter cannot prove that missing lineage. Restoring
+positive access requires evidence for the complete source set. Earlier
+protocols still exercise the positive path before and after revocation.
+
 Ranked search checks generated fields requested for highlights, grouped
 matches and source and unit ancestors independently of the top-level
 field list.

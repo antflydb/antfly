@@ -100,6 +100,21 @@ def _raft_wal_directories(replica, node, groups, identity):
         yield voter / "raft-log" / "state-wal", f"{scope}/{group}/{node}"
 
 
+def _raft_directory_inventory(replica, node, groups, identity):
+    """Enumerate the complete set of per-role directory keys for a Raft replica."""
+    assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+    yield "DATA", _raft_apply_directories(replica, groups, identity)
+    yield "WAL", _raft_wal_directories(replica, node, groups, identity)
+    yield (
+        "PRIMARY",
+        (
+            store
+            for group in groups
+            for store in _table_directory_stores(replica, group, identity, "raft")
+        ),
+    )
+
+
 def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
     verified = subprocess.run(
         [
@@ -4816,19 +4831,8 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                 inventory[node] = []
                 replica = cluster.root / f"data-{node}-replicas"
                 identity = (replica / "root_identity.checkpoint").read_bytes()
-                for role, dirs in (
-                    ("DATA", _raft_apply_directories(replica, groups, identity)),
-                    ("WAL", _raft_wal_directories(replica, node, groups, identity)),
-                    (
-                        "PRIMARY",
-                        (
-                            store
-                            for group in groups
-                            for store in _table_directory_stores(
-                                replica, group, identity, "raft"
-                            )
-                        ),
-                    ),
+                for role, dirs in _raft_directory_inventory(
+                    replica, node, groups, identity
                 ):
                     for path, owner in dirs:
                         assert path.stat().st_dev == work.stat().st_dev

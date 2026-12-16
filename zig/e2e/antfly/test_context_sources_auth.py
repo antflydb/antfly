@@ -27,6 +27,7 @@ import base64
 import copy
 import json
 import os
+import secrets
 from pathlib import Path
 from urllib.parse import quote
 
@@ -54,8 +55,57 @@ from test_context_sources import (  # noqa: F401 - pytest fixtures
 NUM_SHARDS = 3
 
 
-@pytest.fixture(params=("directory", "encrypted-volume"))
-def derived_artifact_auth_api(request, monkeypatch):
+class _EncryptedArtifactApi(AuthApi):
+    """Record source values actually written by each case for the cold disk scan."""
+
+    def __init__(self, server):
+        super().__init__(server.api_url, server)
+        self.markers = set()
+
+    def batch_write(self, table_name, payload):
+        result = super().batch_write(table_name, payload)
+        for document in payload.get("inserts", {}).values():
+            title = document.get("title")
+            if isinstance(title, str) and len(title) >= 8:
+                self.markers.add(title.encode())
+        return result
+
+
+def _verify_raft_table_keys(server, rings, markers):
+    from test_backup_restore import (
+        _assert_markers_absent,
+        _raft_directory_inventory,
+        _verify_directory_key,
+    )
+
+    runtime = server._server
+    snapshot = requests.get(
+        f"{runtime.metadata_admin_url}/metadata/v1/admin/snapshot", timeout=5
+    )
+    snapshot.raise_for_status()
+    catalog = snapshot.json()
+    tables = {int(table["table_id"]) for table in catalog["tables"]}
+    groups = {int(row["group_id"]): int(row["table_id"]) for row in catalog["ranges"]}
+    assert tables and tables == set(groups.values()), server.debug_logs()
+    runtime.pause()
+    root = runtime.replica_root
+    identity = (root / "root_identity.checkpoint").read_bytes()
+    observed = set()
+    # StatefulAntflyServer starts the data process as node 2.
+    for role, entries in _raft_directory_inventory(root, 2, groups, identity):
+        for directory, binding in entries:
+            report = _verify_directory_key(
+                runtime.binary, directory, binding, rings[role], role
+            )
+            assert report["store_id"] not in observed
+            observed.add(report["store_id"])
+    assert len(observed) == 4 * len(groups) + 1
+    assert markers, "expected at least one source value to check on disk"
+    _assert_markers_absent(root, markers)
+
+
+@pytest.fixture(params=("directory", "encrypted-raft", "encrypted-volume"))
+def derived_artifact_auth_api(request, monkeypatch, tmp_path):
     if request.param == "directory":
         yield request.getfixturevalue("stateful_auth_api")
         return
@@ -63,6 +113,32 @@ def derived_artifact_auth_api(request, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).is_file() or Path(binary).name != "antfly":
         pytest.skip("requires the packaged antfly CLI")
+    if request.param == "encrypted-raft":
+        rings = {}
+        for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"):
+            ring = tmp_path / f"{role}.json"
+            ring.touch(mode=0o600)
+            ring.write_text(
+                json.dumps(
+                    {
+                        "active": role,
+                        "keys": [{"id": role, "key": secrets.token_hex(32)}],
+                    }
+                )
+            )
+            rings[role] = ring
+            monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(ring))
+
+        monkeypatch.setenv("ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+        server = SplitAuthServer(binary, "127.0.0.1", 0)
+        try:
+            api = _EncryptedArtifactApi(server)
+            yield api
+            _verify_raft_table_keys(server, rings, api.markers)
+        finally:
+            server.stop()
+        return
+
     with encrypted_image("derived-artifacts") as volume, monkeypatch.context() as env:
         env.setenv("TMPDIR", str(volume))
         server = SplitAuthServer(binary, "127.0.0.1", 0, root_parent=volume)
@@ -179,10 +255,10 @@ def _assert_artifact_highlight(result, key, artifact, expected):
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_context_asset_point_projection_requires_source_access(
-    stateful_auth_api: AuthApi,  # noqa: F811 - imported pytest fixture
+    derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
-    api = stateful_auth_api
+    api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("proof_sources", {"num_shards": NUM_SHARDS})
     api.create_table("proof_outputs", {"num_shards": NUM_SHARDS})
@@ -1277,22 +1353,51 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         previous="public_search",
     )
 
+    def assert_digest_hidden():
+        visible = api.get(base + "?fields=body,_artifacts")
+        assert visible["body"] == "public descendant"
+        assert "digest" not in visible.get("_artifacts", {})
+        assert (
+            api.request_raw("GET", base + "/artifacts/digest/dependencies").status_code
+            == 404
+        )
+
+    # Portable encrypted snapshots activate Raft v120 before this write,
+    # including inherited audiences (v105). A ranked producer cannot
+    # attest to every indirect input. Its descendant must then fail closed
+    # even for readers with unrestricted access to the declared tables.
+    inherited_audience = isinstance(api, _EncryptedArtifactApi)
+    check_unfiltered = (
+        assert_ranked_denied if inherited_audience else assert_ranked_allowed
+    )
+    assert _wait_until(
+        lambda: any(
+            "public descendant" in prompt and "horizon visible member" in prompt
+            for prompt in echo_generator.inputs
+        ),
+        timeout=30,
+    ), api._server.debug_logs()
+
     warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/ranked_inputs"
     for restart in (False, True):
         if restart:
             api._server.restart()
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-        assert _wait_until(
-            lambda: (
-                "public descendant"
-                in (_statement(api, "ranked_descendants", "leaf", "digest") or "")
-            ),
-            timeout=30,
-        ), api._server.debug_logs()
-        assert api.get(base + "/artifacts/digest/dependencies")["versions"]
+        if inherited_audience:
+            assert_ranked_denied()
+            assert_digest_hidden()
+        else:
+            assert _wait_until(
+                lambda: (
+                    "public descendant"
+                    in (_statement(api, "ranked_descendants", "leaf", "digest") or "")
+                ),
+                timeout=30,
+            ), api._server.debug_logs()
+            assert api.get(base + "/artifacts/digest/dependencies")["versions"]
         _as(api, unfiltered, unfiltered)
         if not restart:
-            assert_ranked_allowed()
+            check_unfiltered()
             assert "brief" in api.get(origin + "?fields=body,_artifacts")["_artifacts"]
             assert api.get(origin_report)["versions"]
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -1309,13 +1414,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             api.request_raw("GET", "/tables/ranked_inputs/documents/other").status_code
             == 404
         )
-        visible = api.get(base + "?fields=body,_artifacts")
-        assert visible["body"] == "public descendant"
-        assert "digest" not in visible.get("_artifacts", {})
-        assert (
-            api.request_raw("GET", base + "/artifacts/digest/dependencies").status_code
-            == 404
-        )
+        assert_digest_hidden()
         original_visible = api.get(origin + "?fields=body,_artifacts")
         assert original_visible["body"] == "ranked source"
         assert "brief" not in original_visible.get("_artifacts", {})
@@ -1325,7 +1424,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     removed = api.request_raw("DELETE", warmed_reader_filter)
     assert removed.status_code in (200, 204), removed.text
     _as(api, unfiltered, unfiltered)
-    assert_ranked_allowed()
+    check_unfiltered()
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -1863,10 +1962,10 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
 
 
 def test_context_sources_honor_auth_and_row_policies(
-    stateful_auth_api: AuthApi,  # noqa: F811 - imported pytest fixture
+    derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
-    api = stateful_auth_api
+    api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("orgs", {"num_shards": NUM_SHARDS})
     api.create_table("people", {"num_shards": NUM_SHARDS})
