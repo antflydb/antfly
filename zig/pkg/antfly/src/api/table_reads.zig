@@ -10554,7 +10554,7 @@ fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest)
         if (!db_mod.DB.RankedStatement.supportsReductionPage(req)) return null;
         const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
         defer query_api.freeAggregationRequests(alloc, requests);
-        if (!db_mod.aggregations.supportsStatementRows(requests)) return null;
+        if (!db_mod.aggregations.supportsStatementDomain(requests, true)) return null;
         shard.limit = aggregationFullResultBudget();
         shard.include_stored = true;
         shard.include_all_fields = true;
@@ -10608,7 +10608,23 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
     errdefer merged.deinit();
     if (aggregate) {
         if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
-        try applyAggregationResults(alloc, req, merged, .{}, meta);
+        const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
+        defer query_api.freeAggregationRequests(alloc, requests);
+        if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null)
+            meta.aggregation_execution = "scan";
+        // Borrow the same local domains used for scoring. Acquiring
+        // fresh readers here would observe writes made after capture.
+        const background = !db_mod.aggregations.supportsStatementRows(requests);
+        const domains = try alloc.alloc(db_mod.aggregations.StatementText, if (background) group_ids.len else 0);
+        defer alloc.free(domains);
+        for (domains, 0..) |*domain, i| {
+            try checkQueryDeadline(req);
+            domain.* = try (try ranked.reader(group_ids[i])).backgroundDomain();
+        }
+        meta.aggregation_results = try db_mod.aggregations.reduceStatementRows(alloc, requests, merged, .{
+            .statement_texts = domains,
+            .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+        });
         try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
         try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
     }

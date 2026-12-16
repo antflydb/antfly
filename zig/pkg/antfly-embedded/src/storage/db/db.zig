@@ -60875,15 +60875,23 @@ pub const DB = struct {
                 result.total_hits = collected.?.total_hits;
                 result.total_hits_relation = collected.?.total_hits_relation;
             }
-            try reduce(requests, scoped, collected orelse result.*, self.aggregationContext(scoped), result);
+            const domain = [_]aggregations_mod.StatementText{self.backgroundReader(scoped)};
+            try reduce(requests, scoped, collected orelse result.*, self.aggregationContext(&domain), result);
         }
 
-        fn aggregationContext(self: *TextStatement, scoped: types.SearchRequest) aggregations_mod.Context {
+        fn backgroundReader(self: *TextStatement, scoped: types.SearchRequest) aggregations_mod.StatementText {
+            return .{
+                .snapshot = self.source.snapshot,
+                .analysis = &self.source.text_analysis,
+                .scope = if (scoped.resolved_doc_filter) |raw| @ptrCast(@alignCast(raw)) else null,
+            };
+        }
+
+        fn aggregationContext(self: *TextStatement, domain: *const [1]aggregations_mod.StatementText) aggregations_mod.Context {
             return .{
                 .identity_read_generation = self.generation,
                 .text_analysis = &self.source.text_analysis,
-                .statement_text = if (self.asset == null) self.source.snapshot else null,
-                .statement_scope = if (scoped.resolved_doc_filter) |raw| @ptrCast(@alignCast(raw)) else null,
+                .statement_texts = if (self.asset == null) domain else &.{},
             };
         }
 
@@ -61151,6 +61159,13 @@ pub const DB = struct {
                     .load_artifacts = loader.reject,
                 });
             }
+        }
+
+        /// Valid only until this statement is released by the coordinator.
+        pub fn backgroundDomain(statement: *@This()) !aggregations_mod.StatementText {
+            if (statement.reader.asset != null) return error.UnsupportedQueryRequest;
+            const scoped = try statement.scopedRequest(true);
+            return statement.reader.backgroundReader(scoped);
         }
 
         pub fn textStats(statement: *@This(), a: Allocator) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
@@ -61421,7 +61436,8 @@ pub const DB = struct {
             if (metrics_only) {
                 const plan = @import("../../api/aggregation_plan.zig");
                 try plan.requireCompleteAggregationFullResult(selection, result, "count");
-                try TextStatement.reduce(aggregates, scoped, result, reader.aggregationContext(scoped), &result);
+                const domain = [_]aggregations_mod.StatementText{reader.backgroundReader(scoped)};
+                try TextStatement.reduce(aggregates, scoped, result, reader.aggregationContext(&domain), &result);
                 try db_query_search.pageCapturedWindow(&result, 0, 0);
             } else {
                 try reader.aggregate(aggregates, scoped, term, execution, window, &result);

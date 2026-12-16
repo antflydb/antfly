@@ -82,6 +82,13 @@ pub fn cloneSearchAggregationResultLabelsDeep(alloc: Allocator, result: *SearchA
 
 pub const containsDateHistogram = contract.containsDateHistogram;
 
+/// A borrowed domain. Each participant has its own ordinal space.
+pub const StatementText = struct {
+    snapshot: *const @import("../../index.zig").IndexSnapshot,
+    scope: ?*const doc_set.ResolvedDocFilter = null,
+    analysis: ?*const introducer_mod.TextAnalysisConfig = null,
+};
+
 pub const Context = struct {
     histogram_output_budget: ?*contract.HistogramOutputBudget = null,
     /// Scoped to one histogram; nested histograms establish their own reservation.
@@ -93,8 +100,7 @@ pub const Context = struct {
     doc_store: ?*docstore_mod.DocStore = null,
     full_text_index_name: ?[]const u8 = null,
     /// Borrowed from the ranked statement through the final nested bucket.
-    statement_text: ?*const @import("../../index.zig").IndexSnapshot = null,
-    statement_scope: ?*const doc_set.ResolvedDocFilter = null,
+    statement_texts: []const StatementText = &.{},
     algebraic_index_name: ?[]const u8 = null,
     algebraic_scope: AlgebraicScope = .disabled,
     algebraic_available: bool = false,
@@ -191,7 +197,7 @@ pub fn supportsStatementDomain(requests: []const SearchAggregationRequest, text:
 /// Result labels must survive release of the request arena. Keep ownership
 /// transfer and cleanup identical for embedded and Lake statements.
 pub fn reduceStatementRows(alloc: Allocator, requests: []const SearchAggregationRequest, rows: types.SearchResult, ctx: Context) ![]SearchAggregationResult {
-    if (!supportsStatementDomain(requests, ctx.statement_text != null)) return error.UnsupportedQueryRequest;
+    if (!supportsStatementDomain(requests, ctx.statement_texts.len != 0)) return error.UnsupportedQueryRequest;
     const results = try computeSearchAggregations(alloc, requests, rows, ctx);
     errdefer deinitResults(alloc, results);
     for (results) |*result| {
@@ -7387,10 +7393,10 @@ fn computeSignificantTermsAggregation(
     const size: usize = @intCast(if (request.size > 0) request.size else 10);
     const candidate_limit = try significantTermsCandidateLimit(size);
     const manager = ctx.index_manager;
-    if (ctx.statement_text != null and (manager != null or ctx.distributed_text_stats.len != 0 or ctx.distributed_background_text_stats.len != 0))
+    if (ctx.statement_texts.len != 0 and (manager != null or ctx.distributed_text_stats.len != 0 or ctx.distributed_background_text_stats.len != 0))
         return error.UnsupportedAggregation;
     // Even an implicit whole-index background must obey statement visibility.
-    const background: ?BackgroundQuery = if (ctx.statement_scope != null and request.background_query == null)
+    const background: ?BackgroundQuery = if ((ctx.statement_texts.len > 1 or (ctx.statement_texts.len == 1 and ctx.statement_texts[0].scope != null)) and request.background_query == null)
         .{ .match_all = {} }
     else
         request.background_query;
@@ -7409,7 +7415,7 @@ fn computeSignificantTermsAggregation(
     else
         null;
     defer if (text_lease) |*lease| lease.deinit();
-    const snapshot: ?*const @import("../../index.zig").IndexSnapshot = if (text_lease) |*lease| lease.snapshot else ctx.statement_text;
+    const snapshot: ?*const @import("../../index.zig").IndexSnapshot = if (text_lease) |*lease| lease.snapshot else if (ctx.statement_texts.len != 0) ctx.statement_texts[0].snapshot else null;
     const field_analyzer = if (text_lease) |*lease|
         lease.analyzerForField(request.field) orelse return error.InvalidIndexConfig
     else
@@ -7492,7 +7498,8 @@ fn computeSignificantTermsAggregation(
 
     if (background) |background_query| {
         if (distributed_background_stats == null) {
-            const snap = snapshot orelse return error.UnsupportedAggregation;
+            const single = [_]StatementText{.{ .snapshot = snapshot orelse return error.UnsupportedAggregation }};
+            const domains = if (ctx.statement_texts.len != 0) ctx.statement_texts else &single;
             const background_analyzer: ?*const analysis_mod.Analyzer = switch (background_query) {
                 .match => |match| if (text_lease) |*lease|
                     lease.analyzerForField(match.field) orelse return error.InvalidIndexConfig
@@ -7500,39 +7507,46 @@ fn computeSignificantTermsAggregation(
                     try aggregationAnalyzerForField(ctx, match.field),
                 else => null,
             };
-            var background_docs = try executeBackgroundQueryBitmap(
-                alloc,
-                snap,
-                background_query,
-                background_analyzer,
-            );
-            defer background_docs.deinit();
-            if (ctx.statement_scope) |scope| {
-                if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys)
-                    return error.UnsupportedAggregation;
-                const Membership = struct {
-                    filter: *const doc_set.ResolvedDocFilter,
-                    pub fn contains(self: @This(), ordinal: u32) bool {
-                        return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
-                    }
-                };
-                var visible = try snap.tryDocNumBitmapForOrdinalMembershipWithCoverageAlloc(alloc, Membership{ .filter = scope }, ctx.control, true) orelse return error.UnsupportedAggregation;
-                defer visible.deinit();
-                background_docs.andWith(&visible);
-            }
-            background_doc_count = @intCast(background_docs.cardinality());
-
-            var foreground_it = foreground.keyIterator();
-            while (foreground_it.next()) |term_ptr| {
+            // Consume one local bitmap at a time. Aggregate counts, never
+            // ordinal IDs, before computing a single global significance score.
+            background_doc_count = 0;
+            for (domains) |domain| {
                 try ctx.control.check();
-                const term = term_ptr.*;
-                if ((foreground.get(term) orelse 0) < min_doc_count) continue;
-                const count = try snap.countFilterIntersection(alloc, .{ .term = .{
-                    .field = request.field,
-                    .term = term,
-                } }, &background_docs);
-                const slot = try insertOwnedTerm(i64, alloc, &background_counts, term, 0);
-                slot.* = @intCast(count);
+                const snap = domain.snapshot;
+                var background_docs = try executeBackgroundQueryBitmap(
+                    alloc,
+                    snap,
+                    background_query,
+                    background_analyzer,
+                );
+                defer background_docs.deinit();
+                if (domain.scope) |scope| {
+                    if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys)
+                        return error.UnsupportedAggregation;
+                    const Membership = struct {
+                        filter: *const doc_set.ResolvedDocFilter,
+                        pub fn contains(self: @This(), ordinal: u32) bool {
+                            return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
+                        }
+                    };
+                    var visible = try snap.tryDocNumBitmapForOrdinalMembershipWithCoverageAlloc(alloc, Membership{ .filter = scope }, ctx.control, true) orelse return error.UnsupportedAggregation;
+                    defer visible.deinit();
+                    background_docs.andWith(&visible);
+                }
+                background_doc_count += @intCast(background_docs.cardinality());
+
+                var foreground_it = foreground.keyIterator();
+                while (foreground_it.next()) |term_ptr| {
+                    try ctx.control.check();
+                    const term = term_ptr.*;
+                    if ((foreground.get(term) orelse 0) < min_doc_count) continue;
+                    const count = try snap.countFilterIntersection(alloc, .{ .term = .{
+                        .field = request.field,
+                        .term = term,
+                    } }, &background_docs);
+                    const slot = try insertOwnedTerm(i64, alloc, &background_counts, term, 0);
+                    slot.* += @intCast(count);
+                }
             }
         }
     }
@@ -7692,7 +7706,17 @@ pub fn significantTermsCandidateLimit(size: usize) !usize {
 }
 
 fn aggregationAnalyzerForField(ctx: Context, field: []const u8) !*const analysis_mod.Analyzer {
-    const cfg = ctx.text_analysis orelse return &analysis_mod.default_analyzer;
+    if (ctx.statement_texts.len == 0) return analyzerForConfig(ctx.text_analysis, field);
+    const first = try analyzerForConfig(ctx.statement_texts[0].analysis, field);
+    for (ctx.statement_texts[1..]) |domain| {
+        try ctx.control.check();
+        if (try analyzerForConfig(domain.analysis, field) != first) return error.InvalidIndexConfig;
+    }
+    return first;
+}
+
+fn analyzerForConfig(config: ?*const introducer_mod.TextAnalysisConfig, field: []const u8) !*const analysis_mod.Analyzer {
+    const cfg = config orelse return &analysis_mod.default_analyzer;
     var analyzer_name: ?[]const u8 = null;
     for (cfg.field_analyzers) |item| {
         if (!std.mem.eql(u8, item.field_name, field)) continue;
