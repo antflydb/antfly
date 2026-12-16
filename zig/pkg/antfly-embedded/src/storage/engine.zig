@@ -568,7 +568,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 44 carries checkpointed repair progress across the storage engine.
 /// Version 45 adds optional, combined LSM status sampling.
 /// Version 48 binds ranked readers to the captured physical key range.
-pub const descriptor_version: u32 = 50;
+/// Version 51 adds temporal reduction to the pinned statement callback table.
+pub const descriptor_version: u32 = 51;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

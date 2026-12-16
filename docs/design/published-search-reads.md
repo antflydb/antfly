@@ -87,6 +87,50 @@ request deadline or five seconds. Execution is never retried. The Python
 negative control checks all 4,094 proper nonempty prefix subsets for
 each of the two alternating write sizes on both branches.
 
+### Cross-shard review and open gates
+
+The first main public binary with the kernel temporal callback (before
+standalone admission) returned two torn hourly distributions in 117 plain
+four-shard reads. Both preserved mass. Profile output identified the
+legacy scan path. The indexed writer separately returned HTTP 202
+`committed_pending`. Do not replay a committed stateless batch. Keep
+this outcome distinct from an HTTP 503 or a proven mixed read.
+
+The bounded 16-shard run produced 56 materialized responses, 22 HTTP
+422s and two HTTP 503s. The backfill and both single-shard controls
+passed. Replaying the four-shard quiet request against this same binary
+with a mandatory shard-observation check failed with
+`missing_shard_proof`. These are pre-fix observations. The subsequent
+standalone routing edits and v0.3.x server have not been qualified.
+
+- [ ] Verify standalone routing on both branches. A non-replicated local
+  owner has no frozen Raft proof. Admit a local cohort only under explicit
+  standalone ownership and validate every range. Keep remote admission
+  dependent on the frozen proof. Require a publication and freshness
+  observation for every shard, including empty ranges.
+- [ ] Remove remaining fresh reads from fallback. The pinned reduction
+  must consume only the cohort's rows, or use its temporal partials and
+  fold. Outside that path, `tryApplyTemporalOwnerAggregations` calls the
+  first owner again. Provisioned and hosted full-result reruns can reopen
+  storage with only an identity generation. The bound path without a
+  lease also uses a new barriered search. An identity generation can
+  survive an overwrite, so it cannot certify content consistency. Require
+  an explicit decline before execution and select an exact pinned scan
+  across all owners if any materialization is unavailable. For unsupported
+  shapes without a safe scan, return an explicit unavailable result.
+- [ ] Close the cold-frontier gap. The current ring can reject a valid
+  previously unseen vector and the admission wait only bounds that
+  failure. Never treat matching maxima, per-shard freshness or separate
+  successful observations as proof of simultaneous visibility. Capture
+  an exact target vector while the existing primary fences overlap and
+  transaction debt is clear. Use that vector to request compatible native
+  readers at those exact revisions. Allow replay to advance independently
+  after releasing the fences. Coalesce outstanding targets, charge the
+  native retention budget and reacquire the entire vector if any owner
+  loses the target. Test a cold coordinator, skewed replay, replacement
+  and restart, plus a permanently paused owner. No query-history cache
+  or separate application snapshot should be required for correctness.
+
 ### Fenced primary history
 
 The routing generation now witnesses primary vectors independently of

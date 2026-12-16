@@ -3545,6 +3545,9 @@ pub const ProvisionedTableReadSource = struct {
             state.* = .{ .alloc = a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .consistency = consistency };
             ready += 1;
             if (route == .remote) {
+                // A local-only capability must never issue remote tokens.
+                if (self.local_read_source) |source| if (source.standalone_statement_owner and !source.remote_statement_fences_safe)
+                    return error.SqlStatementSnapshotRequired;
                 if (encoded == null) encoded = try local_query_contract.encodeQueryRequestWithGraphWireMode(a, req, false, true, true);
                 state.encoded = encoded.?;
             }
@@ -4514,6 +4517,7 @@ pub const ProvisionedTableReadSource = struct {
             .ptr = self,
             .opening_observer = if (self.local_read_source) |local| local.opening_observer else null,
             .strict_read_index_absence = if (self.local_read_source) |local| local.strict_read_index_absence else !control_only_storage_sources,
+            .standalone_statement_owner = if (self.local_read_source) |local| local.standalone_statement_owner else false,
             .remote_statement_fences_safe = if (self.local_read_source) |local| local.remote_statement_fences_safe else false,
             .supports_sql_range_guards = true,
             // Both alternatives have static lifetime. A runtime conditional
@@ -5371,7 +5375,7 @@ pub const ProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
         const local = origin.local_read_source orelse return null;
-        if (!local.remote_statement_fences_safe or span.group_ids.len < 2 or
+        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or span.group_ids.len < 2 or
             req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
             req.field_projection_json.len != 0 or
             req.include_stored != (req.include_all_fields or req.fields.len != 0)) return null;

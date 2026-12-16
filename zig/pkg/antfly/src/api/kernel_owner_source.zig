@@ -1562,6 +1562,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
     /// Selected once by the hosting runtime before any owner is opened.
+    standalone_snapshot_owner: bool = false,
     online_source_authority: @import("antfly_local_sources").storage_db_online_source_contract.Authority = .raft,
     row_policy_authority_secret: ?[]const u8 = null,
     row_policy_authority_issuer: ?[]const u8 = null,
@@ -2299,6 +2300,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .opening_observer = .{ .ptr = self, .sample = openingGroups },
             .ptr = self,
             .strict_read_index_absence = true,
+            .standalone_statement_owner = self.standalone_snapshot_owner,
             .remote_statement_fences_safe = self.read_safety_barrier.vtable.capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
             .supports_sql_range_guards = true,
             .vtable = &.{
@@ -7089,7 +7091,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.RankedInput) !RoutedRankedRead.Read {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (input.table_id != self.route.table_id or !std.mem.eql(u8, input.table, self.table)) return error.CatalogGenerationChanged;
-            const proof = self.frozen_proof orelse return error.SqlStatementSnapshotRequired;
+            const proof = self.frozen_proof;
+            if (proof == null and !self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
             try validate(self);
             const native = try self.native.captureRanked(alloc, input);
             errdefer native.deinit();
@@ -7106,7 +7109,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .frozen_proof = proof };
             return .{
                 .ptr = retained,
-                .vtable = &.{ .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .release = RoutedRankedRead.close },
+                .vtable = &.{ .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close },
                 .read_revision = native.read_revision,
                 .target_revision = native.target_revision,
                 .identity_generation = native.identity_generation,
@@ -7234,10 +7237,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         table: []u8,
         cancellation: ?db_types.CancellationToken,
         deadline_ns: ?u64,
-        frozen_proof: read_gate.ReadSafetyBarrier.FrozenProof,
+        frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof,
 
         fn check(self: *@This()) !void {
-            try RoutedStatementSnapshot.checkAuthority(self);
+            if (self.cancellation) |token| try token.check();
+            if (self.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+            try self.source.validateRoutedRead(self.alloc, self.route, self.group, self.table);
+            if (self.frozen_proof) |proof| {
+                const verify = self.source.read_safety_barrier.vtable.validate_frozen orelse return error.SqlStatementSnapshotRequired;
+                try verify(self.source.read_safety_barrier.ptr, self.group, proof, self.deadline_ns, self.cancellation orelse .none);
+            } else if (!self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
         }
         fn validate(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -7256,6 +7265,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             errdefer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, values);
             try self.check();
             return values;
+        }
+        fn temporal(raw: *anyopaque, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            const result = try self.native.temporalReduce(a, shards);
+            errdefer a.free(result);
+            try self.check();
+            return result;
         }
         fn search(raw: *anyopaque, a: std.mem.Allocator, lists: []const Read.Stats) !db_types.SearchResult {
             const self: *@This() = @ptrCast(@alignCast(raw));

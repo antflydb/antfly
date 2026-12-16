@@ -154,6 +154,23 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             return (f"query_{result['status']}",)
         total = result["hits"]["total"]
         errors = []
+        if shards > 1:
+            # An exact answer on quiet data can hide a route that skipped
+            # statement acquisition. Require one owner proof per shard.
+            observations = result.get("shard_reads") or []
+            groups = {item["group_id"] for item in observations}
+            if len(groups) != shards or len(observations) != shards:
+                errors.append("missing_shard_proof")
+            for item in observations:
+                observed = item["consistency"]
+                freshness = item["freshness"]
+                if (
+                    observed["mode"] != "published"
+                    or observed["read_revision"] > freshness["target_revision"]
+                    or freshness["caught_up"]
+                    != (observed["read_revision"] == freshness["target_revision"])
+                ):
+                    errors.append("invalid_shard_proof")
         if total["relation"] != "exact" or total["value"] != n:
             errors.append("inexact_total")
         for key in keys:
