@@ -13,7 +13,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [ ] Cover multiple vector lists, multiple text indexes, grouped members, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [ ] Verify candidate limits, allocation failures and cleanup of partially built results. Extend count-only coverage to vector and hybrid requests.
-- [ ] Verify implicit and explicit public responses across the Lite C API, bound, hosted and provisioned routes. Prove shard and Lake reductions use compatible frontiers.
+- [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
+- [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
 ### Native statement ownership
@@ -153,6 +154,12 @@ Both branches passed 33 embedded cases. The focused index runs passed 40 tests o
 When narrowing a retained request to one physical group, validate the contiguous partition and selected slot before dropping the logical range list. Every slot uses the same generation identity format. Old namespace-based covers and explicit generation IDs are distinct formats. Two isolated contract tests per branch include a regression where narrowing previously discarded evidence of a gap.
 
 Lake uses the prepared statement for domain collection, preserves the response page’s delivery state, and hydrates unique metric inputs at the selected manifest and WAL boundary. Nested background statistics, significant terms and joins require additional readers and remain unsupported. Three cases passed 30 iterations on each branch. They exercise the archive boundary, a real WAL-backed text rank and hydrate pass, and a simulated hybrid component union. End-to-end distributed ranked reductions remain open. A list of shard identity generations alone cannot establish the primary and index versions used by a later pass.
+
+### Local protocol checks
+
+The bound response matrix passed for implicit and explicit requests on both branches. Run `zig build antfly-api-aggregation-test -Dstrip=true -j2` in `zig`. The four suites ran 20 cases per branch. The primary page contains one hit with a sum of 5, the hybrid sum is 105 and the vector-only sum is 100. Count-only text returns the same sum as the primary query with no hits.
+
+The physical Lite C ABI regression passed 50 times per branch with no leaks. Build with `zig build capi-contract-owner-test-build -Dstrip=true -j1` and run `./zig-out/bin/capi-contract-owner-tests --test-filter 'complete aggregates on Lite'`. A public request during stalled replay returned the previous sum after a value changed from 2 to 88 and reported lag. The local statement chooses its compatible identity. Remote leases and unsupported implicit reductions retain stamped admission.
 
 ## Source-scoped scalar assets
 
