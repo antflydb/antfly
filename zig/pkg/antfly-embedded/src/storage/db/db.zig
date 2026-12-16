@@ -55337,7 +55337,7 @@ pub const DB = struct {
             return .{ .request = snapshot_req, .result = result };
         }
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
-            const text_read = req.full_text != null or req.full_text_queries.len != 0 or db_query_search.simpleTextQuery(req.query) != null;
+            const text_read = db_query_search.hasStatementText(req);
             if (req.read_mode == null and req.minimum_revision == null and text_read) {
                 // Legacy shapes keep their existing executor. Once the
                 // statement shape is admitted, missing visibility must never

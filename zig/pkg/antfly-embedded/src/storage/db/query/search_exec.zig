@@ -16306,30 +16306,8 @@ fn returnModeRequiresUnitGrouping(return_mode: types.ReturnMode) bool {
     return return_mode == .unit or return_mode == .unit_with_chunks;
 }
 
-/// Shared conversion for the locked dispatcher and the statement reader.
-pub fn simpleTextQuery(query: types.Query) ?types.TextQuery {
-    return switch (query) {
-        .phrase => |phrase| .{ .phrase = .{
-            .field = phrase.field,
-            .terms = phrase.terms,
-            .max_edits = phrase.max_edits,
-            .auto_fuzzy = phrase.auto_fuzzy,
-            .boost = phrase.boost,
-        } },
-        .term => |term| .{ .term = .{
-            .field = term.field,
-            .term = term.term,
-            .boost = term.boost,
-        } },
-        .match => |match| .{ .match = .{
-            .field = match.field,
-            .text = match.text,
-            .analyzer = match.analyzer,
-            .boost = match.boost,
-        } },
-        else => null,
-    };
-}
+pub const simpleTextQuery = control_contract.simpleTextQuery;
+pub const hasStatementText = control_contract.hasStatementText;
 
 pub fn searchText(
     alloc: Allocator,
