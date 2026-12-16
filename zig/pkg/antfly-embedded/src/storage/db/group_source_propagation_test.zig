@@ -56,6 +56,52 @@ const Txn = struct {
         _ = self.values.remove(selected);
     }
 };
+test "grouped sources production recognizes delivery after a source replica changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var txn = Txn{ .a = a };
+    const definition = index.Definition{ .table_incarnation = 5, .configuration = groups.digest("turns") };
+    const group = state.Group{ .definition = definition, .key = "thread" };
+    const owner = state.Owner{ .namespace = @splat(1), .incarnation = 8 };
+    const original: index.Invalidation = .{
+        .definition = definition,
+        .partition = .{ .group = group.key, .segment = "turn", .cell = 0 },
+        .document = "source",
+        .source_revision = 26,
+        .since_sequence = 5,
+        .through_sequence = 5,
+        .ordinal = 1,
+        .delivered = true,
+        .delivery_revision = 27,
+    };
+    try propagation.advance(a, &txn, owner, original, 0);
+    const enrolled = (try propagation.currentProgress(a, &txn, owner, original)).?;
+
+    var replay = original;
+    replay.since_sequence = 3;
+    replay.through_sequence = 3;
+    replay.delivered = false;
+    replay.delivery_revision = 0;
+    const observed = (try propagation.currentProgress(a, &txn, owner, replay)).?;
+    try std.testing.expectEqualDeep(enrolled, observed);
+    try propagation.advance(a, &txn, owner, replay, 0);
+    try std.testing.expectEqual(@as(u64, 1), (try state.currentHead(a, &txn, group)).revision);
+
+    replay.ordinal = 2;
+    try std.testing.expect((try propagation.currentProgress(a, &txn, owner, replay)) == null);
+    try std.testing.expectError(error.EnrichmentSourceChanged, propagation.advance(a, &txn, owner, replay, 0));
+
+    // A catalog written before logical receipts keeps its exact enrollment
+    // digest. It still recognizes the same authenticated source revision.
+    const receipt_id = groups.digest(try std.json.Stringify.valueAlloc(a, .{ owner, original.document, original.partition }, .{}));
+    try txn.delete(try state.metadataKey(a, group, 15, &receipt_id));
+    replay.ordinal = original.ordinal;
+    try std.testing.expectEqualDeep(enrolled, (try propagation.currentProgress(a, &txn, owner, replay)).?);
+    try propagation.advance(a, &txn, owner, replay, 0);
+    try std.testing.expectEqual(@as(u64, 1), (try state.currentHead(a, &txn, group)).revision);
+}
+
 test "original group event pages an entire causal horizon without transitive cascade or future starvation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -259,7 +259,17 @@ pub fn eventDigest(a: A, event: Invalidation) !Digest {
     var logical = event;
     logical.delivered = false;
     logical.delivery_revision = 0;
-    return groups.digest(try std.json.Stringify.valueAlloc(a, logical, .{}));
+    const bytes = try std.json.Stringify.valueAlloc(a, logical, .{});
+    defer a.free(bytes);
+    return groups.digest(bytes);
+}
+/// Source replay positions can differ between replicas of the same shard.
+/// They fence source visibility and never identify a coordinator enrollment.
+pub fn logicalEventDigest(a: A, event: Invalidation) !Digest {
+    var logical = event;
+    logical.since_sequence = 0;
+    logical.through_sequence = 0;
+    return eventDigest(a, logical);
 }
 pub fn setDelivery(a: A, txn: anytype, key: []const u8, observed: []const u8, delivered: bool) !bool {
     const current = (try optional(txn, key)) orelse return false;
