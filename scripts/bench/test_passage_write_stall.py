@@ -266,6 +266,20 @@ class SourceProfileTest(unittest.TestCase):
 
 
 class WarmTest(unittest.TestCase):
+    def test_catalog_profile_keeps_retries_and_rejects_incomplete_pairs(self):
+        from passage_write_stall import source_catalog_profile
+
+        start = "antfly_stall_phase batch=3 phase=source_prepare at_ns=5"
+        end = "antfly_stall_phase batch=3 phase=source_reserve at_ns=1000005"
+        catalog = "antfly_bench_source_catalog base_filter=true segments=2 shards=4 filter_bytes=64 prepare_ns=45"
+        record = source_catalog_profile([catalog, start, end, start, end])
+        self.assertEqual(record["catalogs"][0]["filter_bytes"], 64)
+        self.assertEqual(record["attempts"], 2)
+        self.assertEqual(record["incomplete"], 0)
+        self.assertEqual(record["preparation_ms"]["max"], 1)
+        for lines in ([start], [end], [start, start, end], [catalog[:-2]]):
+            self.assertEqual(source_catalog_profile(lines)["incomplete"], 1)
+
     def test_hot_rows_require_actual_resident_scans(self):
         from passage_write_stall import row_cache, check_row_cache
 

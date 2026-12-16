@@ -188,6 +188,7 @@ pub const Store = struct {
     last_copy_ns: u64 = 0,
     rescue_reappends: bool = false,
     shared_catalog: bool = false,
+    source_base_filter: bool = false,
     independent_scan: bool = false,
     incremental_inventory: bool = false,
     delta_inventory: bool = false,
@@ -557,7 +558,19 @@ pub const Store = struct {
         // every segment's metadata for each bounded batch makes lease creation
         // grow with the entire table instead of the requested vectors.
         if (self.shared_catalog or self.usesPublishedReads()) {
-            try opened.prepareSourceSegmentCatalog(if (opened == &self.opened) null else &self.opened);
+            const measure = opened.shared_catalog == null and opened.readers.len != 0 and experimentEnabled("ANTFLY_BENCH_METRICS");
+            const started = if (measure) time.monotonicNs() else 0;
+            try opened.prepareSourceCatalogWithBase(if (opened == &self.opened) null else &self.opened, self.source_base_filter);
+            if (measure) {
+                const elapsed = time.monotonicNs() -| started;
+                const filter_bytes = if (opened.shared_catalog) |catalog|
+                    if (catalog.membership) |membership| membership.bytes() else 0
+                else
+                    0;
+                std.log.info("antfly_bench_source_catalog base_filter={} segments={} shards={} filter_bytes={} prepare_ns={}", .{
+                    self.source_base_filter, opened.readers.len, if (opened.store.manifest) |m| m.shard_count else 0, filter_bytes, elapsed,
+                });
+            }
         }
         // Even without published readers, the first writer needs a successor.
         try opened.shareRecoveredWal();
@@ -1351,6 +1364,7 @@ pub const Store = struct {
             self.publishReadView(try self.prepareReadPublication(&self.opened));
             return;
         }
+        self.source_base_filter = experimentEnabled("ANTFLY_EXPERIMENT_SOURCE_BASE_FILTER");
         self.unlocked_checkpoint = experimentEnabled("ANTFLY_SOURCE_VECTOR_UNLOCKED_CHECKPOINT");
         self.positional_batch_reads = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_POSITIONAL_BATCH_READS", true);
         self.coalesce_directory = experimentEnabled("ANTFLY_SOURCE_VECTOR_COALESCE_DIRECTORY");
