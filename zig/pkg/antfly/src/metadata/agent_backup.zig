@@ -165,17 +165,8 @@ pub const Package = struct {
         members: [job_voter_count]u64,
         commands: []const u8,
 
-        pub const Command = struct { request: u128, bytes: []const u8 };
-
-        pub fn next(bytes: *[]const u8) !?Command {
-            if (bytes.len == 0) return null;
-            if (bytes.len < 20) return error.InvalidAgentBackup;
-            const request = std.mem.readInt(u128, bytes.*[0..16], .big);
-            const len = std.mem.readInt(u32, bytes.*[16..20], .big);
-            if (len > bytes.len - 20) return error.InvalidAgentBackup;
-            const command = bytes.*[20..][0..len];
-            bytes.* = bytes.*[20 + @as(usize, len) ..];
-            return .{ .request = request, .bytes = command };
+        pub fn next(bytes: *[]const u8) !?qp.BackupCommand {
+            return qp.BackupCommand.next(bytes) catch return error.InvalidAgentBackup;
         }
 
         fn open(bytes: []const u8, index: u64, prefix: [32]u8) !JobHistory {
@@ -192,7 +183,7 @@ pub const Package = struct {
             var hash: [32]u8 = @splat(0);
             for (0..index) |_| {
                 const command = (try next(&remaining)) orelse return error.InvalidAgentBackup;
-                hash = qp.membership.extend(hash, 1, qp.commandDigest(command.request, command.bytes));
+                hash = qp.membership.extend(hash, 1, command.digest());
             }
             if (remaining.len != 0 or !std.meta.eql(hash, prefix)) return error.InvalidAgentBackup;
             return .{ .members = members, .commands = commands };
@@ -457,8 +448,7 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     defer jobs_log.deinit();
     commands = history.commands;
     while (try Package.JobHistory.next(&commands)) |command| {
-        const digest = qp.commandDigest(command.request, command.bytes);
-        try jobs_log.catchUp(node, try jobs_log.slot(jobs_log.committed + 1), digest, command.request, command.bytes);
+        try jobs_log.catchUp(node, try jobs_log.slot(jobs_log.committed + 1), command.digest(), command.request, command.bytes);
     }
     if (jobs_log.committed != package.jobs.index or !std.meta.eql(try jobs_log.prefixHash(jobs_log.committed), package.jobs.prefix))
         return error.WrongApplicationHistory;

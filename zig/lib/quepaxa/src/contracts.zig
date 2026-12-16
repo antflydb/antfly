@@ -1453,6 +1453,60 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     }
 }
 
+test "command backup preserves opaque, slot-bound and windowed decisions" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{
+        .node = 1,
+        .group = 7,
+        .epoch = 1,
+        .members = .{ 1, 2, 3 },
+        .application = 42,
+        .ordered_membership = true,
+        .incarnation = @splat(19),
+    };
+    var source_wal: TestWal = .{ .allocator = a };
+    defer source_wal.deinit();
+    var source = try Log.create(a, &source_wal, config);
+    defer source.deinit();
+    const request = Log.windowedRequest(2, 9);
+    const slot_request = Log.slotBoundRequest(2, 10);
+    try source.catchUp(2, try source.slot(1), Log.digest(request, "opaque"), request, "opaque");
+    try source.catchUp(2, try source.slot(2), Log.slotBoundDigest(slot_request, "slot"), slot_request, "slot");
+    try source.catchUp(2, try source.slot(3), Log.windowedDigest(request, "windowed"), request, "windowed");
+    const pin = try source.pinVoterRewrite(null);
+    const limit = 3 * qp.BackupCommand.header_size + "opaqueslotwindowed".len;
+    var backup: std.Io.Writer.Allocating = .init(a);
+    defer backup.deinit();
+    try std.testing.expectEqual(limit, try pin.writeCommittedCommands(a, &backup.writer, limit));
+    try std.testing.expectEqual(request, std.mem.readInt(u128, backup.written()[0..16], .big));
+    try std.testing.expectEqual("opaque".len, std.mem.readInt(u32, backup.written()[16..20], .big));
+
+    var restored_wal: TestWal = .{ .allocator = a };
+    defer restored_wal.deinit();
+    var restored_config = config;
+    restored_config.node = 2;
+    var restored = try Log.create(a, &restored_wal, restored_config);
+    defer restored.deinit();
+    var records: []const u8 = backup.written();
+    for ([_]qp.BackupCommand.Kind{ .command, .slot_bound, .windowed }, 1..) |kind, index| {
+        const record = (try qp.BackupCommand.next(&records)).?;
+        try std.testing.expectEqual(kind, record.kind);
+        try restored.catchUp(2, try restored.slot(index), record.digest(), record.request, record.bytes);
+        try std.testing.expectEqual(try source.prefixHash(index), try restored.prefixHash(index));
+    }
+    try std.testing.expectEqual(null, try qp.BackupCommand.next(&records));
+    try std.testing.expectEqual(@as(?u64, 1), try restored.receipt(request, Log.digest(request, "opaque")));
+    try std.testing.expect(try restored.matchesCommittedSlotBound(2, Log.slotBoundDigest(slot_request, "slot")));
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = 3, .value = Log.windowedDigest(request, "windowed") }, (try restored.committedWindowedRequest(request)).?);
+
+    var first_header = backup.written()[0..qp.BackupCommand.header_size].*;
+    var invalid: []const u8 = &first_header;
+    try std.testing.expectError(error.InvalidBackupCommand, qp.BackupCommand.next(&invalid));
+    first_header[16] |= 0xc0;
+    try std.testing.expectError(error.InvalidBackupCommand, qp.BackupCommand.next(&invalid));
+}
+
 test "windowed commands recheck the ordered slot and survive cold compaction" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, TestWal);

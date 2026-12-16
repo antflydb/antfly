@@ -25,6 +25,7 @@ pub const wire = @import("wire.zig");
 pub const testing = @import("testing.zig");
 pub const ReplicaLog = @import("replica_log.zig").ReplicaLog;
 pub const WalStore = @import("wal_store.zig").WalStore;
+pub const BackupCommand = @import("backup.zig").Command;
 
 pub fn commandDigest(request: u128, data: []const u8) u256 {
     var id: [16]u8 = undefined;
@@ -35,6 +36,26 @@ pub fn commandDigest(request: u128, data: []const u8) u256 {
     var result: [32]u8 = undefined;
     hash.final(&result);
     return std.mem.readInt(u256, &result, .big);
+}
+
+pub fn slotBoundCommandDigest(request: u128, data: []const u8) u256 {
+    return scopedCommandDigest("QuePaxa slot-bound command v1", request, data);
+}
+
+pub fn windowedCommandDigest(request: u128, data: []const u8) u256 {
+    return scopedCommandDigest("QuePaxa windowed command v1", request, data);
+}
+
+fn scopedCommandDigest(domain: []const u8, request: u128, data: []const u8) u256 {
+    var identity: [16]u8 = undefined;
+    std.mem.writeInt(u128, &identity, request, .little);
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update(domain);
+    hash.update(&identity);
+    hash.update(data);
+    var output: [32]u8 = undefined;
+    hash.final(&output);
+    return std.mem.readInt(u256, &output, .big);
 }
 
 pub const SlotId = struct {

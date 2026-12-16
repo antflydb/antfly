@@ -592,7 +592,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
 
             /// Export an initial configuration's committed commands in slot
-            /// order. The format contains a request ID and length per command.
+            /// order. Each record retains the command's request identity.
             /// It carries neither promises nor votes. An application backup
             /// must separately authenticate the history, scope and exact cut.
             pub fn writeCommittedCommands(pinned: VoterRewrite, a: std.mem.Allocator, writer: *std.Io.Writer, limit: u64) !u64 {
@@ -604,18 +604,16 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 var cursor: u64 = 0;
                 while (try view.next(a, cursor)) |entry| {
                     defer entry.content.deinit(a);
-                    if (entry.disposition == .reconfigure) return error.UnsupportedBackupHistory;
-                    // This backup format reconstructs only opaque request digests.
-                    if (view.payloads.get(entry.value).?.identity == .windowed)
-                        return error.UnsupportedBackupHistory;
-                    const command = entry.content.bytes();
-                    var header: [20]u8 = undefined;
-                    std.mem.writeInt(u128, header[0..16], entry.content.request, .big);
-                    std.mem.writeInt(u32, header[16..20], std.math.cast(u32, command.len) orelse return error.SnapshotTooLarge, .big);
-                    written = try std.math.add(u64, written, header.len + @as(u64, command.len));
+                    const kind: qp.BackupCommand.Kind = switch (view.payloads.get(entry.value).?.identity) {
+                        .command => .command,
+                        .slot_bound => .slot_bound,
+                        .windowed => .windowed,
+                        .control, .expired_windowed => return error.UnsupportedBackupHistory,
+                    };
+                    const command: qp.BackupCommand = .{ .kind = kind, .request = entry.content.request, .bytes = entry.content.bytes() };
+                    written = try std.math.add(u64, written, qp.BackupCommand.header_size + @as(u64, command.bytes.len));
                     if (written > limit) return error.SnapshotTooLarge;
-                    try writer.writeAll(&header);
-                    try writer.writeAll(command);
+                    try command.write(writer);
                     cursor = entry.slot.index;
                 }
                 return written;
@@ -1238,9 +1236,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return (@as(u128, index) << 64) | nonce;
         }
 
-        pub fn slotBoundDigest(request: u128, data: []const u8) u256 {
-            return scopedDigest("QuePaxa slot-bound command v1", request, data);
-        }
+        pub const slotBoundDigest = qp.slotBoundCommandDigest;
 
         /// Version 1 measures expiration in committed slots. Callers must
         /// bind the issued key to this log's incarnation before submitting it.
@@ -1250,21 +1246,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return (@as(u128, issued_at) << 64) | nonce;
         }
 
-        pub fn windowedDigest(request: u128, data: []const u8) u256 {
-            return scopedDigest("QuePaxa windowed command v1", request, data);
-        }
-
-        fn scopedDigest(domain: []const u8, request: u128, data: []const u8) u256 {
-            var identity: [16]u8 = undefined;
-            std.mem.writeInt(u128, &identity, request, .little);
-            var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update(domain);
-            hash.update(&identity);
-            hash.update(data);
-            var output: [32]u8 = undefined;
-            hash.final(&output);
-            return std.mem.readInt(u256, &output, .big);
-        }
+        pub const windowedDigest = qp.windowedCommandDigest;
 
         pub fn isControl(value: u256, request: u128, data: []const u8) !bool {
             return (try payloadKind(value, request, data)) == .control;
