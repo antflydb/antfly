@@ -21,7 +21,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import time
 
@@ -76,19 +75,6 @@ def pressure_change(before, after):
         file_bytes=[before["file"], after["file"]],
         delta=delta,
     )
-
-
-def row_cache(lines):
-    leaves = hits = 0
-    for line in lines:
-        m = re.search(r"antfly_bench_row_scoring leaves=(\d+) resident=(\d+)", line)
-        if m:
-            total, resident = map(int, m.groups())
-            if resident > total:
-                raise ValueError("invalid resident row counters")
-            leaves += total
-            hits += resident
-    return dict(leaves=leaves, resident=hits)
 
 
 def compare(args):
@@ -216,7 +202,7 @@ def compare(args):
             arm["shutdown"] = server.shutdown_events
             if args.hot_row_chunks and (target / "server.log").exists():
                 with (target / "server.log").open() as log:
-                    arm["row_cache"] = row_cache(log)
+                    arm["row_cache"] = bench.row_cache(log)
             (root / "comparison.json").write_text(json.dumps(result, indent=2))
         with (target / "server.log").open() as log:
             if any(bench.runtime_wire_failures(log).values()):
@@ -225,12 +211,7 @@ def compare(args):
             check_rewrite(arm[stage], int(flag))
     if args.hot_row_chunks:
         for arm in result["arms"].values():
-            counts = arm["row_cache"]
-            if (
-                not counts["leaves"]
-                or bool(counts["resident"]) != arm["hot_row_chunks"]
-            ):
-                raise ValueError("row scoring did not exercise requested path")
+            bench.check_row_cache(arm["row_cache"], arm["hot_row_chunks"])
     result["verified"] = True
     (root / "comparison.json").write_text(json.dumps(result, indent=2))
 

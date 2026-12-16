@@ -130,6 +130,24 @@ def source_checkpoint_profile(chains):
     }
 
 
+def row_cache(lines):
+    leaves = hits = 0
+    for line in lines:
+        m = re.search(r"antfly_bench_row_scoring leaves=(\d+) resident=(\d+)", line)
+        if m:
+            total, resident = map(int, m.groups())
+            if resident > total:
+                raise ValueError("invalid resident row counters")
+            leaves += total
+            hits += resident
+    return dict(leaves=leaves, resident=hits)
+
+
+def check_row_cache(counts, enabled):
+    if not counts["leaves"] or bool(counts["resident"]) != enabled:
+        raise ValueError("row scoring did not exercise requested path")
+
+
 def runtime_wire_failures(lines):
     """Count observed decode failures even if a later refresh succeeds."""
     counts = {"refresh": 0, "catch_up": 0}
@@ -1556,6 +1574,9 @@ def run(args):
         initial = server.request("/build_vec/indexes/build_vec")["status"]
         with server.lock:
             server.sequence_floor = initial["dense_replay_applied_sequence"]
+        # Exclude preload, control probes, idle and restart scans.
+        scoring_log = root / "server.log"
+        scoring_start = scoring_log.stat().st_size if scoring_log.exists() else 0
         before = server_io(server)
         start = time.monotonic()
         with ThreadPoolExecutor(1) as scheduler:
@@ -1743,6 +1764,7 @@ def run(args):
                 measured_leaf_splits=server.leaf_splits,
                 incomplete_split_logs=server.incomplete_split_logs,
             )
+        scoring_end = scoring_log.stat().st_size if scoring_log.exists() else 0
         receipt.update(
             write_ms=summary(latencies),
             acknowledged_batches=len(latencies),
@@ -1820,6 +1842,20 @@ def run(args):
                 receipt["restart_checkpoint_profile"] = checkpoint_profile(stream)
             receipt["posting_lifetimes"] = posting_lifetimes(
                 receipt["checkpoint_profile"], receipt["restart_checkpoint_profile"]
+            )
+        if scoring_end > scoring_start:
+            with scoring_log.open("rb") as stream:
+                stream.seek(scoring_start)
+                receipt["build_row_cache"] = row_cache(
+                    line.decode(errors="replace")
+                    for line in stream
+                    if b"antfly_bench_row_scoring" in line
+                    and stream.tell() <= scoring_end
+                )
+        if getattr(args, "require_row_scoring", False):
+            check_row_cache(
+                receipt.get("build_row_cache", dict(leaves=0, resident=0)),
+                receipt["experiment_settings"].get("HOT_ROW_CHUNKS") == "1",
             )
         receipt["complete"] = True
     except Exception as exc:
@@ -1987,6 +2023,11 @@ if __name__ == "__main__":
         help="SIGKILL this synthetic child immediately after the last acknowledgement and verify recovery",
     )
     parser.add_argument("--profile-reads", action="store_true")
+    parser.add_argument(
+        "--require-row-scoring",
+        action="store_true",
+        help="Require the selected native row scoring path during insertion and catch-up",
+    )
     parser.add_argument("--read-burst", type=int, choices=(1, 8), default=1)
     parser.add_argument("--read-start-after-batches", type=int, default=0)
     for metric in LATENCY_METRICS:
@@ -2040,6 +2081,16 @@ if __name__ == "__main__":
         parser.error("warm-p95-ms requires warm-only")
     if args.crash_after_ack and (args.verify_replacement or args.stop_after_ack):
         parser.error("crash recovery requires a separate trial")
+    if args.require_row_scoring and (
+        not args.profile_reads
+        or args.warm_only
+        or args.prepare_only
+        or args.stop_after_ack
+        or os.getenv("ANTFLY_BENCH_METRICS") != "1"
+    ):
+        parser.error(
+            "--require-row-scoring needs a profiled ingestion run with ANTFLY_BENCH_METRICS=1"
+        )
     if args.stop_after_ack and (args.verify_replacement or args.prepare_only):
         parser.error("shutdown diagnosis requires a separate write trial")
     if min(args.rows, args.preload, args.batch, args.dims, args.timeout) < 1:
