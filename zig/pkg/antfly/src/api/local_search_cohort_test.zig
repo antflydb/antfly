@@ -214,19 +214,22 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+        try db.addIndex(.{ .name = "counts", .kind = .algebraic, .config_json =
+            \\{"version":1,"table":"docs","time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
+        });
     }
     // Identical terms on shards with different document frequencies have
     // different shard-local BM25 scores, but the same global score.
-    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2}" }}, .sync_level = .full_index });
+    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2,\"at\":\"2026-12-01T01:00:00Z\"}" }}, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{
-        .{ .key = "x", .value = "{\"body\":\"archive\",\"n\":3}" },
-        .{ .key = "y", .value = "{\"body\":\"archive\",\"n\":90}" },
-        .{ .key = "z", .value = "{\"body\":\"other\",\"n\":91}" },
+        .{ .key = "x", .value = "{\"body\":\"archive\",\"n\":3,\"at\":\"2026-12-01T02:00:00Z\"}" },
+        .{ .key = "y", .value = "{\"body\":\"archive\",\"n\":90,\"at\":\"2026-12-01T03:00:00Z\"}" },
+        .{ .key = "z", .value = "{\"body\":\"other\",\"n\":91,\"at\":\"2026-12-01T01:00:00Z\"}" },
     }, .sync_level = .full_index });
 
     // This raises only the right-hand sequence. Local sequence numbers
     // are incomparable, even for an instantaneously captured statement.
-    try right.batch(.{ .writes = &.{.{ .key = "w", .value = "{\"body\":\"other\",\"n\":92}" }}, .sync_level = .full_index });
+    try right.batch(.{ .writes = &.{.{ .key = "w", .value = "{\"body\":\"other\",\"n\":92,\"at\":\"2026-12-01T02:00:00Z\"}" }}, .sync_level = .full_index });
     try left.updateRange(.{ .start = "", .end = "m" });
     try right.updateRange(.{ .start = "m", .end = "" });
     // An immutable root has no writer from which to borrow a reader.
@@ -323,6 +326,32 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             try std.testing.expectEqual(@as(i64, if (std.mem.eql(u8, hit.id, "x")) 3 else 2), n.integer);
         }
     }
+    // Capture both owners before either write. A zero-list aggregation
+    // must retain scoped rows even after deletion and replacement.
+    var unranked = shard;
+    unranked.full_text = null;
+    unranked.index_name = null;
+    unranked.limit = 0;
+    unranked.count_only = true;
+    unranked.profile = true;
+    unranked.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"},"hours":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}
+    ;
+    const primary_routes = @import("table_reads.zig");
+    const primary_request = try primary_routes.rankedShardRequest(alloc, unranked) orelse return error.ExpectedPrimaryReduction;
+    var primary = try Owner.acquire(&coordinator, alloc, primary_request, false);
+    var primary_live = true;
+    defer if (primary_live) primary.deinit();
+    var bounded = try query_api.parseQueryRequest(alloc, null, "docs",
+        \\{"limit":0,"count":true,"profile":true,"query":{"bool":{"filter":[{"field":"at","start":"2026-12-01T00:00:00Z","end":"2026-12-02T00:00:00Z","inclusive_start":true,"inclusive_end":false}]}},"aggregations":{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}}
+    );
+    defer bounded.deinit(alloc);
+    const hour_req = try primary_routes.rankedShardRequest(alloc, bounded.req) orelse return error.ExpectedTemporalReduction;
+    // Fold on the remote owner. Reopening a live primary here would lose
+    // two cells after the writes below.
+    var pinned_hours = try Owner.acquire(&coordinator, alloc, hour_req, true);
+    var hours_live = true;
+    defer if (hours_live) pinned_hours.deinit();
     var mixed = try Owner.acquire(&coordinator, alloc, shard, false);
     defer mixed.deinit();
     try std.testing.expect(peer.held == null);
@@ -351,6 +380,43 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
         try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
         try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":80}" }}, .sync_level = .full_index });
     }
+    {
+        var totals = query_api.QueryResponseMeta{};
+        defer totals.deinit(alloc);
+        var reduced = try primary_routes.executeRankedCohort(alloc, &.{ 21, 34 }, unranked, &primary, &totals);
+        defer reduced.deinit();
+        try std.testing.expectEqual(4, reduced.total_hits);
+        try std.testing.expectEqual(0, reduced.hits.len);
+        try std.testing.expectEqualStrings("188", totals.aggregation_results[0].value_json.?);
+        const hours = totals.aggregation_results[1].buckets;
+        try std.testing.expectEqual(2, hours.len);
+        try std.testing.expectEqualStrings("\"2026-12-01T01:00:00Z\"", hours[0].key_json);
+        try std.testing.expectEqualStrings("\"2026-12-01T02:00:00Z\"", hours[1].key_json);
+        for (hours) |hour| try std.testing.expectEqual(2, hour.count);
+        peer.revoke_at_delivery = true;
+        defer peer.revoke_at_delivery = false;
+        try std.testing.expectError(error.RetainedReadScopeChanged, primary.readers[1].value.owner.remote.validateCurrent());
+    }
+    primary.deinit();
+    primary_live = false;
+    {
+        var meta = query_api.QueryResponseMeta{};
+        defer meta.deinit(alloc);
+        var page = try primary_routes.executeRankedCohort(alloc, &.{ 34, 21 }, bounded.req, &pinned_hours, &meta);
+        defer page.deinit();
+        try std.testing.expectEqual(5, page.total_hits);
+        try std.testing.expectEqual(0, page.hits.len);
+        try std.testing.expectEqual(2, meta.shard_reads.len);
+        try std.testing.expectEqualStrings("materialized_temporal", meta.aggregation_execution.?);
+        const cells = meta.aggregation_results[0].buckets;
+        try std.testing.expectEqual(3, cells.len);
+        for (cells, [_]i64{ 2, 2, 1 }, [_][]const u8{ "\"2026-12-01T01:00:00Z\"", "\"2026-12-01T02:00:00Z\"", "\"2026-12-01T03:00:00Z\"" }) |cell, n, h| {
+            try std.testing.expectEqualStrings(h, cell.key_json);
+            try std.testing.expectEqual(n, cell.count);
+        }
+    }
+    pinned_hours.deinit();
+    hours_live = false;
     const right_stats = try (try ranked.reader(ids[1])).textStats(alloc);
     defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(alloc, right_stats);
     try std.testing.expectEqual(1, right_stats.len);
@@ -567,6 +633,9 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             try std.testing.expect(try right.executor.pauseWorker("text"));
             defer right.executor.resumeWorker("text");
             try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .write });
+            // Isolate the intended text lag from unrelated in-flight
+            // algebraic replay competing for the acquisition fence.
+            try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"counts"});
             var cold = sc.Frontier.init(alloc);
             defer cold.deinit();
             try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, &cold));

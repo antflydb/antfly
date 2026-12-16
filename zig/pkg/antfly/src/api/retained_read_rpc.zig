@@ -140,10 +140,11 @@ pub fn errorStatus(err: anyerror) u16 {
 }
 
 pub const Request = struct {
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_validate },
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate },
     ranked_body: ?[]const u8 = null,
     ranked_capture: ?registry.Token = null,
     ranked_component: ?usize = null,
+    temporal_shards: ?[]const u8 = null,
     ranked_lists: ?[]const @FieldType(types.SearchRequest, "distributed_text_stats") = null,
     schema_version: u32,
     frozen: ?reads.FrozenBinding = null,
@@ -250,6 +251,7 @@ pub const Response = struct {
 pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request) ![]u8 {
     if ((input.operation == .open_frozen) != (input.frozen != null)) return error.InvalidRetainedReadQuery;
     if (input.operation != .open and input.required_sql_indexes.len != 0) return error.InvalidRetainedReadQuery;
+    if (input.operation != .ranked_temporal and input.temporal_shards != null) return error.InvalidRetainedReadQuery;
     if ((input.operation == .ranked_prepare) != (input.ranked_body != null) or
         (input.operation == .ranked_pin) != (input.ranked_capture != null) or
         (input.operation == .ranked_stats) != (input.ranked_component != null) or
@@ -332,10 +334,10 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             const revision = try owner.pinRanked(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_capture.?);
             return encode(alloc, .{ .ranked_revision = revision });
         },
-        .ranked_stats, .ranked_search => {
+        .ranked_stats, .ranked_search, .ranked_temporal => {
             const token = input.token orelse return error.InvalidRetainedReadToken;
             var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = max_response_bytes };
-            return (if (input.ranked_component) |i| owner.rankedStats(scope, token, budget.allocator(), i) else owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?)) catch |err| {
+            return (if (input.operation == .ranked_temporal) owner.rankedTemporal(scope, token, budget.allocator(), input.temporal_shards) else if (input.ranked_component) |i| owner.rankedStats(scope, token, budget.allocator(), i) else owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?)) catch |err| {
                 if (budget.exhausted) return error.RetainedReadPageTooLarge;
                 return err;
             };

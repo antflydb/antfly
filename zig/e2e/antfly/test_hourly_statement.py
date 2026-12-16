@@ -36,6 +36,17 @@ def histogram_errors(key, buckets, expected):
 
 
 def test_torn_rotation_preserves_mass_but_changes_hours():
+    # Prove the oracle detects every proper nonempty prefix subset,
+    # for both write sizes. A shard may own several prefixes.
+    for size in (24, 120):
+        for mask in range(1, (1 << 12) - 1):
+            selected = [i for i in range(size) if mask & (1 << (i % 12))]
+            # Every other batch touches only the first 24 keys, so the
+            # remaining 96 are two rotations behind on the larger batch.
+            before = Counter((i - (1 if i < 24 else 2)) % 24 for i in selected)
+            after = Counter(i % 24 for i in selected)
+            assert before != after, (size, mask)
+
     # Only half of the twelve prefix owners published the replacement.
     initial = Counter(i % 24 for i in range(8192))
     partial = initial.copy()

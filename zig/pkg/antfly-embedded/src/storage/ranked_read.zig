@@ -53,6 +53,7 @@ pub const Read = struct {
         field: *const fn (*anyopaque, usize) anyerror!?[]const u8,
         stats: *const fn (*anyopaque, Allocator, usize) anyerror!Stats,
         search: *const fn (*anyopaque, Allocator, []const Stats) anyerror!types.SearchResult,
+        temporal: *const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8,
         release: *const fn (*anyopaque) void,
     };
     const Abi = callbacks.Boundary(VTable);
@@ -65,6 +66,9 @@ pub const Read = struct {
     }
     pub fn componentStats(self: Read, a: Allocator, i: usize) !Stats {
         return Abi.call("stats", self.boundary_dispatch, self.vtable.stats, .{ self.ptr, a, i });
+    }
+    pub fn temporalReduce(self: Read, a: Allocator, shards: ?[]const u8) ![]u8 {
+        return Abi.call("temporal", self.boundary_dispatch, self.vtable.temporal, .{ self.ptr, a, shards });
     }
     pub fn search(self: Read, a: Allocator, lists: []const Stats) !types.SearchResult {
         var result = try Abi.call("search", self.boundary_dispatch, self.vtable.search, .{ self.ptr, a, lists });
@@ -98,6 +102,9 @@ pub const Read = struct {
                 const page = try from(raw).pin.searchShard(alloc, lists);
                 return page.result;
             }
+            fn temporal(raw: *anyopaque, alloc: Allocator, shards: ?[]const u8) ![]u8 {
+                return from(raw).pin.temporalReduce(alloc, shards);
+            }
             fn release(raw: *anyopaque) void {
                 const self = from(raw);
                 self.pin.deinit();
@@ -117,7 +124,7 @@ pub const Read = struct {
         if (owner.pin.revision() > target or try db.statementFenceSequence(fence) != target) return error.CatalogGenerationChanged;
         return .{
             .ptr = owner,
-            .vtable = &.{ .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .release = Owner.release },
+            .vtable = &.{ .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,

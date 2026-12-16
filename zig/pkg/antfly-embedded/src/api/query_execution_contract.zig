@@ -7864,6 +7864,20 @@ test "api query contract worker computed spans preserve numbers and reject malfo
 
 /// A range can be eliminated from the document predicate only when every output
 /// uses that exact range and both boundaries are complete materialized buckets.
+/// A complete histogram partitions every matching timestamp once.
+/// Only this shape can derive an exact hit total from the reduced cells.
+pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
+    if (req.limit != 0 or req.offset != 0 or !canConsiderAlgebraicAggregations(req) or req.aggregations_json.len == 0) return null;
+    const requests = try query_contract.parseAggregationRequestsJson(a, req.aggregations_json);
+    defer query_contract.freeAggregationRequests(a, requests);
+    if (requests.len == 0) return null;
+    for (requests) |h| {
+        if (!std.mem.eql(u8, h.type, "date_histogram") or h.min_doc_count > 1 or h.size != 0 or h.from != 0 or
+            h.algebraic_join != null or h.aggregations.len != 0) return null;
+    }
+    return temporalMaterializedConstraintsAlloc(a, req);
+}
+
 fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
     if (req.query != .match_all or (if (req.full_text) |text| text != .match_all else false) or req.aggregations_json.len == 0) return null;
     const requests = query_contract.parseAggregationRequestsJson(a, req.aggregations_json) catch return null;
