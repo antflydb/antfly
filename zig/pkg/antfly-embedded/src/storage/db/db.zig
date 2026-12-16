@@ -60783,6 +60783,45 @@ pub const DB = struct {
         fn project(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: []const u8, _: []const u8) anyerror![]u8 {
             return error.UnsupportedQueryRequest;
         }
+        fn highlightCheckpoint(ptr: *const anyopaque) anyerror!void {
+            const request: *const types.SearchRequest = @ptrCast(@alignCast(ptr));
+            try db_query_search.checkSearchRequestDeadline(request.*);
+        }
+
+        fn highlight(self: *TextStatement, request: types.SearchRequest, term: types.TextQuery, result: *types.SearchResult) !void {
+            try db_query_search.checkSearchRequestDeadline(request);
+            const a = result.alloc;
+            const indexed = db_query_search.HighlightQuery{
+                .query = term,
+                .text_analysis = self.source.text_analysis,
+                .runtime_schema = self.source.runtime_schema,
+                .selected_field = self.source.selected_field,
+            };
+            var prepared = try db_query_search.PreparedHighlights.initControlled(a, request.highlight.?, &.{indexed}, .{ .ptr = &request, .check_fn = highlightCheckpoint });
+            defer prepared.deinit();
+            if (request.include_stored and (request.include_all_fields or request.defer_stored_projection)) {
+                try db_query_search.attachPreparedHighlights(a, &prepared, result.hits, null);
+            } else {
+                // Keep temporarily rehydrated rows bounded even when the
+                // caller requests a large page with no source documents.
+                var keys: [32][]const u8 = undefined;
+                var remaining = result.hits;
+                while (remaining.len != 0) {
+                    try db_query_search.checkSearchRequestDeadline(request);
+                    const hits = remaining[0..@min(keys.len, remaining.len)];
+                    for (hits, 0..) |hit, i| {
+                        if (internal_keys.isInternalUserKey(hit.id) or hit.source_table != null) return error.UnsupportedQueryRequest;
+                        keys[i] = hit.id;
+                    }
+                    const rows = try loadStoredSearchDocumentsManyAt(self.db, a, keys[0..hits.len], null, .{ .txn = &self.txn, .schema = self.schema });
+                    defer freeOptionalOwnedBytes(a, rows);
+                    try db_query_search.attachPreparedHighlights(a, &prepared, hits, rows);
+                    remaining = remaining[hits.len..];
+                }
+            }
+            try db_query_search.checkSearchRequestDeadline(request);
+        }
+
         fn many(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, keys: []const []const u8) anyerror![]?[]u8 {
             const reader = from(ctx);
             for (keys) |key| if (internal_keys.isInternalUserKey(key)) return error.UnsupportedQueryRequest;
@@ -60866,6 +60905,9 @@ pub const DB = struct {
         if (direct != null) shape.query = .{ .match_all = {} };
         shape.full_text = null;
         shape.full_text_queries = &.{};
+        // Highlighting runs once on the final hits with the retained
+        // analyzer and the unprojected statement rows.
+        shape.highlight = null;
         const hybrid = req.dense_queries.len == 1;
         if (hybrid) {
             if (req.dense_queries[0].index_name.len == 0 or req.return_mode != .parent or req.profile or
@@ -60963,6 +61005,8 @@ pub const DB = struct {
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         const request = reader.request;
         var scoped = request;
+        if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
+        scoped.highlight = null;
         if (project) {
             if (reader.schema) |view| {
                 const schema = view.tableSchema();
@@ -61011,6 +61055,10 @@ pub const DB = struct {
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(request);
+        if (request.highlight != null and result.hits.len != 0) {
+            if (builtin.is_test) if (test_before_highlight) |hook| hook.pause(hook.ctx);
+            try reader.highlight(request, term, &result);
+        }
         if (project) try self.hydrateFieldProjection(a, request, &result, .{ .txn = &reader.txn, .schema = reader.schema });
 
         if (builtin.is_test) if (statement_trace) |trace| {
@@ -61327,6 +61375,7 @@ pub const DB = struct {
     threadlocal var statement_trace: ?*StatementTrace = null;
 
     threadlocal var test_before_passage_expansion: @TypeOf(test_snapshot_before_scoring) = null;
+    threadlocal var test_before_highlight: @TypeOf(test_snapshot_before_scoring) = null;
     pub threadlocal var test_snapshot_before_scoring: ?struct { ctx: *anyopaque, pause: *const fn (*anyopaque) void } = null;
 
     fn declineDenseSnapshot(reason: []const u8) ?SearchWithDenseProfileResult {
@@ -137186,6 +137235,12 @@ test "published text query pins one document generation under continuous replay"
                     std.debug.print("statement lite={} mixed={} locked={} qps={d} p99_ns={d} writes={d} behind={d} peak_lag={d} mismatches={d}\n", .{ lite, mixed, locked, samples.len * std.time.ns_per_s / @max(1, elapsed), tail.total, writer.commits.load(.acquire), stale, max_lag, mismatches });
                 }
                 if (!locked) try std.testing.expectEqual(@as(usize, 0), mismatches);
+                // Check maintenance convergence outside the measured interval.
+                // Closing immediately can cancel a merge opening its WAL.
+                if (mixed) {
+                    try database.drainScheduledTextMerges();
+                    try std.testing.expectEqual(@as(u64, 0), database.snapshotTextMergeStats().failed_merges);
+                }
             }
         }
     }
@@ -137518,6 +137573,142 @@ test "published text query pins public source projection across worker transport
             }
         }
     }
+}
+
+test "published text query pins highlight source on Lite" {
+    try checkStatementHighlights(true);
+}
+
+test "published text query pins highlight source on LSM" {
+    try checkStatementHighlights(false);
+}
+
+fn checkStatementHighlights(comptime lite: bool) !void {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init(if (lite) "snippet-statement.aflite" else "snippet-statement");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .resource_manager = &resources, .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts) else opts.table_storage = .{ .dense_embeddings = .vector_store };
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const scoped = struct {
+        db: *DB,
+        captured: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        outcome: anyerror!void = undefined,
+        timed_out: bool = false,
+
+        fn pause(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captured.set(std.testing.io);
+            self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } }) catch {
+                self.timed_out = true;
+            };
+        }
+        fn request() types.SearchRequest {
+            return .{ .index_name = "vec", .query = .{ .dense_knn = .{ .vector = &.{ 0, 1 }, .k = 1 } }, .limit = 1, .include_stored = true, .include_all_fields = false, .fields = &.{"page"} };
+        }
+        fn read(self: *@This()) void {
+            DB.test_before_highlight = .{ .ctx = self, .pause = pause };
+            defer DB.test_before_highlight = null;
+            self.outcome = check(self.db, "alpha", "archive alpha", .published, false);
+        }
+        fn check(database: *DB, page: []const u8, body: []const u8, mode: @FieldType(types.SearchRequest, "read_mode"), omit: bool) !void {
+            var public = try @import("../../api/query_contract.zig").parsePublicQueryRequest(a, null, "docs",
+                \\{"full_text_index":"text","full_text_search":{"match":"archive","field":"body"},"fields":["page"],"limit":1,"highlight":{"fields":["body"],"fragment_size":32,"max_fragments":1}}
+            );
+            defer public.deinit(a);
+            var req = public.req;
+            req.read_mode = mode;
+            if (mode == .at_least) req.minimum_revision = database.core.nextDerivedSequence();
+            // Exercise both immediate storage projection and deferred
+            // projection where the HTTP encoder owns field selection.
+            if (mode != null) req.defer_stored_projection = false;
+            if (omit) {
+                req.include_stored = false;
+                req.fields = &.{};
+            }
+            var result = database.search(a, req) catch |err| {
+                std.debug.print("highlight read failed mode={any} omit={} page={s} err={s}\n", .{ mode, omit, page, @errorName(err) });
+                return err;
+            };
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            const hit = result.hits[0];
+            if (omit) {
+                if (hit.stored_data != null) return error.UnexpectedStoredData;
+            } else {
+                const value = try std.json.parseFromSlice(std.json.Value, a, hit.stored_data.?, .{});
+                defer value.deinit();
+                try std.testing.expectEqualStrings(page, value.value.object.get("page").?.string);
+                if (req.defer_stored_projection) {
+                    try std.testing.expectEqualStrings(body, value.value.object.get("body").?.string);
+                } else if (value.value.object.get("body") != null) return error.UnexpectedHighlightProjection;
+            }
+            try std.testing.expectEqual(@as(usize, 1), hit.highlights.len);
+            try std.testing.expectEqualStrings("body", hit.highlights[0].field);
+            try std.testing.expectEqual(@as(usize, 1), hit.highlights[0].fragments.len);
+            const fragment = hit.highlights[0].fragments[0];
+            try std.testing.expectEqualStrings(body, fragment.text);
+            try std.testing.expectEqual(@as(usize, 1), fragment.spans.len);
+            try std.testing.expectEqual(@as(u32, 0), fragment.spans[0].start);
+            try std.testing.expectEqual(@as(u32, 7), fragment.spans[0].end);
+            try std.testing.expectEqual(@as(?u64, if (std.mem.eql(u8, page, "alpha")) 1 else 2), result.read_revision);
+        }
+    };
+    try db.batch(.{ .writes = &.{.{ .key = "record", .value = "{\"page\":\"alpha\",\"body\":\"archive alpha\"}" }}, .sync_level = .full_index });
+    try scoped.check(&db, "alpha", "archive alpha", .published, false);
+    {
+        var cancel = std.atomic.Value(bool).init(false);
+        const abort = struct {
+            fn stop(ptr: *anyopaque) void {
+                const signal: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+                signal.store(true, .release);
+            }
+        };
+        const req = types.SearchRequest{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .include_stored = true,
+            .include_all_fields = true,
+            .highlight = .{},
+            .limit = 1,
+            .read_mode = .published,
+            .cancellation = types.CancellationToken.fromAtomic(&cancel),
+        };
+        {
+            DB.test_before_highlight = .{ .ctx = &cancel, .pause = abort.stop };
+            defer DB.test_before_highlight = null;
+            try std.testing.expectError(error.Cancelled, db.search(a, req));
+        }
+        cancel.store(false, .release);
+        var whole = try db.search(a, req);
+        defer whole.deinit();
+        try std.testing.expectEqual(@as(usize, 1), whole.hits.len);
+        try std.testing.expectEqual(@as(usize, 1), whole.hits[0].highlights.len);
+        try std.testing.expectEqualStrings("archive alpha", whole.hits[0].highlights[0].fragments[0].text);
+    }
+    var reader: scoped = .{ .db = &db };
+    {
+        const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
+        defer thread.join();
+        defer reader.release.set(std.testing.io);
+        try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try db.batch(.{ .writes = &.{.{ .key = "record", .value = "{\"page\":\"beta\",\"body\":\"archive beta\"}" }}, .sync_level = .full_index });
+        try scoped.check(&db, "beta", "archive beta", null, false);
+        try scoped.check(&db, "beta", "archive beta", .at_least, true);
+    }
+    try reader.outcome;
+    try std.testing.expect(!reader.timed_out);
 }
 
 test "published text query pins primary while a writer replaces it" {
@@ -138024,6 +138215,7 @@ fn checkReplacingHybrid(comptime lite: bool) !void {
         fn check(database: *DB, expected: []const u8, explicit: bool, filtered: bool, lag: ?u64) !void {
             var result = try database.search(a, .{
                 .read_mode = if (explicit) .published else null,
+                .highlight = if (filtered) .{ .fields = &.{"tenant"} } else null,
                 .filter_query_json = if (filtered) "{\"term\":{\"tenant\":\"archive\"}}" else "",
                 .index_name = "text",
                 .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } },
@@ -138051,6 +138243,10 @@ fn checkReplacingHybrid(comptime lite: bool) !void {
                 if (std.mem.eql(u8, hit.id, expected)) vector = true;
             }
             try std.testing.expect(text and (vector != filtered));
+            if (filtered) {
+                try std.testing.expectEqual(@as(usize, 1), result.hits[0].highlights.len);
+                try std.testing.expectEqualStrings("archive", result.hits[0].highlights[0].fragments[0].text);
+            }
         }
     };
     try db.batch(.{ .writes = &.{
