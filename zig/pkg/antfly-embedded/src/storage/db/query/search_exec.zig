@@ -17042,6 +17042,22 @@ pub fn searchTextQuery(
     text_query: types.TextQuery,
     executor: SearchTextQueryExecutor,
 ) !types.SearchResult {
+    const Budget = @import("../../resource_manager.zig").StorageIo;
+    const previous = Budget.request;
+    Budget.request = Budget.Request.fromSearch(req);
+    defer Budget.request = previous;
+    return searchTextQueryScoped(alloc, req, text_query, executor) catch |err| {
+        if (err == error.Canceled) try checkSearchRequestDeadline(req);
+        return err;
+    };
+}
+
+fn searchTextQueryScoped(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    text_query: types.TextQuery,
+    executor: SearchTextQueryExecutor,
+) !types.SearchResult {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
     resetLastSortRejectionDiagnostic();
@@ -18903,6 +18919,24 @@ pub fn searchDenseProfiled(
 }
 
 fn searchDenseInternal(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    dense: types.DenseKnnQuery,
+    executor: DenseSearchExecutor,
+    profile: *DenseSearchProfile,
+    include_hbc_profile: bool,
+) !types.SearchResult {
+    const Budget = @import("../../resource_manager.zig").StorageIo;
+    const previous = Budget.request;
+    Budget.request = Budget.Request.fromSearch(req);
+    defer Budget.request = previous;
+    return searchDenseInternalScoped(alloc, req, dense, executor, profile, include_hbc_profile) catch |err| {
+        if (err == error.Canceled) try checkSearchRequestDeadline(req);
+        return err;
+    };
+}
+
+fn searchDenseInternalScoped(
     alloc: Allocator,
     req: types.SearchRequest,
     dense: types.DenseKnnQuery,

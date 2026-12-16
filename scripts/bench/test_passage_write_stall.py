@@ -113,6 +113,64 @@ class CheckpointProfileTest(unittest.TestCase):
         self.assertEqual(profile["installed"], 1)
 
 
+class SourceProfileTest(unittest.TestCase):
+    def test_worker_batches_and_published_bytes_are_independent(self):
+        p = checkpoint_profile(
+            [
+                "dense posting checkpoint build started generation=4 wal_prefix_bytes=45000 trigger=row_ingest",
+                "dense posting checkpoint staging sequence=4 bytes=9999",
+                "dense posting checkpoint published generation=4 bytes=345 kind=delta",
+                "dense posting checkpoint published generation=4 bytes=678 kind=full",
+                "dense posting checkpoint published generation=5 bytes=9 kind=delta antfly_stall_apply",
+                "dense posting checkpoint background build failed generation=6 err=Canceled",
+                "antfly_bench_derived_worker index=build_vec documents=128 dense_apply_ms=352",
+                "antfly_bench_derived_worker index=serve_vec documents=256 dense_apply_ms=999",
+            ]
+        )
+        self.assertEqual(p["posting"]["row_ingest_wal_bytes"]["max"], 45000)
+        self.assertEqual(p["posting"]["published_bytes"], 1023)
+        self.assertEqual(p["posting"]["full_rewrites"], 1)
+        self.assertEqual(p["posting"]["incomplete"], 1)
+        self.assertEqual(p["posting"]["canceled"], 1)
+        self.assertEqual(p["replacement_replay"]["documents"], 128)
+        self.assertEqual(p["replacement_replay"]["apply_ms"], 352)
+
+    def test_split_interleaved_source_and_text_checkpoints(self):
+        phases = (
+            "stage_base",
+            "validate_blocks",
+            "snapshot_suffix",
+            "prepare_publication",
+            "open_readers",
+            "prepare_read_view",
+            "prepare_inventory",
+            "commit_manifest",
+            "refresh_directory",
+            "retire",
+        )
+        lines = [
+            "antfly_stall_checkpoint total_ns=7 publish_ns=2 file_ns=1 status_ns=1"
+        ]
+        for i, phase in enumerate(phases):
+            for ident in (1, 2, 3, 4):
+                if ident == 3 and i == 3:
+                    continue
+                stamp = 0 if ident == 4 and i == 7 else i * ident * 1_000_000
+                name = "stage_wal" if ident == 2 and i == 0 else phase
+                lines.append(
+                    f"antfly_stall_checkpoint checkpoint={ident} phase={name} at_ns={stamp}"
+                )
+        profile = checkpoint_profile(lines)
+        self.assertEqual(profile["incomplete"], 0)
+        self.assertEqual(profile["checkpoints"], 1)
+        source = profile["source"]
+        self.assertEqual((source["complete"], source["partial"]), (2, 2))
+        self.assertEqual(source["timing_ms"]["stage_wal"]["max"], 2)
+        self.assertEqual(source["timing_ms"]["stage_base"]["max"], 1)
+        self.assertEqual(source["timing_ms"]["writer_fence"]["max"], 14)
+        self.assertEqual(source["timing_ms"]["through_publish"]["max"], 18)
+
+
 class DistributionTest(unittest.TestCase):
     def test_payload_distribution_only_changes_non_witness_vectors(self):
         def rows(distribution):
@@ -151,7 +209,7 @@ class ReplacementTest(unittest.TestCase):
         seed = {"label": "seed", "_embeddings": {"build_vec": [1, 0]}}
         last = {"label": "last", "_embeddings": {"build_vec": [0, 1]}}
 
-        for expected in ("last", "wrong", "transient"):
+        for expected in ("last", "wrong", "transient", "target_miss", "bad_frontier"):
             seen = []
 
             def request(path, body=None, *, timeout):
@@ -159,6 +217,12 @@ class ReplacementTest(unittest.TestCase):
                 if body is None:
                     return {
                         "status": {
+                            "dense_posting_frontier": dict(
+                                durable=9,
+                                applied=9,
+                                searchable=9,
+                                consolidated=10 if expected == "bad_frontier" else 7,
+                            ),
                             "dense_replay_applied_sequence": 9,
                             "dense_replay_target_sequence": 9,
                             "total_indexed": 2,
@@ -166,8 +230,15 @@ class ReplacementTest(unittest.TestCase):
                     }
                 if query_filter := json.loads(body).get("filter_query"):
                     key = query_filter["ids"][0]
+                    if expected == "target_miss" and key == "last":
+                        key = "wrong"
                 else:
-                    key = "last" if expected == "transient" and seen else expected
+                    key = (
+                        "last"
+                        if expected == "target_miss"
+                        or (expected == "transient" and seen)
+                        else expected
+                    )
                     seen.append(key)
                 return {"hits": {"hits": [{"_id": key}]}}
 
@@ -181,6 +252,19 @@ class ReplacementTest(unittest.TestCase):
                 verify_replacement(server, seed, last, 8, 2, receipt)
                 self.assertEqual(receipt["last_ack_rank"], 1)
                 self.assertGreater(receipt["reads"], 0)
+                self.assertTrue(receipt["last_ack_targeted"])
+                self.assertEqual(
+                    7, receipt["samples"][0]["posting_frontier"]["consolidated"]
+                )
+            elif expected == "target_miss":
+                with self.assertRaisesRegex(RuntimeError, "last_ack_targeted"):
+                    verify_replacement(server, seed, last, 8, 2, receipt)
+                self.assertNotIn("last_ack_rank", receipt)
+            elif expected == "bad_frontier":
+                with self.assertRaisesRegex(
+                    ValueError, "inconsistent native posting frontier"
+                ):
+                    verify_replacement(server, seed, last, 8, 2, receipt)
             else:
                 with self.assertRaisesRegex(RuntimeError, "expected top hit"):
                     verify_replacement(server, seed, last, 8, 2, receipt)
@@ -288,7 +372,7 @@ class LatencyBudgetTest(unittest.TestCase):
 
     def test_maximum_and_missing_restart_probe_fail_independently(self):
         receipt = {
-            "write_ms": {"max": 138654},
+            "write_ms": {"max": 138654, "p95": 579},
             "read_ms": {"p95": 25920},
             "restart_probes": {"dense": {"first_success_ms": 2000}},
         }
@@ -296,17 +380,35 @@ class LatencyBudgetTest(unittest.TestCase):
             receipt,
             {
                 "write_max": 10000,
+                "write_p95": 500,
                 "dense_p95": 25920,
                 "document_ready": 1000,
                 "dense_ready": 2000,
             },
         )
-        self.assertEqual(set(failures), {"write_max", "document_ready"})
+        self.assertEqual(set(failures), {"write_max", "write_p95", "document_ready"})
         self.assertEqual(failures["write_max"]["measured_ms"], 138654)
         self.assertIsNone(failures["document_ready"]["measured_ms"])
 
 
 class OutstandingWriteTest(unittest.TestCase):
+    def test_crash_requires_our_signal_and_an_existing_child(self):
+        for alive, code in ((True, -9), (True, 1), (False, -9)):
+            server = Server(SimpleNamespace(port=19836, timeout=1))
+            child = Mock(pid=11, returncode=code)
+            server.process = child
+            child.poll.return_value = None if alive else code
+            child.wait.return_value = code
+            server.thread = Mock()
+            if alive and code == -9:
+                server.stop(crash=True)
+                child.kill.assert_called_once()
+            else:
+                with self.assertRaises(RuntimeError):
+                    server.stop(crash=True)
+            child.terminate.assert_not_called()
+            self.assertIsNone(server.process)
+
     def test_shutdown_watchdog_exit_is_a_failed_trial(self):
         server = Server(SimpleNamespace(port=19836, timeout=1))
         server.process = Mock(pid=11, returncode=1)

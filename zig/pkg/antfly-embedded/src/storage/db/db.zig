@@ -40581,6 +40581,24 @@ pub const DB = struct {
 
     /// Apply lifecycle facts only when the caller also owns a consistent
     /// artifact/coverage refresh boundary.
+    // A fresh stats capture bypasses the cached lifecycle overlay. Sample
+    // the native generation in both paths, after replay, repair and serving
+    // admission are known, while still inside the same shared apply guard.
+    fn samplePostingFrontierLocked(self: *DB, item: *types.DBIndexStats) void {
+        item.dense_posting_frontier = null;
+        if (item.kind != .dense_vector or item.load_error != null) return;
+        const entry = self.core.denseIndex(item.name) orelse return;
+        const frontier = entry.index.postingFrontier() orelse return;
+        const can_serve = item.serving_snapshot_ready and !item.dense_vector_projection_pending and
+            !item.repair_degraded and frontier.applied == item.replay_applied_sequence;
+        item.dense_posting_frontier = .{
+            .durable = frontier.durable,
+            .applied = frontier.applied,
+            .searchable = if (can_serve) frontier.searchable else null,
+            .consolidated = frontier.consolidated,
+        };
+    }
+
     fn overlayRuntimeStatusLifecycleFromSnapshot(self: *DB, runtime_stats: *types.DBStats) void {
         for (runtime_stats.indexes) |*item| {
             const dense_catch_up = denseCatchUpAffectsIndex(item.*, runtime_stats.async_indexing.dense_catch_up);
@@ -40646,19 +40664,6 @@ pub const DB = struct {
                 item.dense_vector_projection_pending = true;
             }
             item.dense_posting_frontier = null;
-            if (item.kind == .dense_vector) {
-                if (self.core.denseIndex(item.name)) |entry| {
-                    if (entry.index.postingFrontier()) |frontier| {
-                        item.dense_posting_frontier = .{
-                            .durable = frontier.durable,
-                            .applied = frontier.applied,
-                            .searchable = if (item.dense_vector_projection_pending or item.repair_degraded or
-                                frontier.applied != item.replay_applied_sequence) null else frontier.searchable,
-                            .consolidated = frontier.consolidated,
-                        };
-                    }
-                }
-            }
             for (item.source_replay) |*source| {
                 source.published_sequence = @max(source.published_sequence, item.replay_applied_sequence);
                 source.target_sequence = @max(source.target_sequence, source.published_sequence);
@@ -40828,6 +40833,7 @@ pub const DB = struct {
                     item,
                 );
                 item.serving_snapshot_ready = self.vectorServingSnapshotReady(stats_alloc, item, if (repairs) |*state| state else null);
+                self.samplePostingFrontierLocked(item);
             }
             for (item.source_replay) |*source| {
                 source.target_sequence = try self.artifactSourceTargetSequence(
@@ -43068,6 +43074,7 @@ pub const DB = struct {
             // runtimes. A quarantined index has no worker that can make that
             // progress, so its terminal load state must take precedence.
             if (item.load_error != null) applyTerminalLoadFailureStatus(&item);
+            self.samplePostingFrontierLocked(&item);
             any_index_repair_degraded = any_index_repair_degraded or item.repair_degraded;
             if (trace) |t| t.next("stamp");
             self.stampIndexObservation(cfg, &item, if (durable_index_repairs) |*state| state else null, serving_observed);
@@ -43326,6 +43333,16 @@ pub const DB = struct {
                 );
             }
             if (item.load_error != null) applyTerminalLoadFailureStatus(&item);
+            if (item.kind == .dense_vector and item.load_error == null and
+                self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(item.name))
+            {
+                item.dense_vector_projection_pending = !self.core.index_manager.vectorBlockReadyForDenseIndexAtSequence(
+                    item.name,
+                    item.replay_applied_sequence,
+                    item.doc_count,
+                );
+            }
+            self.samplePostingFrontierLocked(&item);
             any_index_repair_degraded = any_index_repair_degraded or item.repair_degraded;
             index_stats[index_count] = item;
             index_count += 1;
@@ -123972,6 +123989,25 @@ test "dense replacement publishes a vector acknowledged after its build snapshot
             self.acknowledged = true;
         }
         fn check(db: *DB) !void {
+            const fresh = try db.runtimeStatusStatsConsistent(a);
+            defer types.freeDBStats(a, fresh);
+            const observed = for (fresh.indexes) |item| {
+                if (std.mem.eql(u8, item.name, "vec")) break item;
+            } else return error.MissingIndexStatus;
+            {
+                lockApplyShared(db);
+                defer db.core.unlockApplyShared();
+                const entry = db.core.denseIndex("vec") orelse return error.MissingDenseIndex;
+                const native = entry.index.postingFrontier() orelse return error.MissingNativeFrontier;
+                const live = observed.dense_posting_frontier orelse return error.MissingFreshFrontier;
+                try std.testing.expectEqual(native.applied, live.applied);
+                try std.testing.expectEqual(native.durable, live.durable);
+                try std.testing.expectEqual(native.consolidated, live.consolidated);
+                var blocked = observed;
+                blocked.dense_vector_projection_pending = true;
+                db.samplePostingFrontierLocked(&blocked);
+                try std.testing.expectEqual(null, blocked.dense_posting_frontier.?.searchable);
+            }
             var doc = (try db.lookup(a, "last", .{ .fields = &.{"title"} })) orelse return error.MissingAcknowledgedWrite;
             defer doc.deinit(a);
             var hits = try db.search(a, .{ .index_name = "vec", .dense = .{ .vector = &.{ 0, 1 }, .k = 1 }, .limit = 1 });

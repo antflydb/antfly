@@ -7796,3 +7796,25 @@ The shared scheduling experiment covers native posting and vector work, primary 
 Hold four-bit parameters, seed, tenant filters, projections and arrival schedule fixed. Record individual flags, binary revision, cache state, peak disk use, memory and device counters. Compare skips and errors on the entire schedule before interpreting successful latency percentiles. Report checkpoint build, wait and installation separately. A faster foreground with indefinitely growing replay debt fails the gate.
 
 For synthetic trials add `--profile-reads --recall-oracle`. After timing, the harness streams the synthetic serving batches and computes exhaustive squared L2 recall@10 within each query's cohort. It credits ties only up to the remaining cutoff slots. The `exhaustive_l2` summary groups returned rankings by phase and route, including responses that differ from preload. Errors without hits and skipped arrivals remain in the schedule totals. Storage comparisons still fail on any ordered mismatch. Run this check independently of OfficeQA, which uses a different distance metric.
+
+### Checkpoint stages and process-loss testing
+
+`checkpoint_profile.source` tracks source-vector checkpoints separately from text checkpoint summaries. Durations require a complete monotonic chain for one checkpoint ID. `writer_fence` spans the start of the final WAL snapshot through the start of retirement. It includes writer exclusion during preparation and manifest commit. It excludes most of the staging work. Partial chains stay visible as a count. Measure process I/O separately.
+
+Use `--write-p95-ms` for the batch acknowledgement percentile and `--write-max-ms` for an independent tail limit. With `--verify-replacement`, the status samples retain the native posting frontier when available. Once replay catches up, the last vector must rank first in the broad search and match a targeted lookup. The broad search goes first to avoid warming that vector.
+
+Run a separate synthetic process-loss check in a fresh output directory.
+
+```sh
+python3 scripts/bench/passage_write_stall.py --binary "$ANTFLY" \
+  --output "$WORK/crash" --filtered --preload 4096 --rows 8192 \
+  --dims 768 --batch 128 --crash-after-ack
+```
+
+This mode kills only the synthetic child immediately after the last write acknowledgement. It records the interval to signal delivery, verifies SIGKILL termination, restarts from the same files, probes the last acknowledged document, checks replay and both vector searches, then compares all labels and embeddings. Inspect `crash_recovery_verified`. The normal `complete` flag stays false because no concurrent serving schedule took place. This exercises process loss while the operating system remains up. Progress during the restart scan appears in `restart-progress.jsonl`.
+
+### Batching soft row maintenance
+
+Compare identical row-delta arms with and without `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1`. This setting lets a soft chunk-count threshold wait for 64 MiB of WAL during ingestion. At the delta chain limit the normal full-build WAL trigger takes precedence. The initial threshold comes from the existing idle checkpoint policy. Excessive run counts, tombstones, oversized manifests and more than 64 chunks bypass this delay. Idle work, required WAL checkpoints and hard format limits remain in force.
+
+Compare `checkpoint_profile.posting` started builds by trigger, published bytes, full rewrites, cancellations and incomplete events. Published bytes count final posting segments across both indexes in the first server lifetime. They exclude discarded builds and differ from process or device bytes written. Compare `checkpoint_profile.replacement_replay` batch and document counts to detect changes in replay grouping. Report the acknowledgement and catch-up windows separately.
