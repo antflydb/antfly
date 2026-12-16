@@ -6327,6 +6327,27 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert distinct_count() == (3,)
             assert distinct_joined() == [("0-lower",), ("z-upper",)]
 
+        # Two independently encrypted copies of label_marker on separate
+        # shards must form a complete 2 x 2 match, even with both aliases
+        # referring to the same protected source. Only public IDs escape.
+        def label_pairs():
+            return sorted(
+                reads.execute(
+                    "SELECT a._id, b._id FROM range_labels a "
+                    "JOIN range_labels b ON a.notes = b.notes",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        expected_pairs = [
+            ("0-lower", "0-lower"),
+            ("0-lower", "y-duplicate"),
+            ("label-only", "label-only"),
+            ("y-duplicate", "0-lower"),
+            ("y-duplicate", "y-duplicate"),
+            ("z-upper", "z-upper"),
+        ]
+
         def matched_ids():
             return sorted(reads.execute(hidden_keys, prepare=True).fetchall())
 
@@ -6436,6 +6457,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert public_star() == [(13,), (15,)]
         for query in (
             matched_ids,
+            label_pairs,
             using_rows,
             natural_star,
             qualified_star,
@@ -6502,6 +6524,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
         assert matched_ids() == expected_matches
+        assert label_pairs() == expected_pairs
         check_distinct()
         assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
         assert mixed_using() == [(9, "label-only")]
@@ -6546,6 +6569,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert public_star() == [(13,), (15,)]
         for query in (
             matched_ids,
+            label_pairs,
             using_rows,
             natural_star,
             qualified_star,
@@ -6955,6 +6979,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     + [(load_key(i), None) for i in range(load_rows)]
                 )
                 extra_keys = [load_key(i, other) for i in range(load_rows)]
+                # Each new label has a unique protected value, so only its
+                # own row can match it, including after leader replacement.
+                expected_pairs.extend((key, key) for key in extra_keys)
+                expected_pairs.sort()
+                assert label_pairs() == expected_pairs
                 check_mixed_outer(extra_keys)
                 assert full_residual() == expected_full
                 assert wide_outer() == expected_outer
@@ -7127,6 +7156,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert read_after_election(joined_rows) == expected_join
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
+        assert label_pairs() == expected_pairs
         check_distinct()
         check_mixed_outer(extra_keys if wide_join else ())
         if wide_join:
@@ -7136,6 +7166,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert wide_conditional() == expected_conditional
         change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
         check_bare_denied()
+        assert label_pairs() == expected_pairs
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             ambiguous_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

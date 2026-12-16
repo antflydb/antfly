@@ -5702,6 +5702,18 @@ python -m pytest -s -v \
   e2e/antfly/test_managed_enrollment.py::test_clustered_managed_relational_range_reads
 ```
 
+With `ANTFLY_MANAGED_JOIN_DENSE=1` added to that command, stripped Debug
+CLI `fe7d33b1ec79` passed the prepared self-join on encrypted APFS.
+Joining `range_labels` to itself on the protected `notes` column returned
+six public ID pairs, including all four combinations of a duplicate value
+stored on different shards. Adding 256 unique 60 KiB values to each table
+raised the self-join count to 262. The test checked the exact pairs after
+leader replacement, denied the query without the label grant and allowed
+it after revoking the unrelated records grant. It checked spill cleanup
+and scanned the cluster directory for raw and Base64 plaintext markers.
+This run used an existing binary and covers SQL behavior independently
+of the later changes to HTTP delivery and index configuration.
+
 Stripped Debug CLI `cc4c2f26818b` passed the prepared six-process test
 on encrypted APFS, including 256 additional 60 KiB values on each side.
 The test observed spill, checked cleanup, grouped by a comparison of
