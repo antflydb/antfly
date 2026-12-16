@@ -266,6 +266,32 @@ class SourceProfileTest(unittest.TestCase):
 
 
 class WarmTest(unittest.TestCase):
+    def test_cgroup_pressure_reports_deltas_and_detects_resets(self):
+        from passage_idle_pair import pressure, pressure_change
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(pressure(root))
+            (root / "memory.stat").write_text(
+                "anon 1234\nfile 500\npgmajfault 8\nworkingset_refault_file 7\npgscan 3\n"
+            )
+            (root / "memory.events").write_text("oom 0\noom_kill 0\nhigh 0\nmax 15\n")
+            for kind in ("io", "cpu", "memory"):
+                (root / (kind + ".pressure")).write_text(
+                    "some avg10=0.00 total=800\nfull avg10=0.00 total=50\n"
+                )
+            before = pressure(root)
+            (root / "io.pressure").write_text("some total=902\nfull total=55\n")
+            after = pressure(root)
+            after["at"] = before["at"] + 1000
+            change = pressure_change(before, after)
+            self.assertEqual(change["delta"]["io_some_us"], 102)
+            self.assertEqual(change["delta"]["io_full_us"], 5)
+            self.assertEqual(change["file_bytes"], [500, 500])
+            after["counters"]["pgmajfault"] = 0
+            self.assertIsNone(pressure_change(before, after))
+            self.assertIsNone(pressure_change(before, None))
+
     def test_idle_requires_publication_during_the_quiet_window(self):
         from passage_idle_pair import check_rewrite
 

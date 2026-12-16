@@ -7907,3 +7907,35 @@ On v0.3.x runtime `a1fa9aa2b5`, two runs processed 64 unrelated values per empty
 Retained bytes include both tables after restart. Process I/O includes unrelated work in the same interval. The 51% reduction in retained posting bytes cost additional idle I/O. The two runs served all 208 scheduled build arrivals and all 64 serving-only arrivals. Both matched the same ordered serving results, scored 202/320 against exhaustive filtered L2, reached rank one for the last insert before and after idle, shut down cleanly and verified all 262,144 rows after restart. The workload uses synthetic filters and uncapped storage. It cannot establish authenticated isolation or latency at 300 IOPS.
 
 The pre-ingestion 256-request warm check at eight callers gave p95 of 29.3 ms enabled and 24.5 ms disabled. A separate warm-only experiment reused one preload and ran `--warm-only 32` with 1,024 requests at each width. Early output filenames were reused, so only the last complete disabled/enabled/enabled/disabled block is summarized. All four checks passed the ordered ranking verification. Mean per-run p95 was 8.28 vs 9.78 ms at one caller and 25.28 vs 30.40 ms at eight (enabled vs disabled). The direction reversed between experiments. These checks run before idle consolidation and cannot establish a warm speedup or a 5% regression bound. Keep reclamation opt-in.
+
+### Replacement scans on identical completed indexes
+
+Use `--verify-replacement --idle-seconds 75 --replacement-warm 8` to measure the replacement itself after the timed insert schedule. The driver samples up to 32 batches across the preload and inserts, freezes ordered top-ten hits after catch-up, then requires the same hits before idle, after idle and after restart. `passage_throughput.py --idle-reclamation CONTROL.json CANDIDATE.json` rejects mismatched lifecycle comparisons. A shared preload cannot guarantee identical ANN trees after two separate ingestion runs. On `2c5e78effe` the two initial replacement rankings already differed before idle, despite stable rankings within each run.
+
+For a storage-only comparison, start with one stopped, verified synthetic control using the combined settings with trimming and reclamation disabled. Keep its original batch directories, database and summary together. The paired driver checks the binary hash, verifies each copy of the stopped database and uses one ordered reference across all arms. Allow space for four disposable databases in a fresh output directory. Run from `scripts/bench` with the same container limits and metrics setting as the control.
+
+```sh
+python3.12 passage_idle_pair.py --binary "$BINARY" --source "$CONTROL" \
+    --output "$RESULTS" --seconds 75 --rounds 8 --profile --scan-windows
+```
+
+Repeat with `--reverse` and a new output directory to check order sensitivity. Inspect `comparison.json` for `verified: true`. The paired driver checks the whole first process and the quiet interval separately. On `2c5e78effe`, staging took 0.88 s but the completed image waited 77.17 s until shutdown. A final disk-size comparison alone would have missed that failure. A periodic sweep now checks for an outstanding builder and tries the ordinary fenced handoff even if the completion notification was missed.
+
+`ANTFLY_EXPERIMENT_SCAN_WINDOWS=1` limits the bandwidth charge on pinned native scans to the larger of one quarter of capacity and 16 times the largest selected leaf cost, capped by the ordinary requested charge. Tree routing grows the bound before scoring a larger leaf. A contended scan rejoins the FIFO at 16-leaf boundaries. Exhaustive scans and missing cost estimates keep the conservative charge. This policy changes admission only. Process I/O counters measure bytes, not device operations. Profile stages can overlap. The optional cgroup v2 counters include the first pass and all repetitions within a phase. Missing or reset counters are reported as null.
+
+Two synthetic Linux trials on v0.3.x `28ddd8cec0` used four CPUs, 2 GiB and uncapped storage. Each trial built its own source with 65,536 rows per table and 131,072 new vectors. Only copies within a trial share a database. Each arm ran 256 timed requests per width per phase, plus a shorter restart check. The following measurements use the replacement after the quiet interval. Warm read MB sums process read bytes during the repeated waves at both widths, excluding the first pass.
+
+| Order | Reclamation | Scan windows | One caller p95 ms | Eight callers p95 ms | Eight callers QPS | Warm read MB |
+|---|---|---|---:|---:|---:|---:|
+| Forward | Off | Off | 22.9 | 178.5 | 57.4 | 0.18 |
+| Forward | On | Off | 15.2 | 106.5 | 84.8 | 0 |
+| Forward | On | On | 161.6 | 829.6 | 12.8 | 6,814 |
+| Forward | Off | On | 19.8 | 71.7 | 148.0 | 0 |
+| Reverse | Off | On | 21.1 | 347.6 | 59.8 | 503 |
+| Reverse | On | On | 15.0 | 49.1 | 191.8 | 0 |
+| Reverse | On | Off | 15.1 | 100.0 | 86.2 | 0 |
+| Reverse | Off | Off | 18.8 | 141.5 | 64.6 | 0 |
+
+All eight arms preserved their source's rankings. All four requested idle rewrites published during idle, with completed waits of 93–407 ms. Retained posting storage fell from 335.1 to 171.6 MB and from 328.2 to 170.7 MB. Both source runs recovered 262,144 rows and served all 193 scheduled build arrivals in aggregate. Their respective write p95 values were 55.8 and 56.7 ms at 2,983 and 2,803 inserts/s. These source runs had both experimental switches off.
+
+The reverse run added pressure accounting. Before idle, the control recorded 1,828,907 file refaults and 7.41 GB of repeated-wave reads. After idle, the windows-only arm recorded 138,333 refaults and 503 MB of reads. Pressure varies across arms, including the control. When both reclaimed arms recorded zero repeated-wave reads in the reverse run, windows reduced scan queue p95 from 72.9 to 17.7 ms. The forward run shows why that isolated comparison cannot establish a dependable warm latency bound. Both switches remain experimental.
