@@ -44,11 +44,13 @@ from test_backup_restore import (
     both_replication_backends,
 )
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+from test_cdc import pg_cdc_source as _pg_cdc_source
 from test_online_merge_recovery import wait_for_constraint_activation
 from test_relational_integrity_recovery import policy_credentials as _policy_credentials
 
 three_by_three_backup_cluster = _cluster_fixture
 policy_credentials = _policy_credentials
+pg_cdc_source = _pg_cdc_source
 
 
 def _committed_sql_catalog_receipt(cluster, session, origin, token):
@@ -71,8 +73,16 @@ def _committed_sql_catalog_receipt(cluster, session, origin, token):
 
 
 def _execute_distributed_sql(
-    cluster, session, origin, statement, *, restart_read_snapshot=False
+    cluster,
+    session,
+    origin,
+    statement,
+    *,
+    restart_read_snapshot=False,
+    diagnostic_label=None,
 ):
+    label = diagnostic_label or statement
+
     def submit_once():
         response = session.post(
             origin + "/sql", json={"statement": statement}, timeout=20
@@ -108,13 +118,12 @@ def _execute_distributed_sql(
             ):
                 return None
         assert response.ok, (
-            f"{statement}: {response.status_code} {response.text}\n"
-            f"{cluster.debug_logs()}"
+            f"{label}: {response.status_code} {response.text}\n{cluster.debug_logs()}"
         )
         return response.json()
 
     result = wait_until(submit_once, timeout_s=30)
-    assert result, (statement, cluster.debug_logs())
+    assert result, (label, cluster.debug_logs())
     return result
 
 
@@ -1958,6 +1967,80 @@ def test_distributed_table_publication_captures_writes_after_cold_catalog(
             cluster, session, survivor, dropped["recovery_token"]
         )
         assert int(retired["catalog_revision"]) > int(committed["catalog_revision"])
+
+
+@_replication_backends(metadata_auth_enabled=False, shared_document_artifacts=True)
+@pytest.mark.postgres_integration
+def test_distributed_connected_subscription_resumes_after_cold_majorities(
+    pg_cdc_source,
+    three_by_three_backup_cluster,
+):
+    from test_cdc import _pg_dsn, _psql_scalar_best_effort, _run_psql
+
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    table = pg_cdc_source["table_name"]
+    publication = pg_cdc_source["publication_name"]
+    subscription = pg_cdc_source["slot_name"]
+    connection = _pg_dsn().replace("'", "''")
+    _run_psql(f"CREATE PUBLICATION {publication} FOR TABLE {table}")
+
+    with requests.Session() as session:
+
+        def ddl(origin, statement, *, diagnostic_label=None):
+            result = _execute_distributed_sql(
+                cluster, session, origin, statement, diagnostic_label=diagnostic_label
+            )
+            if receipt := result.get("catalog_receipt"):
+                _committed_sql_catalog_receipt(
+                    cluster, session, origin, receipt["recovery_token"]
+                )
+
+        ddl(writer, f"CREATE TABLE {table} (id TEXT PRIMARY KEY, name TEXT, tier TEXT)")
+        ddl(
+            writer,
+            f"CREATE SUBSCRIPTION {subscription} CONNECTION '{connection}' "
+            f"PUBLICATION {publication} WITH (password_required = false)",
+            diagnostic_label=f"CREATE SUBSCRIPTION {subscription}",
+        )
+
+        def expect_rows(origin, expected):
+            def matches():
+                result = _execute_distributed_sql(
+                    cluster,
+                    session,
+                    origin,
+                    f"SELECT name FROM {table} ORDER BY id",
+                    restart_read_snapshot=True,
+                )
+                return result["rows"] == expected
+
+            assert wait_until(matches, timeout_s=60), cluster.debug_logs()
+
+        expect_rows(writer, [["Alice"]])
+        _run_psql(
+            f"UPDATE {table} SET name = 'streamed' WHERE id = 'user-1'; "
+            f"INSERT INTO {table} VALUES ('user-2', 'second', 'gold')"
+        )
+        expect_rows(writer, [["streamed"], ["second"]])
+
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        cluster.restart_cold_majority(metadata=False, voters=(1, 2))
+        survivor = cluster.data_api_urls[1]
+        _run_psql(f"DELETE FROM {table} WHERE id = 'user-2'")
+        expect_rows(survivor, [["streamed"]])
+        ddl(survivor, f"DROP SUBSCRIPTION {subscription}")
+        assert wait_until(
+            lambda: (
+                _psql_scalar_best_effort(
+                    "SELECT count(*) FROM pg_replication_slots "
+                    f"WHERE slot_name = '{subscription}'"
+                )
+                == "0"
+            ),
+            timeout_s=30,
+        ), cluster.debug_logs()
 
 
 @both_replication_backends

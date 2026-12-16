@@ -3266,11 +3266,9 @@ pub const ApplyStore = struct {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
             try operations.append(alloc, .{ .require_batch_protocol = required });
         }
-        if (decoded.batch.req.replicationSourcePermit() != null) {
+        if (protocol.replicationSourceProtocol(decoded.batch.req)) |required| {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
-            try operations.append(alloc, .{ .require_raft_batch_protocol = .{
-                .version = @import("../../common/data_raft_protocol.zig").batch_replication_source_prepare_protocol_version,
-            } });
+            try operations.append(alloc, .{ .require_raft_batch_protocol = .{ .version = required } });
             // The native owner stages PREPARE rows and publishes them only
             // on committed RESOLVE. Projecting their writes here would expose
             // uncommitted rows and leave them visible after an abort.

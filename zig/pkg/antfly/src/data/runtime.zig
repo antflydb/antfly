@@ -23574,37 +23574,11 @@ pub const DataServer = struct {
                         .table = table_name,
                         .command = command,
                     });
-                    if (source_permit) |permit| {
-                        if (permit.owner_group_id != group_id) return error.IdentityNamespaceMismatch;
-                        const a = admission_arena.allocator();
-                        const phase: PublicationRegistry.ReplicationPhase = switch (req.transaction.?) {
-                            .prepare => |command| phase: {
-                                if (!std.mem.eql(u8, &command.txn_id, &permit.reference.txn_id) or command.topology_epoch != permit.topology_epoch)
-                                    return error.ReplicationCutoverAuthorityLost;
-                                if (command.external_activation) break :phase .activate;
-                                const intent = try antfly.db.types.TransactionIntentRequest.fromBatch(req);
-                                const digests = try @import("antfly_local_sources").storage_db_logical_replication_request.digests(a, .{
-                                    .namespace = permit.namespace,
-                                    .owner_group_id = group_id,
-                                    .transaction_id = command.txn_id,
-                                    .member = permit.member,
-                                    .topology_epoch = command.topology_epoch,
-                                }, intent);
-                                if (!std.mem.eql(u8, &digests.body, &permit.pregrant_body_digest) or !std.mem.eql(u8, &digests.request, &permit.request_digest))
-                                    return error.ReplicationCutoverAuthorityLost;
-                                break :phase .prepare;
-                            },
-                            .resolve => |command| .{ .resolve = .{ .status = command.status, .version = command.commit_version } },
-                            .acknowledge_many => |command| .{ .acknowledge = command.replication_source_ack.? },
-                            else => unreachable,
-                        };
-                        const permission = try self.status_source.systemCatalog(a, .{
-                            .setting_admin = true,
-                            .deadline_ns = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()),
-                            .cancellation = route.visibility_cancellation,
-                        }, .{ .sql_prepared_read = .{ .replication_phase = .{ .permit = permit, .table_name = table_name, .phase = phase } } });
-                        if (!std.mem.eql(u8, permission, "true")) return error.ReplicationCutoverAuthorityLost;
-                    }
+                    if (source_permit) |permit| try self.authorizeReplicationSource(admission_arena.allocator(), group_id, table_name, req, permit, .{
+                        .setting_admin = true,
+                        .deadline_ns = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()),
+                        .cancellation = route.visibility_cancellation,
+                    });
                     try ensureDataRaftBatchRouteActive(route);
                 }
                 if (batchMutatesDocuments(req) and !isCompletionCollection(req)) {
@@ -29862,6 +29836,44 @@ pub const DataServer = struct {
 
     const PublicationRegistry = @import("../system_catalog/prepared_transactions.zig");
 
+    fn authorizeReplicatedTransaction(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (req.replicationSourcePermit()) |permit| try self.authorizeReplicationSource(a, group, table, req, permit, context);
+        if (req.transaction) |command| if (command == .prepare and command.prepare.publication_capture != null)
+            try authorizePublicationPrepare(ptr, a, group, table, req, context);
+    }
+
+    fn authorizeReplicationSource(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, permit: @import("antfly_local_sources").api_replication_source_apply.Permit, context: antfly.public_api.operation.RequestContext) !void {
+        if (permit.owner_group_id != group) return error.IdentityNamespaceMismatch;
+        const command = req.transaction orelse return error.InvalidTxnRequest;
+        const phase: PublicationRegistry.ReplicationPhase = switch (command) {
+            .prepare => |prepare| phase: {
+                if (!std.mem.eql(u8, &prepare.txn_id, &permit.reference.txn_id) or prepare.topology_epoch != permit.topology_epoch)
+                    return error.ReplicationCutoverAuthorityLost;
+                if (prepare.external_activation) break :phase .activate;
+                const intent = try antfly.db.types.TransactionIntentRequest.fromBatch(req);
+                const digests = try @import("antfly_local_sources").storage_db_logical_replication_request.digests(a, .{
+                    .namespace = permit.namespace,
+                    .owner_group_id = group,
+                    .transaction_id = prepare.txn_id,
+                    .member = permit.member,
+                    .topology_epoch = prepare.topology_epoch,
+                }, intent);
+                if (!std.mem.eql(u8, &digests.body, &permit.pregrant_body_digest) or !std.mem.eql(u8, &digests.request, &permit.request_digest))
+                    return error.ReplicationCutoverAuthorityLost;
+                break :phase .prepare;
+            },
+            .resolve => |resolve| .{ .resolve = .{ .status = resolve.status, .version = resolve.commit_version } },
+            .acknowledge_many => |ack| .{ .acknowledge = ack.replication_source_ack orelse return error.InvalidTxnRequest },
+            else => return error.InvalidTxnRequest,
+        };
+        const permission = try self.status_source.systemCatalog(a, context, .{
+            .sql_prepared_read = .{ .replication_phase = .{ .permit = permit, .table_name = table, .phase = phase } },
+        });
+        defer a.free(permission);
+        if (!std.mem.eql(u8, permission, "true")) return error.ReplicationCutoverAuthorityLost;
+    }
+
     fn authorizePublicationPrepare(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const command = req.transaction orelse return error.InvalidTxnRequest;
@@ -29925,7 +29937,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (!context.setting_admin) return error.Forbidden;
         try context.ensureActive();
-        if (self.data_raft == null) return error.UnsupportedReplicationParticipant;
+        if (self.data_raft == null and self.quepaxa_shards == null) return error.UnsupportedReplicationParticipant;
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;
         const reporter = try self.reporterIncarnation();
         const runtime = try self.ensureBackendRuntime();
@@ -29952,7 +29964,7 @@ pub const DataServer = struct {
 
     pub fn observeSignedReplicationStage(self: *DataServer, a: std.mem.Allocator, table: []const u8, permit: @import("antfly_local_sources").api_replication_source_apply.Permit, stage: @FieldType(@import("antfly_local_sources").api_replication_source_apply.ApplyReceipt, "stage"), context: antfly.public_api.operation.RequestContext) !?@import("../api/replication_source_apply_attestation.zig").Receipt {
         if (!context.setting_admin) return error.Forbidden;
-        if (self.data_raft == null) return error.UnsupportedReplicationParticipant;
+        if (self.data_raft == null and self.quepaxa_shards == null) return error.UnsupportedReplicationParticipant;
         const proofs = @import("../api/replication_source_apply_attestation.zig");
         const source = try self.ensureKernelOwnerSource();
         const observed = try source.observeReplicationSourceAtRoot(a, permit.owner_group_id, table, .{ .stage = .{ .permit = permit, .stage = stage } }, context);
@@ -29968,7 +29980,7 @@ pub const DataServer = struct {
 
     pub fn observeSignedReplicationAck(self: *DataServer, a: std.mem.Allocator, table: []const u8, completion: @import("antfly_local_sources").api_replication_source_apply.AckCompletion, context: antfly.public_api.operation.RequestContext) !?@import("../api/replication_source_apply_attestation.zig").Acknowledged {
         if (!context.setting_admin) return error.Forbidden;
-        if (self.data_raft == null) return error.UnsupportedReplicationParticipant;
+        if (self.data_raft == null and self.quepaxa_shards == null) return error.UnsupportedReplicationParticipant;
         const proofs = @import("../api/replication_source_apply_attestation.zig");
         const permit = completion.permit;
         const source = try self.ensureKernelOwnerSource();
@@ -32096,7 +32108,7 @@ pub const DataServer = struct {
                 .projection = projection,
                 .restore_descriptor = if (restore_descriptor) |*descriptor| descriptor.view() else null,
                 .sql_lock_authorizer = .{ .ptr = self, .check = authorizeNativeSqlLock },
-                .publication_prepare_authorizer = .{ .ptr = self, .check = authorizePublicationPrepare },
+                .replicated_transaction_authorizer = .{ .ptr = self, .check = authorizeReplicatedTransaction },
                 .split_authority = self.status_source,
             };
             if (needs_snapshot) {
@@ -32606,7 +32618,7 @@ pub const DataServer = struct {
             .apply = apply,
             .projection = projection,
             .sql_lock_authorizer = .{ .ptr = self, .check = authorizeNativeSqlLock },
-            .publication_prepare_authorizer = .{ .ptr = self, .check = authorizePublicationPrepare },
+            .replicated_transaction_authorizer = .{ .ptr = self, .check = authorizeReplicatedTransaction },
         }, .{
             .plan = plan,
             .cut = .{ .index = stage.cut.index, .hash = stage.cut.hash },

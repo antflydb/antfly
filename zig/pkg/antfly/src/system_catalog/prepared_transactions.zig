@@ -1734,6 +1734,31 @@ pub const Mutation = struct {
         acknowledge_receipt: struct { owner: Owner, txn_id: [16]u8 },
     },
 
+    pub fn requiresReplicatedSubscriptionDecoder(self: Mutation) bool {
+        return switch (self.operation) {
+            .replication_admit => |command| found: {
+                for (command.permits) |permit| if (permit.ordered_image) break :found true;
+                break :found false;
+            },
+            .replication_advance => |command| switch (command.operation) {
+                .vote => |vote| vote.receipt.proof.quepaxa_prefix != null or vote.receipt.value.permit.ordered_image or
+                    (if (vote.publication) |receipt| receipt.proof.quepaxa_prefix != null else false),
+                inline .activate, .resolve => |receipt| receipt.proof.quepaxa_prefix != null or receipt.value.permit.ordered_image,
+                inline .publication_capacity, .publication_terminal, .publication_abort_fence => |receipt| receipt.proof.quepaxa_prefix != null,
+                else => false,
+            },
+            .replication_checkpoint => |command| found: {
+                for (command.receipts) |receipt| if (receipt.proof.quepaxa_prefix != null or receipt.value.completion.permit.ordered_image) break :found true;
+                break :found false;
+            },
+            .replication_ack_publish => |command| found: {
+                for (command.receipts) |receipt| if (receipt.proof.quepaxa_prefix != null or receipt.value.permit.ordered_image) break :found true;
+                break :found false;
+            },
+            else => false,
+        };
+    }
+
     pub fn jsonStringify(self: Mutation, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Mutation).@"struct".field_names) |field| {
@@ -3268,6 +3293,9 @@ test "subscription native transaction admission rejoins exact participant permit
     const identity = admission.input.identity;
     const source = identity.replication_source.?;
     const permit = admission.permits[0];
+    try std.testing.expect(permit.ordered_image);
+    const ordered_image = permit.receivingIncarnation(123);
+    try std.testing.expectEqual(ordered_image, permit.receivingIncarnation(124));
     const intents = admission.intents;
     const upload_scope = try payload.uploadScope(source, 1, incarnation, 1, source.txn_id);
     intent.external_decision_owner = permit.decision_owner;
@@ -3391,7 +3419,7 @@ test "subscription native transaction admission rejoins exact participant permit
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const receipt = try (attestation.Receipt{
         .value = .{ .stage = .applied, .permit = permit, .image = .{
-            .physical_root_incarnation = 123,
+            .physical_root_incarnation = ordered_image,
             .target_custody_digest = permit.target_custody_digest,
         }, .position = .{ .raft = .{ .term = 1, .index = 40 } }, .marker_digest = @splat(17) },
         .proof = .{
@@ -3402,6 +3430,15 @@ test "subscription native transaction admission rejoins exact participant permit
             .signature = undefined,
         },
     }).sign(.{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() }, a);
+    var certified = receipt;
+    certified.proof.quepaxa_prefix = .{ .incarnation = incarnation, .configuration = 1, .index = 40, .hash = @splat(5) };
+    const prefix_signer: local.storage_db_root_signing_identity.State = .{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() };
+    certified = try certified.sign(prefix_signer, a);
+    try certified.validate(a);
+    certified.proof.quepaxa_prefix.?.index = 39;
+    certified = try certified.sign(prefix_signer, a);
+    try std.testing.expectError(error.InvalidReplicationCutoverIntent, certified.validate(a));
+
     var prepared_receipt = receipt;
     prepared_receipt.value.stage = .prepared;
     prepared_receipt = try prepared_receipt.sign(.{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() }, a);
@@ -3461,13 +3498,13 @@ test "subscription native transaction admission rejoins exact participant permit
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, batch_codec.encodeBatchRequest(a, ack_command));
     const physical = local.storage_db_replication_source_apply_store;
     const prepared = try physical.stagePrepared(a, &txn, .{ .permit = permit, .physical = .{
-        .physical_root_incarnation = 123,
+        .physical_root_incarnation = ordered_image,
         .namespace = permit.namespace,
         .schema_version = permit.schema_version,
         .schema_digest = permit.schema_digest,
     } }, .{ .raft = .{ .term = 1, .index = 39 } }, source.txn_id, 1, &.{});
-    _ = try physical.stageApplied(a, &txn, permit, 123, prepared.intent_revision, .{ .raft = .{ .term = 1, .index = 40 } });
-    const ack = try physical.stageAcknowledged(a, &txn, completion, 123, .{ .raft = .{ .term = 1, .index = 41 } });
+    _ = try physical.stageApplied(a, &txn, permit, ordered_image, prepared.intent_revision, .{ .raft = .{ .term = 1, .index = 40 } });
+    const ack = try physical.stageAcknowledged(a, &txn, completion, permit.receivingIncarnation(124), .{ .raft = .{ .term = 1, .index = 41 } });
     const signer: local.storage_db_root_signing_identity.State = .{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() };
     const signed = try (attestation.Acknowledged{ .value = ack, .proof = .{
         .identity = receipt.proof.identity,

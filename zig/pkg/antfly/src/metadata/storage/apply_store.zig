@@ -51256,7 +51256,10 @@ pub const ApplyStore = struct {
             }
         }
         const minimum_decoder = switch (request.operation) {
-            .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => topology_protocol.sql_subscription_apply_version,
+            .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => if (request.requiresReplicatedSubscriptionDecoder())
+                topology_protocol.replicated_subscription_version
+            else
+                topology_protocol.sql_subscription_apply_version,
             .admit => |admission| version: {
                 if (admission.identity.catalog_participant != null) break :version topology_protocol.sql_catalog_atomic_admission_version;
                 for (admission.participants) |part| if (part.sql_locks != null) break :version @max(topology_protocol.sql_native_lock_custody_version, admission.identity.minimumDecoderVersion());
@@ -51440,14 +51443,19 @@ pub const ApplyStore = struct {
         }
 
         pub fn requireTerminalRoot(self: @This(), scope: @import("../store_root_attestation.zig").OwnerScope, proof: @import("../../api/replication_source_apply_attestation.zig").Proof, position: @import("antfly_local_sources").storage_db_receipt_position.Position) !void {
-            self.store.requireOwnerRootProofTxn(self.txn, self.group, scope, position, proof, null, .{ .require_source_authority = true }) catch |err| switch (err) {
-                error.IndexOwnerReceiptChanged, error.InvalidControlReceiptPosition => return error.ExternalTransactionDecisionChanged,
-                else => return err,
-            };
+            try self.requireReplicationReceiptRoot(scope, proof, position);
         }
 
         pub fn requireAcknowledgedRoot(self: @This(), scope: @import("../store_root_attestation.zig").OwnerScope, proof: @import("../../api/replication_source_apply_attestation.zig").AckProof, position: @import("antfly_local_sources").storage_db_receipt_position.Position) !void {
-            self.store.requireOwnerRootProofTxn(self.txn, self.group, scope, position, proof, null, .{ .require_source_authority = true }) catch |err| switch (err) {
+            try self.requireReplicationReceiptRoot(scope, proof, position);
+        }
+
+        fn requireReplicationReceiptRoot(self: @This(), scope: @import("../store_root_attestation.zig").OwnerScope, proof: anytype, position: @import("antfly_local_sources").storage_db_receipt_position.Position) !void {
+            self.store.requireOwnerRootProofTxn(self.txn, self.group, scope, position, proof, null, .{
+                .require_source_authority = true,
+                .allow_quepaxa_prefix = true,
+                .completed = if (proof.quepaxa_prefix) |prefix| prefix.completed() else null,
+            }) catch |err| switch (err) {
                 error.IndexOwnerReceiptChanged, error.InvalidControlReceiptPosition => return error.ExternalTransactionDecisionChanged,
                 else => return err,
             };

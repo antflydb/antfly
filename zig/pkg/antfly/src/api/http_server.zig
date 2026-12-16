@@ -1747,6 +1747,11 @@ pub const WindowedBatchKeyIssuer = struct {
     }
 };
 
+pub const SubscriptionWorkSource = struct {
+    ptr: *anyopaque,
+    capture: *const fn (*anyopaque) anyerror!?api_operation.GroupWorkToken,
+};
+
 pub const ApiHttpServerConfig = struct {
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
@@ -1920,6 +1925,7 @@ pub const ApiHttpServerConfig = struct {
     /// Global external decisions belong to the metadata leader, independently
     /// of which node leads a particular table's data group.
     prepared_transaction_leadership: ?@import("group_work_ownership.zig").Source = null,
+    subscription_work: ?SubscriptionWorkSource = null,
     /// QuePaxa data workers can drive SQL recovery concurrently. Metadata
     /// transitions and native participant receipts fence each recovery step.
     sql_transaction_maintenance_concurrent: bool = false,
@@ -4525,6 +4531,7 @@ pub const ApiHttpServer = struct {
     subscription_wal_after: ?u64 = null,
     subscription_capture: ?*@import("replication_subscription_capture.zig").ProviderCapture = null,
     subscription_capture_worker: [16]u8 = @splat(0),
+    subscription_catalog_work: ?api_operation.GroupWorkToken = null,
     publication_collection_after: ?PublicationCaptureWorker.CollectionCursor = null,
     publication_collection_turn: bool = false,
     document_job_owner_id: std.atomic.Value(u64) = .init(0),
@@ -6403,26 +6410,14 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn routedPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, comptime kind: PublicationCaptureWorker.ReceiptKind, request: anytype, input: api_operation.RequestContext) !kind.Result() {
-        const wire = PublicationCaptureWorker;
         const capacity = kind == .capacity;
         const demand = if (capacity) request.demand else request;
         if (demand.owner_group_id != fence.route.group_id) return error.IdentityNamespaceMismatch;
         const context = try input.platformDeadline();
         try context.ensureActive();
-        if (self.cfg.session_executor) |executor| {
-            if (try self.source.linearizableSnapshot(context)) |value| {
-                var snapshot = value;
-                defer self.source.freeAdminSnapshot(&snapshot);
-                const owner: wire.RemoteOwner = .{
-                    .executor = executor,
-                    .secret = self.cfg.internal_service_secret,
-                    .issuer = self.cfg.internal_service_issuer,
-                };
-                if (try owner.shardOwner(a, &snapshot, fence.table_id, demand.owner_group_id, context)) |uri| {
-                    defer a.free(uri);
-                    return self.fetchPreparedPublicationReceipt(a, uri, table, kind, request, context);
-                }
-            }
+        if (try self.quepaxaShardWorkerUri(a, fence, context)) |uri| {
+            defer a.free(uri);
+            return self.fetchPreparedPublicationReceipt(a, uri, table, kind, request, context);
         }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
@@ -6440,6 +6435,18 @@ pub const ApiHttpServer = struct {
             },
             .remote => |remote| return self.fetchPreparedPublicationReceipt(a, remote.base_uri, table, kind, request, context),
         }
+    }
+
+    pub fn quepaxaShardWorkerUri(self: *ApiHttpServer, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, context: api_operation.RequestContext) !?[]const u8 {
+        const executor = self.cfg.session_executor orelse return null;
+        var snapshot = (try self.source.linearizableSnapshot(context)) orelse return null;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const owner: PublicationCaptureWorker.RemoteOwner = .{
+            .executor = executor,
+            .secret = self.cfg.internal_service_secret,
+            .issuer = self.cfg.internal_service_issuer,
+        };
+        return owner.shardOwner(a, &snapshot, fence.table_id, fence.route.group_id, context);
     }
 
     fn fetchPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, uri: []const u8, table: []const u8, comptime kind: PublicationCaptureWorker.ReceiptKind, request: anytype, context: api_operation.RequestContext) !kind.Result() {
@@ -6475,6 +6482,12 @@ pub const ApiHttpServer = struct {
             !permit.namespace.eql(.{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }))
             return error.IdentityNamespaceMismatch;
         const context = try input.platformDeadline();
+        if (try self.quepaxaShardWorkerUri(a, fence, context)) |uri| {
+            defer a.free(uri);
+            const observed = try self.fetchRemoteReplicationReceipt(a, uri, table, request, context);
+            if (observed) |receipt| try receipt.requireRequest(request);
+            return observed;
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveCapturedGroupRoute(a, self.catalogSource(), router, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -6512,7 +6525,7 @@ pub const ApiHttpServer = struct {
     pub fn subscriptionSnapshotSigner(self: *ApiHttpServer) ?@import("replication_subscription_admission.zig").SnapshotSigningDriver {
         if (self.cfg.replication_snapshot_signer) |signer| return signer;
         if (self.cfg.session_executor == null or self.cfg.internal_service_secret == null or
-            self.cfg.internal_service_issuer == null or !self.permitPublicationCoordinator()) return null;
+            self.cfg.internal_service_issuer == null or (self.cfg.subscription_work == null and !self.permitPublicationCoordinator())) return null;
         return .{ .ptr = self, .sign = signRemoteSubscriptionSnapshot };
     }
 
@@ -6520,7 +6533,9 @@ pub const ApiHttpServer = struct {
 
     fn signRemoteSubscriptionSnapshot(raw: *anyopaque, a: std.mem.Allocator, expected: SnapshotAttestation.Expected, input: api_operation.RequestContext) !SnapshotAttestation.Proof {
         const self: *ApiHttpServer = @ptrCast(@alignCast(raw));
-        if (!input.setting_admin or !self.permitPublicationCoordinator()) return error.Forbidden;
+        if (!input.setting_admin or
+            (if (self.cfg.subscription_work != null) input.metadata_work == null else !self.permitPublicationCoordinator()))
+            return error.Forbidden;
         try expected.validate();
         if (expected.metadata_group_id != self.cfg.prepared_transaction_group_id) return error.CatalogGenerationChanged;
         const context = try input.platformDeadline();
@@ -6593,9 +6608,8 @@ pub const ApiHttpServer = struct {
         try PublicationCaptureWorker.step(self.alloc, self.source, driver, &self.publication_capture_after, context);
     }
 
-    fn runSubscriptionRecoverySlice(self: *ApiHttpServer) !void {
+    fn runSubscriptionRecoverySlice(self: *ApiHttpServer, context: api_operation.RequestContext) !void {
         const worker = @import("replication_subscription_apply.zig");
-        const context = self.publicationCoordinatorContext();
         // Bound the burst so active decisions advance promptly without
         // starving the snapshot, WAL and unrelated maintenance workers.
         const slice_end = platform_time.monotonicNs() +| 50 * std.time.ns_per_ms;
@@ -6605,17 +6619,38 @@ pub const ApiHttpServer = struct {
         }
     }
 
+    fn subscriptionContext(self: *ApiHttpServer, work: ?api_operation.GroupWorkToken) api_operation.RequestContext {
+        const token = work orelse return self.publicationCoordinatorContext();
+        return .{
+            .setting_admin = true,
+            .metadata_work = token,
+            .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+        };
+    }
+
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
         const protocol = @import("../metadata/topology_protocol.zig");
-        if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and self.permitPublicationCoordinator()) {
+        if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and (self.cfg.subscription_work != null or self.permitPublicationCoordinator())) {
             const io = self.embedding_provider_runtime.io;
             if (self.publication_capture_mutex.tryLock()) {
                 defer self.publication_capture_mutex.unlock(io);
-                @import("replication_subscription_apply.zig").stepInitialSnapshot(self, self.alloc, &self.subscription_initial_after, self.publicationCoordinatorContext()) catch |err| switch (err) {
+                const work: ?api_operation.GroupWorkToken = if (self.cfg.subscription_work) |source| try source.capture(source.ptr) else null;
+                if (self.cfg.subscription_work != null) {
+                    if (!std.meta.eql(self.subscription_catalog_work, work)) {
+                        if (self.subscription_capture) |capture| capture.deinit();
+                        self.subscription_capture = null;
+                        self.subscription_initial_after = null;
+                        self.subscription_apply_after = null;
+                        self.subscription_wal_after = null;
+                        self.subscription_catalog_work = work;
+                    }
+                    if (work == null) return;
+                }
+                @import("replication_subscription_apply.zig").stepInitialSnapshot(self, self.alloc, &self.subscription_initial_after, self.subscriptionContext(work)) catch |err| switch (err) {
                     error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.CatalogGenerationChanged, error.ExternalTransactionDecisionChanged, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
                     else => std.log.warn("subscription initial snapshot deferred err={s}", .{@errorName(err)}),
                 };
-                self.runSubscriptionRecoverySlice() catch |err| switch (err) {
+                self.runSubscriptionRecoverySlice(self.subscriptionContext(work)) catch |err| switch (err) {
                     error.Canceled,
                     error.DeadlineExceeded,
                     error.GroupLeaderUnavailable,
@@ -6626,7 +6661,7 @@ pub const ApiHttpServer = struct {
                     => {},
                     else => std.log.warn("subscription apply maintenance deferred err={s}", .{@errorName(err)}),
                 };
-                @import("replication_subscription_apply.zig").stepWal(self, self.alloc, &self.subscription_wal_after, self.publicationCoordinatorContext()) catch |err| switch (err) {
+                @import("replication_subscription_apply.zig").stepWal(self, self.alloc, &self.subscription_wal_after, self.subscriptionContext(work)) catch |err| switch (err) {
                     error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.CatalogGenerationChanged, error.ExternalTransactionDecisionChanged, error.MetadataMutationOutcomeUnknown, error.ReplicationCutoverAuthorityLost, error.TableTopologyProtocolUpgradeRequired => {},
                     else => std.log.warn("subscription WAL maintenance deferred err={s}", .{@errorName(err)}),
                 };
@@ -6636,6 +6671,7 @@ pub const ApiHttpServer = struct {
             if (self.subscription_capture) |capture| capture.deinit();
             self.subscription_capture = null;
         }
+        if (self.cfg.subscription_work != null) return;
         self.runPublicationCaptureOnce() catch |err| switch (err) {
             error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.LogicalCaptureControlChanged, error.LogicalCaptureReceiptPending, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
             else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),

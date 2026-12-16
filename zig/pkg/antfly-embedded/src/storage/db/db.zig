@@ -12008,7 +12008,7 @@ pub const DB = struct {
         _ = try @import("../source_authority.zig").require(&read, .raft, @import("online_source_contract.zig").namespaceBytes(permit.namespace));
         var arena: std.heap.ArenaAllocator = .init(self.alloc);
         defer arena.deinit();
-        const observed = (try ReplicationSourceStore.observe(arena.allocator(), &read, request, self.root_incarnation)) orelse return null;
+        const observed = (try ReplicationSourceStore.observe(arena.allocator(), &read, request, permit.receivingIncarnation(self.root_incarnation))) orelse return null;
         const position = switch (observed) {
             inline else => |receipt| receipt.position,
         };
@@ -34737,7 +34737,7 @@ pub const DB = struct {
                     return error.ReplicationCutoverAuthorityLost;
                 const schema = if (prepared_schema_view) |view| view.tableSchema().* else schema_mod.TableSchema{};
                 break :blk .{
-                    .preparation = try @import("replication_source_apply_store.zig").preparationForSchema(preparation_alloc, permit, schema, self.root_incarnation, self.core.identity_namespace),
+                    .preparation = try @import("replication_source_apply_store.zig").preparationForSchema(preparation_alloc, permit, schema, permit.receivingIncarnation(self.root_incarnation), self.core.identity_namespace),
                     .position = .{ .raft = .{ .term = identity.term, .index = identity.index } },
                     .catalog = self.core.table_catalog,
                 };
@@ -35376,7 +35376,7 @@ pub const DB = struct {
             const position = request.ordered_receipt orelse return error.OrderedApplyRequired;
             if (!permit.decision_owner.eql(request.owner) or !permit.namespace.eql(self.core.identity_namespace))
                 return error.ReplicationCutoverAuthorityLost;
-            break :blk .{ .permit = permit, .physical_root = self.root_incarnation, .position = .{ .raft = .{ .term = position.term, .index = position.index } } };
+            break :blk .{ .permit = permit, .physical_root = permit.receivingIncarnation(self.root_incarnation), .position = .{ .raft = .{ .term = position.term, .index = position.index } } };
         } else null;
         if (request.completion_owner) |binding| {
             if (request.ordered_receipt == null or !std.mem.eql(u8, &request.owner.metadata_incarnation, &binding.metadata_incarnation)) return error.InvalidHistoryAdmission;
@@ -35481,7 +35481,7 @@ pub const DB = struct {
             const position = ordered orelse return error.OrderedApplyRequired;
             if (!permit.decision_owner.eql(owner) or !permit.namespace.eql(self.core.identity_namespace))
                 return error.ReplicationCutoverAuthorityLost;
-            break :blk .{ .permit = permit, .physical_root = self.root_incarnation, .position = .{ .raft = .{ .term = position.term, .index = position.index } } };
+            break :blk .{ .permit = permit, .physical_root = permit.receivingIncarnation(self.root_incarnation), .position = .{ .raft = .{ .term = position.term, .index = position.index } } };
         } else null;
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
@@ -39268,7 +39268,7 @@ pub const DB = struct {
                 .external_decision_owner = if (completion) |ack| ack.permit.decision_owner else null,
                 .replication_ack = if (completion) |ack| .{
                     .completion = ack,
-                    .physical_root = self.root_incarnation,
+                    .physical_root = ack.permit.receivingIncarnation(self.root_incarnation),
                     .position = .{ .raft = .{ .term = identity.term, .index = identity.index } },
                 } else null,
             },

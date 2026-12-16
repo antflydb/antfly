@@ -102,7 +102,7 @@ pub fn Replica(comptime voters: usize) type {
             restore_descriptor: ?@import("../storage/kernel_owner_descriptor.zig").Descriptor = null,
             max_local_batch: usize = 32,
             sql_lock_authorizer: ?table.SqlLockAuthorizer = null,
-            publication_prepare_authorizer: ?table.PublicationPrepareAuthorizer = null,
+            replicated_transaction_authorizer: ?table.ReplicatedTransactionAuthorizer = null,
             split_authority: ?@import("../api/http_server.zig").StatusSource = null,
         };
 
@@ -1162,7 +1162,7 @@ pub fn Replica(comptime voters: usize) type {
                 .handoff_application = if (linked_storage) &self.checkpoint else null,
                 .voter_snapshot_dir = generation_dir,
             };
-            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .publication_prepare_authorizer = options.publication_prepare_authorizer, .split_authority = options.split_authority };
+            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .replicated_transaction_authorizer = options.replicated_transaction_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
             self.host = host;
             self.placement_version = authority.assignment.intent.record.metadata_version;

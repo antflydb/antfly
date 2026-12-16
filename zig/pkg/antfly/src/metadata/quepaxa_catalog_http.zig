@@ -520,6 +520,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.sql_publication_collection_version and
                     required_version != topology_protocol.sql_publication_slot_control_version and
                     required_version != topology_protocol.sql_subscription_apply_version and
+                    required_version != topology_protocol.replicated_subscription_version and
                     required_version != topology_protocol.sql_document_view_indexes_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
@@ -1289,6 +1290,10 @@ fn AdapterFor(comptime Group: type) type {
             const self: *Group = @ptrCast(@alignCast(raw));
             const input = try unbound.requireCommandFence(request.sql_command_fence);
             var session = CatalogMutation.init(self, request);
+            if (request.metadata_work) |owner| {
+                if (!request.setting_admin or owner.group != session.metadata_group_id) return error.Forbidden;
+                session.catalog_worker = owner;
+            }
             switch (input) {
                 .snapshot => return operations.snapshotJson(&session, a, request),
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),

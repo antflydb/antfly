@@ -7865,6 +7865,10 @@ pub const HostedProvisionedTableReadSource = struct {
 
         const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| switch (err) {
             error.AuthoritativeLookupMissing => return null,
+            error.StorageReadTemporarilyUnavailable => {
+                if (consistency != .read_index) return err;
+                return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
+            },
             else => return err,
         };
         if (initial) |result| return result;
@@ -8049,6 +8053,7 @@ pub const HostedProvisionedTableReadSource = struct {
             } else |err| switch (err) {
                 error.AuthoritativeLookupMissing => return null,
                 error.UnexpectedHttpStatus => continue,
+                error.StorageReadTemporarilyUnavailable => if (consistency == .read_index) continue else return err,
                 else => return err,
             }
         }

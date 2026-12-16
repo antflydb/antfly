@@ -92,7 +92,7 @@ pub const SqlLockAuthorizer = struct {
     check: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, sql_locks.Command, operation.RequestContext) anyerror!sql_locks.Command,
 };
 
-pub const PublicationPrepareAuthorizer = struct {
+pub const ReplicatedTransactionAuthorizer = struct {
     ptr: *anyopaque,
     check: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, types.BatchRequest, operation.RequestContext) anyerror!void,
 };
@@ -927,7 +927,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         apply: *runtime.RaftTableApplyStateMachine,
         binding: Binding,
         sql_lock_authorizer: ?SqlLockAuthorizer = null,
-        publication_prepare_authorizer: ?PublicationPrepareAuthorizer = null,
+        replicated_transaction_authorizer: ?ReplicatedTransactionAuthorizer = null,
         split_authority: ?StatusSource = null,
         split_public: std.atomic.Value(bool) = .init(false),
         max_rounds: usize = 128,
@@ -2463,8 +2463,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try validateSqlLockRoute(checked, fence);
                     req.sql_lock = checked;
                 }
-                if (req.transaction) |transaction| if (transaction == .prepare and transaction.prepare.publication_capture != null) {
-                    const authorizer = self.publication_prepare_authorizer orelse return error.UnsupportedTableCommand;
+                if (req.transaction) |transaction| if (req.replicationSourcePermit() != null or
+                    (transaction == .prepare and transaction.prepare.publication_capture != null))
+                {
+                    const authorizer = self.replicated_transaction_authorizer orelse return error.UnsupportedTableCommand;
                     try authorizer.check(authorizer.ptr, lock_arena.allocator(), group, table, req, .{
                         .setting_admin = true,
                         .deadline_ns = fence.admission_deadline_ns,
@@ -2832,7 +2834,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and req.leann_record == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req)) {
+            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and req.leann_record == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req) and
+                (req.replicationSourcePermit() == null or req.externalDecisionControlOwner() == null))
+            {
                 proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
             }
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);

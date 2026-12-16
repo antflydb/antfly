@@ -45,6 +45,7 @@ pub fn Runtime(comptime Group: type) type {
         active_generation: std.atomic.Value(u64) = .init(0),
         ready_generation: std.atomic.Value(u64) = .init(0),
         prepared_generation: u64 = 0,
+        subscription_generation: std.atomic.Value(u64) = .init(0),
         attached: bool = false,
 
         pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig) !*Self {
@@ -86,10 +87,12 @@ pub fn Runtime(comptime Group: type) type {
             var cfg = base;
             cfg.deployment_mode = .distributed;
             cfg.session_maintenance_local_only = true;
+            cfg.prepared_transaction_group_id = group.peer.log.config.group;
             cfg.session_store_path_only = true;
             cfg.session_router = router;
             cfg.session_executor = executor;
             cfg.backend_runtime = runtime;
+            cfg.subscription_work = .{ .ptr = self, .capture = captureSubscriptionWork };
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
             cfg.restore_validation = .{
                 .status = status,
@@ -105,6 +108,7 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn close(self: *Self) void {
+            self.subscription_generation.store(0, .release);
             self.ready_generation.store(0, .release);
             self.active_generation.store(0, .release);
             kernel.deinitHandler(&self.handler);
@@ -126,6 +130,11 @@ pub fn Runtime(comptime Group: type) type {
 
         fn update(ptr: *anyopaque, token: ?WorkToken) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            self.subscription_generation.store(if (token) |owner| owner.generation else 0, .release);
+            self.api.scheduleSessionMaintenance() catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return err,
+                else => std.log.debug("QuePaxa subscription scheduling deferred err={s}", .{@errorName(err)}),
+            };
             const owner = token orelse {
                 self.ready_generation.store(0, .release);
                 self.active_generation.store(0, .release);
@@ -161,6 +170,18 @@ pub fn Runtime(comptime Group: type) type {
             // Catalog snapshots can poll cancellation under the replica
             // mutex. Consult the scheduler's generation without reentering it.
             return generation != 0 and self.active_generation.load(.acquire) == generation;
+        }
+
+        fn captureSubscriptionWork(ptr: *anyopaque) !?WorkToken {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const generation = self.subscription_generation.load(.acquire);
+            if (generation == 0) return null;
+            const owner = self.group.acquireWork() catch |err| switch (err) {
+                error.NotLeader => return null,
+                else => return err,
+            };
+            if (owner.generation != generation or self.subscription_generation.load(.acquire) != generation) return null;
+            return owner;
         }
 
         fn capture(ptr: *anyopaque, generation: u64) !WorkToken {

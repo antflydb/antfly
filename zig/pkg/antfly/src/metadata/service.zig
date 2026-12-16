@@ -4420,6 +4420,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_catalog_completion_version;
     if (command == .apply_sql_prepared_transaction) {
         const wire = @import("schema_reader_wire.zig");
+        if (wire.requiresReplicatedSubscriptionDecoder(command.apply_sql_prepared_transaction))
+            return metadata_topology_protocol.replicated_subscription_version;
         const publication = wire.sqlPreparedPublicationDecoder(command.apply_sql_prepared_transaction);
         if (publication) |version| {
             if (version == metadata_topology_protocol.quepaxa_logical_publication_version or
@@ -5115,7 +5117,10 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
     const minimum = metadata_topology_protocol.sql_prepared_lock_handoff_version;
     const publisher = metadata_topology_protocol.sql_publication_slot_version;
     const required = switch (request.operation) {
-        .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => metadata_topology_protocol.sql_subscription_apply_version,
+        .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => if (request.requiresReplicatedSubscriptionDecoder())
+            metadata_topology_protocol.replicated_subscription_version
+        else
+            metadata_topology_protocol.sql_subscription_apply_version,
         .admit => |admission| version: {
             for (admission.participants) |participant| if (participant.publication_capture != null) break :version @max(publisher, admission.identity.minimumDecoderVersion());
             break :version @max(minimum, admission.identity.minimumDecoderVersion());

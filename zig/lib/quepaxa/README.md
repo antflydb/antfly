@@ -236,16 +236,24 @@ The metadata server verifies the executing slot and prefix before reading the
 applied journal. The journal holds the retry key and its admission window
 controls which operations can still be observed.
 
-The logical publication coordinator uses the committed catalog work
-assignment. A former owner cannot advance an installation or publish a
-collection receipt after handoff. Slot controls and disconnected
-subscription DDL retain journaled outcomes across restart. The public SQL
-suite creates an empty publication, cold-restarts the metadata majority,
-recovers the original receipt, and drops the publication through the
-recovered worker on both Raft and QuePaxa. Publications backed by QuePaxa
-data shards still need certified data-owner receipts for capture and
-collection. Connected subscriptions still need their distributed apply path.
-[Distributed catalog test](../../e2e/antfly/test_system_catalog.py)
+The logical publication and connected subscription coordinators use the
+committed catalog work assignment. Catalog mutations recheck that assignment
+when accepting worker effects. QuePaxa data owners sign publication capture,
+collection, and subscription receipts against their certified applied prefix.
+New replicated subscription targets derive a shared custody identity from the
+committed target. Each data voter still signs with its own enrolled root, and
+each new event must match the exact marker retained for the previous event.
+The metadata and data decoder barriers gate the new receipt and custody
+formats.
+
+The matched public SQL suite exercises empty and table-backed publications,
+relation writes, and catalog receipts across a cold restart. The connected
+subscription case uses a PostgreSQL publisher to check initial copy,
+streamed writes, recovery after cold metadata and data majorities, and
+upstream slot cleanup. The subscription case runs with Antfly authentication
+disabled. Authenticated recovery still depends on the original managed
+credential being available to the catalog worker.
+[Distributed catalog tests](../../e2e/antfly/test_system_catalog.py)
 
 When the compacted cut contains a decision for a slot, the voter drops bytes
 it held for other proposals bound to that slot. Catch-up from a donor

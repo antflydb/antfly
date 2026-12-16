@@ -193,6 +193,12 @@ pub fn sqlPreparedPublicationDecoder(bytes: []const u8) ?u16 {
     return if (requiresMarker(bytes, "quepaxa_prefix")) protocol.quepaxa_logical_publication_version else required;
 }
 
+pub fn requiresReplicatedSubscriptionDecoder(bytes: []const u8) bool {
+    if (requiresMarker(bytes, "ordered_image") and requiresMarker(bytes, "replication_admit")) return true;
+    return (requiresMarker(bytes, "ordered_image") or requiresMarker(bytes, "quepaxa_prefix")) and
+        (requiresMarker(bytes, "replication_advance") or requiresMarker(bytes, "replication_ack_publish") or requiresMarker(bytes, "replication_checkpoint"));
+}
+
 pub fn requiresSqlSubscriptionApplyState(bytes: []const u8) bool {
     return requiresMarker(bytes, "replication_source") or requiresMarker(bytes, "provider_export") or requiresMarker(bytes, "provider_preflight_identity");
 }

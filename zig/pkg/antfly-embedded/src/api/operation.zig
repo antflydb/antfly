@@ -233,6 +233,8 @@ pub const RequestContext = struct {
     /// Borrowed authority for a locally scheduled shard retirement step.
     /// Receivers never reconstruct this from an HTTP request.
     retirement_work_token: ?[]const u8 = null,
+    /// Local catalog coordinator authority. The HTTP transport never creates it.
+    metadata_work: ?GroupWorkToken = null,
     cancellation: CancellationToken = .none,
     /// Absolute monotonic deadline. This deliberately does not use a wall
     /// clock or a transport timeout duration.

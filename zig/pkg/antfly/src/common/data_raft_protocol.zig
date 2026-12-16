@@ -100,7 +100,13 @@ pub const batch_dag_authority_import_protocol_version: u16 = 91;
 pub const batch_dag_producer_fence_protocol_version: u16 = 92;
 pub const batch_dag_manifest_scan_protocol_version: u16 = 93;
 pub const batch_dag_donor_merge_protocol_version: u16 = 94;
-pub const batch_protocol_version: u16 = batch_dag_donor_merge_protocol_version;
+pub const batch_subscription_ordered_image_protocol_version: u16 = 95;
+pub const batch_protocol_version: u16 = batch_subscription_ordered_image_protocol_version;
+
+pub fn replicationSourceProtocol(req: @import("antfly_local_sources").storage_db_types.BatchRequest) ?u16 {
+    const permit = req.replicationSourcePermit() orelse return null;
+    return if (permit.ordered_image) batch_subscription_ordered_image_protocol_version else batch_replication_source_prepare_protocol_version;
+}
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

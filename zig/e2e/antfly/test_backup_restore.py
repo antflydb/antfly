@@ -1235,6 +1235,7 @@ class ThreeByThreeBackupCluster:
         metadata_auth_enabled: bool = True,
         catalog_compact_after_entries: int | None = None,
         data_voters: int = 3,
+        document_artifacts=None,
     ):
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
@@ -1246,6 +1247,7 @@ class ThreeByThreeBackupCluster:
         self.data_node_ids = range(4, 4 + data_voters)
         self.metadata_auth_enabled = metadata_auth_enabled
         self.catalog_compact_after_entries = catalog_compact_after_entries
+        self.document_artifacts = document_artifacts
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1355,25 +1357,31 @@ class ThreeByThreeBackupCluster:
             if self.automatic_split_bytes is not None
             else {}
         )
-        self.config_path.write_text(
-            json.dumps(
-                {
-                    "metadata": metadata,
-                    "remote_content": {"security": {"block_private_ips": False}},
-                    "connections": {
-                        BACKUP_CONNECTION: {
-                            "kind": "external_io",
-                            "capabilities": ["backup.write", "restore.read"],
-                            "external_io": {"protocol": "filesystem", "root": "/"},
-                        }
-                    },
-                    "replication_factor": 3,
-                    "default_shards_per_table": 3,
-                    **shard_allocation,
+        config = {
+            "metadata": metadata,
+            "remote_content": {"security": {"block_private_ips": False}},
+            "connections": {
+                BACKUP_CONNECTION: {
+                    "kind": "external_io",
+                    "capabilities": ["backup.write", "restore.read"],
+                    "external_io": {"protocol": "filesystem", "root": "/"},
                 }
-            ),
-            encoding="utf-8",
-        )
+            },
+            "replication_factor": 3,
+            "default_shards_per_table": 3,
+            **shard_allocation,
+        }
+        if self.document_artifacts is not None:
+            from test_cdc import _cdc_artifact_config
+
+            artifact_config = _cdc_artifact_config(
+                self.document_artifacts,
+                self.root / "artifact-io",
+                deployment_mode="distributed",
+            )
+            config["storage"] = artifact_config["storage"]
+            config["connections"].update(artifact_config["connections"])
+        self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     def _metadata_command(self, node_id: int, *, recover=False) -> list[str]:
         command = [
@@ -1659,8 +1667,10 @@ class ThreeByThreeBackupCluster:
                 cwd=REPO_ROOT,
             )
             proof = json.loads(proof.stdout)
-            if self.backend == "quepaxa" and not self.auth_enabled:
-                self._enroll_quepaxa_root(proof)
+            if (self.backend == "quepaxa" and not self.auth_enabled) or (
+                self.backend == "raft" and not self.metadata_auth_enabled
+            ):
+                self._enroll_root_internally(proof)
             elif self.backend == "quepaxa":
                 _enroll_store_root_once(requests, self.data_api_urls[0], proof)
             else:
@@ -1671,7 +1681,7 @@ class ThreeByThreeBackupCluster:
                     resolve_api_url=current_api_url,
                 )
 
-    def _enroll_quepaxa_root(self, proof: dict) -> None:
+    def _enroll_root_internally(self, proof: dict) -> None:
         identity = proof["identity"]
         identity["root_incarnation"] = int(identity["root_incarnation"])
         identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
@@ -1693,11 +1703,20 @@ class ThreeByThreeBackupCluster:
                 timeout=6,
             )
 
-        voter = self.metadata_admin_urls[0]
+        def authorities():
+            if self.backend == "quepaxa":
+                return self.metadata_admin_urls
+            leader = self.metadata_leader_id_once(request_timeout_s=1)
+            return [] if leader is None else [self.metadata_admin_urls[leader - 1]]
+
         deadline = time.monotonic() + 20
-        while True:
+        while time.monotonic() < deadline:
+            voters = authorities()
+            if not voters:
+                time.sleep(0.2)
+                continue
             try:
-                response = call(voter, {"store_root_enroll": proof})
+                response = call(voters[0], {"store_root_enroll": proof})
             except (requests.ConnectionError, requests.Timeout):
                 break
             outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
@@ -1706,12 +1725,15 @@ class ThreeByThreeBackupCluster:
                 break
             if outcome == "unknown-v1":
                 break
-            if outcome != "not-applied-v1" or time.monotonic() >= deadline:
+            if outcome != "not-applied-v1" and response.status_code != 503:
                 _check_response(response)
             time.sleep(0.2)
 
         def confirmed():
-            for voter in self.metadata_admin_urls:
+            voters = authorities()
+            if not voters:
+                return False
+            for voter in voters:
                 response = call(voter, {"store_root_enrollment_status": identity})
                 if response.status_code in (404, 503):
                     return False
@@ -2318,22 +2340,30 @@ def three_by_three_backup_cluster(
             pytest.skip(f"antfly binary not built for unspecified roles: {resolved}")
 
     options = getattr(request, "param", None)
-    if isinstance(options, dict) and "pgwire" in options:
-        options = options.copy()
-        cluster = PgwireBackupCluster(
-            binary, options.pop("pgwire"), **binaries, **options
-        )
-    elif isinstance(options, dict) and "backend" in options:
-        cluster = ThreeByThreeBackupCluster(binary, **binaries, **options)
-    else:
-        cluster = ThreeByThreeBackupCluster(
-            binary, online_merge_enabled=options, **binaries
-        )
-    try:
-        yield cluster
-    finally:
-        report = getattr(request.node, "rep_call", None)
-        cluster.stop(test_failed=bool(report and report.failed))
+    with ExitStack() as stack:
+        if isinstance(options, dict):
+            options = options.copy()
+            if options.pop("shared_document_artifacts", False):
+                from test_secrets import TableObjectStorage
+
+                document_artifacts = TableObjectStorage()
+                stack.callback(document_artifacts.close)
+                options["document_artifacts"] = document_artifacts
+        if isinstance(options, dict) and "pgwire" in options:
+            cluster = PgwireBackupCluster(
+                binary, options.pop("pgwire"), **binaries, **options
+            )
+        elif isinstance(options, dict) and "backend" in options:
+            cluster = ThreeByThreeBackupCluster(binary, **binaries, **options)
+        else:
+            cluster = ThreeByThreeBackupCluster(
+                binary, online_merge_enabled=options, **binaries
+            )
+        try:
+            yield cluster
+        finally:
+            report = getattr(request.node, "rep_call", None)
+            cluster.stop(test_failed=bool(report and report.failed))
 
 
 def test_table_backup_restore_round_trip(backup_api):

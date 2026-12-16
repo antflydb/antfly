@@ -209,7 +209,7 @@ pub fn externalTransactionProtocol(req: @import("antfly_local_sources").storage_
         };
         if (external_completion) return data_raft_protocol.batch_external_completion_protocol_version;
     }
-    if (req.replicationSourcePermit() != null) return data_raft_protocol.batch_replication_source_prepare_protocol_version;
+    if (data_raft_protocol.replicationSourceProtocol(req)) |required| return required;
     if (req.logical_publication_gc != null) return data_raft_protocol.batch_publication_collection_protocol_version;
     if (req.logical_publication_control != null) return data_raft_protocol.batch_publication_capture_protocol_version;
     if (req.transaction) |transaction| if (transaction == .prepare and transaction.prepare.publication_capture != null) return data_raft_protocol.batch_publication_capture_protocol_version;
