@@ -64,6 +64,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Validate each unit body once per hydration. Reuse its parsed fields for public projection. Check cleanup with only 1 KiB of working memory left.
 - [x] Charge unit rows and numeric scratch to the aggregation working set. Exercise rejection and retry on the same captured readers.
 - [x] Include bucket construction and owned result labels in the embedded reduction budget. Verify parent and unit pressure recovery on two local owners.
+- [x] Compare native versions in alternating order with identical bucket workloads.
 - [x] Rank eligible projected text bucket pages once. Keep the exact domain until reduction, then trim and project.
 - [x] Measure terms bucket peak and release under concurrent ingestion on Lite and LSM.
 - [ ] Extend ingestion measurements to large aggregation domains, including candidate collection and retained response memory.
@@ -1352,3 +1353,39 @@ locked baseline also slowed, so these numbers cannot isolate the gain.
 Both mixed Lite cases had lower native p99 than the locked comparison.
 The one-pass assertion is deterministic. Release throughput and tail
 latency still require a machine without competing builds.
+
+### Paired native comparison
+
+Build the stripped storage text target once per revision and retain
+the two test-local executables. On main the before and after commits
+are `fbb4c8afff` and `cc7c78cd09`. On v0.3.x they are `7c6793dd98` and
+`b1190265c0`. Run each branch serially in the order below.
+
+```sh
+python3 ../scripts/bench/statement_reads.py "$before" a --rate 100 --rounds 1 --buckets
+python3 ../scripts/bench/statement_reads.py "$after" b --rate 100 --rounds 1 --buckets
+python3 ../scripts/bench/statement_reads.py "$after" c --rate 100 --rounds 1 --buckets
+python3 ../scripts/bench/statement_reads.py "$before" d --rate 100 --rounds 1 --buckets
+```
+
+Each pair shows the median of A and D followed by the median of B and C.
+This compares two native plans. Each invocation also runs a locked
+comparison in the same process.
+
+| Branch | Engine | Load | QPS | Change | p99 ms | Writes/s | Rank p99 µs |
+|---|---|---|---|---|---|---|---|
+| main | LSM | read | 2732 / 4368 | +59.9% | 1.9955 / 0.902 | 0 / 0 | 880.5 / 462 |
+| main | LSM | mixed | 1972.5 / 2501.5 | +26.8% | 3.6845 / 2.59 | 91.5 / 91.5 | 917 / 702.5 |
+| main | Lite | read | 2454 / 3931 | +60.2% | 3.138 / 1.222 | 0 / 0 | 1226.5 / 521.5 |
+| main | Lite | mixed | 898 / 1139.5 | +26.9% | 20.3425 / 8.5975 | 55 / 57 | 974 / 847 |
+| v0.3.x | LSM | read | 2928 / 4633 | +58.2% | 2.135 / 0.9205 | 0 / 0 | 1005.5 / 312.5 |
+| v0.3.x | LSM | mixed | 1821 / 2272.5 | +24.8% | 3.125 / 3.456 | 95.5 / 92.5 | 895 / 716.5 |
+| v0.3.x | Lite | read | 2250.5 / 3005 | +33.5% | 2.382 / 2.5705 | 0 / 0 | 967 / 905 |
+| v0.3.x | Lite | mixed | 1329.5 / 1956.5 | +47.2% | 6.141 / 4.8185 | 88.5 / 94.5 | 1267 / 771.5 |
+
+All 131,072 native reads matched their captured revisions. Locked
+comparisons recorded 35,663 mismatches. The one-pass plan improved
+throughput and ranking p99 in all eight pairs. End-to-end p99 rose
+in two v0.3.x workloads, mixed LSM and read-only Lite. The workload
+and machine contention limit generalization. These Debug runs qualify
+the regression on this fixture only.
