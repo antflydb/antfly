@@ -16,17 +16,32 @@ Both focused suites passed 15 tests with zero leaks. The public projection and c
 
 One primary full-text query and one named dense query can use the native statement path with authoritative HBC postings and external vector blocks. Admission runs under the shared apply boundary. It binds the visible identity generation, schema, primary row transaction and text reader, then requires the graph, vector blocks and vector metadata transaction to cover exactly the same revision. The executor releases the apply boundary before resolving predicates, ranking either component or loading documents. The catalog lease protects the vector index lifetime.
 
-The ordinary serial composition executor merges the ranked lists. Exact shared predicates are evaluated once on the pinned text reader and translated to document ordinals for both components. Fusion reads projected fields through the statement transaction. The dense owner retains the last compatible pair observed by a hybrid statement. It holds references to the immutable HBC generation, vector blocks and the text reader with its native primary transaction. A later query can fork the pair while either participant lags, even after text-only reads have advanced. It returns the earlier read revision and the current target. Each fork has its own cursor and vector loading session. The text binding, identity requirement, minimum revision and retention gates still apply.
+The ordinary serial composition executor merges the ranked lists. Exact shared predicates are evaluated once on the pinned text reader and translated to document ordinals for both components. Fusion reads projected fields through the statement transaction. The dense owner retains the last compatible pair published by replay or observed by a hybrid statement. It holds references to the immutable HBC generation, vector blocks and the text reader with its native primary transaction. A later query can fork the pair while either participant lags, even after text-only reads have advanced. It returns the earlier read revision and the current target. Each fork has its own cursor and vector loading session. The text binding, identity requirement, minimum revision and retention gates still apply.
 
 The pair shares the dense generation pin budget. Text retention sweeps, hard pressure during a sweep, portable publication and catalog teardown release owner pins. Compaction can evict an older pair to admit a smaller successor. Active readers retain their own references.
 
-This is one retained pairing per dense index. A different text partner may displace it. Cold requests during replay can still return IndexRebuilding. Automatic publication independent of query traffic, index replacement, multi-vector plans, permission revocation and distributed execution still need separate coverage.
+Replay can seed the first view without a query. After a worker advances its watermark, the primary text owner checks a native transaction against that exact journal sequence under the text writer fence. It reads visibility from the same transaction. An outstanding requested boundary takes precedence. With an existing compatible view, idle sampling skips the next 63 revisions to avoid pinning every commit. The second worker to finish can pair the default primary text reader with native vector blocks and HBC postings, whichever component finishes first.
+
+This is one retained pairing per dense index. A different text partner may displace it. Publication is best effort. Contended admission or a primary already ahead of replay can leave a cold query without a view. Nondefault text partners, Lite hybrid execution, index replacement, multi-vector plans, permission revocation and distributed execution still need separate coverage.
 
 The embedded regression `published text query pins hybrid ranking and hydration during replacement` starts with distinct text and vector winners. It suspends readers after capture while a fully indexed batch changes the vector winner and replaces projected fields. The filtered reader must exclude the nearest vector outside its scope. After release, the next search must see the replacement. Before wiring the executor, the explicit published request failed with UnsupportedQueryRequest on main at `e1496dde03` and v0.3.x at `b332a192a1`.
 
 At `f97cd520bd` and `cb79f57c85`, pausing vector replay and advancing a text-only query to the target reproduced IndexRebuilding on the next hybrid read. The extended regression checks that filtered and unfiltered queries continue to return the previous pair until replay catches up.
 
 On each branch, `zig build antfly-storage-db-text-query-test -Dstrip=true -j2` passed all 18 tests without reported leaks. The extended hybrid regression passed another 50 runs per branch. It checks simultaneous filtered and unfiltered readers, paused vector replay, a current identity fence, bounded minimum revision timeout, convergence and a reader surviving retention sweep eviction.
+
+### First query during vector lag
+
+Before the replay hook, `abaf6a10e9` and `825c3c9150` failed with NoAutomaticHybridPublication. The test observes a pair directly at the storage owner without issuing any queries, pauses vector replay, writes a replacement and advances text replay. The first hybrid query must return the original page and report the newer target. A query after convergence must return the replacement. The 19-test suite passed on each branch without reported leaks. The new regression passed another 100 times per branch.
+
+A separate Debug text benchmark ran 4,096 reads per case with a 200 writes/s ceiling. Each cell gives reads/s and p99 in microseconds. The mixed cases achieved 111–192 writes/s. Native mixed queries saw zero mismatches and at most two revisions of lag. The locked baseline returned 2,089–3,035 mismatches per mixed case. One retired segment directory sync was deferred on cancellation on v0.3.x. These figures measure the text workload with the publication hook installed. Hybrid latency remains unmeasured.
+
+| Branch and engine | Locked read-only | Native read-only | Locked mixed | Native mixed |
+|---|---|---|---|---|
+| main LSM | 12094 / 130 | 11756 / 106 | 5830 / 1208 | 6848 / 611 |
+| main Lite | 10610 / 173 | 9828 / 223 | 2695 / 955 | 3410 / 559 |
+| v0.3.x LSM | 11622 / 122 | 11738 / 115 | 4319 / 1606 | 6981 / 654 |
+| v0.3.x Lite | 10153 / 133 | 10349 / 157 | 2790 / 2219 | 5755 / 1249 |
 
 ## Source-scoped scalar assets
 

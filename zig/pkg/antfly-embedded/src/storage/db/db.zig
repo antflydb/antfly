@@ -5585,6 +5585,7 @@ pub const DB = struct {
     ) !void {
         const async_resources = self.core.asyncResources();
         self.async_context.* = .{
+            .publication_root_generation = self.core.root_generation,
             .alloc = self.runtime_alloc,
             .resource_manager = resource_manager,
             .store = async_resources.store,
@@ -5721,7 +5722,10 @@ pub const DB = struct {
         if (!manager.catalog_mutex.tryLockShared()) return;
         defer manager.catalog_mutex.unlockShared();
         const entry = manager.textIndexEntry(name) orelse return;
-        const pin = entry.takePendingThrough(revision) orelse return;
+        const pin = entry.takePendingThrough(revision) orelse {
+            seedPrimaryCut(ctx, entry, revision) catch {};
+            return;
+        };
         defer pin.release();
         // Never combine a skipped primary boundary with later postings.
         if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or !entry.apply_mutex.tryLock()) return;
@@ -5736,9 +5740,73 @@ pub const DB = struct {
         entry.publishCut(manager.alloc, &pin.primary, view, revision, pin.identity, pin.binding);
     }
 
+    // Replay has released its watermark mutex. Never wait for apply here:
+    // the writer may be waiting for this worker. The text writer fence and
+    // journal sequence prove that an independently opened txn is compatible.
+    fn seedPrimaryCut(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64) !void {
+        const root = ctx.publication_root_generation orelse return;
+        const manager = ctx.index_manager;
+        const registry = manager.schema_registry orelse return;
+        if (revision == 0 or ctx.projection_only or ctx.relational_base_rows or entry.backfill_active.load(.acquire) != 0 or
+            !entry.coversPrimaryDocuments() or entry.isPrivacyProjection()) return;
+        if (!entry.apply_mutex.tryLock()) return;
+        defer entry.apply_mutex.unlock();
+        if (!entry.analysis_mutex.tryLockShared()) return;
+        defer entry.analysis_mutex.unlockShared();
+        const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
+            .root = root,
+            .schema = registry.namespace_generation.load(.acquire),
+            .version = manager.activeSchemaVersion(),
+            .projection = entry.projection_revision,
+            .instance = entry.instance_id,
+        };
+        // Seed cold owners and periodically roll the idle frontier forward.
+        // A requested intermediate boundary takes precedence over sampling.
+        if (entry.acquireCut()) |cut| {
+            defer cut.release();
+            if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < 64) return;
+        }
+        if (manager.textCutPressure()) return;
+        var primary = try ctx.store.beginReadTxn();
+        defer primary.abort();
+        if (try ctx.store.lastReplaySequenceFromTxn(&primary, 0) != revision) return;
+        const summary = try doc_identity.readVisibilitySummaryTxn(&primary) orelse return;
+        const identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
+        if (!doc_identity.allVisibleFromSummary(summary, identity)) return;
+        const view = try entry.persistent.writer.acquireStatementSnapshot();
+        defer view.release();
+        entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
+    }
+
+    // Either component may finish last. Pair the default primary text
+    // reader only with exact native vector generations at this watermark.
+    fn refreshHybridCut(ctx: *AsyncContext, name: []const u8, revision: u64) void {
+        if (ctx.publication_root_generation == null or ctx.projection_only or revision == 0) return;
+        const manager = ctx.index_manager;
+        if (!manager.tryAcquireCatalogRead()) return;
+        defer manager.releaseCatalogRead();
+        if (!manager.catalog_mutex.tryLockShared()) return;
+        defer manager.catalog_mutex.unlockShared();
+        if (!manager.table_owns_embedding_artifacts or manager.dense_indexes.items.len == 0) return;
+        const text = manager.textIndexEntry(null) orelse return;
+        const cut = text.acquireCut() orelse return;
+        defer cut.release();
+        if (cut.revision != revision or cut.binding.instance != text.instance_id or manager.textCutPressure()) return;
+        const text_finished = std.mem.eql(u8, text.config.name, name);
+        for (manager.dense_indexes.items) |*entry| {
+            if (!text_finished and !std.mem.eql(u8, entry.config.name, name)) continue;
+            if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or
+                !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name)) continue;
+            var dense = (manager.captureDenseReadSnapshot(entry, revision) catch continue) orelse continue;
+            defer dense.deinit();
+            entry.publishHybrid(cut, &dense);
+        }
+    }
+
     fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64) void {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
         refreshTextCut(ctx, index_name, applied_sequence);
+        refreshHybridCut(ctx, index_name, applied_sequence);
         // The executor invokes this only after persistence, publishing its live
         // applied watermark, and releasing its mutex. Dense lifecycle status
         // must be captured at this post-watermark boundary: the preceding
@@ -123714,6 +123782,77 @@ test "published text query pins primary while a writer replaces it" {
     try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
     try scoped.verify(&db, "final");
     try std.testing.expectError(error.Timeout, db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1, .read_mode = .at_least, .minimum_revision = std.math.maxInt(u64), .execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_ms }));
+}
+
+test "published text query pins hybrid before the first query during replay lag" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("hybrid-cold");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    const manager = db.core.index_manager;
+    const vec = manager.denseIndex("vec").?;
+    const text = db.core.textIndexEntry("text").?;
+    try db.batch(.{ .writes = &.{
+        .{ .key = "doc", .value = "{\"page\":\"seed\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" },
+    }, .sync_level = .full_index });
+    const seed = db.core.nextDerivedSequence();
+    // An applied watermark can become visible before the publication hook.
+    // Observe the owner directly. No query may prime the hybrid view.
+    const deadline = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+    while (true) {
+        if (vec.acquireHybrid(text.instance_id)) |pair| {
+            var pinned = pair;
+            defer pinned.release(vec);
+            if (pinned.text.revision == seed) break;
+        }
+        if (platform_time.monotonicNs() >= deadline) {
+            const published = text.acquireCut() orelse return error.NoAutomaticTextPublication;
+            defer published.release();
+            try std.testing.expectEqual(seed, published.revision);
+            if (!manager.table_owns_embedding_artifacts) return error.NoVectorOwner;
+            var native = try manager.captureDenseReadSnapshot(vec, seed) orelse return error.NoPublishedVectorGeneration;
+            defer native.deinit();
+            return error.NoAutomaticHybridPublication;
+        }
+        sleepNs(std.time.ns_per_ms);
+    }
+    const req: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } },
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 1 } }},
+        .include_stored = true,
+        .include_all_fields = false,
+        .fields = &.{"page"},
+        .limit = 1,
+    };
+    {
+        try std.testing.expect(try db.executor.pauseWorker("vec"));
+        defer db.executor.resumeWorker("vec");
+        try db.batch(.{ .writes = &.{
+            .{ .key = "doc", .value = "{\"page\":\"latest\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[0,1]}}" },
+        }, .sync_level = .write });
+        const target = db.core.nextDerivedSequence();
+        try db.executor.waitForIndexes(target, &.{"text"});
+        var result = try db.search(a, req);
+        defer result.deinit();
+        try std.testing.expectEqual(seed, result.read_revision.?);
+        try std.testing.expectEqual(target, result.target_revision.?);
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqualStrings("{\"page\":\"seed\"}", result.hits[0].stored_data.?);
+    }
+    try waitForDerivedReplayTarget(&db);
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), result.read_revision.?);
+    try std.testing.expectEqualStrings("{\"page\":\"latest\"}", result.hits[0].stored_data.?);
 }
 
 test "published text query pins hybrid ranking and hydration during replacement" {

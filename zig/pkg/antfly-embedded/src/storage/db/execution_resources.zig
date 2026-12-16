@@ -208,6 +208,7 @@ pub const QueryRecoveryFactory = struct {
 };
 
 pub const AsyncContext = struct {
+    publication_root_generation: ?u64 = null,
     apply_exclusive_held: bool = false,
     replay_publication: ?ReplayPublication = null,
     alloc: Allocator,
