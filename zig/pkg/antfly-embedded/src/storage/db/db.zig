@@ -61032,10 +61032,17 @@ pub const DB = struct {
             try reduce(requests, scoped, collected orelse result.*, self.aggregationContext(&domain), result);
         }
 
+        fn primaryReader(self: *TextStatement) *TextStatement {
+            if (self.peers.len == 0) return self;
+            const i = RankedStatement.primaryComponent(self.request) orelse return self;
+            return if (i == 0) self else &self.peers[i - 1];
+        }
+
         fn backgroundReader(self: *TextStatement, scoped: types.SearchRequest) aggregations_mod.StatementText {
+            const primary = self.primaryReader();
             return .{
-                .snapshot = self.source.snapshot,
-                .analysis = &self.source.text_analysis,
+                .snapshot = primary.source.snapshot,
+                .analysis = &primary.source.text_analysis,
                 .scope = if (scoped.resolved_doc_filter) |raw| @ptrCast(@alignCast(raw)) else null,
             };
         }
@@ -61043,7 +61050,7 @@ pub const DB = struct {
         fn aggregationContext(self: *TextStatement, domain: *const [1]aggregations_mod.StatementText) aggregations_mod.Context {
             return .{
                 .identity_read_generation = self.generation,
-                .text_analysis = &self.source.text_analysis,
+                .text_analysis = domain[0].analysis,
                 .statement_texts = if (self.asset == null) domain else &.{},
             };
         }
@@ -61307,7 +61314,11 @@ pub const DB = struct {
                 if (!reader.needs_visibility and ((!background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
                     (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
                 if (request.resolved_doc_filter != null or !try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
-                statement.scope = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, reader);
+                for (reader.peers) |*peer| {
+                    try db_query_search.checkSearchRequestDeadline(request);
+                    if (!try peer.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+                }
+                statement.scope = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, reader.primaryReader());
             }
             request.filter_doc_ids_positive = false;
             request.filter_doc_ids = &.{};
@@ -61350,9 +61361,31 @@ pub const DB = struct {
             }
         }
 
+        /// Multiple named scorers need a single explicit population.
+        /// Resolve by index name, independently of ranking order.
+        fn primaryComponent(req: types.SearchRequest) ?usize {
+            if (req.full_text_queries.len <= 1) return 0;
+            const primary = req.primary_text_index_name orelse return null;
+            if (primary.len == 0) return null;
+            for (req.full_text_queries, 0..) |list, i|
+                if (std.mem.eql(u8, list.index_name, primary)) return i;
+            return null;
+        }
+
+        pub fn hasBackgroundAnchor(req: types.SearchRequest) bool {
+            return primaryComponent(req) != null;
+        }
+
+        fn checkBackground(statement: *@This()) !void {
+            const reader = &statement.reader;
+            if (reader.asset != null) return error.UnsupportedQueryRequest;
+            if (reader.peers.len != 0 and (!hasBackgroundAnchor(reader.request) or reader.primaryReader().source.selected_field != null))
+                return error.UnsupportedQueryRequest;
+        }
+
         /// Valid only until this statement is released by the coordinator.
         pub fn backgroundDomain(statement: *@This()) !aggregations_mod.StatementText {
-            if (statement.reader.asset != null) return error.UnsupportedQueryRequest;
+            try statement.checkBackground();
             const scoped = try statement.scopedRequest(true);
             return statement.reader.backgroundReader(scoped);
         }
@@ -61680,7 +61713,7 @@ pub const DB = struct {
     fn captureRankedStatement(self: *DB, a: Allocator, req: types.SearchRequest, fence: ?*const StatementReadFence) !RankedStatement {
         const direct = db_query_search.simpleTextQuery(req.query);
         const multi_text = req.full_text_queries.len > 1;
-        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0) or req.primary_text_index_name != null or req.distributed_text_stats.len != 0 or
+        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0) or (req.primary_text_index_name != null and !RankedStatement.hasBackgroundAnchor(req)) or req.distributed_text_stats.len != 0 or
             (req.return_mode != .parent and req.return_mode != .member) or req.profile)) return error.UnsupportedQueryRequest;
         if ((req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
@@ -61809,7 +61842,8 @@ pub const DB = struct {
         request.distributed_text_stats = term_stats;
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), request.aggregations_json);
         const background = !aggregations_mod.supportsStatementRows(aggregates);
-        if (background and (multi_text or reader.asset != null or term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)))
+        if (background) try statement.checkBackground();
+        if (background and (term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)))
             return error.UnsupportedQueryRequest;
         var scoped = try statement.scopedRequest(background);
         scoped.distributed_text_stats = term_stats;
@@ -61883,7 +61917,7 @@ pub const DB = struct {
         } else if (hybrid) blk: {
             if (metrics_only) break :blk try db_query_search.searchTextQuery(a, selection, term, execution);
             for (statement.vectors) |*pin| try pin.prepareReader();
-            var composition: HybridStatement = .{ .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .snapshot = &statement.vectors[0] } };
+            var composition: HybridStatement = .{ .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .control = .{ .cancellation = request.cancellation, .deadline_ns = request.execution_deadline_ns }, .snapshot = &statement.vectors[0] } };
             break :blk try composition.run(a, combined);
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();
@@ -61907,7 +61941,12 @@ pub const DB = struct {
                 var rows = try composition.run(a, full);
                 defer rows.deinit();
                 try plan.requireCompleteAggregationFullResult(full, rows, "named text");
-                if (numeric) try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, combined, aggregates, rows.hits, &result) else try TextStatement.reduce(aggregates, combined, rows, .{ .identity_read_generation = reader.generation }, &result);
+                if (numeric) {
+                    try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, combined, aggregates, rows.hits, &result);
+                } else {
+                    const domain = [_]aggregations_mod.StatementText{reader.backgroundReader(scoped)};
+                    try TextStatement.reduce(aggregates, combined, rows, reader.aggregationContext(&domain), &result);
+                }
                 result.total_hits = rows.total_hits;
                 result.total_hits_relation = rows.total_hits_relation;
                 if (request.count_only or request.limit == 0) try db_query_search.pageCapturedWindow(&result, 0, 0);
@@ -62177,6 +62216,7 @@ pub const DB = struct {
     }
 
     const DenseSnapshotExecutor = struct {
+        control: db_query_search.QueryExecutionControl,
         snapshot: *index_manager_mod.IndexManager.DenseReadSnapshot,
         identity_generation: u64,
         db: *DB,
@@ -62228,10 +62268,11 @@ pub const DB = struct {
             return from(ctx).snapshot.lookupDocKey(id);
         }
         fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
+            try from(ctx).control.check();
             return from(ctx).snapshot.lookupScopedVectorId(document);
         }
         fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
-            return from(ctx).snapshot.lookupOrdinalMembers(alloc, ordinals);
+            return from(ctx).snapshot.lookupOrdinalMembersControlled(alloc, ordinals, from(ctx).control);
         }
         fn allVisible(ctx: ?*anyopaque, generation: ?u64) anyerror!bool {
             return generation == from(ctx).identity_generation;
@@ -62390,7 +62431,7 @@ pub const DB = struct {
         if (aggregates.len != 0 and scoped.limit > @import("../../api/aggregation_plan.zig").aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
         var windows = VectorAggregationWindow{ .arena = scratch };
         var composition = HybridStatement{
-            .primary = .{ .snapshot = &pins[0], .db = self, .schema_view = schema, .identity_generation = generation },
+            .primary = .{ .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, .snapshot = &pins[0], .db = self, .schema_view = schema, .identity_generation = generation },
             .vectors = pins,
             .window = if (aggregates.len != 0) &windows else null,
         };
@@ -62629,7 +62670,7 @@ pub const DB = struct {
         try captured.prepareReader();
         captured.activate();
         defer captured.deactivate();
-        var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
+        var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .control = .{ .cancellation = snapshot_req.cancellation, .deadline_ns = snapshot_req.execution_deadline_ns }, .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
         if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot captured=1 source_sequence={d} native_only={}", .{ captured.ann.sourceSequence(), captured.source.snapshot_native_only });
         if (reducing and scope.req.limit == 0) {
             var empty = types.SearchResult{
@@ -138871,6 +138912,43 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
         var old = try db.search(a, page);
         defer old.deinit();
         try check.run(old, 1, 2, if (vector) 23 else 12);
+
+        // The foreground is the union of both lists. The background is
+        // the authorized primary population, counted only once.
+        var significant = page;
+        significant.filter_doc_ids_positive = true;
+        significant.filter_doc_ids = &.{ "a", "c", "d" };
+        significant.aggregations_json =
+            \\{"all":{"type":"significant_terms","field":"body"},"matching":{"type":"significant_terms","field":"body","background_filter":{"match":{"body":"manual"}}}}
+        ;
+        for ([_][]const u8{ "left", "right" }) |name| {
+            significant.primary_text_index_name = name;
+            var scoped = try db.search(a, significant);
+            defer scoped.deinit();
+            try std.testing.expectEqual(@as(?u64, 1), scoped.read_revision);
+            try std.testing.expectEqual(@as(?u64, 2), scoped.target_revision);
+            try std.testing.expectEqual(2, scoped.statement_aggregations.len);
+            for (scoped.statement_aggregations) |metric| {
+                const metadata = try std.json.parseFromSlice(std.json.Value, a, metric.metadata_json.?, .{});
+                defer metadata.deinit();
+                const all = std.mem.eql(u8, metric.name, "all");
+                try std.testing.expectEqual(@as(i64, if (vector) 3 else 2), metadata.value.object.get("fg_doc_count").?.integer);
+                try std.testing.expectEqual(@as(i64, if (all) 3 else 1), metadata.value.object.get("bg_doc_count").?.integer);
+            }
+        }
+        if (vector) {
+            // Neither authorized row has an embedding. An empty positive
+            // vector domain must not become an unconstrained ANN search.
+            var sparse = page;
+            sparse.filter_doc_ids_positive = true;
+            sparse.filter_doc_ids = &.{ "a", "c" };
+            var selected = try db.search(a, sparse);
+            defer selected.deinit();
+            try check.run(selected, 1, 2, 9);
+            try std.testing.expectEqual(2, selected.total_hits);
+        }
+        significant.primary_text_index_name = "missing";
+        try std.testing.expectError(error.UnsupportedQueryRequest, db.captureRankedStatement(a, significant, null));
     }
     try db.executor.waitForIndexes(2, &.{ "left", "right" });
     // Check publication before any later query can seed another cut.
@@ -140382,6 +140460,7 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     const txn = try bundle.documentReadTxn();
     const live = try doc_identity.lookupLiveOrdinalTxn(a, txn, "old") orelse return error.MissingLiveOrdinal;
     const removed = try doc_identity.lookupOrdinalTxn(a, txn, "new") orelse return error.MissingDeletedOrdinal;
+    try std.testing.expectError(error.Timeout, bundle.lookupOrdinalMembersControlled(a, &.{live}, .{ .deadline_ns = 0 }));
     const mapped = try bundle.lookupOrdinalMembers(a, &.{ @min(live, removed), @max(live, removed) });
     defer a.free(mapped);
     try std.testing.expectEqual(@as(usize, 1), mapped.len);

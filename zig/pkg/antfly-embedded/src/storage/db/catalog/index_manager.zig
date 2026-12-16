@@ -21396,7 +21396,7 @@ pub const IndexManager = struct {
         /// Build the scoring runtime outside apply. The catalog lease
         /// protects the descriptor and loader while this statement runs.
         pub fn prepareReader(self: *@This()) !void {
-            if (self.ann != .lite) return;
+            if (self.ann != .lite or self.lite_entry != null) return;
             const manager = self.source.context.manager;
             const a = manager.alloc;
             const view = try a.create(DenseIndex);
@@ -21459,21 +21459,43 @@ pub const IndexManager = struct {
             const manager = self.source.context.manager;
             const txn = try self.documentReadTxn();
             const name = self.entry.config.name;
-            const id = (try manager.lookupDenseVectorIdTxn(txn, name, document)) orelse return error.DenseSnapshotNeedsPrimary;
+            const id = (try manager.lookupDenseVectorIdTxn(txn, name, document)) orelse {
+                // A document can participate in text without having any
+                // embedding. Check both historical unmapped ID schemes
+                // against this ANN generation before declaring absence.
+                const ordinal = (try doc_identity.lookupLiveOrdinalTxn(manager.alloc, txn, document)) orelse return error.DenseSnapshotNeedsPrimary;
+                if (try manager.lookupDenseVectorIdByOrdinalTxn(txn, name, ordinal)) |mapped| {
+                    if (!try self.memberMatches(mapped, document)) return error.DenseSnapshotNeedsPrimary;
+                    return mapped;
+                }
+                if (try self.memberMatches(ordinal, document)) return ordinal;
+                const preferred = deterministicDenseVectorId(document);
+                if (try self.memberMatches(preferred, document)) return preferred;
+                return null;
+            };
             const key = (try manager.lookupDenseDocKeyByVectorIdTxn(txn, name, id)) orelse return error.DenseSnapshotNeedsPrimary;
             defer manager.alloc.free(key);
             if (!std.mem.eql(u8, key, document)) return error.DenseSnapshotNeedsPrimary;
-            switch (self.ann) {
-                .postings => |*pin| if (!try pin.memberMatches(manager.alloc, id, document)) return error.DenseSnapshotNeedsPrimary,
-                .lite => {
-                    const metadata = try self.lite_entry.?.index.getMetadata(id) orelse return error.DenseSnapshotNeedsPrimary;
-                    defer manager.alloc.free(metadata);
-                    if (!std.mem.eql(u8, metadata, document)) return error.DenseSnapshotNeedsPrimary;
-                },
-            }
+            if (!try self.memberMatches(id, document)) return error.DenseSnapshotNeedsPrimary;
             return id;
         }
+        fn memberMatches(self: *@This(), id: u64, document: []const u8) !bool {
+            const manager = self.source.context.manager;
+            switch (self.ann) {
+                .postings => |*pin| return pin.memberMatches(manager.alloc, id, document),
+                .lite => {
+                    try self.prepareReader();
+                    const metadata = try self.lite_entry.?.index.getMetadata(id) orelse return false;
+                    defer manager.alloc.free(metadata);
+                    return std.mem.eql(u8, metadata, document);
+                },
+            }
+        }
         pub fn lookupOrdinalMembers(self: *@This(), alloc: Allocator, ordinals: []const u32) ![]u64 {
+            return self.lookupOrdinalMembersControlled(alloc, ordinals, .{});
+        }
+        pub fn lookupOrdinalMembersControlled(self: *@This(), alloc: Allocator, ordinals: []const u32, control: @import("../../../search/query.zig").ExecutionControl) ![]u64 {
+            try control.check();
             if (!std.sort.isSorted(u32, ordinals, {}, std.sort.asc(u32))) return error.DenseSnapshotNeedsPrimary;
             const ids = try alloc.alloc(u64, ordinals.len);
             errdefer alloc.free(ids);
@@ -21482,24 +21504,37 @@ pub const IndexManager = struct {
             var start: usize = 0;
             var used: usize = 0;
             while (start < ids.len) {
+                try control.check();
                 const end = start + @min(values.len, ids.len - start);
                 const batch = values[0 .. end - start];
                 try readDenseOrdinalMappings(alloc, txn, self.entry.config.name, ordinals[start..end], batch);
-                for (ordinals[start..end], batch) |ordinal, raw| {
+                // Consume borrowed batch values before issuing point reads
+                // for unmapped ordinals on the same transaction.
+                var decoded: [256]?u64 = undefined;
+                for (batch, decoded[0..batch.len]) |raw, *id| {
                     const bytes = raw orelse {
-                        // Replay removes the ordinal mapping with its vector.
-                        // Only the matching primary transaction can prove a
-                        // missing mapping belongs to a deleted document.
-                        const state = try doc_identity.lookupStateTxn(txn, ordinal) orelse return error.DenseSnapshotNeedsPrimary;
-                        if (state.isLive()) return error.DenseSnapshotNeedsPrimary;
+                        id.* = null;
                         continue;
                     };
                     if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
-                    ids[used] = std.mem.readInt(u64, bytes[0..8], .little);
+                    id.* = std.mem.readInt(u64, bytes[0..8], .little);
+                }
+                for (ordinals[start..end], decoded[0..batch.len]) |ordinal, mapped| {
+                    ids[used] = mapped orelse value: {
+                        try control.check();
+                        const state = try doc_identity.lookupStateTxn(txn, ordinal) orelse return error.DenseSnapshotNeedsPrimary;
+                        if (!state.isLive()) continue;
+                        const key = (try doc_identity.lookupDocIdTxn(alloc, txn, ordinal)) orelse return error.DenseSnapshotNeedsPrimary;
+                        defer alloc.free(key);
+                        const live = (try doc_identity.lookupLiveOrdinalTxn(alloc, txn, key)) orelse return error.DenseSnapshotNeedsPrimary;
+                        if (live != ordinal) return error.DenseSnapshotNeedsPrimary;
+                        break :value (try self.lookupScopedVectorId(key)) orelse continue;
+                    };
                     used += 1;
                 }
                 start = end;
             }
+            try control.check();
             return if (used == ids.len) ids else try alloc.realloc(ids, used);
         }
         pub fn lookupDocKey(self: *@This(), vector_id: u64) !?[]u8 {

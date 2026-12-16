@@ -56,6 +56,7 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
             const self = from(raw);
             self.held.?.release();
             self.held = null;
+            self.target = null;
         }
 
         fn validate(raw: *anyopaque) !void {
