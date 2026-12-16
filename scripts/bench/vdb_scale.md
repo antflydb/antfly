@@ -71,3 +71,8 @@ published bytes only at handoff. Missing timing fields stay absent.
 ```sh
 python -c 'from pathlib import Path; from vdb_scale import checkpoint_summary; import sys; print(checkpoint_summary(Path(sys.argv[1])))' "$OUT/shipping/server.log"
 ```
+
+Each replacement progress record includes `serving_completed` for slots that
+finished since the previous sample. Pending requests can cross intervals.
+The final arrival check requires one outcome per slot through the end of
+the catch-up window. An unexpected scheduler exception fails the run.
