@@ -64,7 +64,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Validate each unit body once per hydration. Reuse its parsed fields for public projection. Check cleanup with only 1 KiB of working memory left.
 - [x] Charge unit rows and numeric scratch to the aggregation working set. Exercise rejection and retry on the same captured readers.
 - [x] Include bucket construction and owned result labels in the embedded reduction budget. Verify parent and unit pressure recovery on two local owners.
-- [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
+- [x] Measure terms bucket peak and release under concurrent ingestion on Lite and LSM.
+- [ ] Extend ingestion measurements to large aggregation domains, including candidate collection and retained response memory.
 
 ### Scoped background regression
 
@@ -1249,3 +1250,57 @@ and a sum before publishing any shard reads or buckets. A retry on the
 same pinned readers returns the expected pre-update data. The five
 ranked API cases, twelve repeats of the two global cases and 47 storage
 text cases passed per branch with the stripped single-job builds.
+
+### Bucket checks during continuous replay
+
+The standard mixed regression now requires the selected document,
+its body and one matching payload bucket with count one. The benchmark
+uses the same fixture with a two-row window covering both possible
+keys. The locked path reduces that complete window under its original
+apply lease. Each writer batch switches which document is visible.
+After the writer stops, wait for index replay, check that the aggregation
+charge returned to zero and drain the merge worker.
+
+Run these commands in each Zig directory using the test-local executable
+from the stripped storage test log.
+
+```sh
+zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all
+python3 ../scripts/bench/statement_reads.py "$binary" ./bucket-report --rate 100 --rounds 2 --buckets
+```
+
+Each workload ran twice with 4,096 reads per round. Rates and p99 are
+medians. Lag, catch-up time and aggregation reservation are maxima.
+Errors count mismatches across both rounds. This measures Debug builds
+on a shared workstation. Reservation peaks include allocator credit.
+The fixture exercises visibility under mutation with a small fixed
+population. It does not characterize large bucket cardinalities.
+
+| Branch | Engine | Load | Path | QPS | p99 ms | Writes/s | Lag | Catch-up µs | Peak bytes | Errors |
+|---|---|---|---|---|---|---|---|---|---|---|
+| main | LSM | read | native | 3311.5 | 1.6035 | 0.0 | 0 | 0 | 1048576 | 0 |
+| main | LSM | read | locked | 5534.5 | 0.699 | 0.0 | 0 | 1 | 1048576 | 0 |
+| main | LSM | mixed | native | 2154.0 | 2.759 | 94.5 | 3 | 2490 | 1048576 | 0 |
+| main | LSM | mixed | locked | 2229.0 | 3.75 | 94.0 | 0 | 3796 | 1048576 | 3712 |
+| main | Lite | read | native | 3185.5 | 1.8455 | 0.0 | 0 | 1 | 1048576 | 0 |
+| main | Lite | read | locked | 4156.5 | 1.38 | 0.0 | 0 | 1 | 1048576 | 0 |
+| main | Lite | mixed | native | 884.0 | 28.771 | 58.0 | 4 | 3403 | 1048576 | 0 |
+| main | Lite | mixed | locked | 996.5 | 11.3145 | 59.5 | 0 | 6460 | 1048576 | 4340 |
+| v0.3.x | LSM | read | native | 3335.5 | 1.653 | 0.0 | 0 | 0 | 1048576 | 0 |
+| v0.3.x | LSM | read | locked | 5585.5 | 0.8195 | 0.0 | 0 | 1 | 1048576 | 0 |
+| v0.3.x | LSM | mixed | native | 1629.5 | 4.892 | 93.0 | 8 | 10448 | 1048576 | 0 |
+| v0.3.x | LSM | mixed | locked | 2255.0 | 4.2635 | 91.5 | 0 | 7907 | 1048576 | 4124 |
+| v0.3.x | Lite | read | native | 2781.0 | 2.5275 | 0.0 | 0 | 1 | 1048576 | 0 |
+| v0.3.x | Lite | read | locked | 4049.0 | 1.1705 | 0.0 | 0 | 0 | 1048576 | 0 |
+| v0.3.x | Lite | mixed | native | 1312.0 | 8.155 | 89.0 | 8 | 15007 | 1048576 | 0 |
+| v0.3.x | Lite | mixed | locked | 1468.0 | 6.999 | 90.5 | 0 | 12263 | 1048576 | 4129 |
+
+Across 65,536 native queries there were zero mismatches. The locked
+comparison had 16,305 mismatches during ingestion. Both paths released
+their aggregation charge. One MiB is the allocator credit granularity
+observed here. On main the mixed Lite native p99 of 28.771 ms included
+a separately measured admission wait p99 of 27.609 ms. The two
+percentiles need not refer to the same query. Read-only LSM throughput
+was about 40% lower on the native path on both branches. The native
+plan repeats ranking when projected hits lack full documents even for
+an exhausted page. Measure the cost of avoiding that second pass.
