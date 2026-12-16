@@ -377,6 +377,9 @@ pub const Results = struct {
     }
 
     const JournalReader = struct {
+        const archive_buffer_len = 128 * Archive.Layout.full_prefix.recordLen();
+        const blocks_per_read = archive_buffer_len / Archive.Block.max_bytes;
+
         reader: *std.Io.Reader,
         format: JournalFormat,
         tags: ?TagCodec,
@@ -388,8 +391,7 @@ pub const Results = struct {
         archived_frames_read: u64 = 0,
         proof: ?PrefixProof = null,
         archive_hash: ?[32]u8 = null,
-        archive_buffer: [128 * Archive.Layout.full_prefix.recordLen()]u8 = undefined,
-        archive_records_offset: usize = 0,
+        archive_buffer: [archive_buffer_len]u8 = undefined,
         buffered_frames: usize = 0,
         next_frame: usize = 0,
 
@@ -400,20 +402,26 @@ pub const Results = struct {
                     const first = self.base + self.archived_frames_read;
                     const remaining = archive.index - first;
                     self.next_frame = 0;
-                    if (archive.layout == .blocked_prefix) {
-                        self.buffered_frames = @intCast(@min(Archive.Block.capacity, remaining));
-                        _ = try archive.readBlock(self.io, self.base, first, &self.archive_buffer);
-                        self.archive_records_offset = Archive.Block.header_size;
-                    } else {
-                        self.buffered_frames = @intCast(@min(128, remaining));
-                        const buffer = self.archive_buffer[0 .. self.buffered_frames * record_len];
-                        const position = try archive.layout.length(self.base, first);
-                        if (try archive.file.readPositionalAll(self.io, buffer, position) != buffer.len)
-                            return error.InvalidApplicationResultsLength;
-                        self.archive_records_offset = 0;
-                    }
+                    const limit = if (archive.layout == .blocked_prefix) blocks_per_read * Archive.Block.capacity else 128;
+                    self.buffered_frames = @intCast(@min(limit, remaining));
+                    const position = try archive.layout.length(self.base, first);
+                    const end = try archive.layout.length(self.base, first + self.buffered_frames);
+                    const buffer = self.archive_buffer[0..@intCast(end - position)];
+                    if (try archive.file.readPositionalAll(self.io, buffer, position) != buffer.len)
+                        return error.InvalidApplicationResultsLength;
                 }
-                const record = self.archive_buffer[self.archive_records_offset + self.next_frame * record_len ..][0..record_len];
+                const record_offset = if (archive.layout == .blocked_prefix) blk: {
+                    const block = self.next_frame / Archive.Block.capacity;
+                    const within = self.next_frame % Archive.Block.capacity;
+                    const start = block * Archive.Block.max_bytes;
+                    if (within == 0) {
+                        const count = @min(Archive.Block.capacity, self.buffered_frames - self.next_frame);
+                        const first = self.base + self.archived_frames_read;
+                        try Archive.Block.verify(archive.scope, first, self.archive_buffer[start..][0..Archive.Block.encodedLen(count)]);
+                    }
+                    break :blk start + Archive.Block.header_size + within * record_len;
+                } else self.next_frame * record_len;
+                const record = self.archive_buffer[record_offset..][0..record_len];
                 const index = self.base + self.archived_frames_read + 1;
                 const hash = if (archive.layout != .full_prefix) blk: {
                     const proof = self.proof orelse return error.WrongApplicationHistory;
@@ -582,6 +590,16 @@ pub const Results = struct {
             const tag_size = 32;
             const max_bytes = Block.header_size + capacity * record_size + tag_size;
 
+            fn encodedLen(count: usize) usize {
+                return Block.header_size + count * record_size + tag_size;
+            }
+
+            fn verify(scope: [32]u8, first: u64, bytes: []const u8) !void {
+                const end = bytes.len - tag_size;
+                if (!std.mem.eql(u8, bytes[end..], &tag(scope, first, bytes[0..end])))
+                    return error.InvalidApplicationResult;
+            }
+
             fn tag(scope: [32]u8, first: u64, payload: []const u8) [tag_size]u8 {
                 var hash = std.crypto.hash.Blake3.init(.{});
                 hash.update("antfly/quepaxa/result-archive-block/v1");
@@ -672,13 +690,11 @@ pub const Results = struct {
 
         fn readBlock(self: Archive, io: std.Io, base: u64, first: u64, buffer: []u8) ![]const u8 {
             const count: usize = @intCast(@min(Block.capacity, self.index - first));
-            const end = Block.header_size + count * Block.record_size;
-            const bytes = buffer[0 .. end + Block.tag_size];
+            const bytes = buffer[0..Block.encodedLen(count)];
             if (try self.file.readPositionalAll(io, bytes, try self.layout.length(base, first)) != bytes.len)
                 return error.InvalidApplicationResultsLength;
-            if (!std.mem.eql(u8, bytes[end..], &Block.tag(self.scope, first, bytes[0..end])))
-                return error.InvalidApplicationResult;
-            return bytes[0..end];
+            try Block.verify(self.scope, first, bytes);
+            return bytes[0 .. bytes.len - Block.tag_size];
         }
 
         fn read(self: Archive, io: std.Io, group: u64, application: u64, base: u64, index: u64, hash: [32]u8, tags: ?TagCodec) !Frame {
@@ -1259,12 +1275,17 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const multi_file = try multi_dir.createFile(io, Results.Archive.filename, .{ .read = true });
     defer multi_file.close(io);
     const success: [16]u8 = @splat(0);
-    const multi_results = success ++ [_]u8{ 2, 8 } ++ "Conflict".* ++ success;
+    const buffered_slots = Results.JournalReader.blocks_per_read * Results.Archive.Block.capacity;
+    const trailing_success: [buffered_slots + 1]u8 = @splat(0);
+    const multi_results = success ++ [_]u8{ 2, 8 } ++ "Conflict".* ++ trailing_success;
+    const archived_slots = success.len + 1 + trailing_success.len;
+    const end = 4 + archived_slots;
     var multi_input = std.Io.Reader.fixed(&multi_results);
-    try Results.writeArchive(log, 37, io, multi_file, &multi_input, multi_results.len, .outcomes, compact_results.observer, .blocked_prefix);
+    try Results.writeArchive(log, end, io, multi_file, &multi_input, multi_results.len, .outcomes, compact_results.observer, .blocked_prefix);
     const blocks = try Results.Archive.open(io, multi_dir, log);
     defer blocks.file.close(io);
-    try std.testing.expectEqual(100 + 33 * 36 + 3 * (42 + 32), try blocks.file.length(io));
+    const block_count = archived_slots / 16 + 1;
+    try std.testing.expectEqual(100 + archived_slots * 36 + block_count * (42 + 32), try blocks.file.length(io));
     var scanned = rotated;
     scanned.archive = blocks;
     const exact_success = try scanned.outcome(20, 40, try log.prefixHash(20));
@@ -1272,21 +1293,23 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const exact_rejection = try scanned.outcome(21, 42, try log.prefixHash(21));
     try std.testing.expectEqual(error.Conflict, exact_rejection.rejection.?);
     try std.testing.expect(exact_rejection.primary_effect_absent);
-    try std.testing.expectEqual(null, (try scanned.outcome(37, 74, try log.prefixHash(37))).rejection);
+    try std.testing.expectEqual(null, (try scanned.outcome(end, end * 2, try log.prefixHash(end))).rejection);
     var multi_pin = archive_pin;
     multi_pin.archive = blocks;
-    multi_pin.proof.end = .{ .index = 37, .hash = try log.prefixHash(37) };
+    multi_pin.proof.end = .{ .index = end, .hash = try log.prefixHash(end) };
     const pinned_blocks = try multi_pin.validate();
     var reencoded: [multi_results.len]u8 = undefined;
     var multi_writer = std.Io.Writer.fixed(&reencoded);
     try pinned_blocks.writePackedTo(&multi_writer);
     try std.testing.expectEqualSlices(u8, &multi_results, multi_writer.buffered());
 
-    // The checksum binds the physical position of a complete block.
+    // The checksum also binds blocks read after the streaming buffer refills.
     var moved: [Results.Archive.Block.max_bytes]u8 = undefined;
     try std.testing.expectEqual(moved.len, try multi_file.readPositionalAll(io, &moved, Results.Archive.header_size));
-    try multi_file.writePositionalAll(io, &moved, Results.Archive.header_size + moved.len);
-    try std.testing.expectError(error.InvalidApplicationResult, scanned.outcome(21, 42, try log.prefixHash(21)));
+    try multi_file.writePositionalAll(io, &moved, Results.Archive.header_size + Results.JournalReader.blocks_per_read * moved.len);
+    const relocated = 5 + buffered_slots;
+    try std.testing.expectError(error.InvalidApplicationResult, scanned.outcome(relocated, relocated * 2, try log.prefixHash(relocated)));
+    try std.testing.expectError(error.InvalidApplicationResult, multi_pin.validate());
     try std.testing.expectEqual(null, (try scanned.outcome(20, 40, try log.prefixHash(20))).rejection);
 
     const damaged_archive = try dir.dir.openFile(io, Results.Archive.filename, .{ .mode = .read_write });

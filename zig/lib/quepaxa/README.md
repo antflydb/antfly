@@ -323,7 +323,9 @@ compact-format voter stages the snapshot's receipt prefix as an immutable
 archive in blocks of 16 slots. Each full block stores 36 bytes per outcome
 plus 74 bytes of prefix, epoch and checksum information. Readers verify the
 block at its original position and reconstruct the requested slot’s exact
-prefix. The 84-byte and 52-byte record formats remain readable. The writable
+prefix. A sequential snapshot scan reads up to 16 blocks in one positional
+read and verifies each block before decoding it.
+The 84-byte and 52-byte record formats remain readable. The writable
 journal starts at the archive cut and retains the applied suffix. Recovery verifies the archive anchor
 against the retained WAL and checks archived records when serving a
 retry. Receipt history remains available across later compactions.
