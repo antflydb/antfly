@@ -239,10 +239,16 @@ the requested limit before retrying.
 Start with one known incomplete document. For a bounded reprocess job, set
 `selection: incomplete` and restrict the key range. The job limit bounds rows
 scanned per shard per pass. A successful job means the work was accepted.
-Check the new artifact generation for convergence, attempted pages and remaining
-OCR failures before expanding the range. Keeping the recipe and source unchanged
-allows reuse of completed pages. Changing the model or render policy can rerun
-every page in a selected PDF. Qualify those changes on a separate sample first.
+The selection applies to documents. Antfly tries to reuse completed pages when
+the source and recipe match. Missing reuse evidence, empty OCR or invalid table
+markup can trigger another read of a previously successful page. Changing the
+model or render policy can rerun every page in a selected PDF.
+
+Before submitting, save the generation and failed page numbers. If the budget
+covers only those pages, hold documents that mix successful and failed OCR.
+After publication compare the actual page numbers as well as the counts. A
+lower failure count can hide a newly failed page. The manifest counts describe
+the resulting document and cannot establish how many inference calls ran.
 Use the [same-fixture policy benchmark](../../docs/guides/inference-policy-benchmark.md)
 to measure 4096-then-retry versus 8192-first and compare isolated CPU architectures.
 
