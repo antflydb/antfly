@@ -24,6 +24,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify hybrid significant-term counts and scores on Lite and LSM during physical text replacement. See the scoped background regression below.
 - [x] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
 - [x] Reduce grouped scalar assets and passages by source parent. Check projected labels across replacement and paused replay.
+- [x] Verify key inclusion, exclusion and explicit empty scope during independent vector replay, including aggregation.
 - [x] Verify multiple vector lists with one text reader, including duplicate physical indexes, independent replay and pressure.
 - [x] Verify the pending primary enrollment race and repeat mixed reads on both engines.
 - [ ] Cover standalone multi-vector queries, multiple text indexes, unit grouping, background statistics and joins with compatible readers.
@@ -649,3 +650,31 @@ on v0.3.x had worse native p99 (8.424 ms vs 5.366 ms), with 7.667 ms
 at p99 for admission wait alone. The write rates varied substantially
 between runs. LSM read-only throughput remained slower. Repeat at
 matched load in an optimized build before drawing capacity conclusions.
+
+## Key scope across hybrid generations
+
+At main `fb99f6a686` and v0.3.x `57563b56cd`, hybrid admission
+declined document key filters. Admitting them exposed an intermittent
+`DenseSnapshotNeedsPrimary` under LSM on main. The first full run failed,
+then four of fifteen isolated repetitions failed. The v0.3.x run and its
+fifteen repetitions passed before the mapping change.
+
+The primary transaction attached to the text snapshot can precede
+vector ordinal mappings written during replay of the same document
+sequence. A retained hybrid pair therefore keeps the transaction checked
+with its own vector generation on both engines. The text snapshot and
+document identity still have to match across every pair. This lets a
+reader resolve key visibility once against a common logical revision
+and translate ordinals using each leg's corresponding mapping.
+
+The regression holds the right-hand worker at revision 1 while the
+target advances to 2. The inclusion set contains two known keys and
+one unknown key. Excluding the text match must leave only the other
+allowed document and a sum of 3. Explicit empty inclusion must yield
+zero hits and a sum of 0. This checks database key filtering. Live
+provider revocation requires a separate current authorization check.
+
+After keeping the vector mapping transaction, all 38 storage tests
+passed on each branch. The same binaries passed 50 additional rounds per
+branch with `--suite-filter "published text query pins multiple vector lists"`
+(100 Lite and 100 LSM executions total, zero failures and leaks).

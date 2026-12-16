@@ -5835,7 +5835,7 @@ pub const DB = struct {
             if (!text_finished and !std.mem.eql(u8, entry.config.name, name) and entry.cohort_until.load(.acquire) < revision) continue;
             if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or
                 (!ctx.lite_publication and !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name))) continue;
-            var dense = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch continue else manager.captureDenseReadSnapshot(entry, revision) catch continue) orelse continue;
+            var dense = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch continue else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch continue) orelse continue;
             defer dense.deinit();
             entry.publishHybrid(cut, &dense);
         }
@@ -50948,7 +50948,8 @@ pub const DB = struct {
             if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or reader.asset != null or
                 (self.lite_query_snapshot == null and (self.local_execution.table_storage.dense_embeddings != .vector_store or
                     !manager.vectorBlockProjectionRequiredForDenseIndex(name)))) return error.UnsupportedQueryRequest;
-            try self.proveVectorSearchAccessPath(name, .dense_vector, reader.needs_visibility or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0);
+            try self.proveVectorSearchAccessPath(name, .dense_vector, reader.needs_visibility or
+                hasNativeDocIdConstraints(req) or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0);
             entries[n] = entry;
             n += 1;
         }
@@ -51066,8 +51067,7 @@ pub const DB = struct {
         const hybrid = req.dense_queries.len != 0;
         if (hybrid) {
             for (req.dense_queries) |list| if (list.index_name.len == 0) return error.UnsupportedQueryRequest;
-            if ((req.return_mode != .parent and req.return_mode != .member) or req.profile or
-                req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0) return error.UnsupportedQueryRequest;
+            if ((req.return_mode != .parent and req.return_mode != .member) or req.profile) return error.UnsupportedQueryRequest;
             shape.dense_queries = &.{};
             // Fusion runs entirely on the two pinned components.
             shape.merge_config = null;
@@ -124498,6 +124498,24 @@ fn checkMultipleVectorLists(comptime lite: bool) !void {
         try db.batch(.{ .writes = &.{.{ .key = "c", .value = "{\"body\":\"other\",\"n\":17,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1]}}" }}, .sync_level = .write });
         try db.executor.waitForIndexes(2, &.{"text"});
         try fixture.run(&db, 1, 2, 12);
+        // Every leg and the aggregation must see the same key scope even
+        // when a different vector worker has already moved to revision 2.
+        var scoped = fixture.request();
+        scoped.filter_doc_ids_positive = true;
+        scoped.filter_doc_ids = &.{ "a", "b", "missing" };
+        scoped.exclude_doc_ids = &.{"a"};
+        var only = try db.search(a, scoped);
+        defer only.deinit();
+        try std.testing.expectEqual(@as(?u64, 1), only.read_revision);
+        try std.testing.expectEqual(@as(usize, 1), only.hits.len);
+        try std.testing.expectEqualStrings("b", only.hits[0].id);
+        try std.testing.expectEqual(@as(f64, 3), try std.fmt.parseFloat(f64, only.statement_aggregations[0].value_json.?));
+        scoped.filter_doc_ids = &.{};
+        scoped.exclude_doc_ids = &.{};
+        var none = try db.search(a, scoped);
+        defer none.deinit();
+        try std.testing.expectEqual(@as(usize, 0), none.hits.len);
+        try std.testing.expectEqual(@as(f64, 0), try std.fmt.parseFloat(f64, none.statement_aggregations[0].value_json.?));
     }
     try db.executor.waitForIndexes(2, &.{ "left", "right" });
     // Replay must advance the common set before the next query arrives.
