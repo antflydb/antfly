@@ -75,7 +75,7 @@ fn statsAllocationFailure(a: std.mem.Allocator) !void {
     return error.MissingStats;
 }
 
-pub fn rankedAggregation(comptime Pin: type, comptime Owner: type) !void {
+pub fn rankedAggregation(comptime Owner: type) !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
@@ -91,8 +91,8 @@ pub fn rankedAggregation(comptime Pin: type, comptime Owner: type) !void {
     try groupedParents(true, .unit_numeric);
     try groupedParents(true, .unit_rows);
     try groupedParents(true, .unit_keys);
-    try checkOwnerPair(Pin, Owner, false);
-    try checkOwnerPair(Pin, Owner, true);
+    try checkOwnerPair(Owner, false);
+    try checkOwnerPair(Owner, true);
 }
 
 const WirePeer = struct {
@@ -150,25 +150,26 @@ const WirePeer = struct {
         return .{ .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } };
     }
 
-    fn acquire(comptime Pin: type, comptime Owner: type, coordinator: *@import("table_reads.zig").ProvisionedTableReadSource, a: std.mem.Allocator, shard: types.SearchRequest, remote_first: bool) !sc.Cohort(Pin) {
-        const contract = @import("antfly_local_sources").api_local_query_contract;
-        const body = try contract.encodeQueryRequestWithOptions(a, shard, true, true);
-        defer a.free(body);
-        var local_route = route;
-        local_route.route.group_id = 21;
-        local_route.route.range_id = 21;
-        local_route.route.identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 };
-        var first = Owner{ .alloc = a, .source = coordinator, .table = "docs", .route = .local, .catalog_fence = local_route, .request = &shard, .encoded = "", .consistency = .stale };
-        defer first.deinit();
-        var second = Owner{ .alloc = a, .source = coordinator, .table = "docs", .route = .{ .remote = .{ .node_id = 2, .base_uri = try a.dupe(u8, "http://peer") } }, .catalog_fence = route, .request = &shard, .encoded = body, .consistency = .stale };
-        defer second.deinit();
-        const opts = sc.Options{ .table_id = 7, .topology_epoch = 5 };
-        if (remote_first) return sc.acquireRouted(Pin, a, &.{ second.participant(), first.participant() }, &.{ 34, 21 }, opts);
-        return sc.acquireRouted(Pin, a, &.{ first.participant(), second.participant() }, &.{ 21, 34 }, opts);
+    fn localNode(_: *anyopaque) u64 {
+        return 1;
+    }
+    fn status(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
+        return .active;
+    }
+    fn leader(_: *anyopaque, group: u64) ?u64 {
+        return switch (group) {
+            21 => 1,
+            34 => 2,
+            else => unreachable,
+        };
+    }
+    fn endpoint(_: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+        try std.testing.expectEqual(2, node);
+        return try a.dupe(u8, "http://peer");
     }
 };
 
-fn checkOwnerPair(comptime Pin: type, comptime Owner: type, reopen: bool) !void {
+fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
     const alloc = std.testing.allocator;
     var left_path = try TestDirectory.init("ranked-cohort-left");
     defer left_path.cleanup();
@@ -232,7 +233,8 @@ fn checkOwnerPair(comptime Pin: type, comptime Owner: type, reopen: bool) !void 
     var local = WirePeer{ .lifetime = &registry, .db = &left, .reject_pin = true };
     var coordinator = @import("table_reads.zig").ProvisionedTableReadSource{
         .replica_root_dir = "",
-        .catalog = undefined,
+        .catalog = .{ .ptr = &peer, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } },
+        .distributed_router = .{ .ptr = &peer, .vtable = &.{ .local_node_id = WirePeer.localNode, .local_status = WirePeer.status, .group_leader_node_id = WirePeer.leader, .node_base_uri = WirePeer.endpoint } },
         .read_safety_barrier = undefined,
         .local_read_source = local.source(),
         .distributed_executor = .{ .ptr = &peer, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = WirePeer.execute } },
@@ -240,11 +242,50 @@ fn checkOwnerPair(comptime Pin: type, comptime Owner: type, reopen: bool) !void 
     // Fail after the remote pin has transferred to the cohort. Repeated
     // failures must release all owner slots and both acquisition fences.
     for (0..6) |_| {
-        try std.testing.expectError(error.SchemaVersionChanged, WirePeer.acquire(Pin, Owner, &coordinator, alloc, shard, true));
+        try std.testing.expectError(error.SchemaVersionChanged, Owner.acquire(&coordinator, alloc, shard, true));
         try std.testing.expect(local.held == null and peer.held == null);
     }
     local.reject_pin = false;
-    var mixed = try WirePeer.acquire(Pin, Owner, &coordinator, alloc, shard, false);
+    const Deny = struct {
+        fn rank(_: *const anyopaque, ordinal: u32) u64 {
+            return ordinal;
+        }
+        fn allows(_: *anyopaque, _: []const u8) !bool {
+            return false;
+        }
+    };
+    var guarded = shard;
+    guarded.native_key_predicate = .{ .ptr = &local, .allows = Deny.allows };
+    try std.testing.expectError(error.UnsupportedQueryRequest, Owner.acquire(&coordinator, alloc, guarded, true));
+    guarded.native_key_predicate = null;
+    guarded.native_text_tie_rank = .{ .ptr = &local, .rank = Deny.rank };
+    try std.testing.expectError(error.UnsupportedQueryRequest, Owner.acquire(&coordinator, alloc, guarded, true));
+    try std.testing.expect(local.held == null and peer.held == null);
+    for ([_]bool{ true, false }) |include| {
+        var narrow = shard;
+        narrow.include_all_fields = false;
+        narrow.include_stored = include;
+        narrow.fields = if (include) &.{"n"} else &.{};
+        var view = try Owner.acquire(&coordinator, alloc, narrow, false);
+        defer view.deinit();
+        var meta_fields = query_api.QueryResponseMeta{};
+        defer meta_fields.deinit(alloc);
+        var hits = try @import("table_reads.zig").executeRankedCohort(alloc, &.{ 21, 34 }, narrow, &view, &meta_fields);
+        defer hits.deinit();
+        try std.testing.expectEqual(2, hits.hits.len);
+        for (hits.hits) |hit| {
+            if (!include) {
+                try std.testing.expect(hit.stored_data == null and hit.source_value == null and hit.column_source == null);
+                continue;
+            }
+            var doc = try std.json.parseFromSlice(std.json.Value, alloc, hit.stored_data orelse return error.MissingProjection, .{});
+            defer doc.deinit();
+            try std.testing.expectEqual(1, doc.value.object.count());
+            const n = doc.value.object.get("n") orelse return error.MissingProjection;
+            try std.testing.expectEqual(@as(i64, if (std.mem.eql(u8, hit.id, "x")) 3 else 2), n.integer);
+        }
+    }
+    var mixed = try Owner.acquire(&coordinator, alloc, shard, false);
     defer mixed.deinit();
     try std.testing.expect(peer.held == null);
     const retained = blk: {
@@ -280,7 +321,10 @@ fn checkOwnerPair(comptime Pin: type, comptime Owner: type, reopen: bool) !void 
     try std.testing.expectEqual(1, right_stats[0].term_doc_freqs[0].doc_freq);
     var observed = query_api.QueryResponseMeta{};
     defer observed.deinit(alloc);
-    var wire_page = try @import("table_reads.zig").executeRankedCohort(alloc, &ids, shard, &mixed, &observed);
+    const routes = @import("table_reads.zig");
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(alloc, &ids, shard, &mixed, &observed, 1));
+    try std.testing.expectEqual(0, observed.shard_reads.len);
+    var wire_page = try routes.executeRankedCohortBounded(alloc, &ids, shard, &mixed, &observed, 2);
     defer wire_page.deinit();
     try std.testing.expectEqual(2, wire_page.hits.len);
     try std.testing.expectEqual(2, observed.shard_reads.len);
@@ -392,6 +436,17 @@ fn checkOwnerPair(comptime Pin: type, comptime Owner: type, reopen: bool) !void 
         try std.testing.expectEqual(@as(?f64, if (all) 1 else 0), metric.buckets[0].score);
     }
 
+    if (!reopen) {
+        // Model overlapping range placement during replacement. An owner
+        // must never resolve a duplicate key by score or arrival order.
+        try left.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":12}" }}, .sync_level = .full_index });
+        var overlap = try Owner.acquire(&coordinator, alloc, shard, false);
+        defer overlap.deinit();
+        var ambiguous = query_api.QueryResponseMeta{};
+        defer ambiguous.deinit(alloc);
+        try std.testing.expectError(error.CatalogGenerationChanged, routes.executeRankedCohort(alloc, &ids, shard, &overlap, &ambiguous));
+        try std.testing.expectEqual(0, ambiguous.shard_reads.len);
+    }
     {
         var lease = try left.beginQueryReadLease();
         defer lease.release();

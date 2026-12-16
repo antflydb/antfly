@@ -693,7 +693,7 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 85 includes durable retry diagnostics and extraction receipt publication fencing.
 /// Version 86 carries resumable progress across repair result layouts.
 /// Version 87 adds optional, combined LSM status sampling.
-pub const descriptor_version: u32 = 88;
+pub const descriptor_version: u32 = 89;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
