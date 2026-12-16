@@ -107,3 +107,20 @@ ties by ascending ID. Compare oracle digests between runs. The tail rate
 starts at the last acknowledged batch boundary at or before 250,000 rows
 from the end. Report the actual tail row count. A 250,000-row run is
 suitable for development. Use its own oracle if measuring recall.
+
+Use the final acknowledged batch time as the boundary between ingestion
+and catch-up. Serving slots are assigned by scheduled arrival. A request
+that crosses the boundary stays in its original phase. The diagnostic
+probes are separate from the timed active-table reads. A rank-one probe
+proves visibility before consolidation only when the checkpoint sequence
+sampled after the read is at or below the replay target observed before
+that document was inserted. This relies on unique IDs, one writer and
+one shard. Unknown coverage does not establish progress.
+
+`load_and_drain_io` reports cgroup v2 device counters between the pre-load
+sample and the final visibility checks, before warm and recall queries.
+Select the data disk using the VM's block-device inventory. Do not sum
+layers or interpret missing devices as zero. For a virtual disk, these
+counts measure guest operations, not physical media operations on the host.
+The progress summaries report sampled peak and end-of-load backlog in
+rows independently for text and dense indexes.

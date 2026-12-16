@@ -76,6 +76,8 @@ class ScaleTests(unittest.TestCase):
             "query_visible_doc_count": 42,
             "publication": {"complete": True},
             "backfill_state": "ready",
+            "dense_replay_applied_sequence": 5,
+            "dense_replay_target_sequence": 5,
         }
         self.assertTrue(dense_ready(s, 42))
         for change in [
@@ -83,8 +85,70 @@ class ScaleTests(unittest.TestCase):
             {"backfill_state": "rebuilding"},
             {"dense_publish_pending": True},
             {"publication": {}},
+            {"dense_replay_applied_sequence": 4},
+            {"repair_degraded": True},
         ]:
             self.assertFalse(dense_ready(s | change, 42))
+
+    def test_checkpoint_completing_during_probe_does_not_certify_progress(self):
+        path = self.records(
+            (5, 5, None, 0), (6, 6, None, 4), (7, 7, None, 5), (8, 8, 8, 6)
+        )
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        for r, after, key in zip(
+            records, [5, 4, 4, None], [41, 42, 42, 43], strict=True
+        ):
+            r.update(
+                rows=50,
+                text={"total_indexed": 49},
+                probe={
+                    "rank": 1,
+                    "term": True,
+                    "row": key,
+                    "target_before_insert": 4,
+                    "consolidated_after_read": after,
+                },
+            )
+            r["dense"]["total_indexed"] = key
+        records[-1]["phase"] = "drain"
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        result = progress_summary(path)
+        self.assertEqual(result["distinct_rank_one_ahead_of_checkpoint"], 1)
+        self.assertEqual(result["matched_probes"], 4)
+        self.assertEqual(result["peak_backlog_rows"], {"dense": 9, "text": 1})
+        self.assertEqual(result["last_insert_backlog_rows"]["dense"], 8)
+
+    def test_serving_phases_use_scheduled_time(self):
+        from vdb_scale import serving_phases
+
+        phases = serving_phases(
+            [{"i": 2, "error": "read"}, {"i": 1, "skip": True}, {"i": 0, "ms": 2300}], 1
+        )
+        self.assertEqual(phases["ingestion"]["skips"], 1)
+        self.assertEqual(phases["ingestion"]["ms"]["max"], 2300)
+        self.assertEqual(phases["drain"]["errors"], 1)
+
+    def test_device_accounting_keeps_layers_separate(self):
+        from vdb_scale import device_counters, device_difference
+
+        first = {
+            "devices": device_counters(["253:16 rbytes=16 wbytes=25 wios=2 rios=1"])
+        }
+        last = {
+            "devices": device_counters(
+                [
+                    "253:16 wbytes=100 rbytes=64 rios=3 wios=4 dbytes=0",
+                    "8:1 wbytes=100 rbytes=64 rios=3 wios=4",
+                ]
+            )
+        }
+        self.assertEqual(
+            device_difference(first, last),
+            {"253:16": {"rbytes": 48, "wbytes": 75, "rios": 2, "wios": 2}},
+        )
+        self.assertEqual(device_difference({}, last), {})
+        with self.assertRaises(ValueError):
+            device_difference(last, first)
 
     def test_log_scope(self):
         p = self.records()

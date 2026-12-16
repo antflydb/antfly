@@ -136,6 +136,10 @@ def dense_ready(s, count):
         and s.get("query_visible_doc_count") == count
         and s.get("publication", {}).get("complete")
         and s.get("backfill_state") == "ready"
+        and not s.get("repair_degraded")
+        and "dense_replay_target_sequence" in s
+        and s.get("dense_replay_applied_sequence", -1)
+        >= s["dense_replay_target_sequence"]
         and not any(
             s.get(k)
             for k in (
@@ -148,10 +152,34 @@ def dense_ready(s, count):
     )
 
 
+def ahead_of_checkpoint(probe):
+    # A new single-writer insert must follow the target observed before
+    # its batch. A checkpoint sampled AFTER the read provides an upper
+    # bound on what consolidation could have supplied to that read.
+    prior = probe.get("target_before_insert")
+    after = probe.get("consolidated_after_read")
+    return (
+        probe.get("rank") == 1
+        and type(prior) is int
+        and type(after) is int
+        and 0 <= after <= prior
+    )
+
+
+def backlog(rec):
+    return {
+        kind: rec["rows"] - rec[kind]["total_indexed"]
+        for kind in ("dense", "text")
+        if rec.get(kind, {}).get("total_indexed") is not None and "rows" in rec
+    }
+
+
 def progress_summary(path):
     count = 0
     probes = 0
-    visible_before_consolidation = 0
+    ahead = set()
+    max_lag = {}
+    last_insert_lag = {}
     serving_lag = None
     unknown = 0
     last = None
@@ -162,22 +190,28 @@ def progress_summary(path):
         if rec["table"] != "replacement":
             continue
         count += 1
+        lag = backlog(rec)
+        if rec.get("phase") != "drain":
+            last_insert_lag = lag
+        for kind, pending in lag.items():
+            if pending < 0:
+                raise ValueError("indexed rows exceeded acknowledged inserts")
+            max_lag[kind] = max(max_lag.get(kind, 0), pending)
+        probe = rec.get("probe", {})
+        if ahead_of_checkpoint(probe):
+            ahead.add(probe["row"])
+        if probe.get("rank") == 1 and probe.get("term") is True:
+            probes += 1
         s = rec["dense"]
         frontier = s.get("dense_posting_frontier")
         if not frontier:
+            unknown += 1
             continue
         d, a, q, c = (
             frontier[k] for k in ("durable", "applied", "searchable", "consolidated")
         )
         if not 0 <= a <= d or any(v is not None and not 0 <= v <= a for v in (c, q)):
             raise ValueError("invalid frontier")
-        probe = rec.get("probe", {})
-        if probe.get("rank") == 1 and probe.get("term") is True:
-            probes += 1
-            # With no consolidated rows any visible insert proves independence.
-            # Once positive, source sequences and row counts are different units.
-            if c == 0:
-                visible_before_consolidation += 1
         if q is None:
             unknown += 1
             continue
@@ -190,7 +224,9 @@ def progress_summary(path):
     return {
         "samples": count,
         "matched_probes": probes,
-        "matched_with_zero_consolidated": visible_before_consolidation,
+        "distinct_rank_one_ahead_of_checkpoint": len(ahead),
+        "peak_backlog_rows": max_lag,
+        "last_insert_backlog_rows": last_insert_lag,
         "unknown_searchable": unknown,
         "searchable_advances": steps,
         "advances_ahead_of_consolidation": advanced_under_debt,
@@ -291,6 +327,47 @@ def serving_counts(samples, duration=0):
         counts["skips"] += int("skip" in sample)
         counts["errors"] += int("error" in sample)
     return counts
+
+
+def device_counters(lines):
+    # Keep devices separate. Summing a logical volume and its underlying
+    # disks can double-count the same operations.
+    devices = {}
+    for line in lines:
+        key, *fields = line.split()
+        counters = dict(pair.split("=", 1) for pair in fields if "=" in pair)
+        if all(k in counters for k in ("rbytes", "wbytes", "rios", "wios")):
+            devices[key] = {
+                k: int(counters[k]) for k in ("rbytes", "wbytes", "rios", "wios")
+            }
+    return devices
+
+
+def device_difference(first, last):
+    result = {}
+    for device, end in last.get("devices", {}).items():
+        start = first.get("devices", {}).get(device)
+        if start is None:
+            continue
+        delta = {k: end[k] - start[k] for k in end}
+        if min(delta.values()) < 0:
+            raise ValueError("device counters reset during ingestion")
+        result[device] = delta
+    return result
+
+
+def serving_phases(samples, ingestion_s):
+    # Assign by scheduled dispatch, even when a slow request finishes later.
+    phases = {}
+    for name, during in (("ingestion", True), ("drain", False)):
+        group = [s for s in samples if (s["i"] * 0.5 < ingestion_s) == during]
+        phases[name] = {
+            "arrivals": len(group),
+            "skips": sum("skip" in s for s in group),
+            "errors": sum("error" in s for s in group),
+            "ms": summary([s["ms"] for s in group if "ms" in s]),
+        }
+    return phases
 
 
 def arm_args(arm):
@@ -440,10 +517,12 @@ def run(a):
             name,
             "sh",
             "-ec",
-            "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1",
+            "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1; echo DEVICES; if test -r /sys/fs/cgroup/io.stat; then cat /sys/fs/cgroup/io.stat; fi",
         )
-        lines = raw.splitlines()
+        process, _, devices = raw.partition("DEVICES")
+        lines = process.splitlines()
         return {
+            "devices": device_counters(devices.splitlines()),
             "memory": int(lines[0]),
             "peak": int(lines[1]),
             "io": {k: int(v) for k, v in (x.split(":") for x in lines[2:-1])},
@@ -491,11 +570,13 @@ def run(a):
             samples.extend(f.result() for f in pending)
 
     witnesses = {}
+    prior_targets = {}
+    target_before_batch = None
 
     sample_cursor = 0
 
     def record(rec):
-        nonlocal sample_cursor
+        nonlocal sample_cursor, target_before_batch
         if rec["table"] == "replacement":
             # The scheduler only appends finished results. Outstanding slots
             # can still finish out of order, so validate continuity at drain.
@@ -512,11 +593,12 @@ def run(a):
             }
             # Sample the latest acknowledged witness within the indexed row count.
             # The count selects a probe only. Membership comes from public search.
+            target_before_batch = rec["dense"].get("dense_replay_target_sequence")
             upper = rec["dense"].get("total_indexed", 0)
             n = max((n for n in witnesses if n <= upper), default=0)
             if n:
                 key, vec = witnesses[n]
-                probe = {"row": n}
+                probe = {"row": n, "target_before_insert": prior_targets[n]}
                 for kind in ("vector", "text"):
                     try:
                         if kind == "vector":
@@ -526,15 +608,18 @@ def run(a):
                             probe["term"] = lexical("replacement", key)
                     except (ValueError, IndexError, KeyError, httpx.HTTPError) as e:
                         probe[kind + "_error"] = str(e)[:180]
+                if probe.get("rank") == 1:
+                    post = status("replacement").get("dense_posting_frontier") or {}
+                    probe["consolidated_after_read"] = post.get("consolidated")
                 rec["probe"] = probe
         with (root / "progress.jsonl").open("a") as f:
             print(json.dumps(rec), file=f)
 
-    def load(table, count):
+    def load(table, count, start_time=None):
         seen = bytearray(N)
         rows = 0
         batch = {}
-        started = clock()
+        started = clock() if start_time is None else start_time
         previous_ack = mark = started
         for key, v in training(a.dataset, count):
             if not 0 <= key < N or seen[key]:
@@ -546,7 +631,7 @@ def run(a):
                 continue
             t = clock()
             result = call(table + "/batch", {"inserts": batch, "sync_level": "write"})
-            if result.get("errors"):
+            if result.get("status") != "committed" or result.get("errors"):
                 raise RuntimeError("batch errors")
             if table == "replacement":
                 ack = clock()
@@ -560,12 +645,16 @@ def run(a):
                     receipt["tail_rows"] = tail_rows
                     receipt["tail_rows_per_s"] = tail_rows / (ack - tail_begin)
                 receipt["acknowledged"] = rows
+                if rows == count:
+                    receipt["ingestion_s"] = ack - started
+                    receipt["rows_per_s"] = count / receipt["ingestion_s"]
                 if (
                     rows == count
                     or rows == a.batch
                     or rows // 8192 > (rows - len(batch)) // 8192
                 ):
                     witnesses[rows] = (key, v)
+                    prior_targets[rows] = target_before_batch
             batch.clear()
             if clock() - mark >= 30 or rows == count:
                 mark = clock()
@@ -671,18 +760,20 @@ def run(a):
             json.dumps(expected).encode()
         ).hexdigest()
         receipt["warm_before"] = warm()
+        target_before_batch = status("replacement").get("dense_replay_target_sequence")
         receipt["baseline"] = sample()
         scheduler = ThreadPoolExecutor(max_workers=1)
         t = clock()
         worker = scheduler.submit(serve, t)
         try:
-            last, packed = load("replacement", a.rows)
-            receipt["rows_per_s"] = a.rows / (clock() - t)
+            last, packed = load("replacement", a.rows, t)
             last_sample = 0
 
             def caught_up():
                 nonlocal last_sample
                 done = ready("replacement", a.rows)
+                if done:
+                    receipt["catchup_s"] = clock() - t - receipt["ingestion_s"]
                 if done or clock() - last_sample >= 30:
                     last_sample = clock()
                     rec = {
@@ -713,7 +804,7 @@ def run(a):
                     time.sleep(0.9)
                 return done
 
-            receipt["catchup_s"] = wait(caught_up, 7200)
+            wait(caught_up, 7200)
         finally:
             ended = clock()
             stop_read.set()
@@ -728,6 +819,9 @@ def run(a):
             worker.result()
             receipt.update(
                 **serving_counts(samples, ended - t),
+                serving_phases=serving_phases(
+                    samples, receipt.get("ingestion_s", ended - t)
+                ),
                 search_ms=summary([s["ms"] for s in samples if "ms" in s]),
             )
             save()
@@ -736,6 +830,9 @@ def run(a):
         ):
             raise ValueError("replacement witness")
         receipt["before_restart"] = sample()
+        receipt["load_and_drain_io"] = device_difference(
+            receipt["baseline"], receipt["before_restart"]
+        )
         receipt["warm_after"] = warm()
         receipt["serving_status"] = status("serve")
         receipt["replacement_status"] = status("replacement")
