@@ -302,3 +302,119 @@ test "aggregation domain concrete callback failure releases earlier component re
     try std.testing.expectError(error.OutOfMemory, implementation.collectFullResult(std.testing.allocator, original, collection, implementation.SearchCapability.borrow(&searcher), "callback failure"));
     try std.testing.expectEqual(@as(usize, 3), searcher.calls);
 }
+
+test "aggregation domain rejects conflicting proofs before moving any hit" {
+    const a = std.testing.allocator;
+    var parts: [2]types.SearchResult = undefined;
+    parts[0] = try aggregationDomainTestResult(a, &.{"left"}, .exact);
+    defer parts[0].deinit();
+    parts[1] = try aggregationDomainTestResult(a, &.{"right"}, .exact);
+    defer parts[1].deinit();
+    for (&parts) |*part| part.identity_read_generation = 7;
+    parts[0].read_revision = 11;
+    parts[1].read_revision = 12;
+    const check = struct {
+        fn mismatch(allocator: std.mem.Allocator, inputs: []types.SearchResult) !void {
+            if (mergeAggregationDomainResults(allocator, inputs, 10, "proof")) |value| {
+                var unexpected = value;
+                defer unexpected.deinit();
+                return error.AcceptedMixedFrontier;
+            } else |err| try std.testing.expectEqual(error.IndexRebuilding, err);
+            try std.testing.expectEqualStrings("left", inputs[0].hits[0].id);
+        }
+    };
+    try check.mismatch(a, &parts);
+    parts[1].read_revision = 11;
+    parts[1].identity_read_generation = 8;
+    try check.mismatch(a, &parts);
+    parts[1].identity_read_generation = 7;
+    parts[0].shard_identity_read_generations = try a.dupe(types.ShardIdentityReadGeneration, &.{ .{ .group_id = 5, .generation = 8 }, .{ .group_id = 7, .generation = 2 } });
+    try check.mismatch(a, &parts);
+    parts[1].shard_identity_read_generations = try a.dupe(types.ShardIdentityReadGeneration, &.{ .{ .group_id = 7, .generation = 3 }, .{ .group_id = 5, .generation = 8 } });
+    try check.mismatch(a, &parts);
+    parts[1].shard_identity_read_generations[0] = .{ .group_id = 5, .generation = 8 };
+    try check.mismatch(a, &parts);
+    parts[1].shard_identity_read_generations[0] = .{ .group_id = 7, .generation = 2 };
+    parts[0].target_revision = 10;
+    try check.mismatch(a, &parts);
+    parts[0].target_revision = 13;
+    parts[1].target_revision = 17;
+    var merged = try mergeAggregationDomainResults(a, &parts, 10, "proof");
+    defer merged.deinit();
+    try std.testing.expectEqual(@as(?u64, 11), merged.read_revision);
+    try std.testing.expectEqual(@as(?u64, 17), merged.target_revision);
+    try std.testing.expectEqual(@as(usize, 2), merged.shard_identity_read_generations.len);
+}
+
+test "aggregation domain partial move and clone cleanup across allocation failures" {
+    const Exercise = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var parts: [2]types.SearchResult = undefined;
+            parts[0] = try aggregationDomainTestResult(a, &.{ "a", "b" }, .exact);
+            defer parts[0].deinit();
+            parts[1] = try aggregationDomainTestResult(std.testing.allocator, &.{ "b", "c" }, .exact);
+            defer parts[1].deinit();
+            for (&parts) |*part| part.shard_identity_read_generations = try part.alloc.dupe(types.ShardIdentityReadGeneration, &.{.{ .group_id = 3, .generation = 11 }});
+            var merged = try mergeAggregationDomainResults(a, &parts, 3, "allocation");
+            defer merged.deinit();
+            try std.testing.expectEqual(@as(usize, 3), merged.hits.len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+}
+
+test "aggregation domain clones bodies with separate hydration ownership" {
+    const a = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var parts = [_]types.SearchResult{try aggregationDomainTestResult(a, &.{"only"}, .exact)};
+    defer parts[0].deinit();
+    const body = try scratch.allocator().dupe(u8, "{}");
+    a.free(parts[0].hits[0].stored_data.?);
+    parts[0].hits[0].stored_data = body;
+    parts[0].stored_data_allocator = scratch.allocator();
+    var merged = try mergeAggregationDomainResults(a, &parts, 1, "ownership");
+    defer merged.deinit();
+    if (merged.hits[0].stored_data.?.ptr == body.ptr) {
+        // Keep cleanup valid if the old move incorrectly took the body.
+        merged.stored_data_allocator = scratch.allocator();
+        return error.BorrowedHydrationBody;
+    }
+    try std.testing.expectEqualStrings("{}", merged.hits[0].stored_data.?);
+}
+
+test "aggregation domain observes cancellation during the union and releases moved hits" {
+    const Searcher = struct {
+        calls: usize = 0,
+        checks: usize = 0,
+        fn cancelled(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            if (self.calls != 3) return false;
+            self.checks += 1;
+            return self.checks >= 3;
+        }
+        pub fn search(self: *@This(), a: std.mem.Allocator, _: types.SearchRequest) !types.SearchResult {
+            self.calls += 1;
+            return aggregationDomainTestResult(a, &.{"shared"}, .exact);
+        }
+    };
+    var searcher: Searcher = .{};
+    var original = aggregationDomainTestHybrid();
+    original.cancellation = .{ .ptr = &searcher, .is_cancelled_fn = Searcher.cancelled };
+    const collection = aggregationCollectionRequest(original, default_aggregation_full_result_budget, 7);
+    try std.testing.expectError(error.Cancelled, implementation.collectFullResult(std.testing.allocator, original, collection, implementation.SearchCapability.borrow(&searcher), "cancel"));
+    try std.testing.expectEqual(@as(usize, 3), searcher.calls);
+}
+
+test "aggregation domain keeps partial freshness unknown even with matching revisions" {
+    const a = std.testing.allocator;
+    var parts = [_]types.SearchResult{
+        .{ .alloc = a, .hits = &.{}, .total_hits = 0, .read_revision = 23, .target_revision = 23 },
+        .{ .alloc = a, .hits = &.{}, .total_hits = 0, .read_revision = 23 },
+    };
+    defer for (&parts) |*part| part.deinit();
+    var merged = try mergeAggregationDomainResults(a, &parts, 1, "freshness");
+    defer merged.deinit();
+    try std.testing.expectEqual(@as(?u64, 23), merged.read_revision);
+    try std.testing.expect(merged.target_revision == null);
+}

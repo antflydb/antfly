@@ -33,7 +33,9 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [ ] Cover distributed multi-text statistics, field projections, highlights, unit grouping, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
-- [ ] Verify candidate limits, allocation failures and cleanup of partially built results.
+- [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
+- [ ] Verify candidate limits and partial cleanup throughout execution, including distributed admission.
+- [x] Highlight each named text list from its retained analyzer and hydrate excerpts after deletion on Lite and LSM.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
 - [x] Pin term statistics and identity visibility through deletion. Main `2d356d758f` and v0.3.x `6207f25673` passed 33 storage tests each and 30 additional rounds per engine and branch. The stripped reader suites also passed 74 and 71 cases respectively, including 200 extra statistics cases combined.
 - [x] Encode per-shard observations. Main `e541cfbc3d` and v0.3.x `755ed582b4` passed schema regeneration and the published consistency contract suites. The checks cover duplicate owners, revisions above target, contradictory scalar observations and unsupported minimum revisions.
@@ -768,3 +770,45 @@ each branch passed 25 repetitions of the four text-only and mixed
 regressions. The API test uses two named text lists and two vector
 lists over one vector index. Implicit and explicit requests report
 consistency and deduplicate the three rows into a sum of 105.
+
+## Aggregation component consistency
+
+A decomposed aggregation unions the unpaged text domain and vector
+windows. Its statement owner supplies the identity and read revisions of
+the pinned readers, including when the raw scorer omits metadata. Before
+taking ownership of any hits, the merger checks the scalar revision and
+either the local identity or the generation of every shard group. Group
+order can change. Missing, repeated or conflicting groups fail closed.
+The maximum observed target describes freshness only when every part
+supplies a target. Legacy inputs with no proof remain unversioned.
+
+On both branches, `zig build aggregation-plan-test -Dstrip=true -j1`
+initially passed 11 of 13 cases. The failing cases demonstrated acceptance
+of mixed revisions and borrowing a hydrated body from another allocator.
+All 13 passed after validation and ownership changes, including injected
+allocation failures. This checks agreement among components and does
+not coordinate independent shard admission.
+
+The first strict merge check exposed six hybrid failures among 44 storage
+cases on each branch. The text scorer omitted the identity carried by
+the vector windows. The pinned owner now adds both revision and identity
+and rejects disagreements. All 44 cases passed on each branch. The final
+planner suite passed 15/15 with cancellation during hit transfer and an
+unknown target on one component. The planner checks deadlines during
+both shard validation and hit transfer, including duplicate hits.
+
+### Highlighting named text queries
+
+Prepared highlights borrow a binding for every pinned analyzer, field
+and runtime schema. The four named-text tests hold a reader while one
+document is deleted and the remaining indexes advance. The response
+omits stored documents. It still highlights both terms of the original
+deleted row and leaves vector-only results without spans. This exercises
+both Lite and LSM with and without vector fusion.
+
+On each branch 44/44 storage and four ranked API cases passed, including
+serialized highlight spans with implicit and explicit published reads.
+The same storage binary ran 25 times with three suite filters prefixed
+by `published text query pins ` and ending in `multiple text indexes`,
+`hybrid aggregation` and `multiple vector lists`. Each run passed eight
+cases with no reported leaks (400 cases across the two branches).

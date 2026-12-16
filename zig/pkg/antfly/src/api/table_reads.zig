@@ -31843,6 +31843,7 @@ fn implementationTests() type {
                     req.include_all_fields = false;
                 }
                 if (case.multiple_text) {
+                    req.highlight = .{};
                     req.full_text = null;
                     req.full_text_queries = &.{
                         .{ .name = "first", .index_name = "text", .query = base.full_text.? },
@@ -31872,6 +31873,14 @@ fn implementationTests() type {
                         else => return error.InvalidAggregationValue,
                     });
                     try std.testing.expectEqual(@as(usize, if (case.count_only) 0 else 1), first.get("hits").?.object.get("hits").?.array.items.len);
+                    if (case.multiple_text) {
+                        const hit = first.get("hits").?.object.get("hits").?.array.items[0].object;
+                        const fragment = hit.get("_highlights") orelse return error.MissingHighlight;
+                        const body = fragment.object.get("body").?.array.items[0].object;
+                        const expected: []const u8 = if (std.mem.eql(u8, hit.get("_id").?.string, "c")) "handbook" else "archive";
+                        try std.testing.expectEqualStrings(expected, body.get("text").?.string);
+                        try std.testing.expectEqual(@as(usize, 1), body.get("spans").?.array.items.len);
+                    }
                 }
             }
         }
