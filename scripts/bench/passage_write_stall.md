@@ -7688,3 +7688,34 @@ focused native posting row integration test requires a no-op delta to skip
 retained manifests without growing the row cache, then exercises mutation,
 deletion, publication and reopen. The counter measures avoided discovery
 work, not elapsed time saved.
+
+### Sustained incremental result before checkpoint pacing
+
+Both arms on 68dca20dc9 acknowledged 1,095,680 rows. Neither met the
+30-minute catch-up deadline. The serving window includes that drain and
+ends at the last sample. Request percentiles exclude skipped arrivals.
+
+| Metric | Control | Incremental |
+| --- | ---: | ---: |
+| Acknowledged rows/s | 289.7 | 310.6 |
+| Write batch p95 / max (s) | 1.093 / 12.31 | 0.943 / 33.63 |
+| Indexed at deadline | 733,056 | 438,912 |
+| Applied / target sequence | 5,797 / 8,663 | 3,468 / 8,652 |
+| Skipped / scheduled | 1,827 / 11,131 | 1,562 / 10,623 |
+| Completed search p95 / p99 / max (s) | 5.32 / 20.14 / 136.43 | 8.32 / 18.21 / 42.33 |
+| Minimum sampled free space (GiB) | 10.69 | 11.82 |
+
+At the last common 16,384-row accounting boundary (1,081,344 rows), the
+control issued 743,473 device reads and wrote 24,103,964,672 bytes. The
+incremental arm issued 1,814,372 reads and wrote 23,527,849,984 bytes.
+These totals include different amounts of completed index work. Faster
+acknowledgement alone overstated progress toward a searchable replacement.
+
+All completed reads returned 100 hits with zero reported scope errors.
+Neither arm reached the restart and ordered-ranking gate. The incremental
+server exited with code 1 when its 30 s graceful shutdown watchdog fired.
+The last logged checkpoint worker had already ended unsuccessfully 29.99 s
+before the watchdog fired. The remaining shutdown blocker is unknown.
+There were no logged capacity errors or container OOM kills in that arm.
+Keep the feature opt-in. Repeat with the same initial serving generation
+and check progress through publication before considering a default.
