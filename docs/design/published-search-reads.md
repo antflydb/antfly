@@ -60,6 +60,14 @@ Set `ANTFLY_BENCH_HYBRID=1` on the storage DB text query suite to run 1,024 read
 
 All native cases lost throughput in this run. Profile transaction acquisition on v0.3.x Lite and repeat with matched binding costs, concurrent writes and larger datasets before qualification.
 
+### Single-vector statements
+
+The standalone regression on deb9d68222 and 899e4f9bd2 returned no read revision on both Lite and LSM. Eligible single-vector requests now attempt native admission by default on single-file Lite and external vector-store tables. The catalog retains one compatible posting and primary transaction per dense index, sharing the same slot with hybrid reads. A standalone publication cannot displace a usable hybrid pairing. Replay seeds a vector-only table and samples idle updates every 64 revisions. Reads can advance the retained cut sooner.
+
+The request checks the catalog incarnation, primary root, schema, identity, minimum revision and retention pressure before reusing a publication. During lag, supported text predicates use the retained partner and resolve to ordinals after releasing apply. A missing compatible partner for such a predicate returns rebuilding. Current structured filters can still require resolution during admission. The snapshot path excludes member-backed indexes, special projections and general multi-vector requests. Native access still depends on the index representation and available exact scoring data.
+
+The standalone tests pause before scoring, acknowledge a write changing the winner, stop vector replay, check the old projection at 1/2 and require a minimum of 2 to time out. After replay the same minimum returns the new winner at 2/2. A separate scoped test checks that another tenant's closer vector remains excluded. Both branches passed 23 focused tests and 50 additional iterations of each of these three cases without reported leaks. The broader `antfly-cold-split-test` passed 58 tests on main and 59 on v0.3.x with no skips. This establishes local statement behavior for those cases. It does not establish revocation safety for a provider or quantify retained bytes.
+
 ## Source-scoped scalar assets
 
 A Sources text stream can select the `text` output of a `text/plain` asset. The input may have a different field name or use a template. Both inline collection and replay use the explicit output selector. Unqualified indexes keep the input field for compatibility. This change affects newly projected data. An index that already skipped scalar values needs a rebuild or replay of the affected rows.
