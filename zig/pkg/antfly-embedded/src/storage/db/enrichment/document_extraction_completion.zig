@@ -49,6 +49,7 @@ pub fn retryErrorForName(name: []const u8) anyerror {
 // and retained unit bodies are skipped by the typed streaming JSON parser.
 const ManifestHeader = struct {
     const Merge = struct { status: ?[]const u8 = null };
+    source_fingerprint: []const u8 = "",
     reprocess_sequence: u64 = 0,
     generation: u64 = 0,
     route_type: ?[]const u8 = null,
@@ -84,6 +85,12 @@ const ManifestHeader = struct {
     }
 
     fn state(self: @This()) PublicationState {
+        const publication = self.mergeState();
+        if (publication != .complete) return publication;
+        return if (self.coverage().failed) .failed else .complete;
+    }
+
+    fn mergeState(self: @This()) PublicationState {
         const route = self.route_type orelse return .pending;
         if (route.len == 0) return .pending;
         if (std.mem.eql(u8, route, "error") or self.last_error != null) return .failed;
@@ -99,8 +106,7 @@ const ManifestHeader = struct {
             if (!std.mem.eql(u8, status, "converged")) return .pending;
             published = true;
         }
-        if (!published) return .pending;
-        return if (self.coverage().failed) .failed else .complete;
+        return if (published) .complete else .pending;
     }
 };
 
@@ -125,7 +131,8 @@ pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8
         h.ocr_failure_details.len != h.ocr_failed_count) return false;
     // A bounded diagnostic sample alone cannot prove that every failure is terminal.
     for (h.ocr_failure_details) |detail| {
-        if (!std.mem.eql(u8, detail.error_code orelse "", "ReadOutputTruncated")) return false;
+        const code = detail.error_code orelse return false;
+        if (!std.mem.eql(u8, code, "ReadOutputTruncated") and !std.mem.eql(u8, code, "RenderedPageOutputTooLarge")) return false;
     }
     const merge = h.merge_plan orelse h.merge;
     if (merge) |m| if (!std.mem.eql(u8, m.status orelse "", "converged")) return false;
@@ -386,6 +393,10 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
     ;
     const same = "{\"tokens\":4000,\"regions\":2}";
     try std.testing.expect(try reusableForUnchangedSource(a, base, "paper", same));
+    const oversized = try std.mem.replaceOwned(u8, a, base, "ReadOutputTruncated", "RenderedPageOutputTooLarge");
+    defer a.free(oversized);
+    try std.testing.expect(try reusableForUnchangedSource(a, oversized, "paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, oversized, "paper", "{}"));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "new-paper", same));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", "{}"));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", null));
@@ -401,4 +412,28 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
         defer a.free(changed);
         try std.testing.expect(!try reusableForUnchangedSource(a, changed, "paper", same));
     }
+}
+
+/// A failed merge or an inspection timeout with no attempted pages is
+/// never a stable source of prior OCR output.
+pub fn canResumePdf(a: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8) !bool {
+    var parsed = try parseHeader(a, manifest);
+    defer parsed.deinit();
+    const m = parsed.value;
+    return m.ocr_failed_count > 0 and m.generation > 0 and m.mergeState() == .complete and
+        std.mem.eql(u8, m.route_type orelse "", "pdf") and std.mem.eql(u8, m.source_fingerprint, fingerprint);
+}
+
+test "incomplete PDF resume requires converged merge with OCR failures" {
+    const timeout =
+        \\{"route_type":"pdf","merge_status":"failed","ocr_attempted_count":0}
+    ;
+    const partial =
+        \\{"generation":1,"source_fingerprint":"source","route_type":"pdf","merge_status":"converged","ocr_failed_count":1,"incomplete_unit_count":1}
+    ;
+    const a = std.testing.allocator;
+    try std.testing.expect((try snapshot(a, timeout)).state == .failed);
+    try std.testing.expect(!try canResumePdf(a, timeout, "source"));
+    try std.testing.expect(try canResumePdf(a, partial, "source"));
+    try std.testing.expect(!try canResumePdf(a, partial, "changed"));
 }

@@ -1683,7 +1683,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         }
                     }
                     if (seed == null and !precompute) {
-                        if (force_extraction) try appendExtractionReprocessIntent(alloc, request, reprocess_snapshot.generation, &artifact_writes);
+                        if (force_extraction) try appendExtractionReprocessIntent(alloc, request, reprocess_snapshot.generation, only_incomplete_assets, &artifact_writes);
                         try appendGeneratedEnrichmentRef(alloc, &planned, request);
                         continue;
                     }
@@ -1782,7 +1782,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 for (unit_vector_results.keys(), unit_vector_results.values()) |name, result| _ = try seed_outcomes.addNamed(request.doc_key, name, result);
                                 // A partial extraction seed is extracted on replay.
                                 if (extraction_deferred) {
-                                    if (repair) |target| try appendExtractionReprocessIntent(alloc, request, target.generation, &artifact_writes);
+                                    if (repair) |target| try appendExtractionReprocessIntent(alloc, request, target.generation, false, &artifact_writes);
                                     try appendGeneratedEnrichmentRef(alloc, &planned, request);
                                 }
                             }
@@ -2649,7 +2649,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        fn appendExtractionReprocessIntent(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, generation: u64, writes: anytype) !void {
+        fn appendExtractionReprocessIntent(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, generation: u64, only_incomplete_assets: bool, writes: anytype) !void {
             const intent = @import("artifact_reprocess_intent.zig");
             const name = requestArtifactName(request);
             const encoded = intent.encode(request.producer_json, std.math.add(u64, generation, 1) catch return error.ResourceLimitExceeded);
@@ -2658,8 +2658,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try @import("result_collectors.zig").appendArtifact(alloc, writes, key, &encoded);
             const receipt_key = try intent.receiptKeyAlloc(alloc, request.doc_key, name);
             defer alloc.free(receipt_key);
-            const receipt = intent.newReceipt(&encoded);
-            try @import("result_collectors.zig").appendArtifact(alloc, writes, receipt_key, &receipt);
+            const receipt: []const u8 = if (only_incomplete_assets) &intent.incompleteReceipt(&encoded) else &intent.newReceipt(&encoded);
+            try @import("result_collectors.zig").appendArtifact(alloc, writes, receipt_key, receipt);
         }
 
         /// Seeds replace a producer whose input is this document revision.
