@@ -86,13 +86,13 @@ pub fn main() !void {
 
     // A local update could match the sign of a global update. Check moments
     // as well as weights to distinguish the gradient magnitudes.
-    const Parameter = @import("finetune/frozen_head_lora_cuda.zig").Parameter;
-    var optimizer: @import("ops/cuda/adamw_f32.zig").Module = .{};
+    const slots = @import("finetune/cuda_adam_slots.zig");
+    var optimizer = try slots.Update.init(std.heap.c_allocator);
     defer optimizer.deinit(&ctx);
-    var param = try Parameter.init(std.heap.c_allocator, &ctx, 4, &.{ 0, 0, 0, 0 });
+    var param = try slots.Parameter.init(std.heap.c_allocator, &ctx, 4, &.{ 0, 0, 0, 0 });
     defer param.deinit(&ctx);
     try param.gradient.copyFromDevice(&ctx, buffer, 16);
-    try param.update(&ctx, &optimizer, 1, 0.01);
+    try optimizer.run(&ctx, 1, .{param}, 1, 0.01, null, 1);
     var weights: [4]f32 = undefined;
     var first: [4]f32 = undefined;
     var second: [4]f32 = undefined;

@@ -20,20 +20,11 @@
 
 const std = @import("std");
 
-pub const Event = struct { id: u64, bytes: u64, produced: bool };
-
-pub const Placement = struct { id: u64, offset: u64, bytes: u64 };
-
-pub const Plan = struct {
-    /// Tensors with a known size.
-    values: u64 = 0,
-    /// Sum of all tensor sizes: the cost with no reuse at all.
-    total_bytes: u64 = 0,
-    /// Most bytes alive at once: the lower bound for any allocator.
-    peak_live_bytes: u64 = 0,
-    /// Arena size the placements need.
-    arena_bytes: u64 = 0,
-};
+const arena = @import("ml").graph.passes.memory.Arena;
+pub const Event = arena.Event;
+pub const Placement = arena.Placement;
+pub const Plan = arena.Plan;
+pub const place = arena.place;
 
 /// Lifetime events of one forward, in execution order.
 pub const Recorder = struct {
@@ -62,67 +53,6 @@ pub const Recorder = struct {
         return place(allocator, self.events.items, &placements);
     }
 };
-
-const Block = struct { offset: u64, bytes: u64 };
-
-/// Place every produced tensor: best fit into a free block, else grow the
-/// arena. Freed blocks merge with their neighbors. `placements` receives
-/// one entry per sized tensor, in production order.
-pub fn place(allocator: std.mem.Allocator, events: []const Event, placements: *std.ArrayList(Placement)) !Plan {
-    var result = Plan{};
-    var free_blocks: std.ArrayList(Block) = .empty;
-    defer free_blocks.deinit(allocator);
-    var live: std.AutoHashMapUnmanaged(u64, Block) = .empty;
-    defer live.deinit(allocator);
-    var live_bytes: u64 = 0;
-    for (events) |event| {
-        if (event.produced) {
-            if (event.bytes == 0 or live.contains(event.id)) continue;
-            var fit = @import("ml").graph.passes.memory.BestFit{ .required = event.bytes };
-            for (free_blocks.items, 0..) |block, i| fit.consider(i, block.bytes);
-            var offset: u64 = undefined;
-            if (fit.index) |i| {
-                const block = &free_blocks.items[i];
-                offset = block.offset;
-                if (block.bytes == event.bytes) {
-                    _ = free_blocks.orderedRemove(i);
-                } else {
-                    block.offset += event.bytes;
-                    block.bytes -= event.bytes;
-                }
-            } else if (free_blocks.items.len != 0 and free_blocks.items[free_blocks.items.len - 1].offset + free_blocks.items[free_blocks.items.len - 1].bytes == result.arena_bytes) {
-                // Grow the arena from its trailing free block.
-                const tail = free_blocks.pop().?;
-                offset = tail.offset;
-                result.arena_bytes = try std.math.add(u64, offset, event.bytes);
-            } else {
-                offset = result.arena_bytes;
-                result.arena_bytes = try std.math.add(u64, offset, event.bytes);
-            }
-            try live.put(allocator, event.id, .{ .offset = offset, .bytes = event.bytes });
-            try placements.append(allocator, .{ .id = event.id, .offset = offset, .bytes = event.bytes });
-            result.values += 1;
-            result.total_bytes = try std.math.add(u64, result.total_bytes, event.bytes);
-            live_bytes += event.bytes;
-            result.peak_live_bytes = @max(result.peak_live_bytes, live_bytes);
-        } else if (live.fetchRemove(event.id)) |entry| {
-            live_bytes -= entry.value.bytes;
-            // Insert sorted by offset and merge with adjacent free blocks.
-            var at: usize = 0;
-            while (at < free_blocks.items.len and free_blocks.items[at].offset < entry.value.offset) at += 1;
-            try free_blocks.insert(allocator, at, entry.value);
-            if (at + 1 < free_blocks.items.len and free_blocks.items[at].offset + free_blocks.items[at].bytes == free_blocks.items[at + 1].offset) {
-                free_blocks.items[at].bytes += free_blocks.items[at + 1].bytes;
-                _ = free_blocks.orderedRemove(at + 1);
-            }
-            if (at > 0 and free_blocks.items[at - 1].offset + free_blocks.items[at - 1].bytes == free_blocks.items[at].offset) {
-                free_blocks.items[at - 1].bytes += free_blocks.items[at].bytes;
-                _ = free_blocks.orderedRemove(at);
-            }
-        }
-    }
-    return result;
-}
 
 test "arena placement reuses freed space and never overlaps live tensors" {
     const a = std.testing.allocator;

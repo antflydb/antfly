@@ -20,7 +20,7 @@ const cuda = @import("../ops/cuda/buffer.zig");
 const Context = @import("../ops/cuda/context.zig").CudaContext;
 const Blas = @import("../ops/cuda/cublaslt.zig").CublasLt;
 const Loss = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
-const AdamW = @import("../ops/cuda/adamw_f32.zig").Module;
+const slots = @import("cuda_adam_slots.zig");
 const TrainingMath = @import("../ops/cuda/training_math.zig").Module;
 const Buffer = cuda.DeviceBuffer;
 const linear_lora = @import("../ops/cuda/linear_lora_f32.zig");
@@ -85,50 +85,8 @@ pub const Batch = struct {
     }
 };
 
-pub fn validLearningRate(rate: f64) bool {
-    const device_rate: f32 = @floatCast(rate);
-    return std.math.isFinite(device_rate) and device_rate > 0;
-}
-
-pub const Parameter = struct {
-    storage: Buffer = .{},
-    values: Buffer = .{},
-    gradient: Buffer = .{},
-    first_moment: Buffer = .{},
-    second_moment: Buffer = .{},
-
-    pub fn init(allocator: std.mem.Allocator, ctx: *Context, count: usize, values: ?[]const f32) !Parameter {
-        if (count == 0 or (values != null and values.?.len != count)) return error.InvalidShape;
-        const bytes = try std.math.mul(usize, count, @sizeOf(f32));
-        const Slot = enum { values, gradient, m, v };
-        const plan = try cuda.WorkspaceLayout(Slot).initAligned(.init(.{ .values = bytes, .gradient = bytes, .m = bytes, .v = bytes }), 16);
-        var p = Parameter{ .storage = try Buffer.alloc(ctx, plan.bytes) };
-        errdefer p.deinit(ctx);
-        const views = try plan.bindNamed(p.storage);
-        p.values = views.get(.values);
-        p.gradient = views.get(.gradient);
-        p.first_moment = views.get(.m);
-        p.second_moment = views.get(.v);
-        const zeros = try allocator.alloc(f32, count);
-        defer allocator.free(zeros);
-        @memset(zeros, 0);
-        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        try p.values.copyFromHost(ctx, std.mem.sliceAsBytes(values orelse zeros));
-        try p.first_moment.copyFromHost(ctx, std.mem.sliceAsBytes(zeros));
-        try p.second_moment.copyFromHost(ctx, std.mem.sliceAsBytes(zeros));
-        try ctx.synchronize();
-        return p;
-    }
-
-    pub fn deinit(self: *Parameter, ctx: *Context) void {
-        self.storage.free(ctx);
-        self.* = .{};
-    }
-
-    pub fn update(self: Parameter, ctx: *Context, optimizer: *AdamW, step: u32, rate: f64) !void {
-        try optimizer.update(ctx, .{ self.values, self.gradient, self.first_moment, self.second_moment }, step, @floatCast(rate), .{ .weight_decay = 0 });
-    }
-};
+pub const Parameter = slots.Parameter;
+pub const validLearningRate = slots.validLearningRate;
 
 const parallel = @import("../ops/cuda/data_parallel.zig");
 pub const Projection = union(enum) { softcapped_bf16: f32, uncapped_f32 };
@@ -141,7 +99,7 @@ pub const Trainer = struct {
     math: TrainingMath,
     plans: std.EnumArray(regions.ReadoutMode, ?regions.Program(regions.Readout)) = .initFill(null),
     norm_plan: @import("../ops/cuda/training_math.zig").NormPlan = .{},
-    optimizer: AdamW = .{},
+    optimizer: slots.Update,
     head: ?Buffer,
     hidden: u32,
     vocab: u32,
@@ -205,6 +163,7 @@ pub const Trainer = struct {
         var self: Trainer = .{
             .ctx = ctx,
             .blas = blas,
+            .optimizer = try slots.Update.init(allocator),
             .math = try TrainingMath.init(ctx),
             .norm_plan = .{ .enabled = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_CUDA_TRAIN_NORM_REPLAY", false) },
             .head = head,
@@ -410,8 +369,7 @@ pub const Trainer = struct {
     }
 
     pub fn update(self: *Trainer, step: u32, rate: f64) !void {
-        try self.a.update(self.ctx, &self.optimizer, step, rate);
-        try self.b.update(self.ctx, &self.optimizer, step, rate);
+        try self.optimizer.run(self.ctx, 2, .{ self.a, self.b }, step, rate, null, 1);
     }
 
     pub fn verifyState(self: *Trainer) !void {

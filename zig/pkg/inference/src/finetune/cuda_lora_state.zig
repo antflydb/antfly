@@ -129,15 +129,7 @@ pub fn saveProgress(a: std.mem.Allocator, io: std.Io, output: []const u8, ctx: *
     }
 }
 
-pub fn syncDirectory(io: std.Io, path: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
-    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
-        .SUCCESS => return,
-        .INTR => continue,
-        else => |err| return std.posix.unexpectedErrno(err),
-    };
-}
+pub const syncDirectory = @import("checkpoint_publication.zig").syncDirectory;
 
 fn readValues(reader: *const safetensors.MMapReader, name: []const u8, count: usize) ![]const f32 {
     const meta = reader.header.tensors.get(name) orelse return error.InvalidLoraTrainingState;

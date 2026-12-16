@@ -230,7 +230,7 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
     const io = init.io;
     const arena = init.arena.allocator();
     if (opts.cache) |dir| try validateCachePath(arena, io, output, dir);
-    var temp = try @import("finetune/embedding_gemma2_fs.zig").OwnedStagingDir.forNewOutput(a, io, output);
+    var temp = try @import("finetune/checkpoint_publication.zig").OwnedStagingDir.forNewOutput(a, io, output);
     defer temp.deinit();
     const stage = try std.fs.path.join(arena, &.{ temp.path, "adapter" });
     const world = try parallel.World.load();
@@ -288,6 +288,7 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
     var first = data.order.len;
     // Replay only the deterministic host permutations. This preserves the
     // original in-place shuffles, even at a partial tail across many epochs.
+    const update_window = try @import("finetune/cuda_training_window.zig").Window.begin(&ctx);
     for (1..opts.steps + 1) |step| {
         if (first == data.order.len) {
             rng.random().shuffle(usize, data.order);
@@ -316,6 +317,7 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
             if (group) |*g| try g.agree(&ctx, identity);
         }
     }
+    try update_window.finish(&ctx, opts.steps - completed);
     try trainer.verifyState();
     if (world.rank != 0) return;
     try checkpoint.saveAndVerify(a, io, stage, model, &trainer, null);

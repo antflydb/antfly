@@ -27,7 +27,7 @@ const checkpoint = @import("safetensors_checkpoint.zig");
 const train = @import("glide_training.zig");
 const glide = @import("../models/glide.zig");
 const TailShape = @import("../architectures/session_factory.zig").GlideTailShape;
-const Staging = @import("embedding_gemma2_fs.zig").OwnedStagingDir;
+const Staging = @import("checkpoint_publication.zig").OwnedStagingDir;
 const LoRALayer = @import("lora_adapter_set.zig").LoRALayer;
 const A = std.mem.Allocator;
 const CT = ops.CT;
@@ -339,7 +339,9 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     }
     var losses: std.ArrayList(f64) = .empty;
     defer losses.deinit(a);
+    const update_window = try @import("cuda_training_window.zig").Window.begin(&compute.ctx);
     for (0..cfg.epochs) |_| _ = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, &losses, if (cfg.capture_trajectory) stage.path else null);
+    try update_window.finish(&compute.ctx, losses.items.len);
     if (collective) |group| {
         try group.agree(&compute.ctx, try trainer.stateFingerprint(training.digest, null));
         if (group.world.size > 1) {

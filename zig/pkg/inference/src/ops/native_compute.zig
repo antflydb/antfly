@@ -7944,10 +7944,8 @@ pub const vtable_impl: ComputeBackend.VTable = .{
             .trainingAttention = &debertaTrainingAttentionV1Op,
             .trainingAttentionBackward = &debertaTrainingAttentionBackwardV1Op,
         },
-        .audio_attention = .{
-            .localRelative = &gemma4AudioLocalAttentionOp,
-        },
     },
+    .localRelativeAttention = &gemma4AudioLocalAttentionOp,
     .causalSelfAttention = &causalSelfAttentionOp,
     .crossAttention = &crossAttentionOp,
     .relativePositionBias = &relativePositionBiasOp,

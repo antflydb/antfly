@@ -4,16 +4,17 @@ See [shared training graphs](training-graph.md) for semantic capture, differenti
 
 Plan execution turns an eager model forward into a graph that an executor can
 rewrite and replay, without changing the forward. It follows ggml and
-llama.cpp: the model code rebuilds its graph on every call, each backend call
-is one node, and the backend keeps its own kernels. Tracking issue: #2106.
+llama.cpp. The model rebuilds the graph on each call. Each deferred backend
+call has one schedule entry and can expose several tensor results to the IR.
+The backend retains its own kernels. See #2106 and #2128.
 
 Paths below are relative to `zig/pkg/inference/src/`.
 
 | Owner | Responsibility |
 |---|---|
 | `plan/compute.zig` | `PlanCompute`: the recording `ComputeBackend`, segments, the guide cache and the generic executor |
-| `plan/traits.zig` | Operator purity, operators that borrow their operands, shared fusion rules |
-| `plan/memory.zig` | Activation lifetimes and arena placement |
+| `plan/traits.zig` | Entry behavior, graph callbacks, borrowed operands and fusion rules |
+| `plan/memory.zig` | Records activation lifetimes for the ML memory planner |
 | `plan/layout.zig` | `Planner`: records a forward's allocations and replays them at planned offsets, for host and device arenas |
 | `plan/arena.zig` | `Arena`: the host allocator built on a `Planner` |
 | `ops/cuda/plan_frame.zig`, `ops/cuda/plan_arena.zig` | CUDA graphs for segments and the CUDA device arena |
@@ -24,17 +25,24 @@ Paths below are relative to `zig/pkg/inference/src/`.
 `PlanCompute.create(allocator, inner, options)` wraps a backend;
 `plan.backend()` is a `ComputeBackend` that architecture code uses unchanged.
 The wrapper vtable is generated at comptime from `ComputeBackend.VTable`, so a
-new backend entry is covered without editing the plan layer. Each entry is
-classified by its signature:
+new backend entry is covered without editing the plan layer. The signature supplies the default classification.
+`plan/traits.zig` associates behavior overrides and graph callbacks with the
+actual vtable field enum. The same field walk builds the plan and tracing
+vtables. The compiler checks callback types, required entries and whether
+each declared lowering survives wrapping. New optional operations without
+a graph lowering stay absent from the trace backend. Nested region bridges
+still translate their own handles.
 
 | Class | Signature | Behavior |
 |---|---|---|
 | lazy | tensors, plain values, slices and request structs in; `!CT` or `!?CT` out | Becomes a node; slices and requests are copied |
+| effect | `cacheWrite`, `kvCacheWrite`, `residentStage` | Deferred in recording order and retained even when no tensor result is read |
 | eager | anything the host reads (readbacks, shapes, non-tensor results) | Ends the segment, runs, wraps result tensors |
-| borrowed | residual variants, grouped segment attention, paged GQA | Ends the segment and translates nested tensor handles while caller metadata is live |
+| borrowed | residual variants | Ends the segment and translates nested tensor handles while caller metadata is live |
+| borrowed, typed | paged GQA, plain or grouped segmented attention | Ends the preceding segment and runs a synchronous ML segment with the current visibility or KV bindings |
 | free | `freeTensor` | Records the end of a lifetime |
 | weight | `getWeight` | One shared handle per name; not a node, never ends a segment |
-| query | `traits.isQuery` (`backendKind`) | Answered by the wrapped backend at once; never ends a segment |
+| query | `.query` entries such as `backendKind` | Answered by the wrapped backend at once; never ends a segment |
 | unsupported | mutable or nested pointers, execution control | Optional entries are absent; required ones return `error.PlanUnsupportedOp` |
 
 A request struct is a `*const` struct whose fields are tensors, plain values or
@@ -44,14 +52,136 @@ temporary can be deferred. See `compute.coverage` and
 Borrowed calls skip outcome prediction because their request state is not
 represented in a guide signature. Semantic capture also consumes host
 slices and requests synchronously to preserve runtime operand identity.
-Region entries are hidden by default. Semantic capture supplies a bridge
-for local relative audio attention.
+Region entries are hidden by default. Local relative audio attention
+uses the generated top-level wrapper.
 
 Entries in `traits.borrowsOperands` run eagerly, because their result aliases
 host memory the plan cannot keep alive.
 
-A *segment* is the run of nodes between two host decisions. Fused backend
-operators stay single nodes.
+A *segment* is the run of calls between two host decisions. A fused
+backend operator keeps one schedule entry even when the graph exposes
+several results.
+
+## Segment IR
+
+Every deferred segment passes through `ml.graph.calls`. On a cache miss
+the recorder builds an ML graph in scratch memory. The segment compiler
+marks escaped results, ordered effects and writes as outputs. ML dead
+code elimination finds the calls needed for those outputs. An operation
+with several results records the output index on each edge. Paired projections and grouped
+Q/K/V projections lower to one linear node per result while retaining
+one backend dispatch. Both biased and bias-free pairs are supported.
+Bias-free Q/K/V calls can have different query and key/value widths. Every lane is rooted so that all inputs survive until the group
+runs. Opaque tuples share a dependency token. Large fan-in uses joins
+that never run kernels.
+
+Tensor instructions include uploads with declared shapes, host or device
+embedding lookup, projections, layer and RMS normalization, common
+activations, same-shape arithmetic, rotary positions, dense attention
+and causal attention with equal or grouped heads. Token IDs, offsets
+and attention masks come from the current invocation. An optional full
+attention or device lookup that declines during replay invalidates the
+prediction.
+
+Paged GQA uses the same attention attributes as semantic tracing. It runs
+as one ordered `fused_gqa_causal_attention` instruction after its producers
+finish. It always runs, even if the caller immediately frees the result.
+The plan binds the current context, masks, page tables, donor flag, bias
+and nested sink tensor at dispatch. These values belong to the caller.
+Only the instruction schedule survives the call. There is no frame
+capture, replay or prediction across this boundary. In the interpreter,
+`graph/tensor_dispatch.zig` resolves explicit and automatic layer indices
+and keeps functional grouped attention independent of the request cache.
+Rectangular functional K/V and sliding windows still use the attention
+context built from the graph. The backend owns page allocation, writes
+and kernel selection.
+
+Segmented attention uses the same synchronous boundary. Both plain and
+grouped calls lower to `fused_segment_attention`. The fourth input
+represents visibility, supplied either by the live request or by a
+resident metadata tensor. The recorder rebinds the current ranges,
+positions, score scale and probability precision on every call. The
+backend can decline even after accepting an earlier request. A plain
+decline retains the host implementation. A grouped decline lets the
+caller choose its expanded-head path. During semantic capture the
+tracer copies the visibility into an owned constant.
+
+Local relative attention takes six ordinary tensor inputs through
+the generated wrapper. Its semantic trace uses the temporal graph
+for masking, relative positions and reductions. The ordinary scheduled
+call binds a backend implementation. Packed layouts and writes into
+a supplied destination stay in the audio backend region.
+
+The plan accepts FP32, BF16 and FP16 arithmetic publication contracts.
+The cache distinguishes all three and each explicit cast target.
+A cast uses the backend's existing conversion capability. On CUDA,
+narrowing an FP32 activation returns a new FP32 tensor whose values
+have been rounded. FP16 uses the existing half pack and a widening
+gather of one flat row with a stream-local zero index. BF16 uses
+the existing rounding kernel. An acquired weight already stored in
+the requested format passes directly to its consumer. A backend
+can decline an optional conversion. BF16 rounding with FP32 transport
+records a narrowing and a widening in the semantic graph. The plan
+retains the single rounding call. The interpreter can use that same
+rounding operation when the backend declines a BF16 storage conversion.
+If neither operation handles a required narrowing, the interpreter
+reports an unsupported type. Setting the publication dtype does not enable reduced-precision hardware
+or convert every weight.
+
+For dense FP32 projection with GELU on SM121, the fused entry can
+use the ordinary projection route at 128 or more rows when cuBLASLt
+is enabled and the dimensions qualify. GELU reads and writes the
+private result in place. Small rows, reduced weights and quantized
+routes keep their own policies. The measured shape and control
+are recorded in [training graph qualification](training-graph.md#packed-attention-and-single-device-execution-on-2026-12-15).
+
+A residual crossing a readback can carry its logical matrix dimensions
+on the handle without a device query. A projection
+can declare logical parameter views for resident inputs and weights.
+Their physical storage stays with the backend. Missing shape information,
+opaque operands and unsupported arithmetic types can leave a call as
+`fused_backend_call`. This instruction represents a dependency and a
+binding to the current call. It has no generic derivative. Its dependency
+token carries no tensor data.
+
+The elementwise dispatch table also covers exact GELU, negation,
+absolute value, square root, reciprocal square root, exponential,
+logarithm, sine, cosine, tanh and erf. Guided and cached schedules use
+the same arithmetic dispatch as the ML interpreter.
+
+The compact schedule keeps the opcode, producer edges and output indices,
+live calls, consumer positions and instruction tags. It never stores a tensor,
+host slice, dimension or device address. The recorder checks each
+opcode, arithmetic mode, conversion target, operand count, producer, result index and
+output root before reuse. For addition, multiplication, subtraction and division it also checks
+which external inputs have known matrix dimensions. An optional call may
+end a segment early on the first forward. Once the guide can defer it,
+later segments can replace opaque residual operations with tensor
+instructions. Changing the live outputs also forces recompilation.
+A schedule can reuse the same dispatch with new row counts, weights and
+scalars.
+The plan keeps up to 64 local slots. A model's `Guides` can share up to
+64 immutable schedules across requests. The guide signature and device
+frame checks still apply independently.
+
+Use `ir_compilations` and `ir_reuses` to distinguish construction from cache
+hits. The counters `ir_tensor_calls`, `ir_group_calls` and `ir_backend_calls`
+track shared tensor dispatch, grouped tensor instructions and opaque
+calls. These appear in `ANTFLY_INFERENCE_PLAN_STATS=1` logs. The optional plan listing includes the
+instruction tag for every recorded call, including dead nodes. Backend
+fusion and frame replay can bypass individual calls.
+
+Use `PlanCompute.opaqueCalls` to identify executed backend bindings by
+operation. It returns an owned slice of cumulative counts. The inference
+benchmark prints the counts with `ANTFLY_PLAN_LISTING=1`. A fully typed
+final listing can coexist with opaque calls during earlier forwards.
+Eager breaks are counted separately in `segmentBreaks`.
+
+`graph/tensor_dispatch.zig` serves both this executor and the ML interpreter.
+Only the interpreter requests donation after checking last use and input
+ownership. The segment executor keeps the plan's existing handle rules.
+Explicit semantic capture still supplies complete tensor graphs to the
+optimizer and partition executors. Eager host decisions remain boundaries.
 
 ## Guide cache
 
@@ -71,12 +201,14 @@ the guide off for that forward.
 
 `flush` runs a segment in four passes:
 
-1. Dead nodes. A pure operator whose result was freed unread is dropped, in
-   reverse order so its producers go with it. Writes into an operand
-   (`traits.writesOperand`, such as `cacheWrite`) are never dead.
-2. Backend rewrites (`Options.rewrites`, from `rewrites.forBackend`). Each
-   rule is a small pattern, fan-in allowed, plus an `apply` function that
-   runs the backend's fused entry. Every result inside the pattern except the
+1. Schedule selection. Validate or compile the segment and drop unreachable
+   pure calls before dispatch. Writes such as `cacheWrite` always survive.
+   The remaining producer and consumer positions refer to live calls.
+2. Backend rewrites (`Options.rewrites`). A rule matches one or more nodes
+   and can include fan-in. Its `apply` function runs the backend entry.
+   `rewrites.forConverted` extends `rewrites.forBackend` with a single-node
+   linear rewrite for backends with resident weight slots.
+   Every result inside the pattern except the
    output's must be read only along the pattern's edges.
    - Output nodes are matched from the end of the segment, so a larger
      pattern claims its nodes before a smaller one ending inside it.

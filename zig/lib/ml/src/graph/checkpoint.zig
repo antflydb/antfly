@@ -955,3 +955,137 @@ test "resident graph recomputes a partial segment and visits each VJP in reverse
     try std.testing.expectEqual(0, probe.next);
     try std.testing.expectEqual(6, probe.checkpoints[3]);
 }
+
+/// Physical layout for a checkpointed chain. A layer's first slot borrows
+/// the previous output and its last slot publishes the next input. The
+/// checkpoint bank and the largest replay segment coexist on the device.
+pub fn Tape(comptime schedule: Segments, comptime alignment: usize, comptime order: anytype, comptime Precision: type) type {
+    const Slot = @TypeOf(order[0]);
+    const aligned = @import("passes/memory.zig").alignedBytes;
+    comptime {
+        if (order.len < 2 or order.len != std.meta.tags(Slot).len) @compileError("expected one entry for each activation");
+        for (order, 0..) |slot, i| if (@backingInt(slot) != i) @compileError("expected activation slots in enum order");
+    }
+    return struct {
+        const Self = @This();
+        pub const Value = struct { dtype: Precision, elements: usize };
+        pub const View = struct {
+            storage: enum { arena, checkpoint } = .arena,
+            dtype: Precision,
+            elements: usize,
+            byte_offset: usize,
+            byte_len: usize,
+        };
+        pub const Segment = struct {
+            start_layer: u32,
+            layer_count: u32,
+            layers: [schedule.width][order.len]View = undefined,
+            total_bytes: usize = 0,
+
+            pub fn slot(self: *const Segment, relative: u32, name: Slot) !View {
+                if (relative >= self.layer_count) return error.InvalidActivationLayer;
+                return self.layers[relative][@backingInt(name)];
+            }
+        };
+
+        max_segment_bytes: usize = 0,
+        checkpoint_bytes: usize,
+        checkpoint_stride_bytes: usize,
+        boundary: View,
+
+        pub fn totalBytes(self: Self) !usize {
+            return std.math.add(usize, self.max_segment_bytes, self.checkpoint_bytes);
+        }
+
+        pub fn checkpoint(self: Self, index: u32) !View {
+            if (index > schedule.count) return error.InvalidActivationBoundary;
+            var view = self.boundary;
+            view.byte_offset = try std.math.mul(usize, index, self.checkpoint_stride_bytes);
+            return view;
+        }
+
+        fn matches(value: Value, view: View) bool {
+            return value.dtype == view.dtype and value.elements == view.elements;
+        }
+
+        pub fn segment(spec: anytype, start: u32) !Segment {
+            if (start >= schedule.layers or start % schedule.width != 0) return error.InvalidActivationLayer;
+            var result = Segment{ .start_layer = start, .layer_count = @min(schedule.width, schedule.layers - start) };
+            for (0..result.layer_count) |i| {
+                const layer = try spec.layer(start + @as(u32, @intCast(i)));
+                for (order, 0..) |name, j| {
+                    const value: Value = try layer.describe(name);
+                    if (value.elements == 0) return error.EmptyActivation;
+                    const length = try std.math.mul(usize, value.elements, value.dtype.bytes());
+                    if (j == 0 and i != 0) {
+                        const previous = result.layers[i - 1][order.len - 1];
+                        if (!matches(value, previous)) return error.IncompatibleActivation;
+                        result.layers[i][j] = previous;
+                        continue;
+                    }
+                    const offset = if (j == 0) 0 else try aligned(result.total_bytes, alignment);
+                    result.layers[i][j] = .{ .storage = if (j == 0) .checkpoint else .arena, .dtype = value.dtype, .elements = value.elements, .byte_offset = offset, .byte_len = length };
+                    if (j != 0) result.total_bytes = try std.math.add(usize, offset, length);
+                }
+            }
+            result.total_bytes = try aligned(result.total_bytes, alignment);
+            return result;
+        }
+
+        pub fn init(spec: anytype) !Self {
+            var out: Self = undefined;
+            for (0..schedule.count) |i| {
+                const layout = try segment(spec, @intCast(i * schedule.width));
+                const input = layout.layers[0][0];
+                const output = layout.layers[layout.layer_count - 1][order.len - 1];
+                if (i == 0) {
+                    const stride = try aligned(input.byte_len, alignment);
+                    out = .{ .checkpoint_stride_bytes = stride, .checkpoint_bytes = try std.math.mul(usize, stride, try std.math.add(usize, schedule.count, 1)), .boundary = input };
+                }
+                for ([_]View{ input, output }) |v| if (!matches(.{ .dtype = v.dtype, .elements = v.elements }, out.boundary)) return error.IncompatibleActivation;
+                out.max_segment_bytes = @max(out.max_segment_bytes, layout.total_bytes);
+            }
+            _ = try out.totalBytes();
+            return out;
+        }
+    };
+}
+
+test "typed checkpoint tape handles a short tail, mixed precision and incompatible boundaries" {
+    const schedule = comptime try Segments.init(3, .{ .layer_interval = 2 });
+    const Slot = enum { input, probabilities, output };
+    const Precision = enum {
+        bf,
+        full,
+        pub fn bytes(self: @This()) usize {
+            return if (self == .bf) 2 else 4;
+        }
+    };
+    const Layout = Tape(schedule, 16, [_]Slot{ .input, .probabilities, .output }, Precision);
+    const Spec = struct {
+        width: usize = 3,
+        final: bool = false,
+        mismatch: bool = false,
+        pub fn layer(self: @This(), id: u32) !@This() {
+            var result = self;
+            result.final = id == 2;
+            return result;
+        }
+        pub fn describe(self: @This(), slot: Slot) !Layout.Value {
+            return .{ .dtype = if (slot == .probabilities or (self.mismatch and self.final and slot == .output)) .full else .bf, .elements = self.width };
+        }
+    };
+    const layout = try Layout.init(Spec{});
+    try std.testing.expectEqual(64, layout.max_segment_bytes);
+    try std.testing.expectEqual(48, layout.checkpoint_bytes);
+    try std.testing.expectEqual(32, (try layout.checkpoint(2)).byte_offset);
+    try std.testing.expectError(error.InvalidActivationBoundary, layout.checkpoint(3));
+    const first = try Layout.segment(Spec{}, 0);
+    try std.testing.expectEqualDeep(try first.slot(0, .output), try first.slot(1, .input));
+    const last = try Layout.segment(Spec{}, 2);
+    try std.testing.expectEqual(1, last.layer_count);
+    try std.testing.expectEqual(32, last.total_bytes);
+    try std.testing.expectError(error.InvalidActivationLayer, last.slot(1, .input));
+    try std.testing.expectError(error.IncompatibleActivation, Layout.init(Spec{ .mismatch = true }));
+    try std.testing.expectError(error.Overflow, Layout.init(Spec{ .width = std.math.maxInt(usize) }));
+}

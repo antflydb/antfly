@@ -87,10 +87,11 @@ pub fn plan(config: model.Config, train: training.TrainingPlan, microbatch: u32,
     const hidden_checkpoint = try mul(try mul(rows, hidden), @sizeOf(u16));
     const boundaries = try std.math.divCeil(usize, config.num_hidden_layers, checkpoint_layers);
     const checkpoints = try mul(try add(boundaries, 1), hidden_checkpoint);
-    // Probabilities live in the segment tape. Keep the recomputed scores and
-    // both FP32 cotangents alongside it during backward.
+    // Probabilities live in the segment tape. One BF16 score bank holds
+    // scores/P/dP/dS in turn. FP32 scores share storage with dP, while
+    // the FP32 dS destination stays separate.
     const score_elements = try mul(try mul(try mul(microbatch, 4), sequence), sequence);
-    const attention = try mul(try mul(score_elements, @sizeOf(f32)), 3);
+    const attention = try mul(score_elements, 2 * @sizeOf(f32) + @sizeOf(u16));
     const segment = try maxSegmentBytes(config, rows, sequence);
     const executor = try executorWorkspaceBytes(rows, rank);
     // Objective buffers stay resident across all encoder microbatches. Charge
@@ -119,14 +120,13 @@ pub fn plan(config: model.Config, train: training.TrainingPlan, microbatch: u32,
 }
 
 fn executorWorkspaceBytes(rows: usize, rank: usize) !usize {
-    // ForwardScratch excluding score matrices already charged to attention:
-    // BF16 low-rank/delta/five 2048-wide work arrays/final/projected, F32
-    // Q/K/V/context packs, mask+ids, and a fixed 32 MiB Lt workspace.
+    // Five BF16 row planes include delta. The lookup IDs, final norm
+    // and projected rows borrow those planes. Packed K and V share the
+    // context plane. Bound alignment gaps for both workspace layouts.
     var per_row = try mul(rank, @sizeOf(u16));
     per_row = try add(per_row, try mul(5 * 2048, @sizeOf(u16)));
-    per_row = try add(per_row, try mul(2048 + 512 + 512 + 2048, @sizeOf(f32)));
-    per_row = try add(per_row, (512 + 768) * @sizeOf(u16) + 2 * @sizeOf(i64));
-    const forward = try add(32 * 1024 * 1024, try mul(rows, per_row));
+    per_row = try add(per_row, 2048 * @sizeOf(f32) + @sizeOf(i64));
+    const forward = try add(32 * 1024 * 1024 + 12 * 255, try mul(rows, per_row));
     // Ten F32 rows×2048 cotangent buffers are live during replay.
     const backward = try mul(try mul(rows, 10 * 2048), @sizeOf(f32));
     return try add(forward, backward);

@@ -21950,7 +21950,12 @@ fn sourceConvolutionF32(self: *CudaCompute, value: @FieldType(ops.Bf16SourceOper
 }
 
 fn roundBf16F32Op(ctx: *anyopaque, input: CT) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    return roundFloatF32(@ptrCast(@alignCast(ctx)), input, .bf16);
+}
+
+/// Publish rounded graph values in the F32 representation consumed by
+/// downstream CUDA ops. Neither the source nor its shape is donated.
+fn roundFloatF32(self: *CudaCompute, input: CT, target: ops.GraphDType) !?CT {
     const tensor = tensorFromCt(input);
     try ensureF32(tensor);
     const count = try elementCountFromShape(tensor.shape);
@@ -21960,8 +21965,23 @@ fn roundBf16F32Op(ctx: *anyopaque, input: CT) anyerror!?CT {
     _ = std.math.add(driver_mod.CUdeviceptr, tensor.buffer.ptr, bytes) catch return error.InvalidShape;
     var output = try OwnedF32Output.alloc(self, tensor.shape, tensor.elem_count);
     defer output.deinit();
-    try self.kernels.launchRoundBf16F32(&self.ctx, output.buffer, tensor.buffer, tensor.elem_count);
-    self.stats.launch_elementwise += 1;
+    if (target == .bf16) {
+        try self.kernels.launchRoundBf16F32(&self.ctx, output.buffer, tensor.buffer, count);
+        self.stats.launch_elementwise += 1;
+    } else if (count != 0) {
+        std.debug.assert(target == .f16);
+        // Reuse the resident half pack and widening row gather. A single
+        // row at index zero widens the flat span, independent of tensor
+        // rank. Keep the index on the same stream for graph capture.
+        const layout = try buffer_mod.WorkspaceLayout(2).init(.{ try checkedMul(count, @sizeOf(f16)), @sizeOf(i32) });
+        var scratch = try allocOperationScratch(self, layout.bytes);
+        defer releaseDeviceBuffer(self, &scratch);
+        const half, const index = try layout.bind(scratch);
+        try self.kernels.launchF32ToF16(&self.ctx, half, tensor.buffer, count);
+        try self.kernels.launchFillF32(&self.ctx, index, 1, 0);
+        try self.kernels.launchEmbeddingLookupI32F16WeightF32(&self.ctx, output.buffer, half, index, 1, count, 1);
+        self.stats.launch_elementwise += 3;
+    }
     return output.intoTensor();
 }
 
@@ -22014,6 +22034,7 @@ fn convertDTypeOp(ctx: *anyopaque, tensor_ct: CT, target: ops.GraphDType) anyerr
         try self.kernels.launchSourceWidenBf16(&self.ctx, output.buffer, tensor.buffer, tensor.elem_count);
         return output.intoTensor();
     }
+    if (target == .bf16 or target == .f16) return roundFloatF32(self, tensor_ct, target);
     try ensureF32(tensor);
     const shape = try dupeShape(self.allocator, tensor.shape);
     errdefer self.allocator.free(shape);
@@ -25270,6 +25291,16 @@ fn linearGelu(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_
             try self.kernels.launchLinearQ4KBiasGeluVariantF32(simtQMatmulFallbackVariant(variant), &self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, rows, in_dim, out_dim);
             self.dispatch_stats.note(self.allocator, .linear_gelu, .q4_k, .q4_simt, .bias_gelu, tcFallbackReason(weight_tensor, variant, .q4_k_hmma), rows, in_dim, out_dim, 0);
         }
+    } else if (rows >= 128 and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        self.cublaslt != null and cudaCublasLtEnabled() and f32VendorRowsEligible(self, rows, in_dim, out_dim))
+    {
+        // The small-row tile loses to the ordinary FP32 projection on
+        // large SM121 prefills. Keep the same epilogue as eager execution
+        // but apply it in place on this unpublished projection result.
+        try linearF32BiasInto(self, device, input_tensor, weight_tensor, bias_tensor, rows, in_dim, out_dim);
+        try self.kernels.launchElementwiseF32(&self.ctx, device, device, .{}, out_count, .gelu);
+        if (self.gliner.bf16_reference) try self.gliner.bf16_full.round(&self.ctx, device, out_count);
+        self.stats.launch_elementwise += 1;
     } else {
         try self.kernels.launchLinearBiasGeluTile4Rows2F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, rows, in_dim, out_dim);
         self.dispatch_stats.note(self.allocator, .linear_gelu, .f32, .f32_cuda, .bias_gelu, .none, rows, in_dim, out_dim, 0);
@@ -36176,7 +36207,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .storage = &sourceAudioStorageOp,
         },
         .audio_attention = .{
-            .localRelative = &gemma4AudioLocalAttentionOp,
             .localRelativeInto = &localRelativeAttentionIntoOp,
         },
         .relative_encoder = .{
@@ -36334,6 +36364,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .splitQkvRope = &splitQkvRope,
     .spatialPoolPrepare = &spatialPoolPrepareOp,
     .scaledDotProductAttentionFull = &sdpaFull,
+    .localRelativeAttention = &gemma4AudioLocalAttentionOp,
     .causalSelfAttention = &causalSelfAttention,
     .crossAttention = &crossAttention,
     .relativePositionBias = &relativePositionBias,
@@ -41236,7 +41267,16 @@ test "CUDA eager paged attention splits an oversubscribed block table and update
     const k = try cb.fromFloat32Shape(zeroes[0 .. rows * kv_width], &.{ rows, kv_width });
     defer cb.free(k);
     var attention = ops.AttentionContext{ .mode = .paged_decode, .total_sequence_len = tokens, .query_sequence_len = 1, .kv_sequence_len = tokens, .kv_batch = &views };
-    for ([_]f32{ 1, -4 }) |scale| {
+    // Repeat with the same planned segment and a different suffix. A
+    // replayed write or stale binding would leave the wrong page contents.
+    const planner = try @import("../../plan/compute.zig").PlanCompute.create(a, cb, .{ .frames = true });
+    defer planner.destroy();
+    const planned = planner.backend();
+    const pq = try planner.adopt(q);
+    defer planned.free(pq);
+    const pk = try planner.adopt(k);
+    defer planned.free(pk);
+    for ([_]f32{ 1, -4, 2, -3 }, 0..) |scale, pass| {
         var values: [rows * kv_width]f32 = undefined;
         for (0..rows) |row| @memset(values[row * kv_width ..][0..kv_width], scale * @as(f32, @floatFromInt(row + 1)));
         const v = try cb.fromFloat32Shape(&values, &.{ rows, kv_width });
@@ -41248,11 +41288,17 @@ test "CUDA eager paged attention splits an oversubscribed block table and update
         const sentinel = [_]u32{ 0xfedcba98, 0x76543210 };
         storage.logical_blocks_with_reservations.clearRetainingCapacity();
         try storage.logical_blocks_with_reservations.appendSlice(a, &sentinel);
-        const actual = try cb.gqaPagedAttention(q, k, v, null, attention, rows, 8, 2, 256);
-        defer cb.free(actual);
+        const use_plan = pass >= 2;
+        const backend = if (use_plan) planned else cb;
+        const pv = if (use_plan) try planner.adopt(v) else v;
+        defer if (use_plan) planned.free(pv);
+        if (use_plan) planner.begin(103);
+        const actual = try backend.gqaPagedAttention(if (use_plan) pq else q, if (use_plan) pk else k, pv, null, attention, rows, 8, 2, 256);
+        defer backend.free(actual);
+        if (use_plan) try planner.end();
         if (scale < 0) try std.testing.expectEqualSlices(u32, &sentinel, storage.logical_blocks_with_reservations.items);
         try std.testing.expectEqual(before + 2, compute.lighton.attention.calls);
-        const got = try cb.toFloat32(actual, a);
+        const got = try backend.toFloat32(actual, a);
         defer a.free(got);
         compute.lighton.attention_enabled = false;
         const reference = try cb.gqaPagedAttention(q, k, v, null, attention, rows, 8, 2, 256);
@@ -41270,6 +41316,12 @@ test "CUDA eager paged attention splits an oversubscribed block table and update
     attention.kv_batch = &duplicate;
     const writes = compute.stats.device_kv_writes;
     try std.testing.expectError(error.InvalidPagedKvBatch, cb.gqaPagedAttention(q, k, k, null, attention, rows, 8, 2, 256));
+    planner.begin(103);
+    try std.testing.expectError(error.InvalidPagedKvBatch, planned.gqaPagedAttention(pq, pk, pk, null, attention, rows, 8, 2, 256));
+    try planner.end();
+    try std.testing.expectEqual(1, planner.stats.ir_compilations);
+    try std.testing.expectEqual(2, planner.stats.ir_reuses);
+    try std.testing.expectEqual(0, planner.stats.ir_backend_calls);
     try std.testing.expectEqual(writes, compute.stats.device_kv_writes);
 }
 
@@ -56233,6 +56285,31 @@ test "CUDA generic paged attention reads authoritative unequal reserved PAGE tab
         try std.testing.expectEqual(table_capacity, layer.block_table_capacity);
         try std.testing.expectEqual(kv_reallocations, device.capacity_epoch);
     }
+    const planner = try @import("../../plan/compute.zig").PlanCompute.create(a, cb, .{ .frames = true });
+    defer planner.destroy();
+    const planned = planner.backend();
+    const pq = try planner.adopt(qt);
+    defer planned.free(pq);
+    const pk = try planner.adopt(kt);
+    defer planned.free(pk);
+    const pv = try planner.adopt(vt);
+    defer planned.free(pv);
+    const writes = compute.stats.device_kv_writes;
+    for (0..3) |_| {
+        planner.begin(104);
+        const out = try planned.gqaPagedAttention(pq, pk, pv, null, attention, 2, 2, 1, 32);
+        defer planned.free(out);
+        const values = try planned.toFloat32(out, a);
+        defer a.free(values);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, got, values);
+        try std.testing.expectEqual(pointers, .{ layer.k.ptr, layer.v.ptr, layer.block_table.ptr });
+        try std.testing.expectEqual(kv_reallocations, device.capacity_epoch);
+    }
+    try std.testing.expectEqual(0, planner.stats.ir_backend_calls);
+    try std.testing.expectEqual(3, planner.stats.ir_tensor_calls);
+    try std.testing.expectEqual(2, planner.stats.ir_reuses);
+    try std.testing.expectEqual(writes, compute.stats.device_kv_writes);
     try std.testing.expectEqual(@as(usize, 0), fail_host.alloc_index); // first reserved read AND warm reuse require no host growth
     try std.testing.expectEqual(@as(usize, 0), compute.lighton.attention.calls); // generic geometry, never force a packet
 }

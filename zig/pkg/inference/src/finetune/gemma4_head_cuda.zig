@@ -113,10 +113,12 @@ pub fn run(init: std.process.Init) !void {
         batch.* = try project(a, &cb, cfg, ctx, j.examples[i * world.size + world.rank]);
         count += 1;
     }
+    const update_window = try @import("cuda_training_window.zig").Window.begin(ctx);
     for (0..j.steps) |i| {
         const result = try trainer.train(batches[i % batches.len], @intCast(i + 1), j.learning_rate);
         std.debug.print("rank={} step={} nll={d} gradient_norm={d}\n", .{ world.rank, i + 1, if (trainer.group) |g| try g.meanLoss(ctx, result.loss) else result.loss, result.gradient_norm });
     }
+    try update_window.finish(ctx, j.steps);
     for (batches, 0..) |batch, i| std.debug.print("rank={} example={} final_nll={d}\n", .{ world.rank, i, try trainer.evaluate(batch) });
     try trainer.verifyState();
     const weights = trainer.weights();
@@ -135,7 +137,7 @@ pub fn run(init: std.process.Init) !void {
     if (std.mem.allEqual(f32, right, 0)) return error.NoAdapterUpdate;
     if (group) |*active| try active.agree(ctx, digest.finalResult());
     if (world.rank != 0) return;
-    var stage = try @import("embedding_gemma2_fs.zig").OwnedStagingDir.create(a, init.io, j.output_dir, "tmp");
+    var stage = try @import("checkpoint_publication.zig").OwnedStagingDir.create(a, init.io, j.output_dir, "tmp");
     defer stage.deinit();
     const path = try std.fs.path.join(a, &.{ stage.path, "adapter_model.safetensors" });
     defer a.free(path);

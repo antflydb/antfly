@@ -17,6 +17,7 @@
 # Run the same short resident training job in alternating order. Exit
 # nonzero on a changed state, greater device peak, or slower median.
 set -euo pipefail
+source "$(dirname "$0")/training_sample.sh"
 if [[ $# != 5 ]]; then
     echo "usage: $0 embeddinggemma2|inkling2|inkling2-head baseline-bin candidate-bin job.json|train.jsonl NEW_RESULTS_DIR" >&2
     exit 2
@@ -47,15 +48,15 @@ run_job() {
     mkdir "$run"
     if [[ $model == embeddinggemma2 ]]; then
         jq --arg output "$run/export" '.output_dir = $output | .checkpoint_every_steps = 16' "$data" > "$run/job.json"
-        "$bin" "$run/job.json" --stop-after-steps 16 > "$run/log" 2>&1
+        run_training_sample "$run" "$bin" "$run/job.json" --stop-after-steps 16
         grep '^{"event":"step"' "$run/log" | jq -s '[.[].step_ms | . / 1000]' > "$run/times.json"
         jq -e '.tracked_peak_device_bytes' "$run/export/result.json" > "$run/peak"
         grep '^{"event":"step"' "$run/log" | jq -s '[.[].loss]' > "$run/losses.json"
         sha256sum < "$run/export/checkpoint-00000016/training.safetensors" > "$run/state.sha256"
         sha256sum < "$run/export/checkpoint-00000016/state.json" >> "$run/state.sha256"
     elif [[ $model == inkling2-head ]]; then
-        "$bin" "$ANTFLY_INKLING2_MODEL_DIR" "$data" "$run/export" --rank 4 --targets head \
-            --steps "$steps" --seed 7 > "$run/log" 2>&1
+        run_training_sample "$run" "$bin" "$ANTFLY_INKLING2_MODEL_DIR" "$data" "$run/export" --rank 4 --targets head \
+            --steps "$steps" --seed 7
         jq -e '.adapter_reload_exact == true' "$run/export/result.json" > /dev/null
         jq -e '.device_peak_bytes' "$run/export/result.json" > "$run/peak"
         # The head CLI prints seconds at 100 us resolution. Keep exact
@@ -65,8 +66,8 @@ run_job() {
         sha256sum < "$run/export/adapter_model.safetensors" > "$run/state.sha256"
         jq -c '[.train_nll_before,.train_nll_after]' "$run/export/result.json" >> "$run/state.sha256"
     else
-        "$bin" "$ANTFLY_INKLING2_MODEL_DIR" "$data" "$run/export" --rank 4 --targets all \
-            --steps "$steps" --seed 7 --save-state > "$run/log" 2>&1
+        run_training_sample "$run" "$bin" "$ANTFLY_INKLING2_MODEL_DIR" "$data" "$run/export" --rank 4 --targets all \
+            --steps "$steps" --seed 7 --save-state
         jq -e '.adapter_reload_exact == true' "$run/export/result.json" > /dev/null
         jq '.step_seconds' "$run/export/result.json" > "$run/times.json"
         jq '.step_losses' "$run/export/result.json" > "$run/losses.json"
@@ -76,7 +77,7 @@ run_job() {
     fi
     jq -e --argjson steps "$steps" 'length == $steps and all(.[]; type == "number" and isfinite)' "$run/losses.json" > /dev/null
     jq -e --argjson steps "$steps" --arg run "$label" --slurpfile peak "$run/peak" '
-        if length != $steps or any(.[]; type != "number" or . <= 0 or (isfinite|not)) or ($peak[0] <= 0)
+        if length != $steps or any(.[]; type != "number" or . <= 0 or (isfinite|not)) or ($peak|length)!=1 or ($peak[0]|type!="number" or (isfinite|not) or .<=0)
         then error("invalid sample") else
         {run: $run, steps: $steps, peak_bytes: $peak[0],
          median_seconds: (.[3:] | sort | (.[length/2|floor] + .[(length-1)/2|floor])/2)} end
@@ -86,15 +87,4 @@ run_job() {
         cmp "$root/baseline1/losses.json" "$run/losses.json"
     fi
 }
-run_job baseline1 "$baseline"
-run_job candidate1 "$candidate"
-run_job candidate2 "$candidate"
-run_job baseline2 "$baseline"
-jq -s '
-    def summary($name):
-        map(select(.run|startswith($name))) |
-        {peak_bytes: (map(.peak_bytes)|max), seconds: (map(.median_seconds)|add/length)};
-    {baseline: summary("baseline"), candidate: summary("candidate")} |
-    .pass = (.candidate.seconds <= .baseline.seconds and .candidate.peak_bytes <= .baseline.peak_bytes)
-' "$root"/*/stats.json | tee "$root/comparison.json"
-jq -e .pass "$root/comparison.json" > /dev/null
+compare_training_orders warm_median

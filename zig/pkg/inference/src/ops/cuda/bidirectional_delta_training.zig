@@ -33,6 +33,8 @@ pub const Device = struct {
     compute: *cuda.CudaCompute,
     program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),
+    adapter_forward: regions.Program(regions.DenseAdapter),
+    adapter_backward: regions.Program(regions.DenseAdapter),
     block_forward: regions.Program(regions.Block),
     block_backward: regions.Program(regions.Block),
     heads_forward: regions.Program(regions.Heads),
@@ -50,6 +52,8 @@ pub const Device = struct {
                 .{ try regions.vision(compute.allocator, false, false), try regions.vision(compute.allocator, false, true) },
                 .{ try regions.vision(compute.allocator, true, false), try regions.vision(compute.allocator, true, true) },
             },
+            .adapter_forward = try regions.denseAdapter(compute.allocator, false),
+            .adapter_backward = try regions.denseAdapter(compute.allocator, true),
             .block_forward = try regions.gatedBlock(compute.allocator, false),
             .block_backward = try regions.gatedBlock(compute.allocator, true),
             .heads_forward = try regions.heads(compute.allocator, false),
@@ -126,6 +130,53 @@ pub const Frame = struct {
     pub fn scale(f: *Frame, x: CT, s: f32) !CT {
         return f.own((try f.d.cb.multiplyScalar(x, s)) orelse return error.UnsupportedOperation);
     }
+    pub const Factors = struct {
+        left: CT,
+        right: CT,
+        inputs: usize,
+        outputs: usize,
+        rank: usize,
+        scale: f32,
+    };
+
+    pub fn materialize(f: *Frame, factors: Factors, base: CT) !CT {
+        var reg = std.EnumArray(regions.DenseAdapter, CT).initUndefined();
+        reg.set(.left, factors.left);
+        reg.set(.right, factors.right);
+        reg.set(.base, base);
+        for (f.d.adapter_forward.steps()) |step| {
+            const lhs = reg.get(step.args[0]);
+            const rhs = reg.get(step.args[1]);
+            reg.set(step.dst, switch (step.op) {
+                .matrix_product => try f.dot(lhs, rhs, factors.outputs, factors.rank, factors.inputs, false, false),
+                .add_low_rank_bf16 => blk: {
+                    try f.effective(rhs, lhs, factors.scale);
+                    break :blk lhs;
+                },
+                else => return error.InvalidTrainingGraph,
+            });
+        }
+        return reg.get(.effective);
+    }
+
+    pub fn factorGradients(f: *Frame, factors: Factors, dw: CT) ![2]CT {
+        var reg = std.EnumArray(regions.DenseAdapter, CT).initUndefined();
+        reg.set(.left, factors.left);
+        reg.set(.right, factors.right);
+        reg.set(.dw, dw);
+        for (f.d.adapter_backward.steps()) |step| {
+            const lhs = reg.get(step.args[0]);
+            reg.set(step.dst, switch (step.op) {
+                .linear_weight_vjp => try f.dot(lhs, reg.get(step.args[1]), factors.rank, factors.outputs, factors.inputs, true, false),
+                .linear => try f.dot(lhs, reg.get(step.args[1]), factors.outputs, factors.inputs, factors.rank, false, true),
+                .gradient_scale => try f.factorGradient(lhs, factors.scale),
+                else => return error.InvalidTrainingGraph,
+            });
+            for (step.args, step.retire) |arg, retire| if (retire) f.release(reg.get(arg));
+        }
+        return .{ reg.get(.scaled_a), reg.get(.scaled_b) };
+    }
+
     // The optimizer verifies ownership even on the same CUDA context. Write
     // the scaled factor gradient directly into its resident allocation.
     pub fn factorGradient(f: *Frame, x: CT, factor: f32) !CT {

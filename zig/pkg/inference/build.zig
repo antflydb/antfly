@@ -1612,6 +1612,7 @@ pub fn build(b: *std.Build) void {
 
     workflows_benches.addCudaFlashPrefill(workflow_ctx);
     workflows_benches.addPagedAttention(workflow_ctx);
+    if (workflow_ctx.backend.enable_cuda) workflows_benches.addPlanInference(workflow_ctx);
 
     const turboquant_distortion_bench_exe = b.addExecutable(.{
         .name = "antfly-inference-turboquant-distortion-bench",

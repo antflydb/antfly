@@ -269,8 +269,6 @@ pub const TracingCompute = struct {
             .fuse = false,
             .guides = guides,
         });
-        // This nested region is outside the top-level operator vtable.
-        recorder.vtable.regions.audio_attention.localRelative = &recordLocalRelative;
         recorder.begin(key);
         return recorder;
     }
@@ -330,13 +328,6 @@ pub const TracingCompute = struct {
         return self.checkedNode(try recorder.borrow(output));
     }
 
-    fn recordLocalRelative(ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, scales: CT, valid: CT, params: ops.Gemma4AudioLocalAttentionParams) anyerror!?CT {
-        const recorder: *plan.PlanCompute = @ptrCast(@alignCast(ctx));
-        try recorder.flush();
-        const result = try localRelativeOp(recorder.inner.ptr, try recorder.borrow(q), try recorder.borrow(k), try recorder.borrow(v), try recorder.borrow(rel), try recorder.borrow(scales), try recorder.borrow(valid), params);
-        return if (result) |tensor| try recorder.adopt(tensor) else null;
-    }
-
     /// Return the ComputeBackend interface wrapping this tracer.
     pub fn backend(self: *TracingCompute) ComputeBackend {
         return .{
@@ -376,107 +367,13 @@ pub const TracingCompute = struct {
 
     // ── VTable implementation ─────────────────────────────────────────
 
-    const vtable = ComputeBackend.VTable{
-        .backendKind = &backendKind,
-        .deinitBackend = &deinitBackend,
-        .freeTensor = &freeTensor,
-        .getWeight = &getWeight,
-        .acquireWeight = &getWeight,
-        .prefetchWeightHint = &prefetchWeightHint,
-        .drainPrefetchBudget = &drainPrefetchBudget,
-        .embeddingLookup = &embeddingLookup,
-        .linear = &linearOp,
-        .linearNoBias = &linearNoBiasOp,
-        .layerNorm = &layerNormOp,
-        .rmsNorm = &rmsNormOp,
-        .gelu = &geluOp,
-        .geluExact = &geluExactOp,
-        .relu = &reluOp,
-        .silu = &siluOp,
-        .quickGelu = &quickGeluOp,
-        .sigmoid = &sigmoidOp,
-        .tanh_act = &tanhActOp,
-        .concat = &concatOp,
-        .add = &addOp,
-        .residual = &residualOp,
-        .addMultiplyScalarTensor = &addMultiplyScalarTensorOp,
-        .scaledDotProductAttention = &sdpaOp,
-        .causalSelfAttention = &causalSelfAttentionOp,
-        .crossAttention = &crossAttentionOp,
-        .relativePositionBias = &relativePositionBiasOp,
-        .disentangledRelativeAttention = &debertaOp,
-        .disentangledRelativeAttentionBackward = &debertaBackwardOp,
-        .windowedSelfAttention = &windowedSelfAttentionOp,
-        .channelSelfAttention = &channelSelfAttentionOp,
-        .segmentAttention = &segmentAttentionOp,
-        .segmentAttentionGrouped = &segmentAttentionGroupedOp,
-        .tokenGridConv2d = &tokenGridConv2dOp,
-        .multiply = &multiplyOp,
-        .conv1d = &conv1dOp,
-        .conv2d = &conv2dOp,
-        .channelLayerNormRelu = &channelNormReluOp,
-        .flattenChannelsTimeFreq = &flattenChannelsOp,
-        .gluRows = &gluRowsOp,
-        .clampScalar = &clampScalarOp,
-        .depthwiseCausalConv1d = &depthwiseCausalOp,
-        .depthwiseGatedDelta = &depthwiseGatedDeltaOp,
-        .regions = .{ .audio_attention = .{ .localRelative = &localRelativeOp } },
-        .rope = &ropeOp,
-        .ropePerItem = &ropePerItemOp,
-        .visionRope = &visionRopeOp,
-        .mrope = &mropeOp,
-        .gqaCausalAttention = &gqaCausalAttentionOp,
-        .gqaPagedAttention = &gqaPagedAttentionOp,
-        .fromFloat32 = &fromFloat32Op,
-        .fromFloat32Shape = &fromFloat32ShapeOp,
-        .toFloat32 = &toFloat32Op,
-        .multiplyScalar = &multiplyScalarOp,
-        .maskedMeanBatch = &maskedMeanBatchOp,
-        .tensorShape = &tensorShapeOp,
-        .tensorShapeMatches = &tensorShapeMatchesOp,
-        .tensorDType = &tensorDTypeOp,
-        .convertDType = &convertDTypeOp,
-        .takeRows = &takeRowsOp,
-        .zeroTensor = &zeroTensorOp,
-        .reshape2d = &reshape2dOp,
-        .cloneTensorShape = &cloneTensorShapeOp,
-        .sliceLastDim = &sliceLastDimOp,
-        .linearNoBiasPair = &linearNoBiasPairOp,
-        .linearNoBiasQkv = &linearNoBiasQkvOp,
-        .mulMatId = &moeLinearNoBiasOp,
-        .moeLinearNoBias = &moeLinearNoBiasOp,
-        .moeLinearNoBiasPair = &moeLinearNoBiasPairOp,
-        .moeScatterAdd = &moeScatterAddOp,
-        .moeSelectRoutes = &moeSelectRoutesOp,
-        .setMoeExpertScale = &setMoeExpertScaleOp,
-        .evalTensor = &evalTensorOp,
-        .argmaxLastRow = &argmaxLastRowOp,
-        .negate = &primitiveNegate,
-        .sqrtOp = &primitiveSqrtOp,
-        .rsqrtOp = &primitiveRsqrtOp,
-        .expOp = &primitiveExpOp,
-        .logOp = &primitiveLogOp,
-        .sinOp = &primitiveSinOp,
-        .cosOp = &primitiveCosOp,
-        .tanhOp = &primitiveTanhOp,
-        .erfOp = &primitiveErfOp,
-        .absOp = &primitiveAbsOp,
-        .subtract = &primitiveSubtract,
-        .divide = &primitiveDivide,
-        .reduceSumOp = &primitiveReduceSumOp,
-        .reduceMaxOp = &primitiveReduceMaxOp,
-        .reduceMeanOp = &primitiveReduceMeanOp,
-        .sliceRows2D = &sliceRows2DOp,
-        .fromInt32Shape = &fromInt32ShapeOp,
-        .fromConstantBytes = &fromConstantBytesOp,
-        .gatherOp = &primitiveGather,
-        .lessThan = &primitiveLessThan,
-        .whereSelect = &primitiveWhereSelect,
-        .reshapeOp = &primitiveReshape,
-        .transposeOp = &primitiveTranspose,
-        .broadcastInDimOp = &primitiveBroadcast,
-        .concatPrimOp = &primitiveConcat,
-    };
+    // The plan entry catalog selects the lowering. Keep the callbacks
+    // private and check each signature against the actual backend field.
+    fn callback(comptime name: []const u8, comptime F: type) F {
+        return &@field(TracingCompute, name);
+    }
+
+    const vtable = plan.traceVTable(callback);
 
     fn fromCtx(ctx: *anyopaque) *TracingCompute {
         return @ptrCast(@alignCast(ctx));
@@ -804,6 +701,13 @@ pub const TracingCompute = struct {
     fn tensorShapeMatchesOp(ctx: *anyopaque, value: CT, dims: []const i64) anyerror!?bool {
         const shape = fromCtx(ctx).graph.node(nodeIdFromCT(value)).output_shape;
         return std.mem.eql(i64, shape.dims[0..shape.rank()], dims);
+    }
+
+    fn roundBf16F32Op(ctx: *anyopaque, value: CT) anyerror!?CT {
+        const tc = fromCtx(ctx);
+        var builder = Builder.init(&tc.graph);
+        const narrowed = try builder.convertDtype(nodeIdFromCT(value), .bf16);
+        return try tc.makeHandleExact(try builder.convertDtype(narrowed, .f32));
     }
 
     fn convertDTypeOp(ctx: *anyopaque, value: CT, target: ops.GraphDType) anyerror!?CT {
@@ -1327,18 +1231,7 @@ pub const TracingCompute = struct {
             num_inputs = 4;
         }
         const id = try tc.graph.addNode(.{
-            .op = .{ .fused_gqa_causal_attention = .{
-                .batch = @intCast(batch),
-                .seq_len = @intCast(attention.query_sequence_len),
-                .kv_seq_len = @intCast(attention.kv_sequence_len),
-                .functional_kv = attention.mode == .dense_causal and attention.kv_cache == null,
-                .num_heads = @intCast(num_heads),
-                .num_kv_heads = @intCast(num_kv_heads),
-                .head_dim = @intCast(head_dim),
-                .layer_index = @intCast(attention.layer_index),
-                .skip_kv_write = attention.skip_kv_write,
-                .sliding_window = std.math.cast(u32, attention.sliding_window) orelse return error.UnsupportedShape,
-            } },
+            .op = .{ .fused_gqa_causal_attention = try @import("tensor_dispatch.zig").pagedAttrs(attention, batch, num_heads, num_kv_heads, head_dim) },
             .output_shape = out_shape,
             .inputs = inputs,
             .num_inputs = num_inputs,
@@ -1680,12 +1573,11 @@ pub const TracingCompute = struct {
     fn segmentAttentionGroupedOp(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttentionGrouped) anyerror!?CT {
         const tc = fromCtx(ctx);
         if (!tc.require_resident_outputs) return null;
-        if (request.num_kv_heads == 0 or request.visibility.num_heads % request.num_kv_heads != 0 or !std.math.isFinite(request.score_scale)) return error.InvalidAttentionShape;
         return recordSegmentAttention(tc, q, k, v, &request.visibility, request.num_kv_heads, request.score_scale, request.bf16_probability or tc.precision == .bf16);
     }
 
     fn recordSegmentAttention(tc: *TracingCompute, q: CT, k: CT, v: CT, request: *const ops.SegmentAttention, kv_heads: usize, score_scale: ?f32, bf16_probability: bool) !CT {
-        if (request.ranges.len != try std.math.mul(usize, request.queries, 6) or request.query_positions.len != request.queries or request.key_positions.len != request.keys or request.num_heads == 0 or request.head_dim == 0) return error.InvalidAttentionShape;
+        const attrs = try @import("tensor_dispatch.zig").segmentAttrs(request, kv_heads, score_scale, bf16_probability);
         const metadata_len = try std.math.add(usize, request.ranges.len, try std.math.add(usize, request.queries, request.keys));
         const metadata = try tc.allocator.alloc(i32, metadata_len);
         defer tc.allocator.free(metadata);
@@ -1695,7 +1587,7 @@ pub const TracingCompute = struct {
         const loc = try tc.graph.internConstantBytes(std.mem.sliceAsBytes(metadata), .i32);
         const visibility = try tc.graph.addNode(.{ .op = .{ .constant = .{ .data_offset = loc.offset, .data_len = loc.len } }, .output_shape = Shape.init(.i32, &.{@intCast(metadata_len)}) });
         const node = try tc.graph.addNode(.{
-            .op = .{ .fused_segment_attention = .{ .queries = @intCast(request.queries), .keys = @intCast(request.keys), .num_heads = @intCast(request.num_heads), .head_dim = @intCast(request.head_dim), .window = request.window, .num_kv_heads = @intCast(kv_heads), .bf16_probability = bf16_probability, .score_scale = score_scale } },
+            .op = .{ .fused_segment_attention = attrs },
             .output_shape = Shape.init(.f32, &.{ @intCast(request.queries), @intCast(try std.math.mul(usize, request.num_heads, request.head_dim)) }),
             .inputs = .{ nodeIdFromCT(q), nodeIdFromCT(k), nodeIdFromCT(v), visibility },
             .num_inputs = 4,

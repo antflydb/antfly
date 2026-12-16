@@ -452,7 +452,7 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
         if (completed != 0) try group.verifyState(ctx, state.slots(&trainer));
     }
     phases.digest_restore += elapsed(tick);
-    var window = try GradientWindow.init(ctx, trainer.gradients(), config.accumulation_steps > 1, config.max_grad_norm > 0);
+    var window = try GradientWindow.init(a, ctx, trainer.gradients(), config.accumulation_steps > 1, config.max_grad_norm > 0);
     defer window.deinit(ctx);
     const metrics = try Metrics.open(a, io, opts.metrics_dir, world.rank);
     defer if (metrics.file) |file| file.close(io);

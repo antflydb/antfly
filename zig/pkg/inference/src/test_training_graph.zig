@@ -30,9 +30,20 @@ test {
     _ = @import("finetune/embedding_gemma2_cuda_projection.zig");
     _ = @import("finetune/embedding_gemma2_cuda_objective.zig");
     _ = @import("finetune/embedding_gemma2_cuda_session.zig");
+    _ = @import("finetune/embedding_gemma2_checkpoint.zig");
+    _ = @import("finetune/checkpoint_publication.zig");
+    _ = @import("finetune/packed_adam.zig");
+    _ = @import("finetune/glide_vision.zig");
     _ = @import("ops/cuda/buffer.zig");
     _ = @import("plan/root.zig");
     _ = @import("plan/layout.zig");
+}
+
+test "plan compute CUDA collective probe compiles against the training optimizer" {
+    // The host partition tests never instantiate main. Check it here without
+    // requiring a distributed launcher or loading NCCL during unit tests.
+    if (comptime @import("build_options").enable_cuda)
+        std.testing.refAllDecls(@import("cuda_collective_smoke.zig"));
 }
 
 test "plan compute graph differentiates a named runtime operand and a reused weight" {
@@ -78,14 +89,22 @@ test "plan compute graph retains the tracer's optional operator coverage" {
     defer recorder.destroy();
     const direct = tracer.backend().vtable;
     const wrapped = recorder.backend().vtable;
-    try std.testing.expect(wrapped.regions.audio_attention.localRelative != null);
+    try std.testing.expect(wrapped.localRelativeAttention != null);
     inline for (@import("plan/compute.zig").unsupported_entries) |name| {
         const slot = @field(direct.*, name);
         if (@typeInfo(@TypeOf(slot)) != .optional) return error.RequiredTraceEntryUnsupported;
     }
+    const traits = @import("plan/traits.zig");
+    try std.testing.expectEqual(.pure, traits.entry(.linear).behavior);
+    try std.testing.expectEqual(.write, traits.entry(.cacheWrite).behavior);
+    try std.testing.expectEqual(.stateful, traits.entry(.ensureDeviceResident).behavior);
+    try std.testing.expectEqual(.borrowed, traits.entry(.residual).behavior);
+    try std.testing.expectEqualStrings("getWeight", traits.entry(.acquireWeight).trace.?);
     const fields = @typeInfo(@TypeOf(direct.*)).@"struct";
     inline for (fields.field_names, fields.field_types) |name, T| {
         if (@typeInfo(T) != .optional) continue;
+        const declared = comptime traits.entry(@field(traits.Op, name)).trace != null;
+        try std.testing.expectEqual(declared, @field(direct, name) != null);
         if (@field(direct, name) != null and @field(wrapped, name) == null) {
             std.debug.print("missing semantic lowering for {s}\n", .{name});
             return error.MissingTraceLowering;
@@ -243,4 +262,83 @@ test "plan compute resident vocabulary plans reuse LoRA products across decoder 
     }
     try std.testing.expect(small.product(.da).k != wide.product(.da).k);
     try std.testing.expect(small.product(.db).m != wide.product(.db).m);
+}
+
+test "plan compute recorded round-trips publish narrowed values on host and CUDA" {
+    for ([_]ml.DType{ .bf16, .f16 }) |dtype| try recordedRoundTrip(dtype);
+}
+
+fn recordedRoundTrip(dtype: ml.DType) !void {
+    const a = std.testing.allocator;
+    const shape = ml.Shape.init(.f32, &.{ 1, 4 });
+    var tracer = tracing.TracingCompute.init(a);
+    defer tracer.deinit();
+    const id = try tracer.bindRuntimeInputShape("x", shape);
+    const recorder = try tracer.record(a, 81, null);
+    defer recorder.destroy();
+    const cb = recorder.backend();
+    const x = try tracing.TracingCompute.namedRuntimeInput(&cb, "x", shape);
+    defer cb.free(x);
+    const y = if (dtype == .bf16) (try cb.tryRoundBf16F32(x)) orelse return error.UnsupportedBackendOp else blk: {
+        const half = (try cb.tryConvertDType(x, .f16)) orelse return error.UnsupportedBackendOp;
+        defer cb.free(half);
+        break :blk (try cb.tryConvertDType(half, .f32)) orelse return error.UnsupportedBackendOp;
+    };
+    defer cb.free(y);
+    try recorder.end();
+    const output = try tracer.markOutput(try recorder.borrow(y));
+    const g = tracer.getGraph();
+    try std.testing.expectEqual(ml.DType.f32, g.node(output).op.convert_dtype.target);
+    try std.testing.expectEqual(dtype, g.node(g.node(output).inputs[0]).op.convert_dtype.target);
+    var native = try @import("plan/root.zig").TestBackend.init(a);
+    defer native.deinit(a);
+    try checkRounded(dtype, g, id, &native.cb);
+    if (comptime @import("build_options").enable_cuda) {
+        try @import("graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+        const device = try @import("ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+        const gpu = device.computeBackend();
+        defer gpu.deinit();
+        try checkRounded(dtype, g, id, &gpu);
+    }
+}
+
+fn checkRounded(dtype: ml.DType, g: *const ml.Graph, id: ml.NodeId, cb: *const @import("ops/ops.zig").ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const data = [_]f32{ 1.002, 1.006, -1.002, -1.006 };
+    const input = try cb.fromFloat32Shape(&data, &.{ 1, 4 });
+    defer cb.free(input);
+    var result = try @import("graph/interpreter.zig").execute(a, g, cb, .{ .runtime_inputs = &.{.{ .node_id = id, .value = input }} });
+    defer result.deinit(cb);
+    const values = try cb.toFloat32(result.outputs[0], a);
+    defer a.free(values);
+    const expected: []const f32 = if (dtype == .bf16) &.{ 1, 1.0078125, -1, -1.0078125 } else &.{ 1.001953125, 1.005859375, -1.001953125, -1.005859375 };
+    try std.testing.expectEqualSlices(f32, expected, values);
+    const original = try cb.toFloat32(input, a);
+    defer a.free(original);
+    try std.testing.expectEqualSlices(f32, &data, original);
+}
+
+test "plan compute functional grouped attention ignores request cache and preserves window overrides" {
+    const dispatch = @import("graph/tensor_dispatch.zig");
+    const request = @import("ops/ops.zig").AttentionContext{ .mode = .paged_decode, .total_sequence_len = 88, .query_sequence_len = 1, .kv_sequence_len = 88, .sliding_window = 17 };
+    var attrs = ml.node.AttentionAttrs{ .batch = 1, .seq_len = 3, .kv_seq_len = 3, .num_heads = 4, .num_kv_heads = 2, .head_dim = 16, .functional_kv = true };
+    var layer: usize = 2;
+    try std.testing.expectEqual(2, dispatch.causalMode(true, attrs, request, &layer).grouped);
+    try std.testing.expectEqual(2, layer);
+    attrs.kv_seq_len = 7;
+    attrs.sliding_window = 0;
+    const rectangle = dispatch.causalMode(true, attrs, request, &layer).paged;
+    try std.testing.expect(rectangle.context.mode == .dense_causal);
+    try std.testing.expectEqual(7, rectangle.context.kv_sequence_len);
+    try std.testing.expectEqual(2, rectangle.context.layer_index);
+    attrs.functional_kv = false;
+    attrs.skip_kv_write = true;
+    attrs.layer_index = 1;
+    const donor = dispatch.causalMode(true, attrs, request, &layer).paged;
+    try std.testing.expectEqual(0, donor.context.sliding_window);
+    try std.testing.expectEqual(88, donor.context.kv_sequence_len);
+    try std.testing.expect(donor.context.skip_kv_write);
+    try std.testing.expectEqual(1, donor.context.layer_index);
+    try std.testing.expectEqual(4, layer);
+    try std.testing.expectEqual(17, request.sliding_window);
 }
