@@ -18,6 +18,29 @@ cd go/pkg/sources
 go install ./cmd/antfly-source
 ```
 
+Set the data endpoint and supply ANTFLY_TOKEN if authentication is required.
+For Google Drive, set ANTFLY_GOOGLE_CREDENTIALS to the connector credential
+JSON before syncing. Initialize once, then repeat sync to publish updates.
+
+```sh
+export ANTFLY_URL=http://localhost:8080/db/v1
+antfly-source init
+antfly-source add google-drive --name engineering
+antfly-source sync
+grepaf sources
+grepaf doctor
+grepaf --source engineering 'architecture'
+grepaf --source all --files
+```
+
+Use `--shared-drive-id ID` or `--folder-id ID` when adding a Drive.
+The local source configuration lives in `~/.config/antfly/sources`.
+Discovery lists provider and last sync when published. Doctor checks replay
+progress. A single observation of lag does not establish a stall.
+
+For advanced configurations use an explicit profile and state directory.
+
+
 Create `sources.json` with secret **references**, rather than secret values:
 
 ```json
@@ -89,7 +112,7 @@ antfly-source sync --config sources.json \
   --state-dir /var/lib/antfly-sources --catalog-out ./catalog.json
 
 export GREPAF_TABLE_TOKEN="$ANTFLY_READ_KEY"
-grepaf --source-catalog ./catalog.json --source manuals 'retry budget'
+grepaf --catalog ./catalog.json --source manuals 'retry budget'
 ```
 
 ### Coverage reports and quarantine
@@ -255,6 +278,172 @@ work. Provider reads still verify pinned content on each publication. Calendar s
 refreshes previously imported Drive attachments, whose files can change without a
 Calendar event update.
 
+## Decision filtering and cited answers
+
+On the same ranked search request, set `task` to `ask` for predicate filtering,
+or `answer` for filtering followed by grounded generation. Omit it for retrieval
+alone. Optional `threshold` is inclusive and defaults to 0.5. This judges a
+bounded ranked window. No score or generation is cached by the source service.
+
+### Named models and instance defaults
+
+Use the same source service profile as grepaf. Set `ANTFLY_PROFILE` or pass
+`--profile demo` after a subcommand. Alternatively set both
+`ANTFLY_SOURCES_URL` (ending in /sources/v1) and `ANTFLY_SOURCES_TOKEN`.
+The service credential and the database credential have different audiences.
+
+    antfly deciders create relevance --provider antfly --model deciders/triage
+    antfly generators create fast --provider antfly --model your-generator
+    antfly sources configure --decider relevance --generator fast --threshold 0.7
+    antfly sources settings
+    grepaf --source docs --ask 'How do replicas recover?' --answer
+
+Choose IDs available on your inference deployment. These names belong to the
+source service and leave the database's static SQL configuration intact.
+Standalone uses the profile database and data-plane credential for its
+decisions API and retrieval agent. Enable the authenticated inference API on
+that database and configure its model providers. Named deciders can refer
+to existing database selectors such as deciders/triage. A generator supplies
+the provider and model used for the agent request.
+
+To use an external generator, pipe a single key into the write-only command.
+Use a trusted secret manager or a protected file. Never pass a key in argv.
+
+    antfly secrets set openai.api_key < /run/secrets/openai-key
+    antfly generators create reasoning --provider openai --model gpt-4.1 --api-key-ref openai.api_key
+    grepaf --source docs --ask 'Why was this chosen?' --answer --generator reasoning
+
+For openai, anthropic, gemini and openrouter, the reference must be the
+provider name followed by .api_key. Standalone sends the key to the native
+database secret store, which must be writable. On read-only mounts provision
+the reference through the operator. The agent gets a secret reference.
+Cloud uses encrypted instance credentials and managed connections.
+
+List settings with generators list or deciders list. Both return the complete
+settings document. Use set to replace a binding or delete to remove it.
+Detach a default first with sources configure --generator - or --decider -.
+A threshold set on the command line takes precedence over the instance default.
+Live inference requires both operator approval and an instance opt-in via
+sources configure --allow-live-inference true. Each live query additionally
+requires user consent. Turning off the instance option keeps retrieval enabled.
+
+GET /inference reads settings. POST /inference applies one change using the
+InferenceChange schema. Create rejects existing names. Supported actions are
+create_generator, create_decider, set_generator, set_decider,
+delete_generator, delete_decider, configure and set_secret. Secrets are never
+included in responses. Search requests accept decider and generator names
+only. Configuration changes during inference invalidate the result.
+
+### Compatibility with standalone environment settings
+
+Until a standalone service saves named settings, it can use the original
+deployment-owned routes. Configure these variables on the source service. Use HTTPS or a loopback
+HTTP listener. Credentials are independent and never derived from a catalog.
+
+```sh
+export ANTFLY_SOURCE_DECISIONS_URL=http://127.0.0.1:8080/ai/v1/decisions
+export ANTFLY_SOURCE_DECISION_MODEL=your-predicate-model
+export ANTFLY_SOURCE_AGENT_URL=http://127.0.0.1:8080/db/v1/agents/retrieval
+export ANTFLY_SOURCE_GENERATOR='{"provider":"antfly","model":"your-generator"}'
+```
+
+Supply `ANTFLY_SOURCE_DECISIONS_TOKEN` and `ANTFLY_SOURCE_AGENT_TOKEN` to
+authenticated routes via the host secret store. Use a decision endpoint with
+batch predicate support and a retrieval agent supporting completed
+`source_search` tool messages. Configure the agent's own inference provider.
+For live or hybrid content, inference is disabled unless the operator sets
+`ANTFLY_SOURCE_LIVE_INFERENCE=true`. Enable it only on authorized routes
+that do not retain or train on requests or responses, including downstream
+model providers, logs and traces. Clients cannot override these routes.
+
+The service resolves current grants and publications around model calls.
+The agent receives the question and numbered titles and snippets, without
+the provider credentials or source URLs. The indexed and live providers
+are called by the source service. The agent runs its generation pipeline
+with no table queries or additional tools. Model citations use one-based
+positions in the returned hits. The service checks citation indices, not
+whether each claim follows logically from its citation.
+
+`answer_status` distinguishes `generated`, `insufficient_evidence`,
+`decision_unavailable` (original excerpts), and `generation_unavailable`
+(filtered excerpts). Partial retrieval suppresses synthesis. Failed decisions
+on an `ask` request return an error. Changed grants or publications can
+invalidate the whole response. Callers should allow up to 48 seconds.
+
+### Supplying completed evidence to the retrieval agent
+
+The source service calls `POST /db/v1/agents/retrieval` in pipeline mode
+with an empty query list and 1–20 completed tool messages. Use consecutive
+decimal IDs starting at 1 and at most 4096 bytes of text per message. Omit
+tools, context management and document templates. The agent treats these as
+caller-supplied documents. It never derives table access from them.
+
+```json
+{
+  "query": "Why was the retry budget introduced?",
+  "stream": false,
+  "queries": [],
+  "messages": [
+    {"role":"tool","name":"source_search","tool_call_id":"1","content":"The design limits repeated work during outages."}
+  ],
+  "generator": {"provider":"antfly","model":"your-generator"},
+  "steps": {"generation":{"system_prompt":"Use only supplied documents. Cite document IDs as [1]."}}
+}
+```
+
+## Hybrid views
+
+A host can supply `ServiceOptions.HybridView` to attach a live provider to a
+published indexed stream, or construct `HybridTarget` in its own resolver.
+The two views need the same logical ID and provider. Supply a stable item key
+that identifies the same authorized object across both views, including its
+namespace. Never infer identity from matching titles. Both views must be
+eligible for retrieval and for processing together under the provider policy.
+
+Ranked queries require live consent. Each worker searches both views in sequence
+and fuses ranks by key. A duplicate keeps the indexed citation. Failure of
+either view withholds that source. Replacing either binding invalidates the
+catalog revision. Hybrid reads cannot promise a single retained snapshot.
+Exact grep covers the indexed view only.
+
+## Federated ranked retrieval
+
+The [management API](../../../specs/openapi/sources/management.yaml) advertises
+`federated_search`. On the authenticated source service mount, page through
+`GET /search/catalog?limit=100` using `next_cursor`. Pass selected IDs and the
+same `revision` to `POST /search`. A change of caller, binding or publication
+requires fresh discovery. The generated models and Go client expose
+`RankedCatalog` and `RankedSearch`.
+
+```json
+{
+  "revision": "revision-from-discovery",
+  "sources": ["id-from-discovery"],
+  "text": "Why did the protocol change?",
+  "allow_live": true,
+  "limit": 10
+}
+```
+
+Each runtime constructs a request-scoped `Federation`. Its resolver supplies
+the authorized catalog and a provider bound to each source. Use
+`ServiceOptions.LiveTargets` to inject live providers into the single-admin
+standalone service. A multi-user host must resolve the current principal and
+policy on both passes. Change a target's fence on account, access, selection
+or publication changes. Scope must identify the authenticated tenant and user.
+A provider must respect the context, cap its response bytes, implement advertised
+filters and return safe citations. It never receives the other targets' results.
+Use `SearchFailure` for safe retry or consent diagnostics.
+
+The default indexed route selects a version 2 full-text stream, then a
+text-queryable semantic stream if no full-text default is available. An
+exact-only source needs a ranked stream before it can serve a ranked query.
+Snapshot-required queries exclude live execution. The coordinator limits
+fan-out to 16 targets and four concurrent calls, verifies access again,
+and merges at most 20 hits per target by reciprocal rank. A capped provider
+window is reported separately from a failed source. No provider cursor or
+hit survives in the catalog. See [grepaf usage](../../../zig/pkg/grepaf/README.md#ranked-source-search).
+
 ## Durable Antfly catalog
 
 The runner publishes one versioned `source_catalog` record per source in the
@@ -267,11 +456,11 @@ runner also retains a private mirror in its state directory for recovery.
 
 ```sh
 antfly-source sync --config sources.json --state-dir /var/lib/antfly-sources
-grepaf --source-endpoint https://antfly.example/db/v1 \
+grepaf --url https://antfly.example/db/v1 \
   --source manuals 'retry budget'
 ```
 
-Use `--source-table NAME` for a custom catalog and repeat `--source-principal ID`
+Use `--catalog-table NAME` for a custom catalog and repeat `--source-principal ID`
 for additional local reader filtering on private content. Authenticate with the
 normal data-plane token. Provision server read/row policy for both catalog and
 content tables; only the ingestion identity should be able to write the catalog.
@@ -1240,3 +1429,9 @@ Runtimes implement the optional `management.DeclarationBackend`; older runtimes
 may return the full source view. Status commands continue to request readiness.
 Opaque connector config rejects `management.ReservedSourceConfigFields()` in both
 manifest preflight and the shared HTTP handler.
+
+### Delegated search
+
+Hosts can use `ViewerIndexedTarget` with a request-scoped `ViewerAuthorizer`
+for provider-managed permissions. See the [viewer authorization contract](../../../docs/design/collaboration-sources.md#viewer-authorization-for-shared-drive-indexes)
+for host obligations, Google Drive and Microsoft 365 support, and query limits.

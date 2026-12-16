@@ -143,6 +143,12 @@ pub const SegmentView = struct {
         };
     }
 
+    pub fn numericRangeCoverageWithValidation(self: *const SegmentView, field: []const u8, validation: ?@import("coverage_validation.zig").CoverageValidation) !?segment.NumericRangeCoverage {
+        return switch (self.impl) {
+            .encoded => |*reader| reader.numericRangeCoverageWithValidation(field, validation),
+        };
+    }
+
     pub fn provesNullIndexSortField(self: *const SegmentView, name: []const u8) !bool {
         return switch (self.impl) {
             .encoded => |*reader| reader.provesNullIndexSortField(name),

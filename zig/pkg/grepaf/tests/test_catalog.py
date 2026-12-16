@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -18,7 +17,6 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -27,6 +25,7 @@ import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 
@@ -73,10 +72,44 @@ class CatalogTests(unittest.TestCase):
             def reply(self, status, value):
                 raw = json.dumps(value).encode()
                 self.send_response(status)
+                if test.mode == "changed_protocol" and len(test.pages) == 2:
+                    self.send_header("X-Antfly-Subject", "reader")
+                    self.send_header("X-Antfly-Catalog-Access", "proof")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path.startswith("/sources/v1/search/catalog?"):
+                    if self.headers.get("Authorization") != "Bearer source-token":
+                        return self.reply(403, {})
+                    return self.reply(
+                        200,
+                        {
+                            "revision": "r1",
+                            "data": [
+                                {
+                                    "id": test.service_id,
+                                    "name": "engineering",
+                                    "mode": "indexed",
+                                    "status": "searchable",
+                                    "provider": "local",
+                                }
+                            ],
+                        },
+                    )
+                if self.path != "/db/v1/tables/documents/indexes/full_text_index_v0":
+                    return self.reply(404, {})
+                self.reply(
+                    200,
+                    {
+                        "status": {
+                            "replay_applied_sequence": 3,
+                            "replay_target_sequence": 9,
+                        }
+                    },
+                )
 
             def do_POST(self):
                 if self.headers.get("Authorization") != "Bearer table-token":
@@ -117,15 +150,36 @@ class CatalogTests(unittest.TestCase):
                 if self.path != "/db/v1/tables/documents/query":
                     self.reply(404, {})
                     return
+                if (
+                    test.mode == "direct_helper"
+                    and self.headers.get("X-Antfly-Source-Access") != "local-proof"
+                ):
+                    return self.reply(409, {})
                 test.content_requests.append(body)
                 test.content_source_ids.append(self.headers.get("X-Antfly-Source-ID"))
                 if not body.get("remote_snapshot"):
                     if test.mode == "syncing_before_snapshot":
                         test.records[0]["_source"]["source"]["status"] = "syncing"
+                    elif test.mode in (
+                        "file_principals",
+                        "file_duplicate",
+                        "file_empty_revision",
+                    ):
+                        value = json.loads(test.file_catalog.read_text())
+                        value["sources"][0]["valid_until"] += 900
+                        if test.mode == "file_principals":
+                            value["principals"] = ["user:other"]
+                        elif test.mode == "file_duplicate":
+                            value["sources"].append(dict(value["sources"][0]))
+                        test.file_catalog.write_text(json.dumps(value))
                     elif test.mode == "file_syncing_before_snapshot":
                         value = json.loads(test.file_catalog.read_text())
                         value["sources"][0]["status"] = "syncing"
                         test.file_catalog.write_text(json.dumps(value))
+                    elif test.mode == "renewed_before_snapshot":
+                        test.records[0]["_source"]["source"]["valid_until"] += 900
+                    elif test.mode == "shortened_before_snapshot":
+                        test.records[0]["_source"]["source"]["valid_until"] -= 60
                     elif test.mode == "republished_before_snapshot":
                         test.records[0]["_source"]["published_revision"] = "inventory-2"
                 identity = test.records[0]["_id"]
@@ -194,19 +248,59 @@ class CatalogTests(unittest.TestCase):
             [
                 BINARY,
                 *(
-                    ["--source-catalog", str(self.file_catalog)]
+                    ["--catalog", str(self.file_catalog)]
                     if self.file_catalog
-                    else ["--source-endpoint", self.endpoint]
+                    else ["--url", self.endpoint]
                 ),
                 *flags,
             ],
             env=env,
+            check=False,
             capture_output=True,
             timeout=15,
         )
 
+    def test_exact_selection_uses_service_ids_only(self):
+        self.service_id = self.records[0]["_id"]
+        env = {
+            "HOME": self.temp.name,
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+            "ANTFLY_SOURCES_URL": self.endpoint.replace("/db/v1", "/sources/v1"),
+            "ANTFLY_SOURCES_TOKEN": "source-token",
+        }
+
+        def search(selector):
+            return subprocess.run(
+                [BINARY, "--source", selector, "retry budget"],
+                check=False,
+                env=env,
+                capture_output=True,
+                timeout=15,
+            )
+
+        for selector in ("engineering", "all"):
+            self.pages.clear()
+            self.content_requests.clear()
+            result = search(selector)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(self.content_requests)
+            self.assertTrue(
+                all(
+                    self.service_id in json.dumps(q["filter_query"])
+                    for q in self.content_requests
+                )
+            )
+        self.service_id = "manuals"
+        self.pages.clear()
+        self.content_requests.clear()
+        result = search("engineering")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"DiscoveryChanged", result.stderr)
+        self.assertFalse(self.content_requests)
+
     def test_listing_reads_the_self_hosted_catalog_snapshot_only(self):
-        result = self.invoke("--source-list", "--json")
+        result = self.invoke("sources", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             [row["id"] for row in json.loads(result.stdout)],
@@ -234,7 +328,7 @@ class CatalogTests(unittest.TestCase):
         )
         for self.file_catalog in (None, path):
             with self.subTest(catalog=self.file_catalog):
-                listing = self.invoke("--source-list", "--json")
+                listing = self.invoke("sources", "--json")
                 self.assertEqual(listing.returncode, 0, listing.stderr)
                 self.assertEqual(
                     [row["id"] for row in json.loads(listing.stdout)],
@@ -242,13 +336,13 @@ class CatalogTests(unittest.TestCase):
                 )
                 result = self.invoke("--source", "all", "--files")
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(b"--source-list", result.stderr)
+                self.assertIn(b"sources", result.stderr)
                 self.assertFalse(self.content_requests)
 
     def test_catalog_output_limit_is_atomic_and_includes_delimiters(self):
         for flags in ([], ["--json"]):
             with self.subTest(flags=flags):
-                args = ["--source-list", *flags]
+                args = ["sources", *flags]
                 full = self.invoke(*args)
                 self.assertEqual(full.returncode, 0, full.stderr)
                 size = len(full.stdout)
@@ -260,6 +354,93 @@ class CatalogTests(unittest.TestCase):
                 self.assertIn(b"OutputBudgetExceeded", limited.stderr)
                 self.assertEqual(limited.stdout, b"")
                 self.assertFalse(self.content_requests)
+
+    def test_doctor_checks_every_page_and_reports_lag(self):
+        env = {
+            "HOME": self.temp.name,
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+        }
+        for status, code in (("searchable", 0), ("syncing", 2)):
+            self.records[-1]["_source"]["source"]["status"] = status
+            result = subprocess.run(
+                [BINARY, "doctor"],
+                env=env,
+                check=False,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            if code:
+                self.assertIn(b"SourceNotSearchable", result.stderr)
+                self.assertIn(b"full-text replay behind at 3/9", result.stderr)
+            else:
+                self.assertIn(b"70 searchable sources", result.stderr)
+        self.assertFalse(self.content_requests)
+
+    def test_direct_snapshot_cannot_switch_to_managed_discovery(self):
+        self.mode = "changed_protocol"
+        result = subprocess.run(
+            [BINARY, "sources"],
+            env={
+                "HOME": self.temp.name,
+                "ANTFLY_URL": self.endpoint,
+                "ANTFLY_TOKEN": "table-token",
+            },
+            check=False,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(b"DiscoveryChanged", result.stderr)
+        self.assertFalse(result.stdout)
+
+    def test_standard_connection_and_current_profile(self):
+        home = Path(self.temp.name)
+        env = {
+            "HOME": str(home),
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+        }
+        result = subprocess.run(
+            [BINARY, "sources", "--json"],
+            env=env,
+            check=False,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)), len(self.records))
+        root = home / ".config" / "antfly"
+        (root / "profiles").mkdir(parents=True)
+        (root / "sources").mkdir()
+        (root / "sources" / "sources.json").write_text(
+            json.dumps({"endpoint": self.endpoint, "principals": ["local:reader"]})
+        )
+        self.mode = "direct_helper"
+        self.records[0]["_source"]["source"]["access_id"] = "local-proof"
+        (root / "current").write_text("demo\n")
+        (root / "profiles" / "demo.json").write_text(
+            json.dumps(
+                {
+                    "url": self.endpoint,
+                    "credential_command": [
+                        sys.executable,
+                        "-c",
+                        'print(\'{"token":"table-token"}\')',
+                    ],
+                }
+            )
+        )
+        result = subprocess.run(
+            [BINARY, "--source", "manuals", "retry budget"],
+            env={"HOME": str(home)},
+            check=False,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"retry budget", result.stdout)
 
     def test_discovers_complete_snapshot_without_cloud_or_file(self):
         result = self.search()
@@ -330,10 +511,17 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn(b"InvalidSourceCatalog", result.stderr)
 
+    def test_lease_extension_preserves_unchanged_publication(self):
+        self.mode = "renewed_before_snapshot"
+        result = self.search()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout)
+
     def test_publication_changes_before_snapshot_fail_without_output(self):
         for mode, error in (
             ("syncing_before_snapshot", b"SourceNotSearchable"),
             ("republished_before_snapshot", b"SourcePublicationChanged"),
+            ("shortened_before_snapshot", b"SourcePublicationChanged"),
         ):
             with self.subTest(mode=mode):
                 self.mode = mode
@@ -342,6 +530,31 @@ class CatalogTests(unittest.TestCase):
                 result = self.search()
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(error, result.stderr)
+                self.assertEqual(result.stdout, b"")
+
+    def test_extension_requires_the_same_authority_and_unique_revision(self):
+        self.file_catalog = Path(self.temp.name) / "catalog.json"
+        for mode, reason in (
+            ("file_principals", b"SourceAccessChanged"),
+            ("file_duplicate", b"DuplicateSourceID"),
+            ("file_empty_revision", b"SourcePublicationChanged"),
+        ):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                source = dict(self.records[0]["_source"]["source"])
+                source["published_revision"] = (
+                    "" if mode == "file_empty_revision" else "v1"
+                )
+                value = {
+                    "version": 2,
+                    "endpoint": self.endpoint,
+                    "sources": [source],
+                    "principals": [],
+                }
+                self.file_catalog.write_text(json.dumps(value))
+                result = self.search()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(reason, result.stderr)
                 self.assertEqual(result.stdout, b"")
 
     def test_file_catalog_is_checked_after_content_snapshot(self):

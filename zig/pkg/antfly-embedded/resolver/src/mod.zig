@@ -157,6 +157,7 @@ pub const ResolvedEntity = struct {
     rendered_key: []const u8 = "",
     suppression_reason: ?curation.Reason = null,
     identity_restored: bool = false,
+    alternatives: []const DocRef = &.{},
     /// Transient proposal from the pure scorer; never serialized as evidence.
     review_candidate: ?usize = null,
 };
@@ -215,6 +216,12 @@ pub const Resolution = struct {
             try appendFloat(allocator, &out, e.confidence);
             try out.appendSlice(allocator, ",\"decision\":");
             try writeJsonString(allocator, &out, @tagName(e.decision));
+            if (e.alternatives.len > 0) {
+                try out.appendSlice(allocator, ",\"alternatives\":");
+                const json = try std.json.Stringify.valueAlloc(allocator, e.alternatives, .{ .emit_null_optional_fields = false });
+                defer allocator.free(json);
+                try out.appendSlice(allocator, json);
+            }
             if (e.label.len > 0) {
                 try out.appendSlice(allocator, ",\"label\":");
                 try writeJsonString(allocator, &out, e.label);
@@ -639,6 +646,9 @@ pub const Resolver = struct {
             if (candidates.len > 0) {
                 var mention_fields: [6]matcher.Field = undefined;
                 const mention = mentionRecord(entity, &mention_fields);
+                const scores = try scratch.alloc(f64, candidates.len);
+                defer scratch.free(scores);
+                @memset(scores, -1);
                 var best_prob: f64 = -1;
                 var best: ?usize = null;
                 var best_outcome: matcher.Outcome = .no_match;
@@ -649,6 +659,7 @@ pub const Resolver = struct {
                     if (self.curation_index.keySuppressed(cand.doc_ref.key) or self.curation_index.keySuppressed(target.key) or
                         try self.curation_index.pinnedDistinct(a, minted_key, target.key)) continue;
                     const r = if (cand.features) |features| scorer.scoreFeatures(features) else scorer.score(scratch, mention, cand.record);
+                    scores[ci] = r.probability;
                     if (r.probability > best_prob or (r.probability == best_prob and best != null and candidateBefore(cand, candidates[best.?]))) {
                         best_prob = r.probability;
                         best = ci;
@@ -657,6 +668,13 @@ pub const Resolver = struct {
                 }
 
                 if (best) |bi| {
+                    // Compare canonical destinations so aliases of a single survivor
+                    // cannot force review. Never adjudicate an arbitrary tied pair.
+                    var alternatives: []const DocRef = &.{};
+                    if (best_outcome == .match and candidates.len > 1) {
+                        alternatives = try rankedAlternatives(a, scratch, candidates, scores, best_prob, scorer.ambiguity_margin);
+                        if (alternatives.len > 1) best_outcome = .review;
+                    }
                     if (best_outcome == .match) {
                         const matched = candidates[bi];
                         if (recordTextField(matched.record, "merged_into") != null and matched.resolved_record == null) {
@@ -695,7 +713,8 @@ pub const Resolver = struct {
                         .doc_ref = try self.mintRef(a, entity),
                         .confidence = best_prob,
                         .decision = if (best_outcome == .review) .review else .new,
-                        .review_candidate = if (best_outcome == .review) bi else null,
+                        .alternatives = alternatives,
+                        .review_candidate = if (alternatives.len == 0 and best_outcome == .review) bi else null,
                         .label = try a.dupe(u8, entity.label),
                         .canonical_name = try a.dupe(u8, entity.text),
                         .surface_form = try a.dupe(u8, entity.text),
@@ -704,11 +723,18 @@ pub const Resolver = struct {
             }
         }
 
+        var decision: Decision = .new;
+        if (self.scorer == null) for (candidates) |candidate| {
+            if (std.mem.eql(u8, candidate.doc_ref.table, self.table) and std.mem.eql(u8, candidate.doc_ref.key, minted_key) and self.permitsCandidate(candidate)) {
+                decision = .match;
+                break;
+            }
+        };
         return .{
             .local_id = local_id,
             .doc_ref = try self.mintRef(a, entity),
             .confidence = 1.0,
-            .decision = .new,
+            .decision = decision,
             .label = try a.dupe(u8, entity.label),
             .canonical_name = try a.dupe(u8, entity.text),
             .surface_form = try a.dupe(u8, entity.text),
@@ -1169,6 +1195,7 @@ pub fn parseResolution(gpa: std.mem.Allocator, json_bytes: []const u8) !ParsedRe
                 .integer => |n| @floatFromInt(n),
                 else => 0,
             },
+            .alternatives = if (o.get("alternatives")) |v| try std.json.parseFromValueLeaky([]const DocRef, a, v, .{ .allocate = .alloc_always }) else &.{},
             .decision = decisionFromTag(decision_tag) orelse return error.InvalidResolution,
             .label = if (o.get("label")) |v| try a.dupe(u8, jsonString(v) orelse "") else "",
             .canonical_name = canonical_name,
@@ -1727,6 +1754,46 @@ test "candidate vector fields transfer exact slice ownership and unwind allocati
     try testing.checkAllAllocationFailures(testing.allocator, Exercise.run, .{});
 }
 
+fn rankedAlternatives(a: std.mem.Allocator, scratch: std.mem.Allocator, candidates: []const Candidate, scores: []const f64, best: f64, margin: f64) ![]const DocRef {
+    const Ranked = struct {
+        ref: DocRef,
+        score: f64,
+
+        fn order(l: @This(), r: @This()) std.math.Order {
+            const table = std.mem.order(u8, l.ref.table, r.ref.table);
+            return if (table == .eq) std.mem.order(u8, l.ref.key, r.ref.key) else table;
+        }
+        fn byRef(_: void, l: @This(), r: @This()) bool {
+            return l.order(r) == .lt;
+        }
+        fn byScore(_: void, l: @This(), r: @This()) bool {
+            return if (l.score == r.score) l.order(r) == .lt else l.score > r.score;
+        }
+    };
+    var ranked: std.ArrayList(Ranked) = .empty;
+    defer ranked.deinit(scratch);
+    for (scores, candidates) |score, cand| {
+        if (!(score >= 0 and best - score <= margin)) continue;
+        try ranked.append(scratch, .{ .ref = cand.resolved_doc_ref orelse cand.doc_ref, .score = score });
+    }
+    // Collapse aliases at their strongest score before ranking survivors.
+    std.mem.sort(Ranked, ranked.items, {}, Ranked.byRef);
+    var n: usize = 0;
+    for (ranked.items) |item| {
+        if (n > 0 and ranked.items[n - 1].order(item) == .eq) {
+            ranked.items[n - 1].score = @max(ranked.items[n - 1].score, item.score);
+        } else {
+            ranked.items[n] = item;
+            n += 1;
+        }
+    }
+    if (n < 2) return &.{};
+    std.mem.sort(Ranked, ranked.items[0..n], {}, Ranked.byScore);
+    const result = try a.alloc(DocRef, n);
+    for (result, ranked.items[0..n]) |*dst, item| dst.* = .{ .table = try a.dupe(u8, item.ref.table), .key = try a.dupe(u8, item.ref.key) };
+    return result;
+}
+
 fn candidateBefore(left: Candidate, right: Candidate) bool {
     const table_order = std.mem.order(u8, left.doc_ref.table, right.doc_ref.table);
     return table_order == .lt or (table_order == .eq and std.mem.order(u8, left.doc_ref.key, right.doc_ref.key) == .lt);
@@ -2083,6 +2150,7 @@ pub const ResolutionStage = struct {
     /// `embedding` gets one from its text before blocking/scoring, so `ann`
     /// candidate search and cosine comparisons have a query vector.
     embedder: ?MentionEmbedder = null,
+    require_embedding: bool = false,
     embedding_cache: ?EmbeddingCache = null,
     vector_loader: ?VectorLoader = null,
     /// Optional human-curation overrides: when set, a mention with a recorded
@@ -2387,8 +2455,8 @@ pub const ResolutionStage = struct {
         }
 
         // Backfill name embeddings for mentions that arrived without one, using
-        // the parse arena so the vectors outlive scoring. Embedding failures are
-        // non-fatal: the mention simply scores without a vector.
+        // the parse arena so the vectors outlive scoring. Optional scoring
+        // can proceed after an embedding failure. ANN needs the vector.
         if (if (self.resolver.scorer != null) self.embedder else null) |embedder| {
             var unique: std.StringArrayHashMapUnmanaged(void) = .empty;
             const pending = try arena.alloc(?usize, parsed.entities.len);
@@ -2413,25 +2481,27 @@ pub const ResolutionStage = struct {
                 }
                 pending[i] = (try unique.getOrPut(arena, entity.text)).index;
             }
+            // Keep one borrowed vector per unique name. Scatter once, so
+            // large extractions do not rescan all mentions for every batch.
+            const embedded = try arena.alloc(?[]const f32, unique.count());
             var offset: usize = 0;
             while (offset < unique.count()) {
                 const end = @min(offset + 64, unique.count());
                 if (self.stats) |stats| stats.embeddings += end - offset;
-                const batch = embedder.embedBatch(arena, unique.keys()[offset..end]) catch null;
+                const batch = embedder.embedBatch(arena, unique.keys()[offset..end]) catch |err| if (self.require_embedding) return err else null;
                 if (batch) |vectors| {
                     if (vectors.len != end - offset) return error.InvalidArgument;
-                    for (parsed.entities, pending, 0..) |*entity, slot, i| {
-                        const selected = slot orelse continue;
-                        if (selected < offset or selected >= end) continue;
-                        entity.embedding = vectors[selected - offset];
-                        const cache_key: ?[32]u8 = if (self.embedding_dependency) |dependency| try fingerprint(arena, .{ dependency, work[i].embedding_input }) else null;
-                        if (self.retain_work and self.work_retention != .none) if (self.embedding_cache) |cache| if (cache_key) |key| if (entity.embedding) |vector| {
-                            cache.put(cache.ptr, key, vector) catch {};
-                            work[i].embedding_key = key;
-                        };
-                    }
-                }
+                    @memcpy(embedded[offset..end], vectors);
+                } else @memset(embedded[offset..end], null);
                 offset = end;
+            }
+            for (parsed.entities, pending, 0..) |*entity, slot, i| {
+                entity.embedding = embedded[slot orelse continue];
+                const cache_key: ?[32]u8 = if (self.embedding_dependency) |dependency| try fingerprint(arena, .{ dependency, work[i].embedding_input }) else null;
+                if (self.retain_work and self.work_retention != .none) if (self.embedding_cache) |cache| if (cache_key) |key| if (entity.embedding) |vector| {
+                    cache.put(cache.ptr, key, vector) catch {};
+                    work[i].embedding_key = key;
+                };
             }
         }
 
@@ -2449,6 +2519,7 @@ pub const ResolutionStage = struct {
                 if (reused[i] != null) continue;
                 work[i].embedding = entity.embedding;
                 if (alias_mask[i]) continue;
+                if (self.require_embedding and entity.embedding == null) return error.MissingMentionEmbedding;
                 if (self.candidate_dependency) |dep| work[i].candidate_dependency = try fingerprint(a, .{ dep, entity });
                 if (prior[i]) |entry| {
                     if (sameDependency(entry.candidate_dependency, work[i].candidate_dependency) and !hasCrossTableRedirect(entry.candidates)) {
@@ -2559,6 +2630,7 @@ pub const ResolutionStage = struct {
                     continue;
                 }
                 if (try self.resolver.curation_index.pinnedDistinct(result_arena, e.rendered_key, target)) continue;
+                e.alternatives = &.{};
                 e.decision = o.decision;
                 if (o.decision == .suppressed) {
                     e.suppression_reason = .curator;
@@ -3833,6 +3905,17 @@ test "deterministic resolution consults aliases without embedding IO and retains
     var parsed = try parseResolution(alloc, result);
     defer parsed.deinit();
     try testing.expectEqualStrings("table:original", parsed.entities[0].doc_ref.storage_table.?);
+}
+
+test "unscored exact key reuses an existing entity" {
+    var resolver = try Resolver.parse(testing.allocator,
+        \\{ "table": "entities", "key_template": "{{ slug _entity.text }}" }
+    );
+    defer resolver.deinit();
+    const candidate = Candidate{ .doc_ref = .{ .table = "entities", .key = "juniper" }, .label = "company", .record = .{ .fields = &.{} } };
+    var result = try resolver.resolve(testing.allocator, 1, &.{.{ .local_id = "e0", .text = "Juniper", .label = "product" }}, &.{&.{candidate}});
+    defer result.deinit();
+    try testing.expectEqual(Decision.match, result.entities[0].decision);
 }
 
 test "resolution exact minted key aliases require no scorer" {
@@ -6149,4 +6232,53 @@ test "candidate namespace fences fuzzy matches and curated redirects" {
     resolver.aliases = &.{.{ .key = "source/ours/alice", .target = "source/foreign/alice" }};
     resolver.alias_index = null;
     try testing.expectError(error.InvalidResolverConfig, resolver.resolve(a, 1, &.{.{ .local_id = "one", .label = "person", .text = "Alice" }}, &.{}));
+}
+test "equal match probabilities require review for distinct destinations" {
+    const a = testing.allocator;
+    var resolver = try Resolver.parse(a,
+        \\{"table":"entities","key_template":"concept/{{uslug _entity.text}}","scorer":{"comparisons":[],"combine":{"bias":1},"decision":{"match":0.7,"review":0.6}}}
+    );
+    defer resolver.deinit();
+    const left: Candidate = .{ .doc_ref = .{ .table = "entities", .key = "concept/a" }, .label = "concept", .record = .{ .fields = &.{} } };
+    var right = left;
+    right.doc_ref.key = "concept/z";
+    const mention: ExtractedEntity = .{ .local_id = "e", .label = "concept", .text = "Antfly" };
+    const forward = [_]Candidate{ left, right };
+    const reverse = [_]Candidate{ right, left };
+    for ([_][]const Candidate{ &forward, &reverse }) |candidates| {
+        var result = try resolver.resolve(a, 1, &.{mention}, &.{candidates});
+        defer result.deinit();
+        try std.testing.expectEqual(Decision.review, result.entities[0].decision);
+        try std.testing.expect(result.entities[0].review_candidate == null);
+        try std.testing.expectEqual(2, result.entities[0].alternatives.len);
+        try testing.expectEqualStrings("concept/a", result.entities[0].alternatives[0].key);
+    }
+}
+
+test "ambiguity margin ranks survivors by strongest alias and round trips" {
+    const a = testing.allocator;
+    var resolver = try Resolver.parse(a,
+        \\{"table":"entities","key_template":"concept/{{uslug _entity.text}}","scorer":{"comparisons":[{"name":"name","left":"text","right":"canonical_name","levels":[{"when":"exact","weight":2},{"else":true,"weight":1}]}],"decision":{"match":0.7,"ambiguity_margin":0.16}}}
+    );
+    defer resolver.deinit();
+    const first: Candidate = .{ .doc_ref = .{ .table = "entities", .key = "concept/a" }, .label = "concept", .record = .{ .fields = &.{} } };
+    var last = first;
+    last.doc_ref.key = "concept/z";
+    var alias = first;
+    alias.doc_ref.key = "concept/b";
+    alias.resolved_doc_ref = last.doc_ref;
+    alias.record.fields = &.{.{ .name = "canonical_name", .value = .{ .text = "Antfly" } }};
+    const mention: ExtractedEntity = .{ .local_id = "e", .label = "concept", .text = "Antfly" };
+    var result = try resolver.resolve(a, 1, &.{mention}, &.{&.{ first, last, alias }});
+    defer result.deinit();
+    const raw = try result.toJson(a);
+    defer a.free(raw);
+    var parsed = try parseResolution(a, raw);
+    defer parsed.deinit();
+    try testing.expectEqual(Decision.review, parsed.entities[0].decision);
+    try testing.expectEqual(2, parsed.entities[0].alternatives.len);
+    try testing.expectEqualStrings("concept/z", parsed.entities[0].alternatives[0].key);
+    var same = try resolver.resolve(a, 1, &.{mention}, &.{&.{ last, alias }});
+    defer same.deinit();
+    try testing.expectEqual(Decision.match, same.entities[0].decision);
 }

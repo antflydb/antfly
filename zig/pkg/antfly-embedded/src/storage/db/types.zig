@@ -2495,6 +2495,15 @@ pub const QueryInferenceBinding = struct {
     metadata_json: []const u8 = "",
 };
 
+/// A failed dispatch can already own retained cuts on a subset of shards.
+pub const QueryReadiness = struct {
+    captured: bool = false,
+
+    pub fn canRetry(self: QueryReadiness, timeout_ns: u64) bool {
+        return timeout_ns != 0 and !self.captured;
+    }
+};
+
 pub const SearchRequest = struct {
     pub fn usesInferenceBinding(self: @This()) bool {
         if (self.evaluation_limit > 0) return true;
@@ -2528,6 +2537,8 @@ pub const SearchRequest = struct {
     /// Retained after native filters are consumed; never encoded on the wire.
     value_search_candidate_keys: []const []const u8 = &.{},
     value_search_work: ?*@import("../../search/value_query.zig").Work = null,
+    /// Selected under the read lease. Never trust a caller-supplied plan.
+    primary_value_scan: bool = false,
     value_search_scope: ?@import("../../search/value_membership.zig").Scope = null,
     native_text_tie_rank: ?@import("../../search/scorer.zig").TieRank = null,
     text_navigation_plan: ?*const @import("../../search/search.zig").TextNavigationPlan = null,
@@ -2793,6 +2804,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "field_projection_transport",
     "value_search_candidate_keys",
     "value_search_work",
+    "primary_value_scan",
     "value_search_scope",
     "document_authority_mode",
     "document_authority_group",
@@ -3101,6 +3113,7 @@ pub const GraphTableReadAuthorization = struct {
 pub const GraphTableReadAuthorizer = struct {
     const NativeCallbacks = struct { authorize_table: @FieldType(GraphTableReadAuthorizer, "authorize_table") };
     const NativeBoundary = @import("../named_callback.zig").Boundary(NativeCallbacks);
+    response_names: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
 
     ctx: ?*const anyopaque,
@@ -5652,6 +5665,8 @@ pub const IndexLifecycleWorkClass = enum {
     repair,
 };
 
+pub const GraphRelationDrops = index_repair_status.GraphRelationDrops;
+
 pub const DBIndexStats = struct {
     name: []const u8,
     kind: IndexKind,
@@ -5698,6 +5713,7 @@ pub const DBIndexStats = struct {
     edge_count: u64 = 0,
     node_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: GraphRelationDrops = .{},
     root_node: u64 = 0,
     // Exact physical artifact cardinality owned by this index incarnation.
     // Unlike source coverage, this remains correct for chunked projections
@@ -5788,6 +5804,8 @@ pub const DBIndexStats = struct {
     replay_target_sequence: u64 = 0,
     source_replay: []IndexSourceReplayStatus = &.{},
     checkpoint_replay_tail_sequence_count: u64 = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
     catch_up_active: bool = false,
     catch_up_phase: DenseCatchUpStats.Phase = .idle,

@@ -24,6 +24,7 @@ class MemoryInspectionStateConfigFeatures:
         summaries (bool | Unset):  Default: False.
         reconciliation (MemoryInspectionStateConfigFeaturesReconciliation | Unset):  Default:
             MemoryInspectionStateConfigFeaturesReconciliation.EXPLICIT.
+        prefer_authority (bool | Unset):  Default: False.
     """
 
     lineage: bool | Unset = False
@@ -34,6 +35,7 @@ class MemoryInspectionStateConfigFeatures:
     reconciliation: MemoryInspectionStateConfigFeaturesReconciliation | Unset = (
         MemoryInspectionStateConfigFeaturesReconciliation.EXPLICIT
     )
+    prefer_authority: bool | Unset = False
 
     def to_dict(self) -> dict[str, Any]:
         lineage = self.lineage
@@ -50,6 +52,8 @@ class MemoryInspectionStateConfigFeatures:
         if not isinstance(self.reconciliation, Unset):
             reconciliation = self.reconciliation.value
 
+        prefer_authority = self.prefer_authority
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -65,6 +69,8 @@ class MemoryInspectionStateConfigFeatures:
             field_dict["summaries"] = summaries
         if reconciliation is not UNSET:
             field_dict["reconciliation"] = reconciliation
+        if prefer_authority is not UNSET:
+            field_dict["prefer_authority"] = prefer_authority
 
         return field_dict
 
@@ -88,6 +94,8 @@ class MemoryInspectionStateConfigFeatures:
         else:
             reconciliation = MemoryInspectionStateConfigFeaturesReconciliation(_reconciliation)
 
+        prefer_authority = d.pop("prefer_authority", UNSET)
+
         memory_inspection_state_config_features = cls(
             lineage=lineage,
             semantic_recall=semantic_recall,
@@ -95,6 +103,7 @@ class MemoryInspectionStateConfigFeatures:
             assertion_distillation=assertion_distillation,
             summaries=summaries,
             reconciliation=reconciliation,
+            prefer_authority=prefer_authority,
         )
 
         return memory_inspection_state_config_features

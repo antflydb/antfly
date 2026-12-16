@@ -254,7 +254,8 @@ test "Lite full-text replay catches up after concurrent catalog and content writ
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
     var child = try std.process.spawn(io, .{ .argv = &.{ binary, "standalone", "--config", "config.json", "--host", "127.0.0.1", "--port", "18425", "--health", "false", "--data-dir", "runtime", "--storage-engine", "lite", "--storage-path", "replay.aflite" }, .cwd = .{ .dir = tmp.dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
-    for (0..200) |_| {
+    // Allow a cold debug binary to finish platform validation and startup.
+    for (0..600) |_| {
         if (server.request("", null, false)) |r| {
             if (r.status == 200) break;
         } else |_| {}
@@ -275,4 +276,25 @@ test "Lite full-text replay catches up after concurrent catalog and content writ
     try expectCaughtUp(&server, "gmail_replay", gmail_start.replay_target_sequence);
     // Classify replay after acknowledged writes even if discovery returned an unexpected response.
     try discovery_result;
+    // Native admission keeps expired cuts for a 30s grace period beyond
+    // the 2s cursor lifetime. Only a known quota refusal can be retried.
+    const started = std.Io.Clock.awake.now(io);
+    const discovery = while (true) {
+        const response = try server.request("catalog_replay/query",
+            \\{"query":{"equals":"source_catalog","field":"doc_type"},"execution":{"value_verification":{"allow_scan":true,"max_documents":10000,"max_bytes":33554432,"max_regex_work":1000000}},"order_by":[{"field":"_id","desc":false}],"fields":["version","doc_type","source","document_version","published_revision"],"limit":64}
+        , true);
+        if (!small_cut_budget or response.status != 422 or
+            std.mem.indexOf(u8, response.body, "query_candidate_budget_exceeded") == null or
+            started.durationTo(std.Io.Clock.awake.now(io)).toSeconds() >= 40) break response;
+        try io.sleep(.fromMilliseconds(1000), .awake);
+    };
+    if (discovery.status != 200) std.debug.print("final discovery HTTP {d}: {s}\n", .{ discovery.status, discovery.body[0..@min(300, discovery.body.len)] });
+    try std.testing.expectEqual(@as(u16, 200), discovery.status);
+    try checkQuery(discovery.body, true);
+    const Page = struct { responses: []const struct { hits: struct { hits: []const struct { _id: []const u8 } } } };
+    const page = try std.json.parseFromSlice(Page, a, discovery.body, .{ .ignore_unknown_fields = true });
+    defer page.deinit();
+    const hits = page.value.responses[0].hits.hits;
+    try std.testing.expectEqual(@as(usize, 4), hits.len);
+    for (hits, [_][]const u8{ "doc-0", "doc-1", "doc-2", "doc-3" }) |hit, id| try std.testing.expectEqualStrings(id, hit._id);
 }

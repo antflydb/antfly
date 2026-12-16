@@ -1353,13 +1353,15 @@ pub const Detail = enum(c_int) {
     identified_batch_unsupported = 1235,
     request_conflict = 1236,
     sql_dependent_objects_exist = 1237,
-    upstream_response_truncated = 1238,
-    identified_graph_required = 1239,
+    capacity_unavailable = 1238,
+    resolver_merge_namespace_change = 1239,
     foreign_key_generation_publication_required = 1240,
     unsupported_sql_shape = 1241,
     request_expired = 1242,
     request_from_future = 1243,
     wrong_request_scope = 1244,
+    upstream_response_truncated = 1245,
+    identified_graph_required = 1246,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2691,6 +2693,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.GraphConstraintNotValidated => status(.retryable, .graph_constraint_not_validated),
         error.GraphConstraintAlreadyExists => status(.conflict, .graph_constraint_already_exists),
         error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
+        error.CapacityUnavailable => status(.unavailable, .capacity_unavailable),
+        error.ResolverMergeNamespaceChange => status(.conflict, .resolver_merge_namespace_change),
         error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
@@ -3166,6 +3170,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .graph_constraint_not_validated => "GraphConstraintNotValidated",
         .graph_constraint_already_exists => "GraphConstraintAlreadyExists",
         .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
+        .capacity_unavailable => "CapacityUnavailable",
+        .resolver_merge_namespace_change => "ResolverMergeNamespaceChange",
         .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
@@ -4978,4 +4984,10 @@ test "SQL shape rejection retains a definite unsupported error across runtime ca
     try std.testing.expectEqual(@backingInt(Code.unsupported), encoded.code);
     try std.testing.expectEqual(@as(c_int, 1241), encoded.detail);
     try std.testing.expectEqual(error.UnsupportedSqlShape, errorFromStatus(encoded));
+}
+
+test "storage capacity and resolver namespace errors survive compiled callbacks" {
+    inline for (.{ error.CapacityUnavailable, error.ResolverMergeNamespaceChange }) |err| {
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
 }

@@ -340,7 +340,7 @@ func TestRunnerCatalogNativeGrepWithoutCloud(t *testing.T) {
 	if err := runner.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.CommandContext(t.Context(), binary, "--source-endpoint", runner.Profile.Endpoint, "--source-principal", "user:self", "--source", "manuals", "retry budget")
+	command := exec.CommandContext(t.Context(), binary, "--url", runner.Profile.Endpoint, "--source-principal", "user:self", "--source", "manuals", "retry budget")
 	for _, entry := range os.Environ() {
 		if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 			command.Env = append(command.Env, entry)

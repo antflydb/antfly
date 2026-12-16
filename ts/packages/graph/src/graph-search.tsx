@@ -1,6 +1,6 @@
 "use client";
 
-import { cn, Input } from "@antfly/design-system";
+import { Button, cn, Input } from "@antfly/design-system";
 import { Search, X } from "lucide-react";
 import type { MouseEvent } from "react";
 import { useCallback, useMemo, useRef, useState } from "react";
@@ -43,34 +43,39 @@ export function GraphSearch({ nodes, onSelect, className }: GraphSearchProps) {
           onFocus={() => setOpen(true)}
           onBlur={() => setTimeout(() => setOpen(false), 150)}
           placeholder="Search nodes…"
+          aria-label="Search nodes"
           className="h-8 pl-8 pr-8 text-xs bg-background/90 backdrop-blur-sm"
         />
         {query && (
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Clear search"
             onClick={() => {
               setQuery("");
               inputRef.current?.focus();
             }}
-            className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            className="absolute right-2 top-1/2 size-auto -translate-y-1/2 border-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
           >
             <X className="size-3.5" />
-          </button>
+          </Button>
         )}
       </div>
       {open && results.length > 0 && (
         <div className="mt-1 overflow-hidden rounded-none border-(length:--border-width) border-border-strong bg-background/95 backdrop-blur-sm">
           {results.map((node) => (
-            <button
+            <Button
               type="button"
+              variant="ghost"
               key={node.id}
               onMouseDown={(e: MouseEvent<HTMLButtonElement>) => e.preventDefault()}
               onClick={() => handleSelect(node.id)}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-xs hover:bg-accent text-left"
+              className="flex h-auto w-full items-center justify-start gap-2 rounded-none border-0 px-3 py-1.5 text-left text-xs font-normal text-foreground hover:bg-accent hover:text-foreground"
             >
               <span className="truncate font-medium">{node.label}</span>
               <span className="ml-auto shrink-0 capitalize text-muted-foreground">{node.type}</span>
-            </button>
+            </Button>
           ))}
         </div>
       )}

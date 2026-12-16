@@ -1,6 +1,6 @@
 # Antfly Dictation
 
-<img src="Assets/AppIcon.png" width="128" alt="Antfly Dictation: Antfly outline with a whisper emoji" />
+<img src="Assets/AppIcon.png" width="128" alt="Antfly Dictation: Antfly outline with a five-bar waveform" />
 
 A native macOS push-to-talk app demonstrating Antfly inference and application
 state: hold **Fn / Globe**, speak, release, and paste into the original
@@ -455,8 +455,9 @@ complete mode/capability matrix and the stable-session/text-cleanup API contract
 
 ## App icon
 
-The icon preserves the Antfly vector outline with the system's 🤫 whisper/shushing
-emoji in the center. The checked-in `.icns` contains standard and Retina sizes
+The app icon pairs the Antfly outline with a five-bar waveform. The renderer
+uses `Assets/AppIcon.svg` to generate the PNG preview and the macOS icon.
+The checked-in `.icns` contains standard and Retina sizes
 from 16 to 1024 pixels. Normal app builds copy it into the bundle. Regenerate it
 on macOS from this example directory:
 
@@ -466,8 +467,7 @@ CLANG_MODULE_CACHE_PATH="$PWD/.build/clang" \
   swift -module-cache-path .build/icon-modules build-icon.swift
 ```
 
-The renderer uses `Assets/AntflyOutline.svg` derived from the repository logo and
-Apple Color Emoji. Intermediates stay under `.build/AppIcon.iconset`. Quit/reopen
+Intermediates stay under `.build/AppIcon.iconset`. Quit/reopen
 the app after rebuilding to load the new bundle/icon. Menu bar symbols still show
 recording/processing state.
 

@@ -118,7 +118,7 @@ func TestNativeCatalogPaginationIsCompleteAndSnapshotBound(t *testing.T) {
 				_, _ = w.Write(recorder.Body.Bytes())
 			}))
 			defer server.Close()
-			command := exec.CommandContext(t.Context(), binary, "--source-endpoint", server.URL+"/api/v1", "--source-principal", "user:self", "--source", "manuals", "retry budget")
+			command := exec.CommandContext(t.Context(), binary, "--url", server.URL+"/api/v1", "--source-principal", "user:self", "--source", "manuals", "retry budget")
 			for _, entry := range os.Environ() {
 				if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 					command.Env = append(command.Env, entry)
@@ -241,4 +241,19 @@ func TestCatalogPublisherChargesRetryBackoffToPageDeadline(t *testing.T) {
 			t.Fatalf("retry budgets %v", budgets)
 		}
 	})
+}
+
+func TestCatalogSyncTimeTracksFreshPublication(t *testing.T) {
+	b := Binding{Status: "searchable"}
+	fresh := NewCatalogRecord(b, ProviderGoogleWorkspace, "r1", Permissions{})
+	if fresh.Source.LastSync == 0 {
+		t.Fatal("missing sync timestamp")
+	}
+	b.PublishedRevision = "r1"
+	for _, ts := range []int64{0, 1234} {
+		b.LastSync = ts
+		if NewCatalogRecord(b, ProviderGoogleWorkspace, "r1", Permissions{}).Source.LastSync != ts {
+			t.Fatal("metadata update reset sync timestamp")
+		}
+	}
 }

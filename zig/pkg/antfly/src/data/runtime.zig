@@ -4353,6 +4353,7 @@ fn writeCapacityDomainMetrics(
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_reserved_bytes", "gauge", "Bytes currently claimed in a storage capacity domain");
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_available_bytes", "gauge", "Last observed available bytes in a storage capacity domain; zero when unknown");
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_observation_known", "gauge", "Whether the storage capacity domain has a usable available-byte observation");
+    try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_floor_shortfall_bytes", "gauge", "Bytes needed to restore the safety floor after current reservations");
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_safety_floor_bytes", "gauge", "Bytes protected from background growth in a storage capacity domain");
     for (domains) |domain| {
         var domain_buf: [32]u8 = undefined;
@@ -4361,6 +4362,7 @@ fn writeCapacityDomainMetrics(
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_reserved_bytes", &labels, domain.reserved_bytes);
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_available_bytes", &labels, domain.last_available_bytes orelse 0);
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_observation_known", &labels, @intFromBool(domain.last_available_bytes != null));
+        try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_floor_shortfall_bytes", &labels, domain.floor_shortfall_bytes orelse 0);
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_safety_floor_bytes", &labels, domain.last_safety_floor_bytes);
     }
 }
@@ -7249,6 +7251,20 @@ pub const DataServer = struct {
                 _ = owner_source.withSchemaEntryStore(if (self.data_raft_apply) |apply_sm| apply_sm.topology_apply_store else null);
                 try owner_source.startApplyControl(control_lease.io());
                 self.owner_apply_control_lease = control_lease;
+            } else if (owner_source.online_source_authority == .native) {
+                // Standalone has no Raft apply loop. Give its two cold-open
+                // slots a server-owned executor so the initiating document
+                // request can use the same primary window as later arrivals.
+                const runtime = try self.ensureBackendRuntime();
+                const capacity = antfly.public_api.ProvisionedKernelOwnerSource.point_open_capacity;
+                if (runtime.acquireWorkers(.{ .capacity = capacity })) |lease| {
+                    self.owner_apply_control_lease = lease;
+                    owner_source.configureStandalonePointOpens(lease.io());
+                } else |err| switch (err) {
+                    // Preserve compatibility with deliberately tiny runtimes.
+                    error.WorkerCapacityExceeded => if (runtime.io()) |io| owner_source.configureStandalonePointOpens(io),
+                    else => return err,
+                }
             }
         }
         _ = self.read_source.withLocalReadSource(owner_source.readSource());
@@ -10427,7 +10443,7 @@ pub const DataServer = struct {
         // shard owns the entity table, then hand it to the write source(s) that
         // open managed DBs. Captures `read_source.source()` (ptr+vtable), so
         // later read-source mutations remain visible.
-        self.distributed_candidate_source = .{ .io = self.dataRaftIo(), .producer_options = .{ .ptr = self, .get = resolverAdjudicationOptions }, .reads = self.read_source.source(), .catalog_binding = .{ .ptr = self, .bind_fn = bindSystemCatalogTables } };
+        self.distributed_candidate_source = .{ .entity_embedder = .{ .ptr = self, .open = openResolverEmbedder }, .io = self.dataRaftIo(), .producer_options = .{ .ptr = self, .get = resolverAdjudicationOptions }, .reads = self.read_source.source(), .catalog_binding = .{ .ptr = self, .bind_fn = bindSystemCatalogTables } };
         const candidate_source = self.distributed_candidate_source.?.candidateSource();
         _ = self.write_source.withResolutionCandidateSource(candidate_source);
         if (self.data_raft_apply) |apply_sm| {
@@ -13640,6 +13656,22 @@ pub const DataServer = struct {
                 api_server_cfg.hot_standby_internal_executor = self.hot_standby_internal_server.?.operationExecutor();
             }
         }
+    }
+
+    fn openResolverEmbedder(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8) !antfly.inference.managed_embedder.ManagedEmbedder {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const bytes = try self.status_source.systemCatalog(a, .{}, .{ .resolver_catalog_read = .{ .table_name = table, .projection_names = &.{} } });
+        const page = try std.json.parseFromSliceLeaky(@import("../metadata/resolver_catalog_read.zig").Page, a, bytes, .{});
+        if (page.version != 1) return error.InvalidCatalogRecord;
+        return antfly.inference.managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(a, page.executionIndexes(), .{
+            .io = self.dataRaftIo(),
+            .antfly_provider = self.read_source.antfly_provider,
+            .inference_api_url = self.read_source.inference_api_url,
+            .inference_api_key = self.read_source.inference_api_key,
+            .secret_store = self.read_source.secret_store,
+            .inference_connections = if (self.api_server_cfg.node_config) |config| &config.connections else null,
+            .source_table = table,
+        });
     }
 
     fn resolverAdjudicationOptions(ptr: *anyopaque) @import("antfly_local_sources").asset_producer_runtime.Runtime.Options {
@@ -31843,6 +31875,11 @@ pub const DataServer = struct {
         // Metadata rechecks that barrier before proposing its first V19 report;
         // requiring prior activation here would prevent that first report.
         metadata_runtime_status_protocol.projectSourceAuthority(runtime_statuses, snapshot.status.runtime_status_protocol_ready_version);
+        metadata_runtime_status_protocol.projectGraphRelationDrops(
+            runtime_statuses,
+            snapshot.status.runtime_status_graph_relation_drops_supported,
+            snapshot.status.runtime_status_protocol_ready_version,
+        );
         overlayLiveRuntimeGroupFacts(group_statuses, runtime_statuses);
         try self.annotateLocalPlacementStatus(
             group_statuses,
@@ -32692,6 +32729,8 @@ pub const DataServer = struct {
     }
 
     fn publishQuePaxaSplitDestination(self: *DataServer, a: std.mem.Allocator, replica: anytype, owner: @import("../metadata/initial_placement.zig").SplitOwner, table: antfly.metadata.table_manager.TableRecord) !void {
+        // Control-only builds compile the mount down to a single unavailable
+        // error. Keep the linked-storage retry cases valid in both builds.
         replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (@as(anyerror, err)) {
             error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
             else => return err,
@@ -44722,6 +44761,7 @@ fn runtimeIndexStatusReportFromLocalIndex(
         .term_count = index.term_count,
         .edge_count = index.edge_count,
         .graph_counts_pending = index.graph_counts_pending,
+        .graph_relation_drops = index.graph_relation_drops,
         .node_count = index.node_count,
         .root_node = index.root_node,
         .publication_target_count = index.publication_target_count,
@@ -44738,6 +44778,8 @@ fn runtimeIndexStatusReportFromLocalIndex(
         .backfill_progress_millis = progressMillis(index.backfill_progress),
         .replay_applied_sequence = index.replay_applied_sequence,
         .replay_target_sequence = index.replay_target_sequence,
+        .capacity_blocked = index.capacity_blocked,
+        .floor_shortfall_bytes = index.floor_shortfall_bytes,
         .replay_catch_up_required = index.replay_catch_up_required,
         .dense_vector_projection_pending = index.dense_vector_projection_pending,
         .dense_native_storage_phase = index.dense_native_storage_phase,

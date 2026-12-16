@@ -1358,6 +1358,19 @@ pub const IndexLifecycleWorkClass = enum(u8) {
 };
 
 pub const RuntimeIndexStatusReport = struct {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            // Released sparse-report JSON readers reject unknown fields.
+            const is_graph_drops = comptime std.mem.eql(u8, name, "graph_relation_drops");
+            if (!is_graph_drops or self.graph_relation_drops.any()) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     name: []const u8 = "",
     kind: []const u8 = "",
     /// Stable error name for an index artifact that cannot be trusted or
@@ -1368,6 +1381,7 @@ pub const RuntimeIndexStatusReport = struct {
     term_count: u64 = 0,
     edge_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: index_repair_status.GraphRelationDrops = .{},
     node_count: u64 = 0,
     root_node: u64 = 0,
     /// Exact physical artifact cardinality for the reported incarnation.
@@ -1390,6 +1404,8 @@ pub const RuntimeIndexStatusReport = struct {
     backfill_progress_millis: u16 = 0,
     replay_applied_sequence: u64 = 0,
     replay_target_sequence: u64 = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
     dense_vector_projection_pending: bool = false,
     dense_native_storage_phase: DenseNativeStoragePhase = .legacy,
@@ -3130,6 +3146,7 @@ pub fn cloneRuntimeIndexStatusReport(alloc: std.mem.Allocator, record: RuntimeIn
         .term_count = record.term_count,
         .edge_count = record.edge_count,
         .graph_counts_pending = record.graph_counts_pending,
+        .graph_relation_drops = record.graph_relation_drops,
         .node_count = record.node_count,
         .root_node = record.root_node,
         .publication_target_count = record.publication_target_count,
@@ -3146,6 +3163,8 @@ pub fn cloneRuntimeIndexStatusReport(alloc: std.mem.Allocator, record: RuntimeIn
         .backfill_progress_millis = record.backfill_progress_millis,
         .replay_applied_sequence = record.replay_applied_sequence,
         .replay_target_sequence = record.replay_target_sequence,
+        .capacity_blocked = record.capacity_blocked,
+        .floor_shortfall_bytes = record.floor_shortfall_bytes,
         .replay_catch_up_required = record.replay_catch_up_required,
         .dense_vector_projection_pending = record.dense_vector_projection_pending,
         .dense_native_storage_phase = record.dense_native_storage_phase,

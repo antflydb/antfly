@@ -1,6 +1,6 @@
 import type React from "react";
+import type { PipelineStepStatus } from "@/lib/ask";
 import { cn } from "@/lib/utils";
-import type { PipelineStepStatus } from "./pipeline-types";
 
 interface PipelineEdgeProps {
   d: string;

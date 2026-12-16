@@ -26,6 +26,19 @@ const Provider = @import("lake_index_row_source.zig").Provider;
 const A = std.mem.Allocator;
 const Token = @import("antfly_cancellation").CancellationToken;
 const Ref = local.serverless_manifest_artifact_ref.ArtifactRef;
+
+// The source reservoir and completed projection both depend on the codec.
+// Keeping this in the receipt key lets older workers skip newer receipts.
+pub fn codecRecipe(recipe: [32]u8, bits: u8) [32]u8 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-lake-bulk-codec-v1");
+    hash.update(&recipe);
+    hash.update(&.{bits});
+    var result: [32]u8 = undefined;
+    hash.final(&result);
+    return result;
+}
+
 pub const Root = struct {
     version: u16 = 1,
     index_complete: bool = false,

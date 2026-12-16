@@ -14,6 +14,7 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
     from ..models.graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+    from ..models.graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
     from ..models.graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
     from ..models.graph_index_stats_promotion import GraphIndexStatsPromotion
     from ..models.graph_index_stats_resolution import GraphIndexStatsResolution
@@ -47,6 +48,9 @@ class GraphIndexStats:
             milestones (IndexMilestones | Unset):
             error (str | Unset): Error message if stats could not be retrieved
             total_edges (int | Unset): Total number of edges in the graph
+            dropped_relations (GraphIndexStatsDroppedRelations | Unset): Cumulative relation skips during materialization
+                since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation
+                counts once at its first failing endpoint.
             counts_pending (bool | Unset): True while ownership cleanup is pending on any observed shard. Counts are
                 physical upper bounds until cleanup completes; serving adjacency already enforces ownership.
             edge_types (GraphIndexStatsEdgeTypes | Unset): Count of edges per edge type
@@ -94,7 +98,11 @@ class GraphIndexStats:
             reported_groups (int | Unset):
             fresh_groups (int | Unset):
             stale_groups (int | Unset):
-            missing_groups (int | Unset):
+            recovering_groups (int | Unset): Expected local groups opening storage without an index report. Check
+                milestones.queryable.reached for index serving.
+            primary_readable_recovering_groups (int | Unset): Subset of recovering groups offering primary document lookup
+                subject to normal authorization and consistency checks.
+            missing_groups (int | Unset): Expected groups with neither an index report nor an observed local recovery.
             unknown_remote_groups (int | Unset):
             resolution (GraphIndexStatsResolution | Unset): Artifact resolution replay diagnostics.
             promotion (GraphIndexStatsPromotion | Unset): Artifact promotion replay diagnostics.
@@ -114,6 +122,7 @@ class GraphIndexStats:
     milestones: IndexMilestones | Unset = UNSET
     error: str | Unset = UNSET
     total_edges: int | Unset = UNSET
+    dropped_relations: GraphIndexStatsDroppedRelations | Unset = UNSET
     counts_pending: bool | Unset = UNSET
     edge_types: GraphIndexStatsEdgeTypes | Unset = UNSET
     rebuilding: bool | Unset = UNSET
@@ -154,6 +163,8 @@ class GraphIndexStats:
     reported_groups: int | Unset = UNSET
     fresh_groups: int | Unset = UNSET
     stale_groups: int | Unset = UNSET
+    recovering_groups: int | Unset = UNSET
+    primary_readable_recovering_groups: int | Unset = UNSET
     missing_groups: int | Unset = UNSET
     unknown_remote_groups: int | Unset = UNSET
     resolution: GraphIndexStatsResolution | Unset = UNSET
@@ -196,6 +207,10 @@ class GraphIndexStats:
         error = self.error
 
         total_edges = self.total_edges
+
+        dropped_relations: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.dropped_relations, Unset):
+            dropped_relations = self.dropped_relations.to_dict()
 
         counts_pending = self.counts_pending
 
@@ -287,6 +302,10 @@ class GraphIndexStats:
 
         stale_groups = self.stale_groups
 
+        recovering_groups = self.recovering_groups
+
+        primary_readable_recovering_groups = self.primary_readable_recovering_groups
+
         missing_groups = self.missing_groups
 
         unknown_remote_groups = self.unknown_remote_groups
@@ -332,6 +351,8 @@ class GraphIndexStats:
             field_dict["error"] = error
         if total_edges is not UNSET:
             field_dict["total_edges"] = total_edges
+        if dropped_relations is not UNSET:
+            field_dict["dropped_relations"] = dropped_relations
         if counts_pending is not UNSET:
             field_dict["counts_pending"] = counts_pending
         if edge_types is not UNSET:
@@ -412,6 +433,10 @@ class GraphIndexStats:
             field_dict["fresh_groups"] = fresh_groups
         if stale_groups is not UNSET:
             field_dict["stale_groups"] = stale_groups
+        if recovering_groups is not UNSET:
+            field_dict["recovering_groups"] = recovering_groups
+        if primary_readable_recovering_groups is not UNSET:
+            field_dict["primary_readable_recovering_groups"] = primary_readable_recovering_groups
         if missing_groups is not UNSET:
             field_dict["missing_groups"] = missing_groups
         if unknown_remote_groups is not UNSET:
@@ -431,6 +456,7 @@ class GraphIndexStats:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
         from ..models.graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+        from ..models.graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
         from ..models.graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
         from ..models.graph_index_stats_promotion import GraphIndexStatsPromotion
         from ..models.graph_index_stats_resolution import GraphIndexStatsResolution
@@ -485,6 +511,13 @@ class GraphIndexStats:
         error = d.pop("error", UNSET)
 
         total_edges = d.pop("total_edges", UNSET)
+
+        _dropped_relations = d.pop("dropped_relations", UNSET)
+        dropped_relations: GraphIndexStatsDroppedRelations | Unset
+        if isinstance(_dropped_relations, Unset):
+            dropped_relations = UNSET
+        else:
+            dropped_relations = GraphIndexStatsDroppedRelations.from_dict(_dropped_relations)
 
         counts_pending = d.pop("counts_pending", UNSET)
 
@@ -591,6 +624,10 @@ class GraphIndexStats:
 
         stale_groups = d.pop("stale_groups", UNSET)
 
+        recovering_groups = d.pop("recovering_groups", UNSET)
+
+        primary_readable_recovering_groups = d.pop("primary_readable_recovering_groups", UNSET)
+
         missing_groups = d.pop("missing_groups", UNSET)
 
         unknown_remote_groups = d.pop("unknown_remote_groups", UNSET)
@@ -634,6 +671,7 @@ class GraphIndexStats:
             milestones=milestones,
             error=error,
             total_edges=total_edges,
+            dropped_relations=dropped_relations,
             counts_pending=counts_pending,
             edge_types=edge_types,
             rebuilding=rebuilding,
@@ -674,6 +712,8 @@ class GraphIndexStats:
             reported_groups=reported_groups,
             fresh_groups=fresh_groups,
             stale_groups=stale_groups,
+            recovering_groups=recovering_groups,
+            primary_readable_recovering_groups=primary_readable_recovering_groups,
             missing_groups=missing_groups,
             unknown_remote_groups=unknown_remote_groups,
             resolution=resolution,

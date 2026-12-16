@@ -4,6 +4,8 @@ _arguments -s \
  '--after-context[after-context]:value:' \
  '--agent[agent]:value:(codex claude-code opencode)' \
  '--all-artifacts[all-artifacts]' \
+ '--allow-live[allow-live]' \
+ '--answer[answer]' \
  '--artifact[artifact]:value:' \
  '--ask[ask]:value:' \
  '--auto-hybrid-regex[auto-hybrid-regex]' \
@@ -19,8 +21,9 @@ _arguments -s \
  '--cache-ttl[cache-ttl]:value:' \
  '--cached-only[cached-only]' \
  '--case-sensitive[case-sensitive]' \
+ '--catalog[catalog]:value:_files' \
+ '--catalog-table[catalog-table]:value:' \
  '--chunk-lines[chunk-lines]:value:' \
- '--cloud-cli[cloud-cli]:value:_files' \
  '--color[color]:value:(auto always never ansi)' \
  '--colors[colors]:value:' \
  '--column[column]' \
@@ -32,6 +35,7 @@ _arguments -s \
  '--count-matches[count-matches]' \
  '--crlf[crlf]' \
  '--debug[debug]' \
+ '--decider[decider]:value:' \
  '--decision-batch-wait-ms[decision-batch-wait-ms]:value:' \
  '--decision-concurrency[decision-concurrency]:value:' \
  '--decision-context[decision-context]:value:(legacy shared-v1)' \
@@ -54,6 +58,7 @@ _arguments -s \
  '--fixed-strings[fixed-strings]' \
  '--follow[follow]' \
  '--generate[generate]:value:(man complete-bash complete-zsh complete-fish complete-powershell)' \
+ '--generator[generator]:value:' \
  '--glob[glob]:value:' \
  '--glob-case-insensitive[glob-case-insensitive]' \
  '--global[global]' \
@@ -154,6 +159,7 @@ _arguments -s \
  '--pre[pre]:value:_files' \
  '--pre-glob[pre-glob]:value:' \
  '--pretty[pretty]' \
+ '--profile[profile]:value:' \
  '--provider[provider]:value:(antfly openai local custom)' \
  '--query[query]:value:' \
  '--quiet[quiet]' \
@@ -164,17 +170,14 @@ _arguments -s \
  '--require-complete[require-complete]' \
  '--require-git[require-git]' \
  '--retries[retries]:value:' \
+ '--search[search]:value:' \
  '--search-zip[search-zip]' \
  '--smart-case[smart-case]' \
  '--sort[sort]:value:(none path modified accessed created)' \
  '--sort-files[sort-files]' \
  '--sortr[sortr]:value:(none path modified accessed created)' \
  '--source[source]:value:(all)' \
- '--source-catalog[source-catalog]:value:_files' \
- '--source-endpoint[source-endpoint]:value:' \
- '--source-list[source-list]' \
  '--source-principal[source-principal]:value:' \
- '--source-table[source-table]:value:' \
  '--stats[stats]' \
  '--stdin[stdin]' \
  '--stop-on-nonmatch[stop-on-nonmatch]' \
@@ -196,6 +199,7 @@ _arguments -s \
  '--unicode[unicode]' \
  '--unit[unit]:value:(line block)' \
  '--unrestricted[unrestricted]' \
+ '--url[url]:value:' \
  '--version[version]' \
  '--vimgrep[vimgrep]' \
  '--with-filename[with-filename]' \
@@ -207,4 +211,4 @@ _arguments -s \
  '--workspace-watch-limit[workspace-watch-limit]:value:' \
  '--workspace-watch-memory-limit[workspace-watch-memory-limit]:value:' \
  '--yes[yes]' \
- '1:command or pattern:(ask files auth doctor skill cache workspace)' '*:path:_files'
+ '1:command or pattern:(ask files auth sources doctor decision-doctor skill cache workspace)' '*:path:_files'

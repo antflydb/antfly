@@ -7017,6 +7017,7 @@ pub const MetadataAdminVoprSource = struct {
             .sql_native_index_outcome,
             .relation_description_mutate,
             .native_memory_create,
+            .native_memory_drop,
             .schema_validation_discover,
             .schema_validation_work,
             .schema_validation_prepare,

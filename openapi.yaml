@@ -16078,23 +16078,27 @@ paths:
 
         each source. A `diarize` target returns source-scoped `speaker_spans`
 
-        without ASR. On transcription outputs, `diarize: true` enables the same
+        (which may overlap) without ASR. On transcription outputs, a
 
-        source-scoped voice identities. Set `policy.audio_speaker_turns: true`
+        `diarization` object labels phrases with the same source-scoped
 
-        with a diarization-enabled boundary target to split audio at detected
+        speakers. Set `policy.audio_speaker_turns: true` with a
 
-        turns while respecting model limits. Speaker analysis runs before the
+        diarization-enabled boundary target to close audio or video windows
 
-        first chunk only as far as that chunk requires; matching outputs share
+        at speaker turns while respecting model limits. Speaker analysis runs
 
-        embeddings and timelines. Continuations reuse cached speaker state and
+        before the first chunk only as far as that chunk requires; matching
 
-        boundary directories, with durable checkpoints for recovery. Adding speaker
+        outputs share one timeline. Continuations reuse cached speaker state
 
-        annotations alone preserves parent IDs; enabling speaker boundaries
+        and boundary directories, with durable checkpoints for recovery.
 
-        binds the speaker model revision and settings into the plan.
+        Adding speaker annotations alone preserves parent IDs; enabling
+
+        speaker boundaries binds the diarizer revision and settings into the
+
+        plan.
 
 
         ## Models
@@ -18824,6 +18828,105 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/InstalledExtension'
+  /memory/v1/spaces/{space}/join:
+    post:
+      operationId: joinMemoryClaims
+      tags:
+        - memory
+      parameters:
+        - name: space
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Antfly-Database
+          in: header
+          schema:
+            type: string
+            default: default
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Namespace
+          in: header
+          schema:
+            type: string
+            default: public
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Memory-Branch
+          in: header
+          schema:
+            type: string
+            default: ''
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+      responses:
+        '200':
+          description: Accepted durable operation or requested memory result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryJoinResult'
+        '400':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '401':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '403':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '404':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '409':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '413':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '422':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '429':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '503':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryJoinRequest'
   /memory/v1/spaces:
     post:
       operationId: createMemorySpace
@@ -19031,6 +19134,111 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/MemorySpaceConfig'
+    delete:
+      operationId: deleteMemorySpace
+      tags:
+        - memory
+      parameters:
+        - name: space
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Antfly-Database
+          in: header
+          schema:
+            type: string
+            default: default
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Namespace
+          in: header
+          schema:
+            type: string
+            default: public
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Memory-Branch
+          in: header
+          schema:
+            type: string
+            default: ''
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            maxLength: 256
+          description: Stable per-principal operation key. Conflicting reuse returns 409.
+      responses:
+        '200':
+          description: Accepted durable operation or requested memory result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryDeleteSpaceResult'
+        '400':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '401':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '403':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '404':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '409':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '413':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '422':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '429':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '503':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryDeleteSpaceRequest'
     get:
       operationId: getMemorySpace
       tags:
@@ -23803,6 +24011,16 @@ paths:
             type: integer
             minimum: 1
             maximum: 256
+            x-go-type-skip-optional-pointer: false
+        - name: lifecycle
+          in: query
+          schema:
+            type: string
+            enum:
+              - active
+              - disputed
+              - superseded
+              - retracted
             x-go-type-skip-optional-pointer: false
         - name: subject
           in: query
@@ -29588,6 +29806,33 @@ components:
           description: Human-readable last extraction or materialization error summary, when available.
         reprocess:
           $ref: '#/components/schemas/DocumentArtifactReprocessStatus'
+        resolution:
+          type: object
+          description: Document-scoped resolver output when fetched by the configured resolution_artifact
+            name. Reprocessing this alias refreshes its source artifact.
+          properties:
+            config_generation:
+              type: integer
+            skipped_mentions:
+              type: integer
+            entities:
+              type: array
+              items:
+                type: object
+                properties:
+                  local_id:
+                    type: string
+                  decision:
+                    type: string
+                  confidence:
+                    type: number
+                  doc_ref:
+                    type: object
+                    properties:
+                      table:
+                        type: string
+                      key:
+                        type: string
         manifest_json:
           type: string
           description: Opaque JSON manifest for the artifact units and provenance. Present only for raw
@@ -33099,13 +33344,16 @@ components:
           type: string
           description: The extraction unit this chunk belongs to, e.g. `page:000003`.
         _speaker:
-          description: Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
-          oneOf:
-            - type: string
-              pattern: ^SPEAKER_[0-9]{1,3}$
-            - type: integer
-              minimum: 0
-              maximum: 254
+          description: The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it.
+          type: string
+          pattern: ^SPEAKER_[0-9]{1,3}$
+        _speakers:
+          description: Every diarized speaker heard in the chunk, ordered by speaking time.
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{1,3}$
     ExtractionUnitSeed:
       type: object
       additionalProperties: false
@@ -33285,13 +33533,16 @@ components:
           type: integer
           minimum: 0
         speaker:
-          description: '`SPEAKER_NN` or a speaker index.'
-          oneOf:
-            - type: string
-              pattern: ^SPEAKER_[0-9]{1,3}$
-            - type: integer
-              minimum: 0
-              maximum: 254
+          description: Dominant speaker of the span, `SPEAKER_NN`.
+          type: string
+          pattern: ^SPEAKER_[0-9]{1,3}$
+        speakers:
+          description: Every speaker heard during the span; more than one for overlapping speech.
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{1,3}$
     Transform:
       type: object
       required:
@@ -42498,6 +42749,12 @@ components:
                 - str
                 - list
               x-go-type-skip-optional-pointer: false
+            require_literal:
+              type: boolean
+              default: false
+              description: Only admit choices mentioned literally in the input for GLiNER boundary extraction.
+                Requires choices or enum.
+              x-go-type-skip-optional-pointer: false
             choices:
               type: array
               minItems: 2
@@ -44945,8 +45202,8 @@ components:
           type: integer
           minimum: 0
           maximum: 1000000
-          description: Number of tokens to overlap between consecutive chunks. Helps maintain context
-            across chunk boundaries. Only used by fixed-size chunkers.
+          description: Fixed text requests default to 50 tokens, or ten percent rounded down for targets
+            of 50 or less.
         min_chars:
           type: integer
           minimum: 0
@@ -44957,8 +45214,10 @@ components:
             filtering (default). Does not filter model-aware media windows or image/audio chunks.
         separator:
           type: string
-          description: Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size
-            chunkers.
+          description: Preferred split point. Short sections may share a chunk by default.
+        hard_separator:
+          type: boolean
+          description: Prevent packing and overlap across the separator in fixed text chunk requests.
     AudioChunkOptions:
       type: object
       description: Options specific to audio chunking.
@@ -45004,46 +45263,30 @@ components:
           default: false
           description: Return explicit per-chunk failures and gaps instead of aborting on the first non-retryable
             embedding failure.
-    ChunkDiarizationConfig:
+    DiarizationConfig:
       type: object
-      description: Source-wide online speaker clustering on a fixed 1.5 s grid with 3 s embedding windows.
-        Identities are stable within a source and recipe. Silence and ambiguous voices remain unassigned.
-        Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position
-        checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct
-        the required prefix deterministically.
+      additionalProperties: false
+      description: Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization).
+        Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00,
+        SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping
+        speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged
+        labels and speakers_saturated=true.
       properties:
         model:
           type: string
-          description: Speaker ONNX registry reference; defaults to 3D-Speaker CAM++. For kind=diarize
-            the target model selects the speaker model.
+          minLength: 1
+          description: Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+            For kind=diarize outputs the target model selects the diarizer.
         model_identity:
           type: string
           pattern: ^[0-9a-f]{64}$
-          description: Optional SHA-256 pin of the speaker ONNX file, including when paired with a transcription
-            model.
-        similarity_threshold:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.45
-        ambiguity_margin:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.03
-        min_rms:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.01
+          description: Optional SHA-256 pin of the diarization model revision.
         max_speakers:
           type: integer
           minimum: 1
-          maximum: 64
-          default: 64
+          maximum: 8
+          description: Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of
+            further voices is attributed to the existing speakers.
     ChunkOutputTarget:
       type: object
       required:
@@ -45105,15 +45348,12 @@ components:
           minimum: 1
         language:
           type: string
-        diarize:
-          type: boolean
-          default: false
-          description: Convenience option on transcription outputs; enables source-wide diarization with
-            the default speaker model.
         diarization:
-          description: Speaker settings for diarize or transcribe outputs; also accepted on the selected
-            audio embedding boundary with audio_speaker_turns=true.
-          $ref: '#/components/schemas/ChunkDiarizationConfig'
+          x-go-type-skip-optional-pointer: false
+          description: Speaker diarization for transcribe outputs, and settings for diarize outputs; also
+            accepted on the selected audio embedding boundary with audio_speaker_turns=true. Present (even
+            empty) enables diarization on a transcribe output.
+          $ref: '#/components/schemas/DiarizationConfig'
         top_k:
           type: integer
           minimum: 1
@@ -45200,10 +45440,11 @@ components:
         audio_speaker_turns:
           type: boolean
           default: false
-          description: Split audio chunks at detected speaker transitions, additionally respecting the
-            boundary model limits. Requires a diarization-enabled boundary target, zero overlap_ns and
-            zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis
-            runs even with execute=false because these boundaries depend on audio inference.
+          description: Close chunks at detected speaker transitions, within the boundary model's minimum
+            and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack);
+            silence between turns is not a transition. Requires a diarization-enabled boundary target,
+            zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan
+            identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
         audio_pause_ns:
           type: integer
           format: int64
@@ -46545,6 +46786,26 @@ components:
             additional reader calls per affected page. Requires visible marks separable by whitespace
             and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
             to disable. Changing this execution limit preserves published generations.
+    TranscriberDiarizationConfig:
+      type: object
+      additionalProperties: false
+      description: 'Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance,
+        at most 8, with overlapping speech reported. Present (even empty) enables it.'
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+        model_identity:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Optional SHA-256 pin of the diarization model revision.
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Speakers reported, at most the model's limit (8). Voices beyond the limit are left
+            unlabelled.
     TranscriberEnrichmentConfig:
       description: >-
         Speech-to-text provider for the `transcriber` enrichment shorthand.
@@ -46622,10 +46883,12 @@ components:
           description: Request timestamped transcript segments so chunks carry recording offsets. Providers
             without segment timing return plain text.
         diarization:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          default: false
-          description: Request speaker labels on transcript segments where the provider supports them.
+          x-go-type-skip-optional-pointer: false
+          description: 'Label transcript phrases with their speakers. Present (even empty) enables diarization:
+            locally with the Antfly diarizer whatever the recognizer, or by the provider where it supports
+            speakers. Chunks then carry _speaker when one person spoke and _speakers listing everyone
+            who did.'
+          $ref: '#/components/schemas/TranscriberDiarizationConfig'
         max_download_bytes:
           x-go-type-skip-optional-pointer: true
           type: integer
@@ -46775,13 +47038,13 @@ components:
             in generated artifact identity.
         transcriber:
           $ref: '#/components/schemas/TranscriberEnrichmentConfig'
-          description: 'Typed shorthand for a transcription asset enrichment. Only valid with kind=asset
+          description: Typed shorthand for a transcription asset enrichment. Only valid with kind=asset
             and without producer; Antfly expands it into a document_extraction producer whose audio route
             transcribes each recording with this speech-to-text provider. The produced units carry the
             transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that
-            consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases
-            also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type
-            defaults to application/json.'
+            consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization the phrases
+            also carry who spoke them; a chunk in which one person spoke emits _speaker, and every diarized
+            chunk emits _speakers listing everyone who spoke in it. content_type defaults to application/json.
     FullTextArtifactIndexSource:
       type: object
       additionalProperties: false
@@ -47222,7 +47485,8 @@ components:
           description: >
             RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created.
 
-            HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore
+            HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes
+            and use them to rescore
 
             candidates, which improves recall and reduces exact reranking at the cost of index size
 
@@ -47852,6 +48116,9 @@ components:
         reject it.
     ChoiceDecisionQuestion:
       type: object
+      description: GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION],
+        [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions.
+        Input text is unrestricted.
       additionalProperties: false
       required:
         - type
@@ -51098,7 +51365,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -51900,7 +52180,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -52121,6 +52414,24 @@ components:
           type: integer
           format: uint64
           description: Total number of edges in the graph
+        dropped_relations:
+          type: object
+          description: Cumulative relation skips during materialization since each shard opened its graph
+            index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at
+            its first failing endpoint.
+          properties:
+            unmatched:
+              type: integer
+              format: uint64
+              description: Endpoint has no matching mention or usable document reference.
+            ambiguous:
+              type: integer
+              format: uint64
+              description: Repeated mention text without a unique exact span match.
+            unresolved:
+              type: integer
+              format: uint64
+              description: Matched mention awaiting a canonical document identity.
         counts_pending:
           x-go-type-skip-optional-pointer: true
           type: boolean
@@ -52284,7 +52595,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -52609,7 +52933,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -59238,6 +59575,10 @@ components:
             index:
               type: integer
               description: Position of this chunk object in the response data array.
+            section_index:
+              type: integer
+              description: Zero-based separator section containing the start of a text chunk, including
+                empty sections.
     InferenceRerankRequest:
       type: object
       additionalProperties: false
@@ -59438,7 +59779,14 @@ components:
         speaker:
           type: string
           nullable: true
-          description: Speaker label when diarization was requested and established.
+          description: Dominant speaker of the segment when diarization was requested and established.
+        speakers:
+          type: array
+          nullable: true
+          items:
+            type: string
+          description: Every speaker heard during the segment when diarization was requested; more than
+            one for overlapping speech.
     InferenceAudioReadMetadata:
       type: object
       required:
@@ -59473,6 +59821,11 @@ components:
           nullable: true
           items:
             type: string
+        speakers_saturated:
+          type: boolean
+          nullable: true
+          description: Diarization used every speaker slot; the recording may hold more voices than the
+            diarizer separates (8), so some labels may be merged.
     InferenceReadRequest:
       type: object
       required:
@@ -59485,6 +59838,9 @@ components:
         - documents
         - audio
       properties:
+        metadata_only:
+          type: boolean
+          description: Return document source fingerprints and page counts without processing pages.
         model:
           type: string
           description: Explicit reader, ASR, audio-capable generator, named target, or composed document
@@ -60059,6 +60415,12 @@ components:
             type: string
           maxItems: 256
           description: Preferred spellings for names and terms the recognizer tends to miss.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label each segment with its speaker. Streaming dictation uses the 1.04 s low-latency
+            diarizer profile and sends labels only on finished segments, never revising them; a speaker
+            change closes the open segment. A single response uses the offline profile.
+          $ref: '#/components/schemas/DiarizationConfig'
         context:
           type: string
           maxLength: 4096
@@ -60122,8 +60484,14 @@ components:
           description: Word spans estimated inside the phrase by distributing its duration over word lengths.
         speaker:
           type: string
-          description: Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization
+          description: Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization
             or when the phrase had no usable audio.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during the phrase; more than one for overlapping speech. Absent
+            without diarization.
     InferenceDictationTranscript:
       type: object
       required:
@@ -60306,6 +60674,13 @@ components:
           minimum: 1
           maximum: 30000
           description: Continuous speech that forces a segment boundary. Default 25000.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label final events with their speaker using the 1.04 s low-latency diarizer profile.
+            Partial events carry no speaker; final events carry it once the diarizer has heard past the
+            segment end, and labels are never revised. A speaker change closes the open segment like silence
+            does.
+          $ref: '#/components/schemas/DiarizationConfig'
         emit_partials:
           type: boolean
           default: true
@@ -60446,6 +60821,15 @@ components:
           items:
             $ref: '#/components/schemas/InferenceDictationWord'
           description: Word spans on the session timeline. Empty for partial events.
+        speaker:
+          type: string
+          description: Dominant speaker of a final event when the session diarizes. Absent on partial
+            events.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during a final event; more than one for overlapping speech.
     InferenceTranscriptionStreamMessage:
       type: object
       description: >
@@ -64202,6 +64586,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -64581,6 +64967,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -64759,6 +65147,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -65963,6 +66353,10 @@ components:
                 - model
               default: explicit
               x-go-type-skip-optional-pointer: false
+            prefer_authority:
+              type: boolean
+              default: false
+              x-go-type-skip-optional-pointer: false
           additionalProperties: false
         intake_screening:
           $ref: '#/components/schemas/MemoryIntakeScreening'
@@ -66389,6 +66783,13 @@ components:
           default: null
           nullable: true
           x-go-type-skip-optional-pointer: false
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Application metadata. String, number and boolean values only, up to 4096 encoded
+            bytes per object.
+          default: null
+          nullable: true
       required:
         - id
       additionalProperties: false
@@ -66503,6 +66904,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -66543,6 +66946,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -66626,6 +67031,13 @@ components:
           default: null
           nullable: true
           x-go-type-skip-optional-pointer: false
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Application metadata. String, number and boolean values only, up to 4096 encoded
+            bytes per object.
+          default: null
+          nullable: true
       required:
         - id
         - subject
@@ -66637,6 +67049,15 @@ components:
     MemoryObservationRequest:
       type: object
       properties:
+        recorded_at:
+          type: integer
+          minimum: -9223372036854775808
+          maximum: 9223372036854775807
+          format: int64
+          x-go-type: int64
+          default: null
+          nullable: true
+          x-go-type-skip-optional-pointer: false
         scoped_evidence_ids:
           type: boolean
           default: false
@@ -66869,6 +67290,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -66927,6 +67350,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -66954,8 +67379,57 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MemoryAssertion'
-      required:
-        - assertions
+        append_support:
+          type: object
+          properties:
+            id:
+              type: string
+            expected_revision:
+              type: integer
+              minimum: 0
+              maximum: 18446744073709551615
+              format: uint64
+              x-go-type: uint64
+            evidence:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  span:
+                    type: object
+                    properties:
+                      start:
+                        type: integer
+                        minimum: 0
+                        maximum: 4294967295
+                        format: uint32
+                        x-go-type: uint32
+                      end:
+                        type: integer
+                        minimum: 0
+                        maximum: 4294967295
+                        format: uint32
+                        x-go-type: uint32
+                    required:
+                      - start
+                      - end
+                    additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
+                    default: null
+                    nullable: true
+                required:
+                  - id
+                additionalProperties: false
+          required:
+            - id
+            - expected_revision
+            - evidence
+          additionalProperties: false
+          default: null
+          nullable: true
       additionalProperties: false
     MemoryCorrection:
       type: object
@@ -67011,6 +67485,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -67066,6 +67542,16 @@ components:
     MemoryRecallRequest:
       type: object
       properties:
+        lifecycle:
+          type: string
+          enum:
+            - active
+            - disputed
+            - superseded
+            - retracted
+          default: null
+          nullable: true
+          x-go-type-skip-optional-pointer: false
         graph:
           type: object
           properties:
@@ -67504,6 +67990,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -67544,6 +68032,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -67627,6 +68117,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values only, up to 4096 encoded
+                bytes per object.
+              default: null
+              nullable: true
           required:
             - id
             - subject
@@ -67686,6 +68183,8 @@ components:
                           - start
                           - end
                         additionalProperties: false
+                        description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                          and the end is exclusive. Both must fall on code point boundaries.
                         default: null
                         nullable: true
                     required:
@@ -67881,6 +68380,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -68468,6 +68969,8 @@ components:
                               - start
                               - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text. The start is
+                              inclusive and the end is exclusive. Both must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -68511,6 +69014,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -68688,6 +69193,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -68759,6 +69266,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -68861,6 +69370,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -68973,6 +69484,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -69048,6 +69561,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -69356,6 +69871,13 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      metadata:
+                        type: object
+                        additionalProperties: true
+                        description: Application metadata. String, number and boolean values only, up
+                          to 4096 encoded bytes per object.
+                        default: null
+                        nullable: true
                     required:
                       - id
                     additionalProperties: false
@@ -69680,6 +70202,13 @@ components:
                               default: null
                               nullable: true
                               x-go-type-skip-optional-pointer: false
+                            metadata:
+                              type: object
+                              additionalProperties: true
+                              description: Application metadata. String, number and boolean values only,
+                                up to 4096 encoded bytes per object.
+                              default: null
+                              nullable: true
                           required:
                             - id
                           additionalProperties: false
@@ -69887,6 +70416,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -69927,6 +70458,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -70010,6 +70543,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values only, up to 4096 encoded
+                bytes per object.
+              default: null
+              nullable: true
           required:
             - id
             - subject
@@ -70126,6 +70666,8 @@ components:
                               - start
                               - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text. The start is
+                              inclusive and the end is exclusive. Both must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -70256,6 +70798,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -70296,6 +70840,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -70379,6 +70925,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values only, up to 4096 encoded
+                bytes per object.
+              default: null
+              nullable: true
           required:
             - id
             - subject
@@ -70481,6 +71034,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -70558,6 +71113,22 @@ components:
           items:
             type: object
             properties:
+              evidence_metadata:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    metadata:
+                      type: object
+                      additionalProperties: true
+                      description: Application metadata. String, number and boolean values only, up to
+                        4096 encoded bytes per object.
+                  required:
+                    - id
+                    - metadata
+                  additionalProperties: false
               memory:
                 type: object
                 properties:
@@ -70672,6 +71243,8 @@ components:
                                 - start
                                 - end
                               additionalProperties: false
+                              description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                is inclusive and the end is exclusive. Both must fall on code point boundaries.
                               default: null
                               nullable: true
                           required:
@@ -70712,6 +71285,9 @@ components:
                                       - start
                                       - end
                                     additionalProperties: false
+                                    description: Half-open UTF-8 byte offsets into evidence.text. The
+                                      start is inclusive and the end is exclusive. Both must fall on code
+                                      point boundaries.
                                     default: null
                                     nullable: true
                                 required:
@@ -70795,6 +71371,13 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      metadata:
+                        type: object
+                        additionalProperties: true
+                        description: Application metadata. String, number and boolean values only, up
+                          to 4096 encoded bytes per object.
+                        default: null
+                        nullable: true
                     required:
                       - id
                       - subject
@@ -70854,6 +71437,9 @@ components:
                                     - start
                                     - end
                                   additionalProperties: false
+                                  description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                    is inclusive and the end is exclusive. Both must fall on code point
+                                    boundaries.
                                   default: null
                                   nullable: true
                               required:
@@ -71044,6 +71630,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -71140,6 +71728,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -71252,6 +71842,8 @@ components:
                               - start
                               - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text. The start is
+                              inclusive and the end is exclusive. Both must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -71561,6 +72153,13 @@ components:
                               default: null
                               nullable: true
                               x-go-type-skip-optional-pointer: false
+                            metadata:
+                              type: object
+                              additionalProperties: true
+                              description: Application metadata. String, number and boolean values only,
+                                up to 4096 encoded bytes per object.
+                              default: null
+                              nullable: true
                           required:
                             - id
                           additionalProperties: false
@@ -71786,6 +72385,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -71826,6 +72427,9 @@ components:
                                   - start
                                   - end
                                 additionalProperties: false
+                                description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                  is inclusive and the end is exclusive. Both must fall on code point
+                                  boundaries.
                                 default: null
                                 nullable: true
                             required:
@@ -71909,6 +72513,13 @@ components:
                     default: null
                     nullable: true
                     x-go-type-skip-optional-pointer: false
+                  metadata:
+                    type: object
+                    additionalProperties: true
+                    description: Application metadata. String, number and boolean values only, up to 4096
+                      encoded bytes per object.
+                    default: null
+                    nullable: true
                 required:
                   - id
                   - subject
@@ -71968,6 +72579,8 @@ components:
                                 - start
                                 - end
                               additionalProperties: false
+                              description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                is inclusive and the end is exclusive. Both must fall on code point boundaries.
                               default: null
                               nullable: true
                           required:
@@ -72189,6 +72802,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -72337,6 +72952,10 @@ components:
                         - deterministic
                         - model
                       default: explicit
+                      x-go-type-skip-optional-pointer: false
+                    prefer_authority:
+                      type: boolean
+                      default: false
                       x-go-type-skip-optional-pointer: false
                   additionalProperties: false
                 intake_screening:
@@ -72711,6 +73330,10 @@ components:
                         - model
                       default: explicit
                       x-go-type-skip-optional-pointer: false
+                    prefer_authority:
+                      type: boolean
+                      default: false
+                      x-go-type-skip-optional-pointer: false
                   additionalProperties: false
                 intake_screening:
                   type: object
@@ -73029,6 +73652,46 @@ components:
               maximum: 9223372036854775807
               format: int64
               x-go-type: int64
+            recall_index:
+              type: object
+              properties:
+                ready:
+                  type: boolean
+                backfill_complete:
+                  type: boolean
+                pending_items:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+                blocked_items:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+                counts_truncated:
+                  type: boolean
+                last_progress_at:
+                  type: integer
+                  minimum: -9223372036854775808
+                  maximum: 9223372036854775807
+                  format: int64
+                  x-go-type: int64
+                  nullable: true
+                  x-go-type-skip-optional-pointer: false
+              required:
+                - ready
+                - backfill_complete
+                - pending_items
+                - blocked_items
+                - counts_truncated
+                - last_progress_at
+              additionalProperties: false
+              default: null
+              nullable: true
+              x-go-type-skip-optional-pointer: false
           required:
             - database
             - namespace
@@ -73584,6 +74247,71 @@ components:
         - revision
         - config_generation
       additionalProperties: false
+    MemoryJoinRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - table
+        - query
+      properties:
+        table:
+          type: string
+        query:
+          type: object
+          additionalProperties: true
+        graph:
+          type: string
+          description: Traversal name to join on node keys instead of hit IDs.
+        claims:
+          $ref: '#/components/schemas/MemoryRecallRequest'
+    MemoryJoinResult:
+      type: object
+      required:
+        - claims
+        - result
+        - matches
+      properties:
+        claims:
+          $ref: '#/components/schemas/MemoryRecordPage'
+        result:
+          type: object
+          additionalProperties: true
+        matches:
+          type: array
+          items:
+            type: object
+            required:
+              - row
+              - claim
+            properties:
+              row:
+                type: integer
+                minimum: 0
+              claim:
+                type: integer
+                minimum: 0
+    MemoryDeleteSpaceRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - expected_revision
+        - table_id
+      properties:
+        expected_revision:
+          type: integer
+          format: uint64
+          minimum: 1
+        table_id:
+          type: integer
+          format: uint64
+          minimum: 1
+    MemoryDeleteSpaceResult:
+      type: object
+      required:
+        - deleted
+      properties:
+        deleted:
+          type: boolean
     MemoryCreateSpaceRequest:
       type: object
       additionalProperties: false
@@ -73613,6 +74341,10 @@ components:
           type: string
         retryable:
           type: boolean
+        evidence_id:
+          type: string
+        detector:
+          type: string
     ChangefeedCursor:
       type: string
       pattern: ^[a-fA-F0-9]{64}$
@@ -74162,12 +74894,19 @@ components:
       description: Original-source coordinates; time intervals are half-open integer nanoseconds and text
         spans are UTF-8 byte offsets.
       properties:
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped speaker of a chunk made with audio_speaker_turns; omitted for unassigned
-            intervals.
+        speaker:
+          type: string
+          pattern: ^SPEAKER_[0-9]{2}$
+          description: The one source-scoped speaker heard in a chunk made with audio_speaker_turns; omitted
+            when nobody or several people spoke.
+        speakers:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{2}$
+          description: Every speaker heard in a chunk made with audio_speaker_turns, ordered by speaking
+            time.
         kind:
           type: string
           enum:
@@ -74289,6 +75028,8 @@ components:
       required:
         - start_ns
         - end_ns
+        - speaker
+      description: One continuous stretch of one speaker's speech. Spans of different speakers may overlap.
       properties:
         start_ns:
           type: integer
@@ -74296,12 +75037,10 @@ components:
         end_ns:
           type: integer
           format: int64
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped voice index in order of first appearance; absent for silence or ambiguous
-            audio.
+        speaker:
+          type: string
+          pattern: ^SPEAKER_[0-9]{2}$
+          description: Source-scoped speaker in order of first appearance.
     ChunkTranscriptSpan:
       type: object
       required:
@@ -74317,12 +75056,17 @@ components:
         end_ns:
           type: integer
           format: int64
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped when the output carries speaker_scope=source. Older receipts without
-            that marker use sub-window-local numbering.
+        speaker:
+          type: string
+          pattern: ^SPEAKER_[0-9]{2}$
+          description: Dominant source-scoped speaker of the phrase; absent when no speaker was established.
+        speakers:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{2}$
+          description: Every speaker heard during the phrase, more than one for overlapping speech.
     ChunkOutputLabel:
       type: object
       required:
@@ -74350,19 +75094,18 @@ components:
         speaker_model_revision:
           type: string
           pattern: ^[0-9a-f]{64}$
-          description: SHA-256 of the speaker ONNX bytes used for this output. Included in recipe identity
-            for diarization and paired transcription or embedding boundaries.
-        speaker_scope:
-          type: string
-          enum:
-            - source
-          description: Speaker indices are shared across all windows of this source and diarization recipe.
+          description: SHA-256 revision of the diarization model used for this output. Included in recipe
+            identity for diarization and paired transcription or embedding boundaries.
         speaker_spans:
           type: array
           items:
             $ref: '#/components/schemas/ChunkSpeakerSpan'
-          description: Timed voice annotations for kind=diarize, including unassigned intervals. No transcript
-            is required.
+          description: Speech of each speaker in this window for kind=diarize, ordered by start then speaker.
+            Spans may overlap; silence has no span. No transcript is required.
+        speakers_saturated:
+          type: boolean
+          description: Every speaker slot of the diarizer has been used in this source so far; the recording
+            may hold more voices than it can separate.
         name:
           type: string
         kind:
@@ -75155,13 +75898,33 @@ components:
       oneOf:
         - $ref: '#/components/schemas/InferenceDecideRequest'
         - $ref: '#/components/schemas/GeneratedDecideRequest'
+    AudioDiarizationOptions:
+      type: object
+      additionalProperties: false
+      description: 'Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance,
+        at most 8, with overlapping speech reported. Present (even empty) enables it.'
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+        model_identity:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Optional SHA-256 pin of the diarization model revision.
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Speakers reported, at most the model's limit (8). Voices beyond the limit are left
+            unlabelled.
     AudioReadOptions:
       type: object
       additionalProperties: false
       description: Recognition options, checked against every selected backend and fallback before inference.
         Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription
-        up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted
-        to satisfy an option.
+        up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole.
+        No backend is substituted to satisfy an option.
       properties:
         language:
           type: string
@@ -75175,11 +75938,12 @@ components:
           description: Request phrase timestamps in milliseconds relative to the original source recording.
             Defaults to false. Does not imply word alignment.
         diarization:
-          type: boolean
           x-go-type-skip-optional-pointer: false
-          description: Request speaker labels and temporal segments. Defaults to false. Whisper requires
-            the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp
-            decoding.
+          description: Request speaker labels (SPEAKER_00, ... in order of first appearance) from the
+            local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp
+            decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A
+            missing diarization model is an explicit error.
+          $ref: '#/components/schemas/AudioDiarizationOptions'
     DocumentSource:
       type: object
       additionalProperties: false

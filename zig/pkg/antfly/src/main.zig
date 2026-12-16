@@ -280,6 +280,10 @@ fn printUsage(argv0: []const u8) void {
         \\  restore        Restore tables from backup, including Lite *.aflite input
         \\  sync           Stage a complete one-way Lite replacement
         \\  storage        Manage table storage and recover vector blocks
+        \\  sources        Configure source inference
+        \\  secrets        Set an inference secret from stdin
+        \\  generators     Manage named source generators
+        \\  deciders       Manage named source deciders
         \\  connections    Manage provider connections (login, list, models, logout)
         \\  auth           Manage data-plane users, roles, permissions, row filters, and API keys
         \\  internal       Internal cluster management
@@ -287,6 +291,7 @@ fn printUsage(argv0: []const u8) void {
         \\  completion     Generate shell completions (bash, zsh, fish)
         \\
         \\client global options (before command or before its local options):
+        \\  --url <url>                  Server URL for client commands (overrides ANTFLY_URL)
         \\  --agent / --no-agent          Compact bounded JSON with completeness metadata
         \\  --fingerprint ordered|multiset     Compare complete received results (response-local)
         \\  --output auto|json|compact|table   Default: human tables; agent: compact envelope

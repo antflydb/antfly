@@ -9746,10 +9746,14 @@ pub fn decoderRuntimeConv1dF32Device(self: anytype, request: anytype) !?MetalTen
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.input.isDevice() or !request.weight.isDevice()) return null;
     if (request.batch == 0 or request.in_channels == 0 or request.out_channels == 0 or request.time_steps == 0 or request.kernel_size == 0 or request.stride == 0) return null;
-    const out_time = kernel_geometry.convolutionOutput(request.time_steps, request.kernel_size, request.stride, request.padding) catch return null;
+    const dilation: usize = if (@hasField(@TypeOf(request), "dilation")) request.dilation else 1;
+    const groups: usize = if (@hasField(@TypeOf(request), "groups")) request.groups else 1;
+    if (groups == 0 or dilation == 0 or request.in_channels % groups != 0 or request.out_channels % groups != 0) return null;
+    const out_time = kernel_geometry.convolutionOutputDilated(request.time_steps, request.kernel_size, request.stride, request.padding, dilation) catch return null;
     if (out_time == 0) return null;
+    const ic_per_group = request.in_channels / groups;
     if (request.input.elemCount() != request.batch * request.in_channels * request.time_steps) return null;
-    if (request.weight.elemCount() != request.out_channels * request.in_channels * request.kernel_size) return null;
+    if (request.weight.elemCount() != request.out_channels * ic_per_group * request.kernel_size) return null;
     const bias_tensor: ?MetalTensor = if (@hasField(@TypeOf(request), "bias")) request.bias else null;
     if (bias_tensor) |bias| {
         if (!bias.isDevice() or bias.elemCount() != request.out_channels) return null;
@@ -9773,6 +9777,8 @@ pub fn decoderRuntimeConv1dF32Device(self: anytype, request: anytype) !?MetalTen
         request.kernel_size,
         request.stride,
         request.padding,
+        dilation,
+        groups,
         out_time,
         if (bias_tensor != null) 1 else 0,
         output_device.deviceHandle(),
@@ -9787,8 +9793,11 @@ pub fn decoderRuntimeConv2dF32Device(self: anytype, request: anytype) !?MetalTen
     if (!request.input.isDevice() or !request.weight.isDevice()) return null;
     if (request.batch == 0 or request.in_channels == 0 or request.out_channels == 0 or request.height == 0 or request.width == 0 or request.kernel_h == 0 or request.kernel_w == 0 or request.stride_h == 0 or request.stride_w == 0 or request.groups == 0) return null;
     if (request.in_channels % request.groups != 0 or request.out_channels % request.groups != 0) return null;
-    const out_h = kernel_geometry.convolutionOutput(request.height, request.kernel_h, request.stride_h, request.padding_h) catch return null;
-    const out_w = kernel_geometry.convolutionOutput(request.width, request.kernel_w, request.stride_w, request.padding_w) catch return null;
+    const dilation_h: usize = if (@hasField(@TypeOf(request), "dilation_h")) request.dilation_h else 1;
+    const dilation_w: usize = if (@hasField(@TypeOf(request), "dilation_w")) request.dilation_w else 1;
+    if (dilation_h == 0 or dilation_w == 0) return null;
+    const out_h = kernel_geometry.convolutionOutputDilated(request.height, request.kernel_h, request.stride_h, request.padding_h, dilation_h) catch return null;
+    const out_w = kernel_geometry.convolutionOutputDilated(request.width, request.kernel_w, request.stride_w, request.padding_w, dilation_w) catch return null;
     if (out_h == 0 or out_w == 0) return null;
     const ic_per_group = request.in_channels / request.groups;
     if (request.input.elemCount() != request.batch * request.in_channels * request.height * request.width) return null;
@@ -9821,6 +9830,8 @@ pub fn decoderRuntimeConv2dF32Device(self: anytype, request: anytype) !?MetalTen
         request.padding_h,
         request.padding_w,
         request.groups,
+        dilation_h,
+        dilation_w,
         out_h,
         out_w,
         if (bias_tensor != null) 1 else 0,
@@ -14342,7 +14353,7 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "contiguous &= start == expected;"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, ".block_count = (uint32_t)needed_blocks"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const size_t block_table_bytes = needed_blocks * sizeof(uint32_t)"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg)"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const bool use_prefill_direct_kv = !use_ordered_query_pair && (use_prefill_hd512 || use_prefill_sg)"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(
         u8,
         source,
@@ -14424,7 +14435,7 @@ test "metal paged attention masks value rows without divergent branching" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    const masked_accumulation = "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f)";
+    const masked_accumulation = "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki - scratch_begin]) * p.v_row_stride]), 0.0f, weight == 0.0f)";
     // Both entry points instantiate the one original masked accumulation body.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, masked_accumulation));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>("));
@@ -14492,7 +14503,7 @@ test "metal Q4_0 MMV portfolio is Apple SIMD-group eligible, observable, and clo
     }) |environment_name| {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, environment_name));
     }
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const BOOL is_gemma4_ffn = runtime->apple_simdgroup_device"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const bool aligned_projection = runtime->apple_simdgroup_device"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "global_override != ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q4_0_mmv_workload_variant_overrides[workload]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_ATTENTION"));
@@ -15469,6 +15480,8 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 
 pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
+/// Apple MPS picks its internal contraction per GPU. Callers that reproduce
+/// MPS arithmetic exactly use this; schedule selection must not.
 pub fn isM4Max() bool {
     var name: [64]u8 = undefined;
     const len = antfly_metal_copy_device_name(&name, name.len);
@@ -23899,6 +23912,8 @@ pub extern fn antfly_metal_decode_runtime_conv1d_f32_device(
     kernel_size: usize,
     stride: usize,
     padding: usize,
+    dilation: usize,
+    groups: usize,
     out_time: usize,
     has_bias: u32,
     output_handle: ?*anyopaque,
@@ -23924,6 +23939,8 @@ pub extern fn antfly_metal_decode_runtime_conv2d_f32_device(
     padding_h: usize,
     padding_w: usize,
     groups: usize,
+    dilation_h: usize,
+    dilation_w: usize,
     out_h: usize,
     out_w: usize,
     has_bias: u32,

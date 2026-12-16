@@ -1995,7 +1995,10 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
         defer region.deinit();
         const scratch = region.allocator();
         const actor = try @import("../recovery/authorization_recovery.zig").actor(server, root.identity.*);
-        var source: Registry = .{ .server = server, .context = root.context, .actor = actor, .database_id = try databaseIdentity(root, scratch), .native_admin = try http.resourcePermissionCurrentlyAllowed(root.identity.*, .user, "*", .admin) };
+        // Native participant delivery uses the platform clock, including
+        // when the HTTP request has no durable connection to normalize it.
+        const context = try root.context.platformDeadline();
+        var source: Registry = .{ .server = server, .context = context, .actor = actor, .database_id = try databaseIdentity(root, scratch), .native_admin = try http.resourcePermissionCurrentlyAllowed(root.identity.*, .user, "*", .admin) };
         const cut = try source.snapshot(scratch, .{ .gid = command.gid });
         if (cut.records.len != 1) return error.SqlPreparedTransactionNotFound;
         var record = cut.records[0];
@@ -2013,13 +2016,13 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
         var transport: ParticipantTransport = undefined;
         transport.init(server) catch return error.SqlTransactionOutcomeUnknown;
         const time = @import("antfly_platform").time;
-        const deadline = root.context.deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s;
+        const deadline = context.deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s;
         source.context.deadline_ns = deadline;
+        source.context.deadline_io = null;
         transport.local_worker.recovery_deadline_ns = deadline;
         if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
         while (true) {
-            root.context.ensureActive() catch return error.SqlTransactionOutcomeUnknown;
-            if (time.monotonicNs() >= deadline) return error.SqlTransactionOutcomeUnknown;
+            source.context.ensureActive() catch return error.SqlTransactionOutcomeUnknown;
             const finished = pass: {
                 // Reclaim each pass's snapshots and transport allocations. A
                 // large lock set must not accumulate one arena per quantum.

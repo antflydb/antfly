@@ -1129,7 +1129,31 @@ test "system catalog table create preparation owns one validated request across 
 }
 
 pub fn createNativeMemory(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: Request) ![]u8 {
-    if (!context.setting_admin or request.mutation.kind != .table or request.mutation.action != .create) return error.Forbidden;
+    if (!context.setting_admin) return error.Forbidden;
+    try (@import("server_call.zig").Call{ .native_memory_create = request }).validateNativeMemoryMutation(context.native_service);
+    return mutateNativeMemory(svc, alloc, context, request);
+}
+
+pub fn dropNativeMemory(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, drop: @import("server_call.zig").NativeMemoryDrop) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try (@import("server_call.zig").Call{ .native_memory_drop = drop }).validateNativeMemoryMutation(context.native_service);
+    if (drop.prepare) {
+        try context.ensureActive();
+        const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.native_service_tables_version);
+        const mutation = drop.request.mutation;
+        const target: domain.Target = .{ .database = mutation.database, .namespace = mutation.namespace, .table = mutation.name };
+        try svc.ensureLinearizableReadWithContext(context);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const table = (try store.resolveSystemCatalogIdentity(alloc, svc.metadata_group_id, target)) orelse return error.TableNotFound;
+        defer table.deinit(alloc);
+        if (table.table_id != mutation.expected_resource_id.? or table.native_service != .memory) return error.CatalogGenerationChanged;
+        try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+        return alloc.dupe(u8, "null");
+    }
+    return mutateNativeMemory(svc, alloc, context, drop.request);
+}
+
+fn mutateNativeMemory(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: Request) ![]u8 {
     var admitted = context;
     admitted.native_service = .memory;
     var owned = request;
@@ -3716,6 +3740,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_sequence_counter_outcome,
         => callSqlSequence(svc, alloc, context, input),
         .native_memory_create => |request| createNativeMemory(svc, alloc, context, request),
+        .native_memory_drop => |drop| dropNativeMemory(svc, alloc, context, drop),
         .mutate => |request| mutate(svc, alloc, context, request),
     };
 }

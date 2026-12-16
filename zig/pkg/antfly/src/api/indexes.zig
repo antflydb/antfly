@@ -1304,12 +1304,54 @@ pub fn expectedTableGroupIds(
     return group_ids;
 }
 
+test "query joins cold owner recovery and reads status without inheriting cached queryability" {
+    const a = std.testing.allocator;
+    const table = metadata_table_manager.TableRecord{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" };
+    var indexes = [_]db_mod.types.DBIndexStats{.{ .name = "dense", .kind = .dense_vector }};
+    var reports = [_]runtime_status.LocalTableRuntimeStatus{.{
+        .group_id = 2,
+        .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+        .stats = .{ .indexes = &indexes },
+    }};
+    const statuses = runtime_status.LocalTableRuntimeStatuses{
+        .items = &reports,
+        .opening = .{ .slots = .{
+            .{ .id = 2, .primary_readable = false },
+            .{ .id = 4, .primary_readable = true },
+        } },
+    };
+    const Response = struct {
+        status: struct {
+            reported_groups: usize,
+            recovering_groups: usize,
+            primary_readable_recovering_groups: usize,
+            missing_groups: usize,
+            milestones: struct { queryable: struct { reached: bool } },
+        },
+    };
+    // Group 6 is genuinely missing. A topology change removing 4 must
+    // immediately stop counting its primary even if its lease has not drained.
+    for ([_][]const u64{ &.{ 2, 6 }, &.{ 2, 4, 6 } }, 0..) |ids, i| {
+        const encoded = (try encodeSingleIndexForTableWithTopology(a, &table, "dense", ids, &statuses)).?;
+        defer a.free(encoded);
+        var parsed = try std.json.parseFromSlice(Response, a, encoded, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const status = parsed.value.status;
+        try std.testing.expectEqual(0, status.reported_groups);
+        try std.testing.expectEqual(1 + i, status.recovering_groups);
+        try std.testing.expectEqual(i, status.primary_readable_recovering_groups);
+        try std.testing.expectEqual(1, status.missing_groups);
+        try std.testing.expect(!status.milestones.queryable.reached);
+    }
+}
+
 const RuntimeStatusLookup = struct {
     const IndexMap = std.StringHashMapUnmanaged(*const db_mod.types.DBIndexStats);
 
     alloc: std.mem.Allocator,
     expected_group_indexes: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     runtime_indexes: []IndexMap = &.{},
+    opening: runtime_status.OpeningGroups = .{},
 
     fn init(
         alloc: std.mem.Allocator,
@@ -1323,11 +1365,16 @@ const RuntimeStatusLookup = struct {
             lookup.expected_group_indexes.putAssumeCapacity(group_id, i);
         }
 
+        if (local_statuses) |runtime| lookup.opening = runtime.opening;
         const statuses = if (local_statuses) |runtime| runtime.items else &.{};
         if (statuses.len == 0) return lookup;
         lookup.runtime_indexes = try alloc.alloc(IndexMap, statuses.len);
         @memset(lookup.runtime_indexes, .empty);
         for (statuses, 0..) |*status, runtime_index| {
+            // A recovering local owner cannot inherit the previous owner's
+            // cached queryability. A currently reporting remote owner still
+            // supplies its own independent runtime facts.
+            if (lookup.opening.find(status.group_id) != null and status.metadata.source != .remote_store) continue;
             const map = &lookup.runtime_indexes[runtime_index];
             try map.ensureTotalCapacity(alloc, @intCast(status.stats.indexes.len));
             for (status.stats.indexes) |*item| map.putAssumeCapacity(item.name, item);
@@ -1968,10 +2015,11 @@ fn appendIndexRuntimeStatus(
             }
         }
         if (expected_group_ids.len > 0) {
-            var missing = missingAggregateIndexStatus(1);
-            canonicalizeConfiguredSourceReplay(&missing, configured_sources);
             for (expected_group_ids, 0..) |group_id, i| {
                 if (emitted_expected[i]) continue;
+                var missing = missingAggregateIndexStatus(1);
+                canonicalizeConfiguredSourceReplay(&missing, configured_sources);
+                if (status_lookup.opening.find(group_id)) |opening| recordOpening(&missing, opening);
                 if (emitted) try out.append(alloc, ',');
                 emitted = true;
                 const key = try std.fmt.allocPrint(alloc, "{d}", .{group_id});
@@ -1999,6 +2047,17 @@ fn appendIndexRuntimeStatus(
         try appendMinimalIndexRuntimeStatus(alloc, out, index_type, configured_sources);
         return;
     };
+    for (status_lookup.opening.slots) |slot| {
+        const opening = slot orelse continue;
+        if (status_lookup.expectedGroupIndex(expected_group_ids, opening.id) == null) continue;
+        if (local_statuses) |runtime| {
+            const reported = for (runtime.items, 0..) |entry, i| {
+                if (entry.group_id == opening.id and status_lookup.findIndex(i, index_name) != null and runtime_status.statusHasRuntimeFacts(entry)) break true;
+            } else false;
+            if (reported) continue;
+        }
+        recordOpening(&item, opening);
+    }
     canonicalizeConfiguredSourceReplay(&item, configured_sources);
     try appendSingleIndexRuntimeStatusWithGraphMetricRuntime(alloc, out, index_type, item, item.table_doc_count, embeddings_coverage_policy, embeddings_sparse, coverage_generation, coverage_config_hash, item.async_indexing, if (index_type == .embeddings) item.enrichment else null, item.graph_metric_runtime, item.resolution, item.promotion, item.resolver_replay, null, item.runtime_present);
 }
@@ -2273,6 +2332,7 @@ const AggregatedIndexStatus = struct {
     edge_count: u64 = 0,
     node_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: index_repair_status.GraphRelationDrops = .{},
     root_node: u64 = 0,
     publication_target_count: u64 = 0,
     publication_target_ready: bool = false,
@@ -2294,6 +2354,8 @@ const AggregatedIndexStatus = struct {
     replay_target_sequence: u64 = 0,
     source_replay: [64]db_mod.types.IndexSourceReplayStatus = @as([64]db_mod.types.IndexSourceReplayStatus, @splat(.{ .artifact_name = "" })),
     source_replay_count: usize = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
     // All observed physical consumers retain their own checkpoint fence;
     // shard-wide producer telemetry cannot establish this proof.
@@ -2319,6 +2381,8 @@ const AggregatedIndexStatus = struct {
     target_observation_group_count: u64 = 0,
     stale_group_count: u64 = 0,
     missing_group_count: u64 = 0,
+    recovering_group_count: u64 = 0,
+    primary_readable_recovering_group_count: u64 = 0,
     remote_unknown_group_count: u64 = 0,
     unknown_group_count: u64 = 0,
     runtime_present: bool = false,
@@ -2398,6 +2462,14 @@ fn expectedGroupIndex(expected_group_ids: []const u64, group_id: u64) ?usize {
 fn expectedGroupAllowsStatus(expected_group_ids: []const u64, group_id: u64) bool {
     if (expected_group_ids.len == 0) return true;
     return expectedGroupIndex(expected_group_ids, group_id) != null;
+}
+
+// Keep missing_group_count as the conservative internal coverage deficit.
+// Splitting its public explanation must never upgrade readiness.
+fn recordOpening(item: *AggregatedIndexStatus, opening: runtime_status.OpeningGroups.Group) void {
+    if (item.recovering_group_count >= item.missing_group_count) return;
+    item.recovering_group_count += 1;
+    if (opening.primary_readable) item.primary_readable_recovering_group_count += 1;
 }
 
 fn missingAggregateIndexStatus(expected_group_count: usize) AggregatedIndexStatus {
@@ -2883,6 +2955,7 @@ fn aggregateIndexStatusIndexed(
         aggregate.doc_count += item.doc_count;
         aggregate.term_count += item.term_count;
         aggregate.edge_count += item.edge_count;
+        aggregate.graph_relation_drops.add(item.graph_relation_drops);
         aggregate.graph_counts_pending = aggregate.graph_counts_pending or item.graph_counts_pending;
         aggregate.node_count += item.node_count;
         aggregate.root_node = if (materialization_count == 1) item.root_node else 0;
@@ -2904,6 +2977,10 @@ fn aggregateIndexStatusIndexed(
         aggregate.replay_applied_sequence += public_item.replay_applied_sequence;
         aggregate.replay_target_sequence += public_item.replay_target_sequence;
         for (public_item.source_replay) |source| accumulateSourceReplayStatus(&aggregate, source);
+        if (item.capacity_blocked) {
+            aggregate.capacity_blocked = true;
+            if (item.floor_shortfall_bytes) |n| aggregate.floor_shortfall_bytes = @max(aggregate.floor_shortfall_bytes orelse 0, n);
+        }
         if (public_item.replay_catch_up_required) aggregate.replay_catch_up_required = true;
         if (item.enrichment_failed) aggregate.enrichment_failed = true;
         if (item.repair_degraded) aggregate.repair_degraded = true;
@@ -3609,8 +3686,10 @@ fn appendCoverageIncompleteReasons(
     if (!runtime_present) reasons.insert(.runtime_unavailable);
     if (runtime_present and !authority.convergence_authoritative)
         reasons.insert(.target_observation);
-    if (@hasField(Item, "missing_group_count") and item.missing_group_count > 0)
-        reasons.insert(.missing_group);
+    if (@hasField(Item, "missing_group_count")) {
+        if (item.missing_group_count > item.recovering_group_count) reasons.insert(.missing_group);
+        if (item.recovering_group_count != 0) reasons.insert(.runtime_unavailable);
+    }
     if ((@hasField(Item, "unknown_group_count") and item.unknown_group_count > 0) or
         (metadata != null and metadata.?.freshness == .unknown))
         reasons.insert(.unknown_group);
@@ -4068,12 +4147,12 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         (if (readiness_enrichment) |stats| stats.worker_failed else false);
     const terminal_load_failure = load_error != null and raw_load_error_matches_desired_incarnation;
     // Progress is a completion fraction, not merely a pulse from an active
-    // worker. Full-text runtime snapshots can legitimately retain their last
+    // worker. Graph and full-text snapshots can retain their last
     // cursor value after the worker settles; once the exact incarnation is
     // authoritative and every lifecycle fence is clear, expose the completed
     // state as 1.0. This keeps `ready`, indexed cardinality, and progress
     // mutually consistent for CLI/UI consumers.
-    if (index_type == .full_text and
+    if ((index_type == .full_text or (index_type == .graph and !item.graph_counts_pending)) and
         readiness_observation.completionFencesClear() and
         !backfill_active and
         !replay_catch_up_required and
@@ -4107,6 +4186,13 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
             try out.appendSlice(alloc, if (item.graph_counts_pending) "true" else "false");
             try out.appendSlice(alloc, ",\"total_edges\":");
             try appendIntValue(alloc, out, visible_edge_count);
+            try out.appendSlice(alloc, ",\"dropped_relations\":{\"unmatched\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.unmatched);
+            try out.appendSlice(alloc, ",\"ambiguous\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.ambiguous);
+            try out.appendSlice(alloc, ",\"unresolved\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.unresolved);
+            try out.append(alloc, '}');
         },
     }
     if (index_type == .embeddings) {
@@ -4118,6 +4204,14 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     try out.append(alloc, ',');
     try appendJsonString(alloc, out, "backfill_active");
     try out.appendSlice(alloc, if (backfill_active) ":true" else ":false");
+    if (@hasField(@TypeOf(item), "capacity_blocked") and item.capacity_blocked) {
+        try out.appendSlice(alloc, ",\"blocked_reason\":\"CapacityUnavailable\"");
+        if (item.floor_shortfall_bytes) |n| {
+            const amount = try std.fmt.allocPrint(alloc, ",\"floor_shortfall_bytes\":{d}", .{n});
+            defer alloc.free(amount);
+            try out.appendSlice(alloc, amount);
+        }
+    }
     try out.appendSlice(alloc, ",\"backfill_progress\":");
     const progress = try std.fmt.allocPrint(alloc, "{d:.3}", .{backfill_progress});
     defer alloc.free(progress);
@@ -4449,7 +4543,11 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         try out.appendSlice(alloc, ",\"stale_groups\":");
         try appendIntValue(alloc, out, item.stale_group_count);
         try out.appendSlice(alloc, ",\"missing_groups\":");
-        try appendIntValue(alloc, out, item.missing_group_count);
+        try appendIntValue(alloc, out, item.missing_group_count - item.recovering_group_count);
+        try out.appendSlice(alloc, ",\"recovering_groups\":");
+        try appendIntValue(alloc, out, item.recovering_group_count);
+        try out.appendSlice(alloc, ",\"primary_readable_recovering_groups\":");
+        try appendIntValue(alloc, out, item.primary_readable_recovering_group_count);
         try out.appendSlice(alloc, ",\"unknown_remote_groups\":");
         try appendIntValue(alloc, out, item.remote_unknown_group_count);
     }
@@ -8248,7 +8346,7 @@ fn consumerTests() type {
             try expectCreatedObjectAllowlistCovers(chunking_api_openapi.MediaChunkPolicy, .chunker_policy);
             try expectCreatedObjectAllowlistCovers(chunking_api_openapi.ChunkOutputs, .chunker_outputs);
             try expectCreatedObjectAllowlistCovers(chunking_api_openapi.ChunkOutputTarget, .chunker_output_target);
-            try expectCreatedObjectAllowlistCovers(chunking_api_openapi.ChunkDiarizationConfig, .chunker_diarization);
+            try expectCreatedObjectAllowlistCovers(chunking_api_openapi.DiarizationConfig, .chunker_diarization);
             // Inline skip-window items are generated as std.json.Value. Their
             // closed projection is exercised through the response encoder below.
             try expectCreatedObjectAllowlistCovers(indexes_openapi.IndexExecutionConfig, .index_execution);
@@ -8321,7 +8419,7 @@ fn consumerTests() type {
         test "public index config encoders preserve named media outputs with closed nested schemas" {
             const a = std.testing.allocator;
             const config =
-                \\{"type":"embeddings","dimension":2,"chunker":{"provider":"antfly","model":"model-aware","outputs":{"boundary_model":"embedding","api_key":"private-root","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT","settings":{"token":"private-settings"}},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarize":true,"api_key":"private-target"},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295,"client_value":"private-window"}]},{"name":"speakers","kind":"diarize","model":"speaker","diarization":{"model":"speaker","model_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","similarity_threshold":0.45,"ambiguity_margin":0.03,"min_rms":0.01,"max_speakers":4,"api_key":"private-key","settings":{"secret":"private-setting"}}}]}}}
+                \\{"type":"embeddings","dimension":2,"chunker":{"provider":"antfly","model":"model-aware","outputs":{"boundary_model":"embedding","api_key":"private-root","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT","settings":{"token":"private-settings"}},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarization":{},"api_key":"private-target"},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295,"client_value":"private-window"}]},{"name":"speakers","kind":"diarize","model":"speaker","diarization":{"model":"speaker","model_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","max_speakers":4,"api_key":"private-key","settings":{"secret":"private-setting"}}}]}}}
             ;
             const encoded = try encodeCreatedIndexConfig(a, "media", config);
             defer a.free(encoded);
@@ -8331,12 +8429,15 @@ fn consumerTests() type {
             const actual = try std.json.Stringify.valueAlloc(a, outputs, .{});
             defer a.free(actual);
             try ant_json.testing.expectEqualJsonText(a,
-                \\{"boundary_model":"embedding","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT"},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarize":true},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295}]},{"name":"speakers","kind":"diarize","model":"speaker","diarization":{"model":"speaker","model_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","similarity_threshold":0.45,"ambiguity_margin":0.03,"min_rms":0.01,"max_speakers":4}}]}
+                \\{"boundary_model":"embedding","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT"},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarization":{}},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295}]},{"name":"speakers","kind":"diarize","model":"speaker","diarization":{"model":"speaker","model_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","max_speakers":4}}]}
             , actual);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "private-") == null);
             // The optional nested model has no minLength in the public schema.
             try std.testing.expect(public_index_contract.createdFieldValueMatches(.chunker_diarization, "model", .{ .string = "" }));
             try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_diarization, "max_speakers", .{ .integer = 0 }));
+            try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_diarization, "max_speakers", .{ .integer = 9 }));
+            // The `diarize: bool` shorthand and the CAM++ fields are gone.
+            try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_output_target, "diarize", .{ .bool = true }));
             try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_diarization, "similarity_threshold", .{ .float = 1.1 }));
 
             // A persisted malformed required target cannot become a partial
@@ -9197,6 +9298,7 @@ fn consumerTests() type {
                 .name = try alloc.dupe(u8, "graph_idx"),
                 .kind = .graph,
                 .edge_count = 12,
+                .graph_relation_drops = .{ .unmatched = 1, .ambiguous = 2, .unresolved = 3 },
                 .node_count = 7,
                 .doc_count = 7,
                 .algebraic_graph_traversal_attempt_count = 3,
@@ -9237,6 +9339,7 @@ fn consumerTests() type {
             const encoded = (try encodeSingleIndex(alloc, &snapshot, "docs", "graph_idx", &local_status)).?;
             defer alloc.free(encoded);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"total_edges\":12") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "\"dropped_relations\":{\"unmatched\":1,\"ambiguous\":2,\"unresolved\":3}") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"algebraic_graph\":{\"traversal\":{\"attempted\":3,\"proven\":2,\"rejected\":1,\"fallback\":4,\"result_nodes\":9}}") != null);
         }
 

@@ -3877,6 +3877,32 @@ components:
           description: Human-readable last extraction or materialization error summary, when available.
         reprocess:
           $ref: "#/components/schemas/DocumentArtifactReprocessStatus"
+        resolution:
+          type: object
+          description: Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
+          properties:
+            config_generation:
+              type: integer
+            skipped_mentions:
+              type: integer
+            entities:
+              type: array
+              items:
+                type: object
+                properties:
+                  local_id:
+                    type: string
+                  decision:
+                    type: string
+                  confidence:
+                    type: number
+                  doc_ref:
+                    type: object
+                    properties:
+                      table:
+                        type: string
+                      key:
+                        type: string
         manifest_json:
           type: string
           description: "Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it."
@@ -6943,13 +6969,16 @@ components:
           type: string
           description: The extraction unit this chunk belongs to, e.g. `page:000003`.
         _speaker:
-          description: Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
-          oneOf:
-            - type: string
-              pattern: "^SPEAKER_[0-9]{1,3}$"
-            - type: integer
-              minimum: 0
-              maximum: 254
+          description: The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it.
+          type: string
+          pattern: "^SPEAKER_[0-9]{1,3}$"
+        _speakers:
+          description: Every diarized speaker heard in the chunk, ordered by speaking time.
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: "^SPEAKER_[0-9]{1,3}$"
     ExtractionUnitSeed:
       type: object
       additionalProperties: false
@@ -7099,13 +7128,16 @@ components:
           type: integer
           minimum: 0
         speaker:
-          description: "`SPEAKER_NN` or a speaker index."
-          oneOf:
-            - type: string
-              pattern: "^SPEAKER_[0-9]{1,3}$"
-            - type: integer
-              minimum: 0
-              maximum: 254
+          description: "Dominant speaker of the span, `SPEAKER_NN`."
+          type: string
+          pattern: "^SPEAKER_[0-9]{1,3}$"
+        speakers:
+          description: "Every speaker heard during the span; more than one for overlapping speech."
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: "^SPEAKER_[0-9]{1,3}$"
     Transform:
       type: object
       required:

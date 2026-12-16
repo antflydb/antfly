@@ -72,6 +72,7 @@ class Run(TypedDict):
     outcome: Literal["unknown", "success", "partial", "failed"]
     authoritative: bool
     created_at: int
+    retry_at: NotRequired[int]
     finished_at: NotRequired[int]
     code: NotRequired[str]
     operation: NotRequired[Literal["sync", "purge"]]

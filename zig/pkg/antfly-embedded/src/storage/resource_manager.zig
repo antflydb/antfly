@@ -585,6 +585,7 @@ pub const DenseSearchAdmissionStats = struct {
 pub const DenseSearchCancellation = admission.Cancellation;
 
 pub const DenseSearchAdmissionLease = struct {
+    queue_ns: u64 = 0,
     manager: ?*ResourceManager = null,
     bytes: u64 = 0,
 
@@ -596,6 +597,7 @@ pub const DenseSearchAdmissionLease = struct {
 };
 
 const DenseSearchWaiterPayload = struct {
+    queue_ns: u64 = 0,
     bytes: u64,
     enqueued_ns: u64,
 };
@@ -663,6 +665,7 @@ pub const CapacityDomainStats = struct {
     last_available_bytes: ?u64 = null,
     last_capacity_bytes: ?u64 = null,
     last_safety_floor_bytes: u64 = 0,
+    floor_shortfall_bytes: ?u64 = null,
     last_observed_at_ns: u64 = 0,
 };
 
@@ -1137,6 +1140,7 @@ pub const ResourceManager = struct {
     dense_driver_admission: DenseWorkAdmission.Queue = .{},
     dense_aggregate_admission: bool = false,
     dense_phase_admission: bool = false,
+    dense_adjacent_leaf_reads: bool = false,
     dense_scan_prediction: bool = false,
     dense_fused_no_copy: bool = false,
     dense_angular_bounds: bool = false,
@@ -1249,6 +1253,7 @@ pub const ResourceManager = struct {
             .dense_configured_bulk_build = dense_perf.enabled("ANTFLY_EXPERIMENT_CONFIGURED_BULK_BUILD"),
             .dense_unified_fetch = dense_perf.enabled("ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH"),
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
+            .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
             .dense_scan_prediction = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_PREDICTION"),
             .dense_fused_no_copy = dense_perf.enabled("ANTFLY_EXPERIMENT_FUSED_NO_COPY"),
@@ -1714,7 +1719,8 @@ pub const ResourceManager = struct {
             const waiter = self.dense_search_waiters.pop().?;
             self.dense_search_queued_queries -|= 1;
             self.noteDenseSearchGrantLocked(waiter.payload.bytes);
-            self.dense_search_wait_ns +|= platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
+            waiter.payload.queue_ns = platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
+            self.dense_search_wait_ns +|= waiter.payload.queue_ns;
             waiter.handoff.publish();
         }
     }
@@ -1777,7 +1783,7 @@ pub const ResourceManager = struct {
             self.cancelDenseSearchWaiter(&waiter);
             return err;
         };
-        return .{ .manager = self, .bytes = bytes };
+        return .{ .manager = self, .bytes = bytes, .queue_ns = waiter.payload.queue_ns };
     }
 
     fn releaseDenseSearchBandwidth(self: *ResourceManager, bytes: u64) void {
@@ -2174,6 +2180,17 @@ pub const ResourceManager = struct {
         return out;
     }
 
+    /// Attribute the deficit to an index only when the volume is unambiguous.
+    pub fn singleDomainFloorShortfall(self: *ResourceManager) ?u64 {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.capacity_domains.count() != 1) return null;
+        var it = self.capacity_domains.valueIterator();
+        const domain = it.next().?;
+        const free = domain.last_available_bytes orelse return null;
+        return (domain.last_safety_floor_bytes +| domain.reserved_bytes) -| free;
+    }
+
     pub fn capacityDomainStats(self: *ResourceManager, alloc: std.mem.Allocator) ![]CapacityDomainStats {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
@@ -2193,6 +2210,7 @@ pub const ResourceManager = struct {
                 .last_available_bytes = domain.last_available_bytes,
                 .last_capacity_bytes = domain.last_capacity_bytes,
                 .last_safety_floor_bytes = domain.last_safety_floor_bytes,
+                .floor_shortfall_bytes = if (domain.last_available_bytes) |free| (domain.last_safety_floor_bytes +| domain.reserved_bytes) -| free else null,
                 .last_observed_at_ns = domain.last_observed_at_ns,
             };
         }
@@ -5005,16 +5023,19 @@ test "dense search bandwidth admission is FIFO and work weighted" {
     var manager = ResourceManager.init(.{ .dense_search_bandwidth_capacity_bytes = 10 });
     defer manager.deinit(std.testing.allocator);
     var first = try manager.acquireDenseSearchBandwidth(7, null, null);
+    try std.testing.expectEqual(@as(u64, 0), first.queue_ns);
 
     const State = struct {
         manager: *ResourceManager,
         bytes: u64,
         order_counter: *std.atomic.Value(u32),
+        queue_ns: u64 = 0,
         order: std.atomic.Value(u32) = .init(0),
         release: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
             var lease = self.manager.acquireDenseSearchBandwidth(self.bytes, null, null) catch unreachable;
+            self.queue_ns = lease.queue_ns;
             const order = self.order_counter.fetchAdd(1, .acq_rel) + 1;
             self.order.store(order, .release);
             while (!self.release.load(.acquire)) platform_time.yieldBriefly();
@@ -5047,6 +5068,8 @@ test "dense search bandwidth admission is FIFO and work weighted" {
     try std.testing.expectEqual(@as(u64, 8), stats.peak_active_bytes);
     try std.testing.expectEqual(@as(u64, 1), stats.peak_active_queries);
     try std.testing.expectEqual(@as(u64, 2), stats.waits);
+    try std.testing.expect(heavy.queue_ns > 0 and light.queue_ns > 0);
+    try std.testing.expectEqual(stats.wait_ns, heavy.queue_ns + light.queue_ns);
 }
 
 test "dense search bandwidth admission removes cancelled waiters" {
@@ -5171,6 +5194,11 @@ test "capacity percentage safety floor is capped on large volumes" {
     defer std.testing.allocator.free(domains);
     try std.testing.expectEqual(@as(usize, 1), domains.len);
     try std.testing.expectEqual(@as(u64, 30), domains[0].last_safety_floor_bytes);
+    try std.testing.expectEqual(@as(?u64, 0), domains[0].floor_shortfall_bytes);
+    try std.testing.expectError(error.CapacityUnavailable, admitted.revalidate(.{ .available_bytes = 80, .capacity_bytes = 1000 }, 0));
+    const under = try manager.capacityDomainStats(std.testing.allocator);
+    defer std.testing.allocator.free(under);
+    try std.testing.expectEqual(@as(?u64, 20), under[0].floor_shortfall_bytes);
 }
 
 test "resource manager owns capacity domains independently of consumer allocator" {

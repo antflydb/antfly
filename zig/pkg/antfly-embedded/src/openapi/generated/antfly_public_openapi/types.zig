@@ -2329,8 +2329,10 @@ pub const ChunkSeed = struct {
     _end_time_ms: ?f64 = null,
     /// The extraction unit this chunk belongs to, e.g. `page:000003`.
     _parent_unit_id: ?[]const u8 = null,
-    /// Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
-    _speaker: ?std.json.Value = null,
+    /// The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it.
+    _speaker: ?[]const u8 = null,
+    /// Every diarized speaker heard in the chunk, ordered by speaking time.
+    _speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -2342,6 +2344,7 @@ pub const ChunkSeed = struct {
         .{ "_end_time_ms", "_end_time_ms", true },
         .{ "_parent_unit_id", "_parent_unit_id", true },
         .{ "_speaker", "_speaker", true },
+        .{ "_speakers", "_speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2382,6 +2385,10 @@ pub const ChunkSeed = struct {
         }
         if (self._speaker) |value| {
             try jw.objectField("_speaker");
+            try jw.write(value);
+        }
+        if (self._speakers) |value| {
+            try jw.objectField("_speakers");
             try jw.write(value);
         }
         try jw.endObject();
@@ -4300,6 +4307,8 @@ pub const DocumentArtifactManifest = struct {
     /// Human-readable last extraction or materialization error summary, when available.
     last_error_message: OpenApiOptionalNullable([]const u8) = .absent,
     reprocess: ?DocumentArtifactReprocessStatus = null,
+    /// Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
+    resolution: ?std.json.Value = null,
     /// Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it.
     manifest_json: ?[]const u8 = null,
     /// Optional opaque JSON state for incremental processing. Present only for raw detail responses.
@@ -4335,6 +4344,7 @@ pub const DocumentArtifactManifest = struct {
         .{ "last_error_code", "last_error_code", false },
         .{ "last_error_message", "last_error_message", false },
         .{ "reprocess", "reprocess", true },
+        .{ "resolution", "resolution", true },
         .{ "manifest_json", "manifest_json", true },
         .{ "state_json", "state_json", false },
     };
@@ -4444,6 +4454,10 @@ pub const DocumentArtifactManifest = struct {
         }
         if (self.reprocess) |value| {
             try jw.objectField("reprocess");
+            try jw.write(value);
+        }
+        if (self.resolution) |value| {
+            try jw.objectField("resolution");
             try jw.write(value);
         }
         if (self.manifest_json) |value| {
@@ -20208,8 +20222,10 @@ pub const TranscriptSpanSeed = struct {
     char_end: i64,
     start_ms: i64,
     end_ms: i64,
-    /// `SPEAKER_NN` or a speaker index.
-    speaker: ?std.json.Value = null,
+    /// Dominant speaker of the span, `SPEAKER_NN`.
+    speaker: ?[]const u8 = null,
+    /// Every speaker heard during the span; more than one for overlapping speech.
+    speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -20218,6 +20234,7 @@ pub const TranscriptSpanSeed = struct {
         .{ "start_ms", "start_ms", false },
         .{ "end_ms", "end_ms", false },
         .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -20240,6 +20257,10 @@ pub const TranscriptSpanSeed = struct {
         try jw.write(self.end_ms);
         if (self.speaker) |value| {
             try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         try jw.endObject();

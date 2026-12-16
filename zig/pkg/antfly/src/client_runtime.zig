@@ -61,6 +61,7 @@ fn recognizedAgent() bool {
 }
 
 const ExecutionOptions = struct {
+    url: ?[]const u8 = null,
     deadline_ms: ?u64 = null,
     scan_rows: ?u64 = null,
     memory_bytes: ?u64 = null,
@@ -69,6 +70,7 @@ const ExecutionOptions = struct {
 
 fn parseGlobalOptions(command: []const u8, args: *std.process.Args.Iterator, io: std.Io) !ExecutionOptions {
     var explicit_agent: ?bool = null;
+    var url: ?[]const u8 = null;
     var deadline_ms: ?u64 = null;
     var scan_rows: ?u64 = null;
     var memory_bytes: ?u64 = null;
@@ -85,6 +87,9 @@ fn parseGlobalOptions(command: []const u8, args: *std.process.Args.Iterator, io:
             if (explicit_agent != null) return error.DuplicateAgentOption;
             explicit_agent = std.mem.eql(u8, flag, "--agent");
             cli.output.policy.enabled = explicit_agent.?;
+        } else if (std.mem.eql(u8, flag, "--url") or std.mem.startsWith(u8, flag, "--url=")) {
+            if (url != null) return error.DuplicateOption;
+            url = try parseUrl(flag, &probe);
         } else if (std.mem.eql(u8, flag, "--deadline-ms") or std.mem.eql(u8, flag, "--max-scan-rows") or
             std.mem.eql(u8, flag, "--memory-bytes") or std.mem.eql(u8, flag, "--spill-bytes"))
         {
@@ -125,11 +130,14 @@ fn parseGlobalOptions(command: []const u8, args: *std.process.Args.Iterator, io:
 
     const descriptor = @import("completion.zig").findCommand(command) orelse return error.UnknownCommand;
     if (descriptor.route != .cli) return error.AgentOptionsRequireClientCommand;
-    return .{ .deadline_ms = deadline_ms, .scan_rows = scan_rows, .memory_bytes = memory_bytes, .spill_bytes = spill_bytes };
+    return .{ .url = url, .deadline_ms = deadline_ms, .scan_rows = scan_rows, .memory_bytes = memory_bytes, .spill_bytes = spill_bytes };
 }
 
 fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process.Args.Iterator, io: std.Io) !void {
-    const options = parseGlobalOptions(command, args, io) catch |err| return cli.output.argumentFailure(err);
+    const options = parseGlobalOptions(command, args, io) catch |err| {
+        if (err == error.UnknownCommand and cli.isAgent()) cli.output.emitError(@errorName(err), .argument, null, .{ .string = command });
+        return cli.output.argumentFailure(err);
+    };
     const deadline_ms = options.deadline_ms;
     const scan_rows = options.scan_rows;
     const memory_bytes = options.memory_bytes;
@@ -144,6 +152,15 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
     defer {
         progress_group.cancel(io);
         cli.output.progress(io, "command_finished", started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds());
+    }
+
+    if (@import("source_models.zig").handles(command)) {
+        if (helpRequested(args)) {
+            std.debug.print("{s}", .{@import("source_models.zig").usage});
+            return;
+        }
+        if (options.url != null) return error.InvalidArguments;
+        return @import("source_models.zig").run(init, io, command, args);
     }
 
     // Dispatch offline inspection before global configuration, credentials,
@@ -199,7 +216,8 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
     defer http.deinit();
 
     var config = cli.parseGlobalFlags();
-    var client_arguments = extractUrlOption(init.gpa, args.*, &config) catch |err| return cli.output.argumentFailure(err);
+    if (options.url) |url| config.url = url;
+    var client_arguments = extractUrlOption(init.gpa, args.*, &config, options.url != null) catch |err| return cli.output.argumentFailure(err);
     defer client_arguments.deinit(init.gpa);
     args.* = std.process.Args.Iterator.init(.{ .vector = client_arguments.items });
     var client = cli.initClient(init.gpa, &http, config) catch |err| return cli.output.argumentFailure(err);
@@ -265,24 +283,28 @@ test "client runtime treats help as a flag value when it follows an option" {
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
 
+fn parseUrl(arg: []const u8, args: *std.process.Args.Iterator) ![]const u8 {
+    const value = if (std.mem.eql(u8, arg, "--url")) args.next() orelse return error.MissingOptionValue else arg[6..];
+    if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.MissingOptionValue;
+    const uri = std.Uri.parse(value) catch return error.InvalidServerUrl;
+    if ((!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) or uri.host == null) return error.InvalidServerUrl;
+    return value;
+}
+
 /// Apply connection selection before command parsing so every remote command,
 /// including nested maintenance commands, shares the same URL precedence.
-fn extractUrlOption(alloc: std.mem.Allocator, input: std.process.Args.Iterator, config: *cli.GlobalConfig) !std.ArrayList([*:0]const u8) {
+fn extractUrlOption(alloc: std.mem.Allocator, input: std.process.Args.Iterator, config: *cli.GlobalConfig, already_seen: bool) !std.ArrayList([*:0]const u8) {
     var args = input;
     var result: std.ArrayList([*:0]const u8) = .empty;
     errdefer result.deinit(alloc);
-    var seen = false;
+    var seen = already_seen;
     var positional = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--")) positional = true;
         if (!positional and (std.mem.eql(u8, arg, "--url") or std.mem.startsWith(u8, arg, "--url="))) {
             if (seen) return error.DuplicateOption;
             seen = true;
-            const value = if (std.mem.eql(u8, arg, "--url")) args.next() orelse return error.MissingOptionValue else arg[6..];
-            if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.MissingOptionValue;
-            const uri = std.Uri.parse(value) catch return error.InvalidServerUrl;
-            if ((!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) or uri.host == null) return error.InvalidServerUrl;
-            config.url = value;
+            config.url = try parseUrl(arg, &args);
         } else try result.append(alloc, arg.ptr);
     }
     return result;
@@ -292,18 +314,36 @@ test "client URL option applies to nested index maintenance and preserves comman
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{ "maintenance", "rebuild", "--table", "docs", "--url", "http://localhost:8194", "--index", "text" };
     var config: cli.GlobalConfig = .{ .url = "http://environment:8080" };
-    var result = try extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &argv }), &config);
+    var result = try extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &argv }), &config, false);
     defer result.deinit(a);
     try std.testing.expectEqualStrings("http://localhost:8194", config.url);
     try std.testing.expectEqual(@as(usize, 6), result.items.len);
     try std.testing.expectEqualStrings("rebuild", std.mem.span(result.items[1]));
     const positional = [_][*:0]const u8{ "--", "--url", "literal-key" };
-    var literals = try extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &positional }), &config);
+    var literals = try extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &positional }), &config, false);
     defer literals.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), literals.items.len);
     try std.testing.expectEqualStrings("http://localhost:8194", config.url);
     const missing = [_][*:0]const u8{"--url"};
-    try std.testing.expectError(error.MissingOptionValue, extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &missing }), &config));
+    try std.testing.expectError(error.MissingOptionValue, extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &missing }), &config, false));
     const duplicate = [_][*:0]const u8{ "--url=http://localhost:8194", "--url=http://localhost:8195" };
-    try std.testing.expectError(error.DuplicateOption, extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &duplicate }), &config));
+    try std.testing.expectError(error.DuplicateOption, extractUrlOption(a, std.process.Args.Iterator.init(.{ .vector = &duplicate }), &config, false));
+}
+
+test "client URL option before the command preserves agent mode and rejects a second URL" {
+    const a = std.testing.allocator;
+    const argv = [_][*:0]const u8{ "--url", "http://localhost:8194", "--agent", "table", "list", "--url=http://localhost:8195" };
+    var raw = std.process.Args.Iterator.init(.{ .vector = &argv });
+    var invocation = try @import("cli_invocation.zig").parse(a, &raw);
+    defer invocation.deinit(a);
+    try std.testing.expectEqualStrings("table", invocation.command.?);
+    var args = std.process.Args.Iterator.init(.{ .vector = invocation.arguments.items });
+    cli.output.configure(std.testing.io, .{});
+    defer cli.output.configure(std.testing.io, .{});
+    const options = try parseGlobalOptions(invocation.command.?, &args, std.testing.io);
+    try std.testing.expectEqualStrings("http://localhost:8194", options.url.?);
+    try std.testing.expect(cli.output.policy.enveloped());
+    try std.testing.expectEqualStrings("list", args.next().?);
+    var config: cli.GlobalConfig = .{};
+    try std.testing.expectError(error.DuplicateOption, extractUrlOption(a, args, &config, options.url != null));
 }

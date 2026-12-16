@@ -5,6 +5,7 @@ grepaf \- native exact and decision source search
 .nf
 Usage: grepaf [OPTIONS] PATTERN [PATH ...]
        grepaf --ask QUESTION --model MODEL [OPTIONS] [PATH ...]
+       grepaf --source NAME --ask QUESTION [--answer] [--allow-live]
        grepaf workspace serve [DISCOVERY OPTIONS] [PATH ...]
 
 Native local-file grep and decision-based source search. No index required.
@@ -48,15 +49,18 @@ Use '-' for stdin; '--' ends option parsing.
       --engine ENGINE       default, pcre2, auto
   -z, --search-zip           Native streaming compressed-file search
       --dictionary PATH     Brotli/LZ4/Zstandard external dictionary
-      --source-endpoint URL Discover sources from an ordinary Antfly catalog table
-      --source-table TABLE  Catalog table (default: antfly_sources)
+      --url URL Discover sources from an ordinary Antfly catalog table
+      --catalog-table TABLE  Catalog table (default: antfly_sources)
       --artifact NAME       Select a source text/artifact stream (repeatable)
       --all-artifacts       Search every configured text/artifact stream
       --source-principal ID Additional local reader identity (repeatable)
-      --source-catalog FILE Portable source profile (no Cloud dependency)
-      --source-list        List catalog source IDs, aliases and status (also --json)
+      --catalog FILE Portable source profile
+      sources                 List connected sources (also --json)
+      doctor                  Check the connection and source readiness
+      --search TEXT        Ranked top results from selected sources (requires a source service)
+      --allow-live         Consent to send this query to selected live providers
       --source NAME        Select by alias/ID (repeatable); use --source all for every source
-      --cloud-cli PATH     Cloud CLI executable (default antfly-cloud)
+      --profile NAME          Select an Antfly connection profile
       --table-config PATH  Versioned Antfly table connection JSON
       --table NAME         Select a configured table (repeatable)
       --table-filter JSON  Server-side structured filter
@@ -80,6 +84,10 @@ Use '-' for stdin; '--' ends option parsing.
       --debug / --trace      Search/discovery diagnostics
 
       --ask QUESTION        Judge source regions using Antfly decisions
+      --ask Q --allow-live  Judge ranked source results at the source service
+      --decider NAME       Named source decision model
+      --generator NAME     Named source answer generator
+      --answer              Generate a cited answer for --ask using ranked source evidence
       --decision-context shared-v1  Share context with supporting Decision APIs
       --backend local       In-process native libantfly inference
       --library PATH        Native inference shared library
@@ -117,7 +125,7 @@ Use '-' for stdin; '--' ends option parsing.
 Exit: 0 matches, 1 no matches, 2 errors/incomplete search.
 ask QUERY uses jevgrep-style option meanings: -n result files, -T file
 threshold, -t region threshold, -f policy, -b broad, -q suppress progress.
-auth, doctor, skill, files, and cache clear provide setup and inspection.
+auth, decision-doctor, skill, files, and cache clear provide setup and inspection.
 Line and region probabilities have distinct scopes in semantic output.
 
 .fi
@@ -130,6 +138,12 @@ See grepaf --help and the package README for semantics.
 See grepaf --help and the package README for semantics.
 .TP
 .B --all-artifacts
+See grepaf --help and the package README for semantics.
+.TP
+.B --allow-live
+See grepaf --help and the package README for semantics.
+.TP
+.B --answer
 See grepaf --help and the package README for semantics.
 .TP
 .B --artifact
@@ -177,10 +191,13 @@ See grepaf --help and the package README for semantics.
 .B --case-sensitive
 See grepaf --help and the package README for semantics.
 .TP
-.B --chunk-lines
+.B --catalog
 See grepaf --help and the package README for semantics.
 .TP
-.B --cloud-cli
+.B --catalog-table
+See grepaf --help and the package README for semantics.
+.TP
+.B --chunk-lines
 See grepaf --help and the package README for semantics.
 .TP
 .B --color
@@ -214,6 +231,9 @@ See grepaf --help and the package README for semantics.
 See grepaf --help and the package README for semantics.
 .TP
 .B --debug
+See grepaf --help and the package README for semantics.
+.TP
+.B --decider
 See grepaf --help and the package README for semantics.
 .TP
 .B --decision-batch-wait-ms
@@ -280,6 +300,9 @@ See grepaf --help and the package README for semantics.
 See grepaf --help and the package README for semantics.
 .TP
 .B --generate
+See grepaf --help and the package README for semantics.
+.TP
+.B --generator
 See grepaf --help and the package README for semantics.
 .TP
 .B --glob
@@ -582,6 +605,9 @@ See grepaf --help and the package README for semantics.
 .B --pretty
 See grepaf --help and the package README for semantics.
 .TP
+.B --profile
+See grepaf --help and the package README for semantics.
+.TP
 .B --provider
 See grepaf --help and the package README for semantics.
 .TP
@@ -612,6 +638,9 @@ See grepaf --help and the package README for semantics.
 .B --retries
 See grepaf --help and the package README for semantics.
 .TP
+.B --search
+See grepaf --help and the package README for semantics.
+.TP
 .B --search-zip
 See grepaf --help and the package README for semantics.
 .TP
@@ -630,19 +659,7 @@ See grepaf --help and the package README for semantics.
 .B --source
 See grepaf --help and the package README for semantics.
 .TP
-.B --source-catalog
-See grepaf --help and the package README for semantics.
-.TP
-.B --source-endpoint
-See grepaf --help and the package README for semantics.
-.TP
-.B --source-list
-See grepaf --help and the package README for semantics.
-.TP
 .B --source-principal
-See grepaf --help and the package README for semantics.
-.TP
-.B --source-table
 See grepaf --help and the package README for semantics.
 .TP
 .B --stats
@@ -706,6 +723,9 @@ See grepaf --help and the package README for semantics.
 See grepaf --help and the package README for semantics.
 .TP
 .B --unrestricted
+See grepaf --help and the package README for semantics.
+.TP
+.B --url
 See grepaf --help and the package README for semantics.
 .TP
 .B --version

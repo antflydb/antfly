@@ -1339,10 +1339,7 @@ pub const Runtime = struct {
                 break :blk .base64_payload;
             },
             .transcriber => blk: {
-                var parsed = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{
-                    .allocate = .alloc_always,
-                    .ignore_unknown_fields = true,
-                });
+                var parsed = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
                 defer parsed.deinit();
                 var resolved = if (parsed.value.model != null and (try inference_config.InferenceModelReference.parse(parsed.value.model.?)) != null)
                     try self.resolveTranscriberConfig(alloc, parsed.value)
@@ -1568,10 +1565,7 @@ pub const Runtime = struct {
                     local.read_images_with_context != null;
             },
             .transcriber => blk: {
-                var parsed = try std.json.parseFromSlice(transcribing.Config, alloc, request.config_json, .{
-                    .allocate = .alloc_always,
-                    .ignore_unknown_fields = true,
-                });
+                var parsed = try parseTranscriberConfigAlloc(alloc, request.config_json);
                 defer parsed.deinit();
                 const cfg = self.routedTranscriberConfig(parsed.value);
                 if (cfg.provider == .apple) break :blk false;
@@ -1772,7 +1766,7 @@ pub const Runtime = struct {
                 break :blk try self.readerCapabilities(alloc, cfg.value);
             },
             .transcriber => blk: {
-                var cfg = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+                var cfg = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
                 defer cfg.deinit();
                 break :blk try self.transcriberCapabilities(alloc, cfg.value);
             },
@@ -1807,6 +1801,9 @@ pub const Runtime = struct {
                 break :blk try self.generatorCapabilities(alloc, parsed.generator, requests);
             },
             .extractor => blk: {
+                // The route now includes splitting and optionally a second
+                // model. The extractor's native limits do not describe it.
+                if (try hasUnits(alloc, requests[0].config_json)) break :blk null;
                 if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) {
                     var parsed = try generated_extractor.parse(alloc, requests[0].config_json);
                     defer parsed.deinit();
@@ -1904,6 +1901,7 @@ pub const Runtime = struct {
             // model, whose runs serialise on its execution gate.
             .transcriber => .serial_compatibility,
             .extractor => blk: {
+                if (try hasUnits(alloc, first.config_json)) break :blk .serial_compatibility;
                 if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) break :blk .native;
                 break :blk try self.extractorBatchMode(alloc, requests);
             },
@@ -2924,18 +2922,9 @@ pub const Runtime = struct {
         if (batch.items.len != requests.len) return error.InvalidReaderResponse;
         try batch.execution.validate(batch.items.len);
 
-        const outputs = try alloc.alloc([]u8, requests.len);
-        var filled: usize = 0;
-        var outputs_owned = true;
-        errdefer if (outputs_owned) {
-            for (outputs[0..filled]) |output| alloc.free(output);
-            alloc.free(outputs);
-        };
-        for (batch.items, requests, rasters, 0..) |result, request, raster, i| {
+        for (batch.items, rasters) |result, raster| {
             if (!readerResultMatchesRasterIdentity(result, raster))
                 return error.InvalidReaderResponseIdentity;
-            outputs[i] = try encodeReaderResults(alloc, request.content_type, batch.items[i .. i + 1]);
-            filled += 1;
         }
         const execution = inference_work.ExecutionReport{
             .requested_items = batch.execution.requested_items,
@@ -2945,10 +2934,7 @@ pub const Runtime = struct {
             .native_batches = batch.execution.native_batches,
             .fallback_reason = batch.execution.fallback_reason,
         };
-        // producedBatchFromOutputs owns the output array on both success and
-        // error, so disarm our construction cleanup before transferring it.
-        outputs_owned = false;
-        return try asset_producer.producedBatchFromOutputs(alloc, requests, outputs, execution);
+        return encodeReaderPageBatch(alloc, requests, batch.items, execution);
     }
 
     fn produceCopyBatch(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) ![][]u8 {
@@ -3088,6 +3074,7 @@ pub const Runtime = struct {
 
     fn tryExtractBatchReported(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !asset_producer.ProducedBatch {
         if (requests.len == 0 or !requestsShareRoute(requests)) return error.BatchIncompatible;
+        if (try hasUnits(alloc, requests[0].config_json)) return error.BatchIncompatible;
         if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) return self.extractGenerated(alloc, requests);
         for (requests) |request| {
             if (request.producer_type != .extractor) return error.BatchIncompatible;
@@ -3579,10 +3566,7 @@ pub const Runtime = struct {
             if (!std.mem.eql(u8, request.config_json, requests[0].config_json)) return error.BatchIncompatible;
         }
 
-        var cfg_parsed = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
+        var cfg_parsed = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
         defer cfg_parsed.deinit();
         // Transport features are route-leased runtime facts, never trusted
         // from durable user configuration.
@@ -3617,7 +3601,7 @@ pub const Runtime = struct {
                 .url = inline_audio orelse request.source_text,
                 .language = cfg_parsed.value.language_code,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             };
             var result = if (local.transcribe_audio_with_context) |transcribe_audio|
                 try managed_embedder.AntflyProviderBoundary.call(
@@ -4160,41 +4144,47 @@ pub const Runtime = struct {
         defer if (scoped) |*remote| remote.deinit();
         // Explicit document inputs preserve format, page selection and provenance.
         // Otherwise retain the established image-source parser and wire form.
-        const body = try self.documentReadBody(a, request, cfg);
+        const input = try self.documentReadBody(a, request, cfg);
+        const body = input.body;
         defer a.free(body);
         const result = try self.documentCall(a, cfg.model orelse return error.InvalidReaderConfig, cfg.resolvedUrl(), cfg.api_key, body, false, if (scoped) |*remote| remote else null);
         defer a.free(result);
-        const items = try readers.documentResults(a, result);
+        const items = if (input.images)
+            try readers.documentResults(a, result)
+        else
+            try readers.checkedDocumentResults(a, result, @import("antfly_documents").tabular.validateReadPage);
         defer {
             for (items) |*item| readers.deinitResult(a, item);
             a.free(items);
         }
+        if (input.images) return try encodeImageResults(a, request.content_type, items);
         return try encodeReaderResults(a, request.content_type, items);
     }
-    fn documentReadBody(self: *Runtime, a: Allocator, request: asset_producer.Request, cfg: readers.Config) ![]u8 {
+    const ReadBody = struct { body: []u8, images: bool = false };
+    fn documentReadBody(self: *Runtime, a: Allocator, request: asset_producer.Request, cfg: readers.Config) !ReadBody {
         if (request.source_parts_json) |parts| {
             var parsed = try std.json.parseFromSlice(std.json.Value, a, parts, .{ .parse_numbers = false });
             defer parsed.deinit();
             const value = parsed.value;
-            if (value == .object) if (value.object.get("documents")) |documents| return std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false });
+            if (value == .object) if (value.object.get("documents")) |documents| return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false }) };
             if (try @import("reader_source.zig").parsePartsValue(a, value, false)) |selected| {
                 var source = selected;
                 defer source.deinit(a);
-                return self.documentImageBody(a, source, cfg);
+                return .{ .body = try self.documentImageBody(a, source, cfg), .images = true };
             }
         }
         const input = std.mem.trim(u8, request.source_text, " \t\r\n");
         if (std.mem.startsWith(u8, input, "{")) {
             var parsed = try std.json.parseFromSlice(std.json.Value, a, input, .{ .parse_numbers = false });
             defer parsed.deinit();
-            if (parsed.value == .object) if (parsed.value.object.get("documents")) |documents| return std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false });
+            if (parsed.value == .object) if (parsed.value.object.get("documents")) |documents| return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false }) };
         }
         if (documentSourceMediaType(input, request.content_type)) |media_type| {
-            return std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = [_]readers.DocumentSource{.{ .id = "source", .url = input, .media_type = media_type }}, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false });
+            return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = [_]readers.DocumentSource{.{ .id = "source", .url = input, .media_type = media_type }}, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false }) };
         }
         var source = try @import("reader_source.zig").parseText(a, request.source_text);
         defer source.deinit(a);
-        return self.documentImageBody(a, source, cfg);
+        return .{ .body = try self.documentImageBody(a, source, cfg), .images = true };
     }
     fn documentImageBody(_: *Runtime, a: Allocator, source: @import("reader_source.zig").Source, cfg: readers.Config) ![]u8 {
         const Image = struct { url: []const u8 };
@@ -4283,7 +4273,7 @@ pub const Runtime = struct {
             for (results) |*result| readers.deinitResult(alloc, result);
             alloc.free(results);
         }
-        return try encodeReaderResults(alloc, request.content_type, results);
+        return try encodeImageResults(alloc, request.content_type, results);
     }
 
     fn recordLeaseExecution(self: *Runtime, lease: remote_capabilities.CapabilityLease) !void {
@@ -5045,10 +5035,7 @@ pub const Runtime = struct {
     }
 
     fn transcribe(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
-        var cfg_parsed = try std.json.parseFromSlice(transcribing.Config, alloc, request.config_json, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
+        var cfg_parsed = try parseTranscriberConfigAlloc(alloc, request.config_json);
         defer cfg_parsed.deinit();
         cfg_parsed.value.framed_attachments = false;
         cfg_parsed.value = self.routedTranscriberConfig(cfg_parsed.value);
@@ -5083,7 +5070,7 @@ pub const Runtime = struct {
                 .url = inline_audio orelse request.source_text,
                 .language = cfg_parsed.value.language_code,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             };
             var result = if (local.transcribe_audio_with_context) |transcribe_audio|
                 try managed_embedder.AntflyProviderBoundary.call(
@@ -5159,7 +5146,7 @@ pub const Runtime = struct {
             .{
                 .url = request.source_text,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             },
             .{
                 .credential_manager = self.googleCredentialManager(),
@@ -5275,7 +5262,60 @@ pub const Runtime = struct {
         return .{ .items = items, .execution = if (planned.windows.len == requests.len) constrainedExecution(generated.execution, requests.len) else inference_work.ExecutionReport.serial(requests.len) };
     }
 
-    pub fn extract(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
+    fn hasUnits(alloc: Allocator, raw: []const u8) !bool {
+        if (!mayHaveUnits(raw)) return false;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer parsed.deinit();
+        return parsed.value == .object and parsed.value.object.contains("units");
+    }
+
+    fn mayHaveUnits(raw: []const u8) bool {
+        return std.mem.indexOf(u8, raw, "\"units\"") != null or std.mem.indexOfScalar(u8, raw, '\\') != null;
+    }
+
+    pub fn extract(self: *Runtime, alloc: Allocator, request: asset_producer.Request) anyerror![]u8 {
+        const units = @import("unit_extraction.zig");
+        if (!mayHaveUnits(request.config_json)) return self.extractSingle(alloc, request);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var config = try std.json.parseFromSliceLeaky(std.json.Value, a, request.config_json, .{});
+        if (config != .object) return error.InvalidExtractionConfig;
+        const value = config.object.get("units") orelse return self.extractSingle(alloc, request);
+        const plan = try std.json.parseFromValueLeaky(units.Plan, a, value, .{});
+        _ = config.object.swapRemove("units");
+        try validateDecisionInput(a, request);
+        const raw = try std.json.Stringify.valueAlloc(a, config, .{});
+        const gate_config = if (plan.gate) |gate| blk: {
+            if (!(gate.min_probability >= 0 and gate.min_probability <= 1) or gate.model.len == 0) return error.InvalidExtractionConfig;
+            break :blk try std.json.Stringify.valueAlloc(a, .{ .version = "1", .decider = .{ .provider = "antfly", .model = gate.model }, .questions = .{gate.question} }, .{});
+        } else "";
+        var output: units.Output = .{};
+        var cursor: usize = 0;
+        while (plan.next(request.source_text, &cursor)) |start| {
+            try self.execution.check(platform.time.monotonicNs());
+            const text = std.mem.trimEnd(u8, request.source_text[start..cursor], " \r\n\t");
+            var item = request;
+            item.source_text = text;
+            item.source_parts_json = null;
+            item.source_fingerprint = null;
+            if (plan.gate) |gate| {
+                var tmp = std.heap.ArenaAllocator.init(alloc);
+                defer tmp.deinit();
+                item.producer_type = .decision;
+                item.config_json = gate_config;
+                if (!try gate.accepts(tmp.allocator(), try self.decide(tmp.allocator(), item))) continue;
+            }
+            item.producer_type = .extractor;
+            item.config_json = raw;
+            const extracted = try self.extractSingle(alloc, item);
+            defer alloc.free(extracted);
+            try output.append(a, extracted, start, text.len);
+        }
+        return std.json.Stringify.valueAlloc(alloc, .{ .offset_unit = "utf8_bytes", .entities = output.entities.items, .relations = output.relations.items }, .{});
+    }
+
+    fn extractSingle(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
         if (self.document_checkpoints != null) if (try self.extractDocumentDurably(alloc, request)) |output| return output;
         if (try generated_extractor.isGenerated(alloc, request.config_json)) {
             var batch = try self.extractGenerated(alloc, &.{request});
@@ -5649,6 +5689,11 @@ fn isLocalReaderProvider(provider: readers.Provider, url: ?[]const u8) bool {
 
 fn isLocalTranscriberProvider(provider: transcribing.Provider, url: ?[]const u8) bool {
     return provider == .antfly and url == null;
+}
+
+/// A transcriber's `transcribing.Config` from its stored producer JSON.
+fn parseTranscriberConfigAlloc(alloc: Allocator, config_json: []const u8) !std.json.Parsed(transcribing.Config) {
+    return std.json.parseFromSlice(transcribing.Config, alloc, config_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 // Local callbacks retain their URL contract. Adapt caller-owned recordings at
@@ -7092,6 +7137,18 @@ fn parseReaderSource(alloc: Allocator, source_text: []const u8, source_parts_jso
     return try parseReaderSourceWithMetadataOnly(alloc, source_text, source_parts_json, false);
 }
 
+// Older endpoints can label empty or misaligned OCR as complete. Validate
+// image transcripts before either JSON serialization or buffer transfer.
+fn checkOcrResult(alloc: Allocator, result: *readers.Result) !void {
+    if (result.completion == .complete and try @import("antfly_documents").tabular.unresolvedOcr(alloc, result.text))
+        result.completion = .unresolved;
+}
+
+fn encodeImageResults(alloc: Allocator, content_type: []const u8, results: []readers.Result) ![]u8 {
+    for (results) |*result| try checkOcrResult(alloc, result);
+    return encodeReaderResults(alloc, content_type, results);
+}
+
 fn encodeReaderResults(alloc: Allocator, content_type: []const u8, results: []readers.Result) ![]u8 {
     try readers.requireComplete(results);
     if (isJsonContentType(content_type)) {
@@ -7135,6 +7192,7 @@ fn encodeReaderPageBatch(
     }
     for (requests, items, 0..) |request, *item, i| {
         const result = &results[i];
+        try checkOcrResult(alloc, result);
         item.* = .{
             .identity = .{
                 .item_id = request.item_id,
@@ -9185,7 +9243,7 @@ test "asset producer runtime batches compatible antfly generator requests" {
     try std.testing.expectEqualStrings("second answer", results.?[1]);
 }
 
-fn testRemoteReaderIdentity(comptime framed: bool) !void {
+fn testRemoteReaderIdentity(comptime framed: bool, comptime second: []const u8) !void {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
@@ -9226,17 +9284,23 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
     const catalog = if (framed) "{\"readers\":{\"florence\":{\"inputs\":[\"image\"],\"inference_capabilities\":{\"version\":4,\"task\":\"read\",\"input_modalities\":[\"image\"],\"accepted_mime_types\":[\"image/png\"],\"input_granularity\":\"page\",\"output\":\"read_result\",\"result_cardinality\":\"one_per_item\",\"prompt_policy\":\"explicit\",\"borrowed_attachments\":false,\"framed_attachments\":true,\"task_limits\":{\"max_text_bytes_per_item\":81920,\"max_input_tokens_per_item\":null,\"max_output_tokens_per_item\":1024,\"max_candidates_per_request\":null,\"max_schema_bytes\":null},\"transport_limits\":{\"json\":{\"max_request_bytes\":8388608},\"framed_attachments\":{\"max_request_bytes\":134217728,\"max_metadata_bytes\":16777216,\"max_attachments\":1024,\"max_mime_bytes\":1024}},\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_media_bytes\":104857600,\"max_decoded_pixels\":1000000,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}" else "{\"readers\":{\"florence\":{\"inputs\":[\"image\"],\"inference_capabilities\":{\"version\":4,\"task\":\"read\",\"input_modalities\":[\"image\"],\"accepted_mime_types\":[\"image/png\"],\"input_granularity\":\"page\",\"output\":\"read_result\",\"result_cardinality\":\"one_per_item\",\"prompt_policy\":\"explicit\",\"borrowed_attachments\":false,\"framed_attachments\":false,\"task_limits\":{\"max_text_bytes_per_item\":81920,\"max_input_tokens_per_item\":null,\"max_output_tokens_per_item\":1024,\"max_candidates_per_request\":null,\"max_schema_bytes\":null},\"transport_limits\":{\"json\":{\"max_request_bytes\":8388608},\"framed_attachments\":{\"max_request_bytes\":134217728,\"max_metadata_bytes\":16777216,\"max_attachments\":1024,\"max_mime_bytes\":1024}},\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_media_bytes\":104857600,\"max_decoded_pixels\":1000000,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}";
     const resolved = (try remote_capabilities.parseModelCapabilities(alloc, catalog, "florence", .read)).?;
     try resolved.validate();
+    const response = try std.json.Stringify.valueAlloc(alloc, .{
+        .object = "list",
+        .data = .{
+            .{ .text = "page one", .object = "read.result", .index = 0 },
+            .{ .text = second, .status = "complete", .object = "read.result", .index = 1 },
+        },
+        .model = "florence",
+        .usage = .{ .prompt_tokens = 1, .completion_tokens = 2, .total_tokens = 3 },
+        .execution = .{ .requested_items = 2, .native_batches = 1, .native_items = 2, .serial_items = 0, .rejected_items = 0, .fallback_items = 0 },
+    }, .{});
+    defer alloc.free(response);
     var server = try httpx.TestServer.start(alloc, io, &.{
         .{ .method = .GET, .path = "/ai/v1/models", .assert_request = Auth.check, .respond = .{
             .body = catalog,
         } },
         .{ .method = .POST, .path = "/read", .assert_request = Auth.check, .respond = .{
-            .body =
-            \\{"object":"list","data":[
-            \\{"text":"page one","object":"read.result","index":0},
-            \\{"text":"page two","object":"read.result","index":1}
-            \\],"model":"florence","usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},"execution":{"requested_items":2,"native_batches":1,"native_items":2,"serial_items":0,"rejected_items":0,"fallback_items":0}}
-            ,
+            .body = response,
         } },
     });
     defer server.deinit();
@@ -9315,15 +9379,26 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
     try std.testing.expect(batch.items[0].identity.eql(.{ .item_id = "page-1", .source_fingerprint = "doc-a", .page_number = 1 }));
     try std.testing.expect(batch.items[1].identity.eql(.{ .item_id = "page-2", .source_fingerprint = "doc-b", .page_number = 2 }));
     try std.testing.expectEqualStrings("page one", batch.items[0].result.value);
-    try std.testing.expectEqualStrings("page two", batch.items[1].result.value);
+    if (std.mem.eql(u8, second, "page two")) {
+        try std.testing.expectEqualStrings(second, batch.items[1].result.value);
+    } else {
+        try std.testing.expectEqual(error.DocumentUnresolved, batch.items[1].result.item_error.cause);
+        try std.testing.expect(!batch.items[1].result.item_error.retryable);
+    }
+}
+
+test "asset producer runtime preserves remote reader healthy pages beside malformed OCR" {
+    try testRemoteReaderIdentity(false, "");
+    try testRemoteReaderIdentity(false, "A|B\n---|---\n1|2|3");
+    try testRemoteReaderIdentity(true, "<table><tr><th>A<th>B<tr><td>B</table>");
 }
 
 test "asset producer runtime preserves remote reader identity and native execution" {
-    try testRemoteReaderIdentity(false);
+    try testRemoteReaderIdentity(false, "page two");
 }
 
 test "asset producer runtime preserves framed remote reader identity and server secret" {
-    try testRemoteReaderIdentity(true);
+    try testRemoteReaderIdentity(true, "page two");
 }
 
 test "asset producer runtime preserves generator item failures" {
@@ -10146,9 +10221,19 @@ test "asset producer runtime routes antfly extractor without url to local provid
                 .owns_invocation_admission = true,
                 .embed_dense_texts = embedDense,
                 .embed_sparse_texts = embedSparse,
+                .decide_json = decide,
                 .extract = extract,
                 .model_capabilities = modelCapabilities,
             };
+        }
+
+        fn decide(_: *anyopaque, a: Allocator, raw: []const u8, _: ?RequestContext) ![]u8 {
+            if (std.mem.indexOf(u8, raw, "skip") != null) return a.dupe(u8,
+                \\{"model":"gate","answers":[{"name":"vote","type":"choice","decision_method":"typed","choice":"no","probabilities":[{"value":"yes","probability":0.1},{"value":"no","probability":0.9}]}],"usage":{"input_tokens":2,"output_tokens":0}}
+            );
+            return a.dupe(u8,
+                \\{"model":"gate","answers":[{"name":"vote","type":"choice","decision_method":"typed","choice":"no","probabilities":[{"value":"yes","probability":0.4},{"value":"no","probability":0.6}]}],"usage":{"input_tokens":2,"output_tokens":0}}
+            );
         }
 
         fn embedDense(_: *anyopaque, _: Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
@@ -10205,6 +10290,33 @@ test "asset producer runtime routes antfly extractor without url to local provid
     try std.testing.expect(std.mem.indexOf(u8, result, "\"entities\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"Ada\"") != null);
     try std.testing.expectEqual(@as(usize, 1), local.extract_calls);
+
+    const split = try producer.produce(alloc, .{
+        .producer_type = .extractor,
+        .config_json =
+        \\{"provider":"antfly","model":"local-extractor","schema":{"entities":["person"]},"units":{"split":"sentence","strip_prefix":"Chair:"}}
+        ,
+        .source_text = "Ada. Chair: Ada!",
+        .content_type = "application/json",
+    });
+    defer alloc.free(split);
+    try std.testing.expectEqual(3, local.extract_calls);
+    try std.testing.expect(std.mem.indexOf(u8, split, "\"unit_start\":12") != null);
+
+    const gated: asset_producer.Request = .{
+        .producer_type = .extractor,
+        .config_json =
+        \\{"provider":"antfly","model":"local-extractor","schema":{"entities":["person"]},"units":{"split":"line","gate":{"model":"gate","question":{"type":"choice","name":"vote","instructions":"Vote?","choices":[{"value":"yes"},{"value":"no"}]},"value":"yes","min_probability":0.4}}}
+        ,
+        .source_text = "skip\nAda",
+        .content_type = "application/json",
+    };
+    try std.testing.expectEqual(inference_work.BatchMode.serial_compatibility, try Runtime.batchMode(&runtime, alloc, &.{ gated, gated }));
+    try std.testing.expect(try Runtime.capabilitiesForRequests(&runtime, alloc, &.{gated}) == null);
+    const kept = try producer.produce(alloc, gated);
+    defer alloc.free(kept);
+    try std.testing.expectEqual(4, local.extract_calls);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "\"unit_start\":5") != null);
 
     const invalid = [_][]const u8{
         "{\"object\":\"extraction\",\"model\":\"wrong-model\",\"data\":[{}]}",
@@ -11048,6 +11160,13 @@ test "index document checkpoint producer uses duplex remote execution with table
         };
         fn run(self: *@This(), ctx: *httpx.Context) !httpx.Response {
             _ = self.calls.fetchAdd(1, .monotonic);
+            // Consume the opening frame before simulating an HTTP rejection.
+            // Closing with unread bytes can reset the connection during upload
+            // and mask the status and Retry-After this test needs to observe.
+            var reader = ctx.requestBodyReader();
+            const opening = try protocol.readFrame(ctx.allocator, &reader);
+            defer opening.deinit(ctx.allocator);
+            try std.testing.expectEqual(.start, opening.header.kind);
             const rejection = self.reject_status.load(.acquire);
             if (rejection == 503) {
                 try ctx.setHeader("Retry-After", "17");
@@ -11058,10 +11177,6 @@ test "index document checkpoint producer uses duplex remote execution with table
             try std.testing.expectEqualStrings("source_table", ctx.header("X-Antfly-Source-Table").?);
             try std.testing.expectEqualStrings("agent", ctx.header("X-Antfly-Document-Model").?);
             try std.testing.expectEqualStrings("1000000", ctx.header("X-Antfly-Document-Token-Budget").?);
-            var reader = ctx.requestBodyReader();
-            const opening = try protocol.readFrame(ctx.allocator, &reader);
-            defer opening.deinit(ctx.allocator);
-            try std.testing.expectEqual(.start, opening.header.kind);
             var writer = try ctx.streamResponseWithContentType(200, protocol.content_type);
             if (self.refuse_after_start.load(.acquire)) {
                 const body =
@@ -11153,6 +11268,20 @@ test "index document checkpoint producer uses duplex remote execution with table
     try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
 }
 
+test "index document checkpoint producer checks OCR inside mixed documents" {
+    const a = std.testing.allocator;
+    const check = @import("antfly_documents").tabular.validateReadPage;
+    const valid =
+        \\{"data":[{"kind":"audio","origin":"transcription","text":""},{"kind":"page","origin":"native","text":""}]}
+    ;
+    const results = try readers.checkedDocumentResults(a, valid, check);
+    defer a.free(results);
+    for (results) |*item| readers.deinitResult(a, item);
+    try std.testing.expectError(error.DocumentUnresolved, readers.checkedDocumentResults(a,
+        \\{"data":[{"kind":"page","text":"ok"},{"kind":"image","status":"complete","text":"A|B\n---|---\nMonday"}]}
+    , check));
+}
+
 test "index document checkpoint producer preserves source part prompt and locator precedence" {
     const a = std.testing.allocator;
     var runtime: Runtime = undefined;
@@ -11163,7 +11292,9 @@ test "index document checkpoint producer preserves source part prompt and locato
         .{ .parts = "[{\"type\":\"text\",\"text\":\"No media means fallback\"}]", .prompt = "Describe image", .document = true },
         .{ .parts = null, .prompt = "Describe image", .document = true },
     }) |case| {
-        const body = try runtime.documentReadBody(a, .{ .producer_type = .reader, .config_json = "{}", .source_text = "https://example.test/fallback.pdf", .source_parts_json = case.parts }, .{ .provider = .antfly, .model = "reader", .prompt = "Describe image" });
+        const input = try runtime.documentReadBody(a, .{ .producer_type = .reader, .config_json = "{}", .source_text = "https://example.test/fallback.pdf", .source_parts_json = case.parts }, .{ .provider = .antfly, .model = "reader", .prompt = "Describe image" });
+        const body = input.body;
+        try std.testing.expectEqual(!case.document, input.images);
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
@@ -11902,4 +12033,15 @@ test "transcriber native Vertex OAuth shares transport outside invocation memory
     try std.testing.expect(received);
     try std.testing.expect(!budget.limit_exceeded);
     try std.testing.expectEqual(@as(usize, 0), budget.live_bytes);
+}
+
+test "index document checkpoint producer refuses incomplete image transcripts before transfer" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "text/plain", "application/json" }) |content_type| {
+        for ([_][]const u8{ "", "  ", "<table><tr><td>A<td>B<tr><td>B</table>" }) |text| {
+            var items = [_]readers.Result{.{ .text = text }};
+            try std.testing.expectError(error.DocumentUnresolved, encodeImageResults(a, content_type, &items));
+            try std.testing.expectEqualStrings(text, items[0].text);
+        }
+    }
 }

@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from ..models.memory_record_page_items_item_assertion_evidence_item import (
         MemoryRecordPageItemsItemAssertionEvidenceItem,
     )
+    from ..models.memory_record_page_items_item_assertion_metadata_type_0 import (
+        MemoryRecordPageItemsItemAssertionMetadataType0,
+    )
     from ..models.memory_record_page_items_item_assertion_support_sets_item import (
         MemoryRecordPageItemsItemAssertionSupportSetsItem,
     )
@@ -64,6 +67,8 @@ class MemoryRecordPageItemsItemAssertion:
         embedding (list[float] | None | Unset):
         embedding_model (MemoryRecordPageItemsItemAssertionEmbeddingModelType0 | None | Unset):
         reconciliation_reason (None | str | Unset):
+        metadata (MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset): Application metadata. String, number
+            and boolean values only, up to 4096 encoded bytes per object.
     """
 
     id: str
@@ -96,10 +101,14 @@ class MemoryRecordPageItemsItemAssertion:
     embedding: list[float] | None | Unset = UNSET
     embedding_model: MemoryRecordPageItemsItemAssertionEmbeddingModelType0 | None | Unset = UNSET
     reconciliation_reason: None | str | Unset = UNSET
+    metadata: MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_record_page_items_item_assertion_embedding_model_type_0 import (
             MemoryRecordPageItemsItemAssertionEmbeddingModelType0,
+        )
+        from ..models.memory_record_page_items_item_assertion_metadata_type_0 import (
+            MemoryRecordPageItemsItemAssertionMetadataType0,
         )
 
         id = self.id
@@ -225,6 +234,14 @@ class MemoryRecordPageItemsItemAssertion:
         else:
             reconciliation_reason = self.reconciliation_reason
 
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRecordPageItemsItemAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -281,6 +298,8 @@ class MemoryRecordPageItemsItemAssertion:
             field_dict["embedding_model"] = embedding_model
         if reconciliation_reason is not UNSET:
             field_dict["reconciliation_reason"] = reconciliation_reason
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
 
         return field_dict
 
@@ -291,6 +310,9 @@ class MemoryRecordPageItemsItemAssertion:
         )
         from ..models.memory_record_page_items_item_assertion_evidence_item import (
             MemoryRecordPageItemsItemAssertionEvidenceItem,
+        )
+        from ..models.memory_record_page_items_item_assertion_metadata_type_0 import (
+            MemoryRecordPageItemsItemAssertionMetadataType0,
         )
         from ..models.memory_record_page_items_item_assertion_support_sets_item import (
             MemoryRecordPageItemsItemAssertionSupportSetsItem,
@@ -464,6 +486,23 @@ class MemoryRecordPageItemsItemAssertion:
 
         reconciliation_reason = _parse_reconciliation_reason(d.pop("reconciliation_reason", UNSET))
 
+        def _parse_metadata(data: object) -> MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRecordPageItemsItemAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
+
         memory_record_page_items_item_assertion = cls(
             id=id,
             subject=subject,
@@ -493,6 +532,7 @@ class MemoryRecordPageItemsItemAssertion:
             embedding=embedding,
             embedding_model=embedding_model,
             reconciliation_reason=reconciliation_reason,
+            metadata=metadata,
         )
 
         return memory_record_page_items_item_assertion

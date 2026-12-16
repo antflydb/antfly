@@ -16639,13 +16639,8 @@ pub const ProvisionedTableWriteSource = struct {
         markRuntimeStatusFromDb(status, .idle);
     }
 
-    fn lsmStorageStatsFromDb(db: *db_mod.DB) runtime_status.LsmStorageStats {
-        return .{
-            .maintenance = db.snapshotLsmMaintenanceStats(),
-            .write = db.snapshotLsmWriteStats(),
-            .maintenance_score = db.lsmMaintenanceScore(),
-            .maintenance_debt_hint = db.lsmMaintenanceDebtHint(),
-        };
+    fn lsmStorageStatsFromDb(db: *db_mod.DB) ?runtime_status.LsmStorageStats {
+        return db.trySnapshotLsmStatus();
     }
 
     pub fn hasGroupActivityBestEffort(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
@@ -23346,14 +23341,14 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         var local_worker = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
         // Restore validation stages groups in its private catalog. Use the
-        // local write owner for those groups until the live catalog publishes them.
-        var hosted_worker = if (catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable)
-            self.hosted_transaction_worker
-        else
-            null;
+        // local write owner for those groups until the live catalog publishes
+        // them. Completion admission resolves tables in the live catalog, so it
+        // likewise applies only there.
+        const live_catalog = catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable;
+        var hosted_worker = if (live_catalog) self.hosted_transaction_worker else null;
         var worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
         worker.owned_prepare = owned_prepare;
-        var completion = self.completion_coordinator;
+        var completion = if (live_catalog) self.completion_coordinator else null;
         if (completion) |*coordinator| coordinator.recovery.participants.owned_prepare = owned_prepare;
         const commit_version = try distributed_txn.commitVersion(begin_timestamp);
         return try distributed_txn.executeMultiTableCommitWithOptions(

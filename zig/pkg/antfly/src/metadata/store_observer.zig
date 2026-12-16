@@ -642,6 +642,7 @@ pub fn runtimeStatusEqual(
             left.doc_count != right.doc_count or
             left.term_count != right.term_count or
             left.edge_count != right.edge_count or
+            !std.meta.eql(left.graph_relation_drops, right.graph_relation_drops) or
             left.node_count != right.node_count or
             left.root_node != right.root_node or
             left.publication_target_count != right.publication_target_count or
@@ -658,6 +659,8 @@ pub fn runtimeStatusEqual(
             left.backfill_progress_millis != right.backfill_progress_millis or
             left.replay_applied_sequence != right.replay_applied_sequence or
             left.replay_target_sequence != right.replay_target_sequence or
+            left.capacity_blocked != right.capacity_blocked or
+            left.floor_shortfall_bytes != right.floor_shortfall_bytes or
             left.replay_catch_up_required != right.replay_catch_up_required or
             left.dense_vector_projection_pending != right.dense_vector_projection_pending or
             left.dense_native_storage_phase != right.dense_native_storage_phase or

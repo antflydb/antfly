@@ -212,6 +212,20 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 		if len(binding.Streams) == 0 && source.Publication != "media" {
 			binding.Streams = DefaultSearchStreams(source.SearchVersion)
 		}
+		binding.Provider = r.Profile.Connections[source.Connection].Provider
+		if binding.Provider == ProviderGoogleWorkspace {
+			var cfg CollaborationConfig
+			if json.Unmarshal(source.Config, &cfg) == nil {
+				switch cfg.Resource {
+				case "drive":
+					binding.Provider = "google-drive"
+				case "gmail":
+					binding.Provider = "gmail"
+				case "calendar":
+					binding.Provider = "google-calendar"
+				}
+			}
+		}
 		binding.Publication = source.Publication
 		if binding.Publication == "" {
 			binding.Publication = "native"
@@ -219,6 +233,7 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 		if prior, ok := old[source.ID]; ok && prior.Table == source.Table && binding.SameRecordLayout(prior) {
 			binding.AcquisitionID = prior.AcquisitionID
 			binding.Status = prior.Status
+			binding.LastSync = prior.LastSync
 			binding.ValidUntil = prior.ValidUntil
 			binding.PublishedRevision = prior.PublishedRevision
 			binding.SyncErrorCode = prior.SyncErrorCode
@@ -304,6 +319,7 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 			}
 		}
 		catalog.Sources[i].PublishedRevision = revision
+		catalog.Sources[i].LastSync = time.Now().Unix()
 		catalog.Sources[i].Status = "searchable"
 		catalog.Sources[i].ValidUntil = &until
 		if err := store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, revision, *source.Permissions)); err != nil {
@@ -365,7 +381,7 @@ func (r *Runner) validate() error {
 		if s.Table == catalogTable {
 			return fmt.Errorf("catalog cannot be a content destination")
 		}
-		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil {
+		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil || s.Permissions.Mode != "" {
 			return fmt.Errorf("source needs a unique UUID, destination and explicit permissions")
 		}
 		if err := ValidateKnowledgeProcessing(s.Knowledge, s.Processing, r.KnowledgeAudience); err != nil {

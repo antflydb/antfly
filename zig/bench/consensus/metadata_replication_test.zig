@@ -2850,6 +2850,36 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     }, true);
     a.free(enrolled);
     {
+        const budget: antfly.public_api.raft_mutation_forwarding.Context = .{
+            .remaining_ms = 5000,
+            .forwards_remaining = 0,
+            .campaign_allowed = false,
+        };
+        const memory_name = "memory_catalog_test";
+        const created = try client.forwardSystemCatalog(leader_uri, .{ .native_memory_create = .{
+            .mutation = .{ .action = .create, .kind = .table, .name = memory_name },
+            .create_table_json = "{\"num_shards\":1}",
+        } }, budget, true);
+        defer a.free(created);
+        const table = (try catalog.store.resolveSystemCatalogIdentity(tmp, group, .{ .table = memory_name })) orelse return error.TableNotFound;
+        defer table.deinit(tmp);
+        try std.testing.expectEqual(.memory, table.native_service.?);
+        var drop: CatalogCall = .{ .native_memory_drop = .{
+            .prepare = true,
+            .request = .{ .mutation = .{ .action = .drop, .kind = .table, .name = memory_name, .expected_resource_id = table.table_id + 1 } },
+        } };
+        try std.testing.expectError(error.CatalogGenerationChanged, client.readSystemCatalog(follower_uri, drop, 5000, null));
+        drop.native_memory_drop.request.mutation.expected_resource_id = table.table_id;
+        const prepared_drop = try client.readSystemCatalog(follower_uri, drop, 5000, null);
+        defer prepared_drop.deinit(a);
+        try std.testing.expectEqualStrings("null", prepared_drop.body);
+        drop.native_memory_drop.prepare = false;
+        const dropped = try client.forwardSystemCatalog(leader_uri, drop, budget, true);
+        defer a.free(dropped);
+        drop.native_memory_drop.prepare = true;
+        try std.testing.expectError(error.CatalogNotFound, client.readSystemCatalog(follower_uri, drop, 5000, null));
+    }
+    {
         // A current, enrolled reporter still cannot acknowledge work the
         // catalog never issued. Check the exact rejection and unchanged cut.
         const Ack = @FieldType(CatalogCall, "fk_initial_retirement_ack");

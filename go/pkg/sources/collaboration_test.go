@@ -354,7 +354,7 @@ func TestCollaborationRunnerPublishesAttachmentsAndProtectsRevokedInventory(t *t
 	require.NotContains(t, string(b), "provider-only-token")
 	backend.mu.Unlock()
 	if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
-		command := exec.CommandContext(t.Context(), binary, "--source-endpoint", runner.Profile.Endpoint, "--source-principal", "user:self", "--source", "manuals", "--json", "retry")
+		command := exec.CommandContext(t.Context(), binary, "--url", runner.Profile.Endpoint, "--source-principal", "user:self", "--source", "manuals", "--json", "retry")
 		for _, entry := range os.Environ() {
 			if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 				command.Env = append(command.Env, entry)

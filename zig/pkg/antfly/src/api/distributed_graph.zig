@@ -3526,27 +3526,36 @@ const CanonicalEdgeBatch = struct {
     fn prepareIncoming(self: *@This(), reader: DistributedEdgeReader, entry: *Table, state: *GraphAdmissionTableState) !void {
         const a = self.tracked.allocator();
         std.debug.assert(entry.keys.items.len <= 64);
-        // Projection is speculative; unresolved keys must retain their normal
-        // demand probe/learning path rather than spend its full scan budget.
-        var projection = (try reader.worker.resolveIncomingSourceGroups(a, state.table_name, .{
-            .index_name = reader.index_name,
-            .index_identity = state.graph_index_identity,
-            .keys = entry.keys.items,
-            .topology_epoch = state.topology_epoch,
-            .identity_read_generation = state.identity_read_generation,
-            .identity_read_generations = state.identity_read_generations,
-        }, reader.consistency)) orelse {
-            entry.incoming_resolved = true;
-            return;
-        };
-        defer projection.deinit(a);
-        try validateIncomingProjection(projection, entry.keys.items.len, entry.groups);
         var positive = GraphExpandBatches.empty;
         defer freeFrontierBatches(a, &positive);
-        for (projection.entries, 0..) |route, id| {
-            if (!route.complete and !projection.complete) continue;
-            entry.incoming_complete |= @as(u64, 1) << @intCast(id);
-            for (route.source_group_ids) |group| try appendFrontierBatch(a, &positive, state, group, @intCast(id));
+        if (!self.path_prefetch) {
+            // Every traversal key in this window is demanded. Resolve the
+            // physical routes together, including cold-directory probes.
+            var ids: [64]u32 = undefined;
+            for (0..entry.keys.items.len) |i| ids[i] = @intCast(i);
+            try appendIncomingProbeBatches(a, reader.worker, &positive, state, entry.groups, ids[0..entry.keys.items.len], entry.keys.items, reader.index_name, reader.consistency, .{ .ttl_now_ns = reader.ttl_now_ns, .work_budget = reader.physical_work_budget });
+            entry.incoming_complete = std.math.maxInt(u64);
+        } else {
+            // Projection is speculative; unresolved keys must retain their normal
+            // demand probe/learning path rather than spend its full scan budget.
+            var projection = (try reader.worker.resolveIncomingSourceGroups(a, state.table_name, .{
+                .index_name = reader.index_name,
+                .index_identity = state.graph_index_identity,
+                .keys = entry.keys.items,
+                .topology_epoch = state.topology_epoch,
+                .identity_read_generation = state.identity_read_generation,
+                .identity_read_generations = state.identity_read_generations,
+            }, reader.consistency)) orelse {
+                entry.incoming_resolved = true;
+                return;
+            };
+            defer projection.deinit(a);
+            try validateIncomingProjection(projection, entry.keys.items.len, entry.groups);
+            for (projection.entries, 0..) |route, id| {
+                if (!route.complete and !projection.complete) continue;
+                entry.incoming_complete |= @as(u64, 1) << @intCast(id);
+                for (route.source_group_ids) |group| try appendFrontierBatch(a, &positive, state, group, @intCast(id));
+            }
         }
         var it = positive.iterator();
         while (it.next()) |batch| {
@@ -3687,7 +3696,7 @@ const CanonicalEdgeBatch = struct {
     fn prepare(self: *@This(), reader: DistributedEdgeReader, frontier: []const FrontierState, max_depth: u32, params: graph_query_mod.QueryParams) !void {
         self.clear();
         self.unobserved_prefetch_failure = false;
-        if (reader.worker.vtable.execute_graph_get_edges_batch == null or (params.direction == .in and !self.path_prefetch)) return;
+        if (reader.worker.vtable.execute_graph_get_edges_batch == null) return;
         if (self.path_prefetch and params.direction == .in and reader.worker.vtable.resolve_incoming_source_groups == null) return;
         // Speculation must be refundable through the complete allocator chain.
         // Monotonic and opaque admission owners retain the demand-only path.
@@ -3872,7 +3881,7 @@ const CanonicalEdgeBatch = struct {
             else
                 try table_catalog.resolveGroupsForSpanPinnedUntil(a, reader.catalog, entry.physical, "", "", state.topology_epoch, reader.worker.routingDeadline(reader.catalog));
             entry.groups_loaded = true;
-            if (self.path_prefetch and params.direction == .in) try self.prepareIncoming(reader, entry, state);
+            if (params.direction == .in) try self.prepareIncoming(reader, entry, state);
             if (entry.keys.items.len < 2 and entry.groups.len < 2) continue;
             const plan = planGraphFanout(reader.worker.fanoutIo() != null, reader.worker.fanoutWidthCap(), entry.groups.len);
             const dispatched = if (plan.parallel) try self.parallelPrefix(reader, entry, ti, state, prepared, params, reader.worker.fanoutIo().?, plan.width) else 0;
@@ -4117,8 +4126,11 @@ const DistributedEdgeReader = struct {
             budget.remaining_physical_edges
         else
             graph_pattern_mod.default_max_explored_edges;
-        if (remaining_physical_rows == 0 and (self.prefetched == null or !self.prefetched.?.hasKey(table orelse self.source_table, key))) return error.GraphExploredEdgesBudgetExceeded;
         const table_name = table orelse self.source_table;
+        const routed = direction == .in and if (self.prefetched) |batch| batch.incomingRoute(table_name, 0, key) != null else false;
+        // A complete negative route needs no page, even when other keys
+        // consumed the last scan. getEdgesFromGroup still gates every read.
+        if (remaining_physical_rows == 0 and !routed and (self.prefetched == null or !self.prefetched.?.hasKey(table_name, key))) return error.GraphExploredEdgesBudgetExceeded;
         const table_state = try self.admission.ensureTable(table_name);
         if (!table_state.allowed) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
         if (std.mem.eql(u8, self.index_name, hierarchy_graph_index_name)) {
@@ -4166,7 +4178,7 @@ const DistributedEdgeReader = struct {
         var positive = GraphExpandBatches.empty;
         defer freeFrontierBatches(a, &positive);
         var probe_budget = graph_pattern_mod.WorkBudget.init(graph_pattern_mod.default_max_explored_nodes, remaining_physical_rows);
-        if (direction == .in) try appendIncomingProbeBatches(
+        if (direction == .in and !routed) try appendIncomingProbeBatches(
             a,
             self.worker,
             &positive,
@@ -4186,7 +4198,7 @@ const DistributedEdgeReader = struct {
         if (source_group_id) |group_id| try candidate_group_ids.append(a, group_id);
         for (group_ids) |group_id| {
             if (source_group_id != null and group_id == source_group_id.?) continue;
-            const has_incoming = positive.contains(.{
+            const has_incoming = if (routed) self.prefetched.?.incomingRoute(table_name, group_id, key).? else positive.contains(.{
                 .table_name = table_state.table_name,
                 .group_id = group_id,
             });
@@ -5063,9 +5075,8 @@ fn canonicalGraphSelectionInMemory(alloc: std.mem.Allocator, reader: Distributed
     const scratch_alloc = memory.tracked.allocator();
     var table_scratch = graph_traversal_mod.MetadataScratch.init(scratch_alloc, null);
     errdefer table_scratch.deinit();
-    // Selectors carry public logical names; durable edge metadata carries
-    // physical identities. Compare only after the same authorization/cache
-    // used to route and hydrate these nodes has bound both table names.
+    // Selectors and routing tags may come from different catalog layers.
+    // Compare in the physical namespace used for authorization and routing.
     const current_table_name = (try reader.admission.ensureTable(current_table)).table_name;
     const expansion_table_name = (try reader.admission.ensureTable(expansion_table)).table_name;
     var edge_bytes: usize = 0;
@@ -5077,7 +5088,18 @@ fn canonicalGraphSelectionInMemory(alloc: std.mem.Allocator, reader: Distributed
         const evaluated = try reader.admission.evaluateEdge(params.edge_filter, edge, &table_scratch);
         if (!evaluated.matched) continue;
         if (!std.math.isFinite(edge.weight)) return error.InvalidGraphEdgeValue;
-        const endpoint = @import("antfly_local_sources").graph_metadata_tables.adjacentInTables(edge, key, current_table_name, evaluated.source_table orelse expansion_table_name, evaluated.target_table orelse expansion_table_name, params.direction);
+        // Direct writes may retain a logical target tag. Bind only the
+        // endpoint being tested, once per distinct table through the
+        // admission cache. Keep the neighbor's public name for hydration.
+        var target_table = evaluated.target_table orelse expansion_table_name;
+        if (params.direction != .out and evaluated.target_table != null and
+            std.mem.eql(u8, key, edge.target) and !std.mem.eql(u8, target_table, current_table_name) and
+            !std.mem.startsWith(u8, target_table, "table:"))
+        {
+            const bound = try reader.admission.ensureTable(target_table);
+            if (bound.allowed) target_table = bound.table_name;
+        }
+        const endpoint = @import("antfly_local_sources").graph_metadata_tables.adjacentInTables(edge, key, current_table_name, evaluated.source_table orelse expansion_table_name, target_table, params.direction);
         if (!endpoint.connected) continue;
         if (memory.descriptors.items.len == limit) {
             if (reader.count_expansion_nodes and work_budget.remaining_nodes <= work_budget.remaining_edges)
@@ -6517,11 +6539,16 @@ fn executeDistributedTraverse(
 
         var root_groups = try RootFrontierGroups.init(alloc, request_work_budget, frontier, reuse_reads);
         defer root_groups.deinit();
-        var canonical_round = graph_canonical_edges;
+        // Reverse shard expansion takes bare keys. Select physical edges
+        // before projecting neighbors for qualified starts (including a
+        // local identity canonicalized to null) and cross-table hops.
+        const reverse = graph_query.query.params.direction != .out and
+            !std.mem.eql(u8, graph_query.query.index_name, hierarchy_graph_index_name);
+        var canonical_round = graph_canonical_edges or (reverse and graph_query.query.start_nodes == .identities);
         if (!canonical_round) {
             for (frontier) |item| {
                 if (item.table) |tagged_table| {
-                    if (try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, tagged_table, graph_query.query.index_name)) {
+                    if (reverse or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, tagged_table, graph_query.query.index_name)) {
                         canonical_round = true;
                         break;
                     }
@@ -12644,54 +12671,6 @@ fn makeGraphExpandRequestWithAlgebraicModeAndTargetConstraints(
         .tensor_access_path = tensor_access_path,
         .tensor_program = tensor_program,
     };
-}
-
-/// Bare keys name the queried table. An incoming resolver graph also has
-/// foreign target namespaces, so require an explicit namespace rather than
-/// silently interpreting a concept key as a source-document key.
-pub fn validateIncomingStartIdentities(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.SearchRequest) !void {
-    var needs_validation = false;
-    for (req.graph_queries) |named| {
-        if (named.query.params.direction != .out and selectorHasUnqualifiedIdentity(named.query.start_nodes)) needs_validation = true;
-    }
-    if (!needs_validation) return;
-    var snapshot = try catalog.adminSnapshot();
-    defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return;
-    for (req.graph_queries) |named| {
-        if (named.query.params.direction == .out or !selectorHasUnqualifiedIdentity(named.query.start_nodes)) continue;
-        var lookup = (try indexes_api.lookupSingleIndexConfig(a, table.indexes_json, named.query.index_name)) orelse continue;
-        defer lookup.deinit();
-        if (!graphConfigHasForeignResolver(lookup.config, table_name, req.response_table_name)) continue;
-        graph_query_diagnostic.recordForRequest(req, named.name, graph_query_diagnostic.feature(named.query), .qualified_start_identity_required);
-        return error.GraphStartIdentityRequired;
-    }
-}
-
-fn selectorHasUnqualifiedIdentity(selector: graph_query_mod.NodeSelector) bool {
-    return switch (selector) {
-        .keys => |keys| keys.len != 0,
-        .identities => |identities| for (identities) |identity| {
-            if (identity.table == null) break true;
-        } else false,
-        .result_ref => false,
-    };
-}
-
-fn graphConfigHasForeignResolver(config: std.json.Value, source: []const u8, logical_source: ?[]const u8) bool {
-    if (config != .object) return false;
-    const resolvers = config.object.get("resolvers") orelse return false;
-    if (resolvers != .array) return false;
-    for (resolvers.array.items) |resolver| {
-        if (resolver != .object) continue;
-        const table = resolver.object.get("table") orelse continue;
-        if (table != .string or std.mem.eql(u8, table.string, source)) continue;
-        // HTTP binds the response label to this physical table before calling
-        // the source. A resolver may retain that same logical table name.
-        if (logical_source) |name| if (std.mem.eql(u8, table.string, name)) continue;
-        return true;
-    }
-    return false;
 }
 
 fn catalogGraphIndexEnablesAlgebraicSemiring(
@@ -20053,15 +20032,6 @@ test "public graph metric borrowed wire partial cursor preserves binary keys and
     try std.testing.expectError(error.UnexpectedToken, parseGraphEdgesResponse(a, invalid));
 }
 
-test "incoming resolver qualification recognizes the owning logical table" {
-    const a = std.testing.allocator;
-    var local_config = try std.json.parseFromSlice(std.json.Value, a, "{\"resolvers\":[{\"table\":\"docs\"}]}", .{});
-    defer local_config.deinit();
-    try std.testing.expect(!graphConfigHasForeignResolver(local_config.value, "docs", null));
-    try std.testing.expect(!graphConfigHasForeignResolver(local_config.value, "table:7", "docs"));
-    try std.testing.expect(graphConfigHasForeignResolver(local_config.value, "table:8", "other"));
-}
-
 test "system catalog evidence traversal preserves parallel paths and cycles under shared budgets" {
     const a = std.testing.allocator;
     var budget = graph_pattern_mod.WorkBudget.init(100, 100);
@@ -20510,6 +20480,61 @@ test "distributed min-hop pages preserve shard winners filters directions and Ye
         query.query.query_type = .shortest_path;
         var conflict_budget = graph_work_budget.WorkBudget.initWithLimits(.{});
         try std.testing.expectError(error.GraphContributorConflict, findDistributedShortestPath(a, catalog, H.FakeWorker.iface(&state), "docs", req, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, &.{}, query, .read_index, &admission, &conflict_budget, null, null, null));
+    }
+}
+
+test "distributed traversal qualifies incoming direct edges with identical target keys" {
+    const a = std.testing.allocator;
+    const H = ShortestPathTestHarness;
+    var graph = try graph_mod.GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "graph_idx", .{ .reverse_backend = .mem });
+    defer graph.close();
+    try graph.batchApply(&.{
+        .{ .source = "local", .target = "shared", .edge_type = "FRIEND" },
+        .{ .source = "external", .target = "shared", .edge_type = "FRIEND", .metadata_json = "{\"target_table\":\"entities\"}" },
+    }, &.{});
+    const catalog = H.FakeCatalog.iface();
+    const epoch = try table_catalog.topologyEpoch(a, catalog, "docs");
+    const req = db_mod.types.SearchRequest{ .identity_read_generation = 12345 };
+    for ([_][]const u8{ "docs", "entities" }, [_][]const u8{ "local", "external" }) |table, expected| {
+        var state = H.State{ .graph = &graph };
+        var worker = H.FakeWorker.iface(&state);
+        var callbacks = worker.vtable.*;
+        callbacks.resolve_incoming_source_groups = struct {
+            fn routes(_: *anyopaque, alloc: std.mem.Allocator, name: []const u8, request: IncomingSourceGroupsRequest, _: raft_mod.ReadConsistency) !IncomingSourceGroupsResponse {
+                const entries = try alloc.alloc(IncomingSourceGroupEntry, request.keys.len);
+                for (entries) |*entry| entry.* = .{ .complete = true, .source_group_ids = &.{} };
+                if (std.mem.eql(u8, name, "docs")) for (entries, request.keys) |*entry, key| {
+                    if (std.mem.eql(u8, key, "shared")) entry.source_group_ids = try alloc.dupe(u64, &.{11});
+                };
+                return .{ .entries = entries };
+            }
+        }.routes;
+        worker.vtable = &callbacks;
+        defer {
+            var it = state.expanded.keyIterator();
+            while (it.next()) |key| a.free(key.*);
+            state.expanded.deinit(a);
+        }
+        var admission = GraphNodeAdmissionContext.init(a, catalog, worker, "docs", "graph_idx", epoch, req, null, &.{}, .{}, .read_index);
+        defer admission.deinit();
+        const query = db_mod.types.NamedGraphQuery{ .name = "neighbors", .query = .{
+            .query_type = .traverse,
+            .index_name = "graph_idx",
+            .start_nodes = .{ .identities = &.{ .{ .key = "missing", .table = table }, .{ .key = "shared", .table = table } } },
+            .params = .{ .direction = .in, .max_depth = 1, .max_results = 0, .edge_types = &.{"FRIEND"} },
+        } };
+        var budget = graph_work_budget.WorkBudget.initWithLimits(.{});
+        // Prefetch consumes both physical rows for shared. The negative
+        // directory entry for missing must still be usable without a scan.
+        if (std.mem.eql(u8, table, "docs")) budget.remaining_physical_edges = 2;
+        var result = try executeDistributedTraverse(a, catalog, worker, "docs", req, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, &.{}, query, .read_index, &admission, &budget);
+        defer result.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), result.nodes.len);
+        try std.testing.expectEqualStrings(expected, result.nodes[0].key);
+        if (std.mem.eql(u8, table, "docs")) {
+            try std.testing.expectEqual(@as(usize, 1), state.page_calls);
+            try std.testing.expectEqual(@as(usize, 0), budget.remaining_physical_edges);
+        }
     }
 }
 

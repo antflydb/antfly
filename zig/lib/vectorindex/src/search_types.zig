@@ -63,6 +63,8 @@ pub const FlatCentroidProbe = struct {
     /// Resolved using authenticated metadata before scan admission. The
     /// transaction's immutable generation lease owns these opaque pointers.
     native_scan_resolved: bool = false,
+    shared_hint: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+    adjacent_span: @import("mapped_checksum_read.zig").AdjacentSpan = .{},
     native_scan_handle: ?NativeLeafScanHandle = null,
 };
 
@@ -197,6 +199,7 @@ pub const SearchProfile = struct {
     runtime_txn_ns: u64 = 0,
     admission_wait_ns: u64 = 0,
     scan_admission_wait_ns: u64 = 0,
+    scan_bandwidth_queue_ns: u64 = 0,
     rerank_admission_wait_ns: u64 = 0,
     admission_estimated_scan_bytes: u64 = 0,
     admission_selected_scan_bytes: u64 = 0,
@@ -227,6 +230,14 @@ pub const SearchProfile = struct {
     rerank_metadata_vectors_loaded: u64 = 0,
     rerank_artifact_key_ns: u64 = 0,
     rerank_artifact_read_ns: u64 = 0,
+    // Logical requests after cache probes. Native misses can also appear
+    // in the primary count. These are not physical device operations.
+    rerank_native_attempts: u64 = 0,
+    rerank_native_ns: u64 = 0,
+    rerank_primary_keys: u64 = 0,
+    rerank_primary_ns: u64 = 0,
+    rerank_primary_sequence_mismatch: u64 = 0,
+    rerank_primary_no_sequence: u64 = 0,
     rerank_artifact_decode_ns: u64 = 0,
     rerank_artifact_distance_ns: u64 = 0,
     rerank_lsm_cache_hits: u64 = 0,
@@ -337,6 +348,8 @@ pub const SearchProfile = struct {
     leaf_payload_stale: u64 = 0,
     leaf_payload_missing: u64 = 0,
     native_leaf_scan_hits: u64 = 0,
+    native_adjacent_leaf_hints: u64 = 0,
+    native_adjacent_leaf_hint_bytes: u64 = 0,
     native_leaf_scan_fallbacks: u64 = 0,
     native_leaf_misses: NativeLeafMissCounts = .initFill(0),
     fallback_leaf_score_ns: u64 = 0,

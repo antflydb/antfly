@@ -1,0 +1,161 @@
+# Adaptive filtered passage experiments
+
+These benchmark controls leave the shipping router and posting format unchanged.
+The DB experiment checks returned documents. The separate storage replay checks
+which synthetic blocks satisfy the recorded eligibility decisions. It does not
+run ANN scoring.
+
+## DB route controls
+
+From `zig/`, run the standalone suite on the synthetic two-tenant fixture.
+
+```sh
+zig build install-filtered-passage-bench
+for tiny in 0 1; do
+  for callers in 1 8; do
+    for route in auto hbc exact; do
+      ANTFLY_BENCH_PASSAGE_ROUTE=$route \
+      ANTFLY_BENCH_PASSAGE_TINY=$tiny \
+      ANTFLY_BENCH_PASSAGE_CALLERS=$callers \
+        zig-out/bin/filtered-passage-bench --require-no-skips \
+        --suite-filter 'with bounded source reads'
+    done
+  done
+done
+```
+
+The automatic route uses the existing DB cost model. Exact scoring requires a
+positive native selection within the engine's work limit. The fixture checks
+the eligible count, every ordered ID and its projection on both waves.
+In a local Debug run all 12 combinations passed. Automatic routing chose exact
+scoring on both eight and 112 eligible documents. Both fit easily in memory.
+Do not use those timings to predict scattered cold exact-vector reads.
+
+## Capture and model
+
+Keep captures, generated plans and manifests on the private host. Use the
+[four-bit trace instructions](passage_write_stall.md) with
+`ANTFLY_BENCH_CAPTURE_REFINEMENT=1` and an independently verified reference.
+The DB records eligibility after the pinned filters, leaf IDs, directory slots
+and directory-relative byte ranges. The parser accepts older captures lacking
+all extents and rejects partial or inconsistent extents. These offsets describe
+immutable entries, not disk sectors.
+
+```sh
+umask 077
+python3 passage_eligibility_plan.py CAPTURE REFERENCE PLAN.json
+python3 passage_layout.py --plan PLAN.json
+python3 passage_layout.py
+python3 passage_layout.py --plan PLAN.json --schedule OFFSETS.json \
+  --device auto --group 8 > DEVICE.json
+```
+
+With no input the model generates shuffled and clustered synthetic memberships.
+Provide an optional per-row `partitions` array for stable within-leaf clustering.
+The frozen capture has no tenant labels. It supports only the original order
+and hypothetical sensitivity tests. No document moves across geometric leaves.
+
+The model packs 504 bytes per row from the observed 768-dimensional encoding.
+It charges four bytes per ordinal, 12 bytes per leaf and four bytes per
+membership page and payload group for checksums. Gathering uses per-page
+checksums. Metadata is assumed contiguous. The synthetic layout is independent
+of the current entry offsets. For each candidate route a sliding minimum
+chooses read intervals up to 1 MiB, charging 64 pages per issued read plus
+one unit per page transferred. This illustrative seek cost is a tuning
+assumption. The eight-query union is an optimistic locality bound. The device
+plans are computed separately per caller without knowing future arrivals.
+
+| Group rows | First empty groups | First pages saved | First ranges left | Eight empty groups | Eight pages saved | Eight ranges left | Eight CRC bytes |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 12,481 / 25,452 | 6,483 | 2,837 | 315 / 26,523 | 110 | 69 | 106,936 |
+| 16 | 3,724 / 13,332 | 4,384 | 2,074 | 60 / 13,893 | 58 | 41 | 56,416 |
+| 32 | 1,168 / 7,272 | 1,877 | 447 | 17 / 7,578 | 13 | 5 | 31,156 |
+| 64 | 128 / 3,636 | 666 | 139 | 1 / 3,789 | 4 | 2 | 16,000 |
+| 128 | 84 / 2,424 | 379 | 112 | 1 / 2,526 | 4 | 2 | 10,948 |
+
+Before bridging gaps, the first selection had 25,088 pages in 35 ranges,
+three empty leaves of 1,212 and 828,908 membership bytes. The union had
+26,106 pages in one range, no empty leaves of 1,263 and 863,792 membership
+bytes. With bridging, eight-row groups needed 106 modeled requests versus
+103 for the first broad scan and 103 versus 102 across the union. In the
+shuffled synthetic control with eight callers, sorting by tenant increased
+pages avoided for eight-row groups from 29 to 2,144.
+
+## Device replay
+
+Use the standalone Zig compilation command for `refinement_blocks_bench.zig`
+in [the replay guide](passage_write_stall.md). Supply eight nondecreasing
+nanosecond arrival offsets starting at zero in OFFSETS.json. Generate a separate
+plan per route with `--device broad|group|gather|auto`. Add `--sparse` to keep
+only the first eligible position per caller as a synthetic stress control.
+Select `ANTFLY_BENCH_ONE=1` for the first caller or unset it for all eight.
+
+```sh
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:0 \
+ANTFLY_BENCH_COLUMN=combined_codes \
+ANTFLY_BENCH_REFINEMENT_PLAN=DEVICE.json \
+ANTFLY_BENCH_REFINEMENT_MODE=selective \
+ANTFLY_BENCH_REFINEMENT_KIB=4 ./refinement-blocks
+```
+
+Verify the cgroup device matches the scratch filesystem. The fixture checks
+CRC32 on first access and verifies both ends of every selected row in scorer
+order. All callers use the same immutable mapping. The replay excludes
+membership construction and reads, routing CPU, exact reranking and projection.
+It measures kernel and device behavior for the synthetic code plane only.
+
+Two trials per arm on the matched 4-vCPU, 8 GiB VM at 300 read IOPS used
+the frozen four-bit eligibility plan and arrival schedule. The three fixed
+controls ran in opposite orders, then the adaptive plan ran twice.
+
+| Route | Cold reads, one | Cold max ms, one | Cold reads, eight | Cold max ms, eight | Warm max ms, eight |
+|---|---:|---:|---:|---:|---:|
+| Broad | 154–200 | 516–628 | 202–289 | 618–926 | 6.3–6.5 |
+| Groups of eight | 154–156 | 511 | 159–165 | 518–521 | 6.2–6.4 |
+| Gather | 126–127 | 420–421 | 137 | 413–419 | 5.7–5.8 |
+| Adaptive | 126–127 | 417–426 | 138–140 | 415–424 | 6.0 |
+
+Adaptive chose gathering for seven queries and broad traversal for one.
+Every eight-caller run transferred 106,930,176 cold bytes and zero warm
+bytes. Scheduled waves completed in 4.04–4.08 seconds cold, dominated by the
+four-second arrival span. Sparse eight-caller runs needed 221–405 broad
+reads, three group reads or four gather and adaptive reads. The latter two
+transferred 28,672 bytes. The one-caller sparse controls needed one read for
+each selective variant.
+
+Gathering warrants a DB-path experiment. These runs show no advantage for
+adding an adaptive selector over gathering alone on this trace. The synthetic
+page checksums and precomputed membership are optimistic. These results do
+not establish subsecond end-to-end search or justify a format migration.
+
+## When does exact search cost less?
+
+Run `python3 passage_layout.py --crossover` to vary physical placement while
+holding the eligible IDs and rerank order fixed. This is a synthetic I/O
+model. The frozen traces contain eligibility inside visited leaves only.
+Using those rows as the full exact search set could omit authorized hits.
+
+The model generates 291,000 rows and visits the first 212,000 in leaves of
+up to 192. The first 128 eligible IDs are sampled inside those leaves,
+then further draws can land anywhere. Exact scoring reads every eligible
+768-dimensional float32 vector. Each HBC route reads the same random sample
+of up to 144 eligible visited vectors for reranking. The model counts code
+and vector pages separately, with the same 1 MiB request cap and gap
+bridging rule. It charges selective routes for membership and checksums.
+It assumes the complete filter bitmap and vector addresses are available.
+It excludes CPU, routing, projections, queueing and cache effects.
+
+At the default cost of 64 pages per request, the paired model gives these
+request counts for 1,024 eligible vectors.
+
+| Placement | Exact | Broad | Groups of eight | Gather | Selected |
+|---|---:|---:|---:|---:|---|
+| Packed | 3 | 105 | 134 | 135 | Exact |
+| Scattered | 758 | 243 | 272 | 273 | Gather |
+
+Gather transfers 62.0 MB versus 108.1 MB for broad traversal in the
+scattered case. At 512 scattered vectors the winner changes from exact
+to gather as the request cost rises from 16 to 64 pages. The model
+replans ranges at each cost. A fixed eligible-count threshold misses
+both effects. These counts depend on the assumed rerank budget and
+placement. Measure the full DB path before changing routing defaults.

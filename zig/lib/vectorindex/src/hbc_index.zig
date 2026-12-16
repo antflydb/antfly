@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const passage_io = @import("passage_io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -566,7 +567,7 @@ fn loadNodeReadHandleWithCachePolicy(
     return .{ .owned = loaded };
 }
 
-fn loadMutationNodeReadHandle(
+pub fn loadMutationNodeReadHandle(
     self: anytype,
     txn: anytype,
     node_id: u64,
@@ -607,6 +608,15 @@ fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.F
     if (comptime @hasDecl(childType(@TypeOf(self)), "loadNativeLeafScanViewFromHandle")) {
         if (probe.native_scan_resolved) {
             const handle = probe.native_scan_handle orelse return try loadNativeLeafScanReadView(self, txn, probe.posting_id, profile);
+            var hint = if (comptime @hasDecl(childType(@TypeOf(self)), "adviseNativeLeafProbe"))
+                self.adviseNativeLeafProbe(txn, probe)
+            else
+                @as(@import("mapped_checksum_read.zig").Hint, .{});
+            defer hint.release();
+            if (hint.bytes != 0) {
+                profile.native_adjacent_leaf_hints += 1;
+                profile.native_adjacent_leaf_hint_bytes +|= hint.bytes;
+            }
             return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
                 if (err == error.Corrupted) {
                     profile.native_leaf_misses.getPtr(.invalid).* += 1;
@@ -800,7 +810,11 @@ fn loadQuantizedOwned(
     is_root: bool,
     expected_count: usize,
     is_not_found: fn (anyerror) bool,
+    now_fn: fn () i128,
+    elapsed_fn: fn (i128) u64,
 ) !?hbc_runtime.QuantizedSet {
+    const started = now_fn();
+    defer self.write_profile.quantized_append_load_ns += elapsed_fn(started);
     if (try self.getCachedQuantizedClone(node_id)) |cached_value| {
         var cached = cached_value;
         validateQuantizedSet(self, &cached, expected_count) catch {
@@ -1719,11 +1733,12 @@ pub fn updateQuantizedWithAddedVector(
             return true;
         }
     }
-    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric) catch |err| switch (err) {
+    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     }) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
 
     switch (cached) {
         .nonquant => |*set| {
@@ -1742,7 +1757,7 @@ pub fn updateQuantizedWithAddedVector(
         },
     }
     noteMutatedCachedQuantized(self, node.id);
-    self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+    self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
 
     const store_start = now_fn();
     try self.putQuantizedCached(txn, node.id, &cached);
@@ -1761,7 +1776,6 @@ fn primeDeferredLeafNonQuantCacheWithAddedVector(
     elapsed_fn: fn (i128) u64,
     compute_start: i128,
 ) !bool {
-    _ = now_fn;
     if (!self.config.use_quantization) return false;
     if (!node.is_leaf) return false;
     if (!usesNonQuantizedPayload(node)) return false;
@@ -1782,8 +1796,9 @@ fn primeDeferredLeafNonQuantCacheWithAddedVector(
         return true;
     }
 
-    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric)) orelse return false;
+    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric, now_fn, elapsed_fn)) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
     switch (cached) {
         .nonquant => |*set| {
             const old_len = set.vectors.data.len;
@@ -1797,7 +1812,7 @@ fn primeDeferredLeafNonQuantCacheWithAddedVector(
             }
             noteMutatedCachedQuantized(self, node.id);
             try self.cacheQuantized(node.id, &cached);
-            self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+            self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
             return true;
         },
         .rabit => return false,
@@ -1827,11 +1842,12 @@ pub fn updateQuantizedWithAddedVectors(
             return true;
         }
     }
-    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric) catch |err| switch (err) {
+    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     }) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
 
     switch (cached) {
         .nonquant => |*set| {
@@ -1850,7 +1866,7 @@ pub fn updateQuantizedWithAddedVectors(
         },
     }
     noteMutatedCachedQuantized(self, node.id);
-    self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+    self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
 
     const store_start = now_fn();
     try self.putQuantizedCached(txn, node.id, &cached);
@@ -1870,7 +1886,6 @@ fn primeDeferredLeafNonQuantCacheWithAddedVectors(
     elapsed_fn: fn (i128) u64,
     compute_start: i128,
 ) !bool {
-    _ = now_fn;
     if (!self.config.use_quantization) return false;
     if (!node.is_leaf) return false;
     if (!usesNonQuantizedPayload(node)) return false;
@@ -1892,8 +1907,9 @@ fn primeDeferredLeafNonQuantCacheWithAddedVectors(
         return true;
     }
 
-    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric)) orelse return false;
+    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric, now_fn, elapsed_fn)) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
     switch (cached) {
         .nonquant => |*set| {
             const old_len = set.vectors.data.len;
@@ -1907,7 +1923,7 @@ fn primeDeferredLeafNonQuantCacheWithAddedVectors(
             }
             noteMutatedCachedQuantized(self, node.id);
             try self.cacheQuantized(node.id, &cached);
-            self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+            self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
             return true;
         },
         .rabit => return false,
@@ -2824,6 +2840,7 @@ fn searchProfiledRequestAttempt(
     // the compact generation-owned centroid directory. Once the immutable
     // frontier is known, the adapter sums its authenticated per-posting costs
     // and obtains scan bandwidth before any candidate payload is touched.
+    var ordered_lookup_ns: u64 = 0;
     var prepared_flat_selection: ?spfresh_index.FlatCentroidSelection = null;
     const use_flat_routing = spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, published_snapshot.active_count);
     if (use_flat_routing) {
@@ -2858,12 +2875,31 @@ fn searchProfiledRequestAttempt(
             if (comptime @hasDecl(Index, "noteSearchAdmissionProfile")) {
                 self.noteSearchAdmissionProfile(&search_admission, &profile);
             }
+            // Cold reads are storage work. Exclude them from admission and
+            // setup, and never prefetch the missing-posting slack or future
+            // adaptive probe waves. Ordinary scoring owns any later reads.
+            if (comptime @hasDecl(Index, "readAdmittedFlatPostings")) {
+                if (search_admission.ordered_flat_reads) {
+                    const frontier = prepared_flat_selection.?.probes;
+                    const initial = if (self.config.flat_centroid_probe_count != 0)
+                        @min(search_width_usize, self.config.flat_centroid_probe_count)
+                    else
+                        search_width_usize;
+                    const limit = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
+                    const lookup_start = now_fn_u64();
+                    try self.readAdmittedFlatPostings(&search_admission, &txn, frontier[0..limit], req);
+                    ordered_lookup_ns = elapsed_fn_u64(lookup_start);
+                    profile.native_leaf_lookup_ns += ordered_lookup_ns;
+                }
+            }
         }
     }
 
     hbc_runtime.beginSearchEpoch(self);
     defer hbc_runtime.endSearchEpoch(self);
-    if (use_search_cache and comptime @hasDecl(Index, "pinUpperTreeCache")) {
+    // Flat routing already selected its posting frontier. Warming the HBC
+    // routing tree here would read and verify nodes outside that frontier.
+    if (!use_flat_routing and use_search_cache and comptime @hasDecl(Index, "pinUpperTreeCache")) {
         try self.pinUpperTreeCache(&txn);
     }
     var filter_state = try search_types.RequestFilterState.init(self.alloc, req);
@@ -2875,7 +2911,7 @@ fn searchProfiledRequestAttempt(
     else
         try search_results.ApproxSearchResults.initCapacity(self.alloc, req.k, candidate_limit, candidate_limit);
     errdefer approx_results.deinit();
-    profile.setup_ns += elapsed_fn_u64(setup_start);
+    profile.setup_ns += elapsed_fn_u64(setup_start) -| ordered_lookup_ns;
 
     if (use_flat_routing) {
         const configured_probe_count = if (self.config.flat_centroid_probe_count != 0)
@@ -3990,6 +4026,10 @@ const SubgroupScoreSink = struct {
     }
 };
 
+// Test-only physical row trace. The DB fixture scopes this to one frozen
+// query on its worker thread. No vector data or document keys are logged.
+pub threadlocal var refinement_trace_ordinal: ?usize = null;
+
 /// Rescores 1-bit candidates with a set's extended (multi-bit) codes:
 /// all of them, or only those whose 1-bit lower bound could still enter the
 /// candidate heap (`types.QuantizationRefine`).
@@ -4022,12 +4062,14 @@ const ExRefine = struct {
     all: bool,
     margin: f32 = 2,
     refined: u64 = 0,
+    trace_leaf: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     /// Returns null when the index is 1-bit or the set has no extended codes
     /// (older payloads keep scoring 1-bit).
-    fn init(self: anytype, alloc: Allocator, set: *const proto.RaBitQuantizedVectorSet, approx_query: []const f32) !?ExRefine {
+    fn init(self: anytype, alloc: Allocator, set: *const proto.RaBitQuantizedVectorSet, approx_query: []const f32, leaf_id: u64) !?ExRefine {
         if (self.config.quantization_bits <= 1 or !set.hasEx()) return null;
         return .{
+            .trace_leaf = if (builtin.is_test) leaf_id else {},
             .alloc = alloc,
             .query = approx_query,
             .set = set,
@@ -4054,6 +4096,9 @@ const ExRefine = struct {
         distance.* = e.distance;
         bound.* = e.bound;
         self.refined += 1;
+        if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
+            std.debug.print("passage_refine ordinal={d} posting={d} row={d}\n", .{ ordinal, self.trace_leaf, index });
+        };
     }
 };
 
@@ -4639,6 +4684,24 @@ fn scoreLeafMemberIds(
             filtered_count = selected;
         }
     }
+    // Record physical positions only after all ID, prefix and key predicates.
+    // Emit empty leaves too. Logical keys and vector values stay out of the trace.
+    if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
+        var pos: usize = 0;
+        var begin: usize = 0;
+        while (begin < member_ids.len) : (begin += 64) {
+            const end = @min(member_ids.len, begin + 64);
+            var mask: u64 = 0;
+            while (pos < filtered_count) : (pos += 1) {
+                const physical = if (direct_native_scoring) pos else scratch.positions[pos];
+                if (physical >= end) break;
+                if (physical < begin) return error.InvalidPhysicalRowOrder;
+                mask |= @as(u64, 1) << @intCast(physical - begin);
+            }
+            std.debug.print("passage_eligible ordinal={d} posting={d} start={d} mask={x}\n", .{ ordinal, leaf_id, begin, mask });
+        }
+        if (pos != filtered_count) return error.InvalidPhysicalRowOrder;
+    };
     if (filtered_count == 0) return;
     profile.traversal_eligible_vectors += @intCast(filtered_count);
     const scoring_member_ids = if (direct_native_scoring) member_ids else scratch.member_ids[0..filtered_count];
@@ -4646,7 +4709,7 @@ fn scoreLeafMemberIds(
     if (direct_no_copy) {
         try validateQuantizedSet(self, native_quantized.?, member_ids.len);
         var ex_stack: ExRefine.Stack = .{};
-        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query);
+        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query, leaf_id);
         defer if (refine) |*r| {
             profile.ex_refined_vectors += r.refined;
             r.deinit();
@@ -4685,7 +4748,7 @@ fn scoreLeafMemberIds(
                 const count = member_ids.len;
                 try validateQuantizedSet(self, native_quantized.?, count);
                 var ex_stack: ExRefine.Stack = .{};
-                var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query);
+                var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query, leaf_id);
                 defer if (refine) |*r| {
                     profile.ex_refined_vectors += r.refined;
                     r.deinit();
@@ -4818,7 +4881,7 @@ fn scoreLeafMemberIds(
             };
             if (std.meta.activeTag(quantized_set.*) == .rabit) {
                 var ex_stack: ExRefine.Stack = .{};
-                if (try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &quantized_set.rabit, approx_query)) |refine_init| {
+                if (try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &quantized_set.rabit, approx_query, leaf_id)) |refine_init| {
                     // The heap does not change during this pass, so the cutoff
                     // is conservative: it can only refine more, never less.
                     var refine = refine_init;
@@ -5196,6 +5259,8 @@ fn rerankResultsWithCachePolicy(
     elapsed_fn_u64: fn (u64) u64,
 ) !search_results.SearchResults {
     const start = now_fn_u64();
+    const io_stage = passage_io.enter(.rerank);
+    defer _ = passage_io.enter(io_stage);
     defer profile.rerank_ns += elapsed_fn_u64(start);
     const coverage_policy = search_types.coveragePolicy(req);
     const ranked_items = approx_results.items.items;
@@ -8725,6 +8790,7 @@ fn insertWithMetadataTxnOptionsRouted(
         .centroid_only_routing = centroid_only_routing,
         .allow_quantized_routing = allow_quantized_routing,
         .assume_absent_ids = assume_absent_ids,
+        .recompute_coalesced_centroids = if (@hasField(Options, "recompute_coalesced_centroids")) options.recompute_coalesced_centroids else false,
         .coalesce_leaf_writes = coalesce_leaf_writes,
         .skip_vector_store = skip_vector_store,
         .bulk_ingest = bulk_ingest,
@@ -9439,11 +9505,17 @@ fn rebuildOversizedLeafAsSubtree(
         releaseApplyWorkspaceBytes(self, @intCast(matrix_bytes));
     }
 
+    const auditing = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "traceSplitCodes");
+    if (auditing) self.beginSplitAudit();
+    defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
     if (!try loadAppendedLeafVectorsFromNonQuantizedPayload(self, txn, leaf, matrix, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, matrix, options);
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
+    if (auditing) {
+        try self.traceSplitCodes(txn, leaf, matrix, "subtree");
+    }
 
     const metadata = try self.alloc.alloc(?[]const u8, count);
     defer self.alloc.free(metadata);
@@ -9453,8 +9525,10 @@ fn rebuildOversizedLeafAsSubtree(
     defer self.alloc.free(key_views);
     const values = try self.alloc.alloc(?[]const u8, count);
     defer self.alloc.free(values);
+    const metadata_start = now_fn();
     try getMetadataManySortedInTxnWithScratch(self, txn, leaf.members, metadata, lookups, key_views, values);
 
+    self.write_profile.bulk_leaf_metadata_lookup_ns += elapsed_fn(metadata_start);
     const inputs = try self.alloc.alloc(bulk_build.PreparedBulkBuildInput, count);
     defer self.alloc.free(inputs);
     for (leaf.members, 0..) |member_id, i| {
@@ -9486,7 +9560,9 @@ fn rebuildOversizedLeafAsSubtree(
         .partitioned_indexes = partitioned_indexes,
     };
 
+    const subtree_start = now_fn();
     var built = try buildBulkSubtreeRecursive(self, txn, inputs, indexes, &scratch, leaf.parent, leaf.level);
+    self.write_profile.bulk_leaf_subtree_build_ns += elapsed_fn(subtree_start);
     defer built.deinit(self.alloc);
 
     const finalize_start = now_fn();
@@ -9554,6 +9630,376 @@ fn copyExactSplitSet(dims: usize, count: usize, value: *const hbc_runtime.Quanti
     }
 }
 
+// Decode only for k-means routing. Keep the original scoring origin and all
+// code planes. Never put approximate coordinates in the exact vector store.
+fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions, matrix: []f32) !?hbc_runtime.QuantizedSet {
+    // A delete/reinsert transaction can promote assume_absent_ids after
+    // applying deletes. It is never an append-only source batch.
+    if (!leaf.is_leaf or self.config.dims < 2 or !options.assume_absent_ids or options.recompute_coalesced_centroids or
+        !options.skip_vector_store or options.suppress_quantized_payload_persist or
+        !self.config.use_quantization or self.config.quantization_bits != 4 or self.config.metric != .cosine or
+        self.config.split_algo != .kmeans or self.config.experimental_emeans_leaf_splits or self.config.prefer_key_local_leaf_splits or
+        leaf.parent == 0 or self.quantizer.ex_bits != 4 or
+        (options.defer_quantized_rebuild and shouldDeferQuantizedRebuildToBulkFinish(self, options))) return null;
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const batch = options.batch_vectors orelse return null;
+    const prefix = try self.splitAppendPrefix(tmp, leaf) orelse return null;
+    const n = prefix.member_ids.len;
+    if (n == 0 or n >= leaf.members.len or !std.mem.eql(u64, prefix.member_ids, leaf.members[0..n])) return null;
+    for (prefix.member_ids) |id| if (batch.get(id) != null) return null;
+    const d: usize = self.config.dims;
+    for (leaf.members[n..], n..) |id, i| {
+        const source = batch.get(id) orelse return null;
+        if (source.len != d) return null;
+        _ = self.transformVector(source, matrix[i * d ..][0..d]);
+    }
+    if (prefix.quantized != .rabit or prefix.quantized.rabit.ex_bits != 4) return null;
+    validateQuantizedSet(self, &prefix.quantized, n) catch return null;
+    const codec = try @import("antfly_vector").rabitq_ex.Codec.init(d, 4, .cosine);
+    const row = try tmp.alloc(u8, codec.rowBytes());
+    if (!decodeSplitRows(codec, &prefix.quantized.rabit, row, matrix, d, 0, n)) return null;
+    var result = try prefix.quantized.clone(self.alloc);
+    errdefer result.deinit(self.alloc);
+    try self.quantizer.quantizeWithSet(&result.rabit, matrix[n * d ..], leaf.members.len - n);
+    try validateQuantizedSet(self, &result, leaf.members.len);
+    var decoded = n;
+    if (builtin.is_test and @hasDecl(childType(@TypeOf(self)), "splitDiagnosticMode")) {
+        if (try self.splitDiagnosticMode() == .uniform_route) {
+            decoded = leaf.members.len;
+            if (!decodeSplitRows(codec, &result.rabit, row, matrix, d, n, decoded)) return error.InvalidSplitDiagnostic;
+            std.debug.print("split_diagnostic uniform_route\n", .{});
+        }
+    }
+    if (builtin.is_test) std.debug.print("split_reuse members={} decoded={} exact_suffix={}\n", .{ leaf.members.len, decoded, leaf.members.len - decoded });
+    return result;
+}
+
+fn decodeSplitRows(codec: @import("antfly_vector").rabitq_ex.Codec, codes: *const proto.RaBitQuantizedVectorSet, row: []u8, matrix: []f32, d: usize, start: usize, end: usize) bool {
+    for (start..end) |i| {
+        @memcpy(row[0..codec.codeBytes()], codes.exCode(i));
+        for ([_]f32{ codes.centroid_distances[i], codes.ex_factors[2 * i], codes.ex_factors[2 * i + 1], codes.centroid_dot_products[i] }, 0..) |x, j|
+            std.mem.writeInt(u32, row[codec.codeBytes() + j * 4 ..][0..4], @bitCast(x), .little);
+        const out = matrix[i * d ..][0..d];
+        codec.decode(codes.centroid, row, out);
+        const norm = vec.normalize(out);
+        if (!(norm > 0) or !std.math.isFinite(norm)) return false;
+    }
+    return true;
+}
+
+/// Every child member was in the pre-split cap. A lower cosine-distance
+/// bound from the child's antipode gives an upper bound from the child,
+/// since d(-c,x) + d(c,x) = 2. No reconstruction error enters the bound.
+fn inheritedCosineRadius(parent: []const f32, radius: f32, child: []const f32) f32 {
+    const diameter = conservativeCosineRadius(2);
+    if (parent.len == 0 or parent.len != child.len or !std.math.isFinite(radius) or radius < 0 or radius >= 2) return diameter;
+    var pp: f64 = 0;
+    var cc: f64 = 0;
+    var pc: f64 = 0;
+    for (parent, child) |p, c| {
+        pp += @as(f64, p) * p;
+        cc += @as(f64, c) * c;
+        pc += @as(f64, p) * c;
+    }
+    if (!(pp > 0 and cc > 0) or !std.math.isFinite(pp) or !std.math.isFinite(cc) or !std.math.isFinite(pc)) return diameter;
+    // Avoid angular rounding slack when the center did not move.
+    if (std.mem.eql(f32, parent, child)) return radius;
+    const antipode_distance: f32 = @floatCast(1 + pc / @sqrt(pp * cc));
+    const lower = posting.cosineAngularLowerBound(antipode_distance, radius) orelse return diameter;
+    return conservativeCosineRadius(@floatCast(@sqrt(@max(0, 4 - 2 * @as(f64, lower)))));
+}
+
+fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, parent: *const types.Node, codes: *const hbc_runtime.QuantizedSet) !void {
+    const members = parent.members;
+    const rows = try self.alloc.alloc(usize, node.members.len);
+    defer self.alloc.free(rows);
+    var cursor: usize = 0;
+    for (node.members, rows) |id, *row| {
+        while (cursor < members.len and members[cursor] != id) cursor += 1;
+        if (cursor == members.len) return error.InvalidPostingRows;
+        row.* = cursor;
+        cursor += 1;
+    }
+    var child = try codes.selectRows(self.alloc, rows);
+    defer child.deinit(self.alloc);
+    node.covering_radius = inheritedCosineRadius(parent.centroid, parent.covering_radius, node.centroid);
+    if (builtin.is_test) std.debug.print("split_cap parent={d:.6} child={d:.6}\n", .{ parent.covering_radius, node.covering_radius });
+    try savePackedNodeValue(self, txn, node);
+    try saveQuantized(self, txn, node.id, &child, nowNsU64Fixed, elapsedSinceU64Fixed);
+    clearDeferredQuantizedNode(self, node.id);
+    try self.cacheNode(node);
+    try saveNodeSplitRange(self, txn, node, isNotFoundGeneric);
+}
+
+// Reconstructed rows can move an entire repeated group across a partition
+// boundary. Count surplus codes at this leaf's common scoring origin. Even
+// identical codes are only a signal to load originals, never proof that two
+// vectors (or two documents) are interchangeable.
+fn repetitiveSplitCodes(alloc: std.mem.Allocator, codes: *const proto.RaBitQuantizedVectorSet) bool {
+    const n = codes.getCount();
+    const threshold = std.math.divCeil(usize, n, 6) catch unreachable;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    // Bound optional classification scratch even for oversized leaves.
+    if (n > 8192) return true;
+    seen.ensureTotalCapacity(alloc, @intCast(n)) catch return true;
+    for (0..n) |i| {
+        _ = seen.getOrPutAssumeCapacity(codes.exCode(i));
+        if (i + 1 - seen.count() >= threshold) return true;
+        if (n - seen.count() < threshold) return false;
+    }
+    return false;
+}
+
+// Only used to construct a routing matrix. Equal encoded rows cannot prove
+// float32 equality, authorize another document or substitute its scoring row.
+const SplitRowContext = struct {
+    set: *const proto.RaBitQuantizedVectorSet,
+
+    pub fn hash(ctx: @This(), i: usize) u64 {
+        // Repeated extended codes trigger the guard. Mixing the other
+        // columns avoids a long collision chain for distinct residuals.
+        const s = ctx.set;
+        var h = std.hash.Wyhash.init(s.code_counts[i]);
+        h.update(s.exCode(i));
+        h.update(std.mem.sliceAsBytes(s.codes.atConst(i)));
+        h.update(std.mem.sliceAsBytes(s.ex_factors[i * 2 ..][0..2]));
+        for ([_][]const f32{ s.centroid_distances, s.centroid_dot_products, s.quantized_dot_products }) |column| {
+            h.update(std.mem.asBytes(&column[i]));
+        }
+        return h.final();
+    }
+
+    pub fn eql(ctx: @This(), i: usize, j: usize) bool {
+        const s = ctx.set;
+        if (s.code_counts[i] != s.code_counts[j]) return false;
+        for ([_][]const f32{ s.centroid_distances, s.centroid_dot_products, s.quantized_dot_products }) |column| {
+            if (@as(u32, @bitCast(column[i])) != @as(u32, @bitCast(column[j]))) return false;
+        }
+        return std.mem.eql(u8, std.mem.sliceAsBytes(s.ex_factors[i * 2 ..][0..2]), std.mem.sliceAsBytes(s.ex_factors[j * 2 ..][0..2])) and
+            std.mem.eql(u64, s.codes.atConst(i), s.codes.atConst(j)) and
+            std.mem.eql(u8, s.exCode(i), s.exCode(j));
+    }
+};
+
+// prepareSplitReuse proves the old prefix and the exact batch suffix.
+// First reserve suffix representatives so they need no read. Assign every
+// other representative a compact slot at or before its first prefix member.
+fn planMatchingRows(alloc: std.mem.Allocator, codes: *const proto.RaBitQuantizedVectorSet, ids: []const u64, slots: []usize, requested: []u64) !struct { groups: usize, reads: usize } {
+    const prefix = slots.len;
+    const ctx = SplitRowContext{ .set = codes };
+    var map: std.HashMapUnmanaged(usize, usize, SplitRowContext, 80) = .empty;
+    defer map.deinit(alloc);
+    try map.ensureTotalCapacityContext(alloc, @intCast(ids.len), ctx);
+    for (prefix..ids.len) |i| {
+        const item = map.getOrPutAssumeCapacityContext(i, ctx);
+        if (!item.found_existing) item.value_ptr.* = i;
+    }
+    var reads: usize = 0;
+    for (slots, 0..) |*slot, i| {
+        const item = map.getOrPutAssumeCapacityContext(i, ctx);
+        if (!item.found_existing) {
+            requested[reads] = ids[i];
+            item.value_ptr.* = reads;
+            reads += 1;
+        }
+        slot.* = item.value_ptr.*;
+    }
+    return .{ .groups = map.count(), .reads = reads };
+}
+
+fn scatterMatchingRows(matrix: []f32, dims: usize, slots: []const usize) void {
+    var end = slots.len;
+    while (end > 0) {
+        end -= 1;
+        const src = slots[end];
+        std.debug.assert(src <= end or src >= slots.len);
+        if (src != end) @memcpy(matrix[end * dims ..][0..dims], matrix[src * dims ..][0..dims]);
+    }
+}
+
+const SplitRowPlan = struct {
+    slots: []usize,
+    selected: []u64,
+    groups: usize,
+    reads: usize,
+
+    fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.selected);
+        alloc.free(self.slots);
+    }
+
+    // All optional allocations precede the first load or matrix change.
+    // A declined plan can safely fall back to the existing exact guard.
+    fn init(alloc: std.mem.Allocator, codes: *const proto.RaBitQuantizedVectorSet, ids: []const u64, prefix: usize) ?@This() {
+        if (ids.len > 8192 or prefix == 0 or prefix >= ids.len) return null;
+        const slots = alloc.alloc(usize, prefix) catch return null;
+        const selected = alloc.alloc(u64, prefix) catch {
+            alloc.free(slots);
+            return null;
+        };
+        const result = planMatchingRows(alloc, codes, ids, slots, selected) catch {
+            alloc.free(selected);
+            alloc.free(slots);
+            return null;
+        };
+        return .{ .slots = slots, .selected = selected, .groups = result.groups, .reads = result.reads };
+    }
+};
+
+fn matchingRowsExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, codes: *const proto.RaBitQuantizedVectorSet) !void {
+    const batch = options.batch_vectors orelse return error.InvalidSplitDiagnostic;
+    var prefix = ids.len;
+    while (prefix > 0 and batch.get(ids[prefix - 1]) != null) prefix -= 1;
+    if (prefix == 0 or prefix == ids.len) return error.InvalidSplitDiagnostic;
+    const guarded = repetitiveSplitCodes(self.alloc, codes);
+    var groups = ids.len;
+    var reads: usize = 0;
+    if (guarded) {
+        const plan = SplitRowPlan.init(self.alloc, codes, ids, prefix) orelse {
+            // A fallback is valid for serving, but must fail a benchmark
+            // claiming complete representative coverage.
+            try loadTransformedVectorIdsIntoMatrix(self, txn, ids, matrix, options);
+            std.debug.print("split_exact_routing members={}\nsplit_diagnostic matching_rows_fallback\n", .{ids.len});
+            return;
+        };
+        defer plan.deinit(self.alloc);
+        groups = plan.groups;
+        reads = plan.reads;
+        if (reads > 0) try loadTransformedVectorIdsIntoMatrix(self, txn, plan.selected[0..reads], matrix[0 .. reads * self.config.dims], options);
+        scatterMatchingRows(matrix, self.config.dims, plan.slots);
+        // Diagnostic only. Equal quantized rows can still have different
+        // original coordinates. Load all originals through the same pinned
+        // read view, independently of the representative plan.
+        if (self.verifySplitRoutingMatrix()) {
+            const exact = try self.alloc.alloc(f32, matrix.len);
+            defer self.alloc.free(exact);
+            try loadTransformedVectorIdsIntoMatrix(self, txn, ids, exact, options);
+            const dims = self.config.dims;
+            var mismatches: usize = 0;
+            for (0..ids.len) |row| {
+                const start = row * dims;
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(matrix[start..][0..dims]), std.mem.sliceAsBytes(exact[start..][0..dims]))) mismatches += 1;
+            }
+            std.debug.print("split_routing_check members={} mismatches={}\n", .{ ids.len, mismatches });
+            if (mismatches != 0) return error.ChangedExactSplitRouting;
+        }
+    }
+    std.debug.print("split_matching members={} guarded={} groups={} prefix={} requested={}\nsplit_diagnostic matching_rows\n", .{ ids.len, guarded, groups, prefix, reads });
+}
+
+test "four bit split matching rows reuse batch and preserve independent equal-code rows" {
+    var center: [16]f32 = @splat(0);
+    var counts: [7]u32 = @splat(0);
+    var words = [_]u64{ 1, 2, 1, 2, 2, 2, 1 };
+    var signs: [7]u64 = @splat(0);
+    var scalars: [7]f32 = @splat(1);
+    var factors: [14]f32 = @splat(1);
+    factors[7] = 2;
+    signs[5] = 1;
+    const set = proto.RaBitQuantizedVectorSet{ .centroid = &center, .code_counts = &counts, .codes = .{ .width = 1, .count = 7, .data = &signs }, .centroid_distances = &scalars, .quantized_dot_products = &scalars, .centroid_dot_products = &scalars, .ex_bits = 4, .ex_codes = &words, .ex_factors = &factors };
+    const ids = [_]u64{ 1, 2, 3, 4, 5, 6, 7 };
+    for (0..3) |fail_at| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_at });
+        try std.testing.expect(SplitRowPlan.init(failing.allocator(), &set, &ids, 6) == null);
+        try std.testing.expect(failing.has_induced_failure);
+    }
+    try std.testing.expect(SplitRowPlan.init(std.testing.allocator, &set, &ids, 0) == null);
+    try std.testing.expect(SplitRowPlan.init(std.testing.allocator, &set, &ids, ids.len) == null);
+    const oversized: [8193]u64 = undefined;
+    try std.testing.expect(SplitRowPlan.init(std.testing.allocator, &set, &oversized, 6) == null);
+    // Force every row into the same bucket. A hash alone must never
+    // substitute a vector with different sign words or refinement factors.
+    const Collision = struct {
+        ctx: SplitRowContext,
+        pub fn hash(_: @This(), _: usize) u64 {
+            return 0;
+        }
+        pub fn eql(c: @This(), a: usize, b: usize) bool {
+            return c.ctx.eql(a, b);
+        }
+    };
+    const collision = Collision{ .ctx = .{ .set = &set } };
+    var map: std.HashMapUnmanaged(usize, void, Collision, 80) = .empty;
+    defer map.deinit(std.testing.allocator);
+    for (0..ids.len) |i| try map.putContext(std.testing.allocator, i, {}, collision);
+    try std.testing.expectEqual(4, map.count());
+    const bounded = SplitRowPlan.init(std.testing.allocator, &set, &ids, 6) orelse return error.MissingSplitPlan;
+    defer bounded.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 4, 6 }, bounded.selected[0..bounded.reads]);
+    var slots: [6]usize = undefined;
+    var requested: [6]u64 = undefined;
+    const plan = try planMatchingRows(std.testing.allocator, &set, &.{ 1, 2, 3, 4, 5, 6, 7 }, &slots, &requested);
+    try std.testing.expectEqual(4, plan.groups);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 4, 6 }, requested[0..plan.reads]);
+    var rows = [_]f32{ 2, 4, 6, 0, 0, 0, 7 };
+    scatterMatchingRows(&rows, 1, &slots);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 2, 7, 4, 2, 6, 7 }, &rows);
+    @memset(&words, 1);
+    @memset(&signs, 0);
+    @memset(&factors, 1);
+    const all_new = try planMatchingRows(std.testing.allocator, &set, &.{ 1, 2, 3, 4, 5, 6, 7 }, &slots, &requested);
+    try std.testing.expectEqual(0, all_new.reads);
+    scatterMatchingRows(&rows, 1, &slots);
+    try std.testing.expectEqualSlices(f32, &@as([7]f32, @splat(7)), &rows);
+}
+
+// Diagnostic only. Matching quantized rows are proxy locations for
+// partitioning. Never use them to infer exact payload identity or visibility.
+fn splitRouteExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, codes: *const proto.RaBitQuantizedVectorSet, mode: anytype) !void {
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const batch = options.batch_vectors orelse return error.InvalidSplitDiagnostic;
+    const dims = self.config.dims;
+    const representatives = try a.alloc(usize, ids.len);
+    const sources = try a.alloc(usize, ids.len);
+    var groups: std.StringHashMapUnmanaged(usize) = .empty;
+    var n: usize = 0;
+    var prefix: usize = 0;
+    for (ids, 0..) |id, i| {
+        const key = codes.exCode(i);
+        const entry = try groups.getOrPut(a, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = n;
+            sources[n] = i;
+            n += 1;
+        }
+        const group = entry.value_ptr.*;
+        representatives[i] = group;
+        if (batch.get(id) != null) {
+            sources[group] = i;
+        } else prefix += 1;
+    }
+    var reads: usize = 0;
+    if (mode == .batch_route) {
+        for (representatives, 0..) |g, i| {
+            const j = sources[g];
+            if (i != j and batch.get(ids[j]) != null and batch.get(ids[i]) == null)
+                @memcpy(matrix[i * dims ..][0..dims], matrix[j * dims ..][0..dims]);
+        }
+    } else if (mode == .all_groups or (ids.len - n) * 4 >= ids.len) {
+        if (mode == .guard_route) {
+            try loadTransformedVectorIdsIntoMatrix(self, txn, ids, matrix, options);
+            reads = prefix;
+        } else {
+            const selected = try a.alloc(u64, n);
+            for (selected, sources[0..n]) |*id, j| {
+                id.* = ids[j];
+                if (batch.get(id.*) == null) reads += 1;
+            }
+            const rows = try a.alloc(f32, n * dims);
+            try loadTransformedVectorIdsIntoMatrix(self, txn, selected, rows, options);
+            for (representatives, 0..) |g, i| {
+                if (batch.get(ids[i]) == null) @memcpy(matrix[i * dims ..][0..dims], rows[g * dims ..][0..dims]);
+            }
+        }
+    }
+    std.debug.print("split_route_budget members={} groups={} prefix={} requested={}\nsplit_diagnostic {s}\n", .{ ids.len, n, prefix, reads, @tagName(mode) });
+}
+
 pub fn splitLeafWithOptions(
     self: anytype,
     txn: anytype,
@@ -9589,11 +10035,40 @@ pub fn splitLeafWithOptions(
 
     const vec_data = try self.alloc.alloc(f32, matrix_floats);
     defer self.alloc.free(vec_data);
+    const auditing = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "traceSplitCodes");
+    if (auditing) self.beginSplitAudit();
+    defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
-    if (!try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
+    const can_reuse = comptime @hasDecl(childType(@TypeOf(self)), "splitAppendPrefix") and @TypeOf(options) == hbc_runtime.BatchInsertOptions;
+    var reused = if (can_reuse) try prepareSplitReuse(self, leaf, options, vec_data) else @as(?hbc_runtime.QuantizedSet, null);
+    defer if (reused) |*set| set.deinit(self.alloc);
+    if (builtin.is_test and can_reuse) self.recordSplitExperiment(options, count, reused != null);
+    // Test-only controls isolate the matrix used to choose members from
+    // the payload and radius published for each child. Both pay exact I/O.
+    const diagnostic = if (builtin.is_test and can_reuse) try self.splitDiagnosticMode() else .normal;
+    if (can_reuse and reused != null and diagnostic == .normal and repetitiveSplitCodes(self.alloc, &reused.?.rabit)) {
+        // Keep the validated scoring columns. Restore the routing matrix
+        // through the same workspace and batch lookup as an exact split.
+        try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
+        if (builtin.is_test) std.debug.print("split_exact_routing members={}\n", .{count});
+    }
+    if (builtin.is_test and can_reuse and reused != null) switch (diagnostic) {
+        .matching_rows => try matchingRowsExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit),
+        .unguarded_route => std.debug.print("split_diagnostic unguarded_route\n", .{}),
+        .batch_route, .guard_route, .representative_route, .all_groups => try splitRouteExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit, diagnostic),
+        else => {},
+    };
+    if (builtin.is_test and can_reuse and reused != null and diagnostic == .exact_route) {
+        try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
+        std.debug.print("split_diagnostic exact_route\n", .{});
+    }
+    if (reused == null and !try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
+    if (auditing) {
+        try self.traceSplitCodes(txn, leaf, vec_data, "binary");
+    }
 
     var vector_set = vec.Set{
         .dims = dims,
@@ -9626,6 +10101,14 @@ pub fn splitLeafWithOptions(
         self.alloc.free(split.g1);
         self.alloc.free(split.c2);
         self.alloc.free(split.g2);
+    }
+    if (builtin.is_test and can_reuse and reused != null and diagnostic == .fresh_children) {
+        // Keep the reconstructed partition but refresh the matrix before
+        // deriving child codes and covering radii from its actual members.
+        reused.?.deinit(self.alloc);
+        reused = null;
+        try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
+        std.debug.print("split_diagnostic fresh_children\n", .{});
     }
 
     const finalize_start = now_fn();
@@ -9667,13 +10150,25 @@ pub fn splitLeafWithOptions(
     defer if (left_vectors.len > 0) self.alloc.free(left_vectors);
     var right_vectors: []f32 = &.{};
     defer if (right_vectors.len > 0) self.alloc.free(right_vectors);
-    if (publish_known_quantized_now or self.config.metric != .inner_product) {
+    if (reused == null and (publish_known_quantized_now or self.config.metric != .inner_product)) {
         left_vectors = try copyNodeMemberVectorsFromSource(self, &left_node, leaf.members, vec_data);
         right_vectors = try copyNodeMemberVectorsFromSource(self, &right_node, leaf.members, vec_data);
     }
-    if (self.config.metric != .inner_product) {
+    if (reused == null and self.config.metric != .inner_product) {
         left_node.covering_radius = coveringRadiusForMatrix(self.config.metric, left_node.centroid, left_vectors, left_node.members.len);
         right_node.covering_radius = coveringRadiusForMatrix(self.config.metric, right_node.centroid, right_vectors, right_node.members.len);
+    }
+
+    // Deferred splits can leave a dirty posting at the original leaf ID.
+    // Commit the same clean revision to the cache and disk with both eager
+    // payloads, whether they were freshly encoded or selected from the base.
+    if (publish_known_quantized_now and self.config.use_quantization and self.config.quantization_bits == 4 and self.config.metric == .cosine) {
+        for ([_]*types.Node{ &left_node, &right_node }) |child| {
+            child.posting_state = leaf.posting_state;
+            posting.PostingStore.noteCentroidRefreshed(child);
+            posting.PostingStore.notePayloadRefreshed(child);
+            try posting.PostingStore.saveState(self, txn, child.id, child.posting_state);
+        }
     }
 
     if (splitting_root) {
@@ -9718,7 +10213,10 @@ pub fn splitLeafWithOptions(
 
         for (right_node.members) |vid| try self.putVecLeaf(txn, vid, right_id);
     } else if (leaf_parent != 0) {
-        if (publish_known_quantized_now) {
+        if (can_reuse and reused != null) {
+            try saveReusedSplitChild(self, txn, &left_node, leaf, &reused.?);
+            try saveReusedSplitChild(self, txn, &right_node, leaf, &reused.?);
+        } else if (publish_known_quantized_now) {
             try saveLeafNodeWithKnownVectors(self, txn, &left_node, left_vectors, now_fn, elapsed_fn);
             try saveLeafNodeWithKnownVectors(self, txn, &right_node, right_vectors, now_fn, elapsed_fn);
         } else {
@@ -9786,6 +10284,9 @@ pub fn rebuildOversizedLeafKmeansWithOptions(
     defer self.alloc.free(points);
     const inputs = try self.alloc.alloc(bulk_build.PreparedBulkBuildInput, leaf.members.len);
     defer self.alloc.free(inputs);
+    const auditing = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "traceSplitCodes");
+    if (auditing) self.beginSplitAudit();
+    defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
     if (!try copyExactSplitVectors(self, txn, leaf, dense_vectors, options)) {
         // Bound temporary lookup and raw-vector storage for large rebuilds.
@@ -9812,6 +10313,9 @@ pub fn rebuildOversizedLeafKmeansWithOptions(
         };
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
+    if (auditing) {
+        try self.traceSplitCodes(txn, leaf, dense_vectors, "kmeans");
+    }
 
     const assignments = try self.alloc.alloc(usize, leaf.members.len);
     defer self.alloc.free(assignments);
@@ -10130,6 +10634,8 @@ const BatchRouteProfile = struct {
     leaf_groups: u64 = 0,
     routed_items: u64 = 0,
     quantized_nodes: u64 = 0,
+    quantized_handle_loads: u64 = 0,
+    child_handle_loads: u64 = 0,
     exact_child_scores: u64 = 0,
     fallback_nodes: u64 = 0,
 };
@@ -10207,7 +10713,7 @@ fn queryMeasureForMetric(metric: vec.DistanceMetric, query: []const f32) f32 {
 fn chooseInsertChildForVector(
     self: anytype,
     child_ids: []const u64,
-    child_nodes: []const *const types.Node,
+    child_handles: []const CachedNodeReadHandle(@TypeOf(self)),
     query: []const f32,
     query_measure: f32,
     profile: *BatchRouteProfile,
@@ -10215,7 +10721,7 @@ fn chooseInsertChildForVector(
     var best_child: u64 = 0;
     var best_dist: f32 = std.math.inf(f32);
     for (child_ids, 0..) |child_id, child_index| {
-        const child = child_nodes[child_index];
+        const child = child_handles[child_index].ptr();
         if (child.centroid.len != query.len) continue;
         profile.exact_child_scores += 1;
         const dist = vec.distanceToQuery(query, query_measure, child.centroid, self.config.metric);
@@ -10233,6 +10739,7 @@ fn chooseInsertChildForVectorQuantized(
     txn: anytype,
     node: *const types.Node,
     child_ids: []const u64,
+    retained: *?CachedQuantizedReadHandle(@TypeOf(self)),
     query: []const f32,
     query_measure: f32,
     allow_quantized: bool,
@@ -10246,22 +10753,20 @@ fn chooseInsertChildForVectorQuantized(
     }
     if (scratch.distances.len < child_ids.len or scratch.error_bounds.len < child_ids.len) return null;
 
-    var quantized_handle = (try loadQuantizedReadHandle(
-        self,
-        txn,
-        node.id,
-        usesNonQuantizedPayload(node),
-        child_ids.len,
-        isNotFoundGeneric,
-    )) orelse {
+    if (retained.* == null) {
+        profile.quantized_handle_loads += 1;
+        retained.* = try loadQuantizedReadHandle(self, txn, node.id, usesNonQuantizedPayload(node), child_ids.len, isNotFoundGeneric);
+    }
+    const quantized_handle = if (retained.*) |*handle| handle else {
         profile.fallback_nodes += 1;
         return null;
     };
-    defer quantized_handle.deinit(self.alloc);
 
     const distances = scratch.distances[0..child_ids.len];
     const error_bounds = scratch.error_bounds[0..child_ids.len];
     self.estimateQuantizedDistances(quantized_handle.ptr(), query, query_measure, distances, error_bounds, &scratch.estimate) catch {
+        quantized_handle.deinit(self.alloc);
+        retained.* = null;
         self.invalidateQuantizedCache(node.id);
         profile.fallback_nodes += 1;
         return null;
@@ -10313,46 +10818,47 @@ fn routeBatchNodeToLeaves(
     const child_ids = try self.alloc.dupe(u64, node.children);
     defer self.alloc.free(child_ids);
 
-    const NodeReadHandle = CachedNodeReadHandle(@TypeOf(self));
-    const child_handles = try self.alloc.alloc(NodeReadHandle, child_ids.len);
-    defer self.alloc.free(child_handles);
-    var child_handle_count: usize = 0;
-    defer {
-        for (child_handles[0..child_handle_count]) |*handle| {
-            handle.deinit(self.alloc);
+    {
+        // Quantized routing uses the parent's child scores. Fetch child
+        // centroids only when exact routing is required at this node.
+        var quantized: ?CachedQuantizedReadHandle(@TypeOf(self)) = null;
+        defer if (quantized) |*handle| handle.deinit(self.alloc);
+        var child_handles: std.ArrayList(CachedNodeReadHandle(@TypeOf(self))) = .empty;
+        defer {
+            for (child_handles.items) |*handle| handle.deinit(self.alloc);
+            child_handles.deinit(self.alloc);
         }
-    }
-
-    const child_nodes = try self.alloc.alloc(*const types.Node, child_ids.len);
-    defer self.alloc.free(child_nodes);
-    for (child_ids, 0..) |child_id, child_index| {
-        child_handles[child_index] = try loadMutationNodeReadHandle(self, txn, child_id);
-        child_handle_count += 1;
-        child_nodes[child_index] = child_handles[child_index].ptr();
-    }
-
-    const dims: usize = @intCast(self.config.dims);
-    for (current_item_indexes, 0..) |item_index, local_index| {
-        const transformed = transformed_data[item_index * dims ..][0..dims];
-        const child_id = (try chooseInsertChildForVectorQuantized(
-            self,
-            txn,
-            node,
-            child_ids,
-            transformed,
-            query_measures[item_index],
-            allow_quantized,
-            scratch,
-            profile,
-        )) orelse try chooseInsertChildForVector(
-            self,
-            child_ids,
-            child_nodes,
-            transformed,
-            query_measures[item_index],
-            profile,
-        );
-        choices[local_index] = std.mem.indexOfScalar(u64, child_ids, child_id) orelse return error.Corrupted;
+        const dims: usize = @intCast(self.config.dims);
+        for (current_item_indexes, 0..) |item_index, local_index| {
+            const transformed = transformed_data[item_index * dims ..][0..dims];
+            const child_id = (try chooseInsertChildForVectorQuantized(
+                self,
+                txn,
+                node,
+                child_ids,
+                &quantized,
+                transformed,
+                query_measures[item_index],
+                allow_quantized,
+                scratch,
+                profile,
+            )) orelse exact: {
+                if (child_handles.items.len == 0) {
+                    try child_handles.ensureTotalCapacityPrecise(self.alloc, child_ids.len);
+                    for (child_ids) |id| child_handles.appendAssumeCapacity(try loadMutationNodeReadHandle(self, txn, id));
+                    profile.child_handle_loads += @intCast(child_ids.len);
+                }
+                break :exact try chooseInsertChildForVector(
+                    self,
+                    child_ids,
+                    child_handles.items,
+                    transformed,
+                    query_measures[item_index],
+                    profile,
+                );
+            };
+            choices[local_index] = std.mem.indexOfScalar(u64, child_ids, child_id) orelse return error.Corrupted;
+        }
     }
 
     const starts = try self.alloc.alloc(usize, child_ids.len);
@@ -10767,6 +11273,8 @@ fn batchInsertAssumeAbsentGroupedTxnOptions(
     self.write_profile.batch_route_leaf_groups += route_profile.leaf_groups;
     self.write_profile.batch_route_items += route_profile.routed_items;
     self.write_profile.batch_route_quantized_nodes += route_profile.quantized_nodes;
+    self.write_profile.batch_route_quantized_handle_loads += route_profile.quantized_handle_loads;
+    self.write_profile.batch_route_child_handle_loads += route_profile.child_handle_loads;
     self.write_profile.batch_route_exact_child_scores += route_profile.exact_child_scores;
     self.write_profile.batch_route_fallback_nodes += route_profile.fallback_nodes;
     self.write_profile.grouped_leaf_groups += @intCast(grouped_leaf_groups);
@@ -13634,11 +14142,48 @@ fn splitLeafVectorSetEmeans(self: anytype, vectors: *const vec.Set, ids: []const
     return .{ .c1 = c1, .g1 = left, .c2 = c2, .g2 = right };
 }
 
+// A collision can lose a reuse opportunity, never merge two different rows.
+// Compare the actual partition inputs (including reconstructed prefixes).
+// This map must never be used as evidence of equal authoritative payloads.
+fn splitRepresentatives(alloc: Allocator, vectors: *const vec.Set, slots: []u64, scratch: []f32) ?[]u32 {
+    const count = slots.len;
+    if (count < 64 or count > std.math.maxInt(u32) or vectors.dims < 64) return null;
+    @memset(slots, 0);
+    const reps = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(scratch));
+    var saved: usize = 0;
+    var collisions: usize = 0;
+    for (reps, 0..) |*rep, i| {
+        const v = vectors.atConst(i);
+        const fingerprint = [4]f32{ v[0], v[v.len / 3], v[v.len / 2], v[v.len - 1] };
+        const slot = &slots[std.hash.Wyhash.hash(0, std.mem.asBytes(&fingerprint)) % count];
+        rep.* = @intCast(i);
+        if (slot.* != 0) {
+            const j: usize = @intCast(slot.* - 1);
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(v), std.mem.sliceAsBytes(vectors.atConst(j)))) {
+                rep.* = @intCast(j);
+                saved += 1;
+                continue;
+            }
+            // Sparse rows can all share the same sampled coordinates.
+            // Stop comparing full rows if the fingerprint has no selectivity.
+            collisions += 1;
+            if (saved == 0 and collisions >= 16 and collisions * 2 > i) return null;
+        }
+        slot.* = i + 1;
+    }
+    if (saved < count / 8) return null;
+    return alloc.dupe(u32, reps) catch null;
+}
+
 fn splitVectorSetKmeans(
     self: anytype,
     vectors: *const vec.Set,
     ids: []const u64,
 ) !SplitResult {
+    return splitVectorSetKmeansImpl(self, vectors, ids, true);
+}
+
+fn splitVectorSetKmeansImpl(self: anytype, vectors: *const vec.Set, ids: []const u64, reuse_distances: bool) !SplitResult {
     const dims = self.config.dims;
     const count = ids.len;
 
@@ -13655,12 +14200,25 @@ fn splitVectorSetKmeans(
     const temp_dists = try self.alloc.alloc(f32, count);
     defer self.alloc.free(temp_dists);
 
+    const reps = if (reuse_distances) splitRepresentatives(self.alloc, vectors, assignments, temp_dists) else null;
+    if (reps) |r| addApplyWorkspaceBytes(self, r.len * @sizeOf(u32));
+    defer if (reps) |r| {
+        releaseApplyWorkspaceBytes(self, r.len * @sizeOf(u32));
+        self.alloc.free(r);
+    };
     const left_idx = self.rng.intN(count);
     @memcpy(left_centroid, vectors.atConst(left_idx));
 
     var dist_sum: f32 = 0;
     var min_dist: f32 = std.math.inf(f32);
     for (0..count) |i| {
+        if (reps) |r| if (r[i] != i) {
+            const d = temp_dists[r[i]];
+            temp_dists[i] = d;
+            dist_sum += d;
+            min_dist = @min(min_dist, d);
+            continue;
+        };
         var d = vec.distance(vectors.atConst(i), left_centroid, self.config.metric);
         if (self.config.metric == .inner_product) {
             const norm = vec.norm(vectors.atConst(i));
@@ -13692,7 +14250,9 @@ fn splitVectorSetKmeans(
     const tolerance = calcTolerance(self, vectors, count);
     const max_iter = self.config.kmeans_max_iter;
     for (0..max_iter) |_| {
-        assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists);
+        try assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists, reps);
+        // Accumulate every member in original order for bit-identical
+        // multiplicity weighting, including ties assigned to both children.
         calcPartitionCentroids(vectors, count, assignments, new_left, new_right);
         const left_shift = vec.l2SquaredDistance(left_centroid, new_left);
         const right_shift = vec.l2SquaredDistance(right_centroid, new_right);
@@ -13701,7 +14261,7 @@ fn splitVectorSetKmeans(
         if (left_shift + right_shift <= tolerance) break;
     }
 
-    assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists);
+    try assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists, reps);
 
     if (self.config.metric == .cosine) {
         _ = vec.normalize(left_centroid);
@@ -13820,7 +14380,8 @@ fn assignPartitions(
     right_centroid: []const f32,
     assignments: []u64,
     temp_dists: []f32,
-) void {
+    reps: ?[]const u32,
+) !void {
     const spherical = self.config.metric == .cosine;
 
     var inv_left_norm: f32 = 1;
@@ -13834,6 +14395,11 @@ fn assignPartitions(
 
     var left_count: usize = 0;
     for (0..count) |i| {
+        if (reps) |r| if (r[i] != i) {
+            temp_dists[i] = temp_dists[r[i]];
+            if (temp_dists[i] < 0) left_count += 1;
+            continue;
+        };
         const v = vectors.atConst(i);
         var left_dist: f32 = undefined;
         var right_dist: f32 = undefined;
@@ -13859,7 +14425,7 @@ fn assignPartitions(
         return;
     }
 
-    const offsets = self.alloc.alloc(usize, count) catch return;
+    const offsets = try self.alloc.alloc(usize, count);
     defer self.alloc.free(offsets);
     for (0..count) |i| offsets[i] = i;
 
@@ -14173,6 +14739,350 @@ fn checkEmeansLeafSplit(alloc: Allocator, identical: bool) !void {
     try std.testing.expectEqual(@as(u64, 1), mock.write_profile.emeans_leaf_split_calls);
     try std.testing.expectEqual(@as(u64, 66), mock.write_profile.kmeans_assignment_points_total);
     if (identical) try std.testing.expectEqual(@as(u64, 1), mock.write_profile.emeans_leaf_split_rebalances);
+}
+
+// Diagnostic only. Isolate the routing loss of one split from ANN scoring.
+// A query visits one child and reranks its members exactly; the oracle
+// scores the entire unsplit leaf. All arms share data, queries and RNG.
+test "four bit split inherited cap encloses all parent directions and fails open on unknown radii" {
+    const parent = [_]f32{ 2, 0 };
+    const diameter = conservativeCosineRadius(2);
+    for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32), 2, 4 }) |r| {
+        try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, r, &parent));
+    }
+    try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, 0.1, &.{ 0, 0 }));
+    try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, 0.1, &.{ std.math.nan(f32), 0 }));
+    try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, 0.1, &.{ -1, 0 }));
+    try std.testing.expect(inheritedCosineRadius(&parent, 0.1, &parent) < 0.101);
+    for (0..65) |i| {
+        const alpha = @as(f64, @floatFromInt(i)) * std.math.pi / 64;
+        const child = [_]f32{ @floatCast(3 * @cos(alpha)), @floatCast(3 * @sin(alpha)) };
+        for (0..65) |j| {
+            const theta = @as(f64, @floatFromInt(j)) * std.math.pi / 64;
+            const inherited = inheritedCosineRadius(&parent, conservativeCosineRadius(@floatCast(2 * @sin(theta / 2))), &child);
+            const exact = 2 * @sin(@min(@as(f64, std.math.pi), alpha + theta) / 2);
+            try std.testing.expect(@as(f64, inherited) >= exact);
+        }
+    }
+}
+
+test "four bit split reuse preserves scoring origin and rejects non-append membership" {
+    const a = std.testing.allocator;
+    const Mock = struct {
+        alloc: std.mem.Allocator,
+        config: types.HBCConfig,
+        quantizer: quantizer_mod.RaBitQuantizer,
+        prefix: hbc_runtime.NativeLeafScanView,
+        update: bool = false,
+        pub fn splitAppendPrefix(m: *@This(), _: std.mem.Allocator, _: *const types.Node) !?hbc_runtime.NativeLeafScanView {
+            return m.prefix;
+        }
+        fn get(ptr: *const anyopaque, id: u64) ?[]const f32 {
+            const m: *const @This() = @ptrCast(@alignCast(ptr));
+            return if (id == 3 or (id == 1 and m.update)) &.{ 0, 0, 1, 0 } else null;
+        }
+        fn transformVector(_: *@This(), src: []const f32, out: []f32) []const f32 {
+            @memcpy(out, src);
+            return out;
+        }
+    };
+    const origin = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
+    const data = [_]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    var idx: Mock = .{ .alloc = a, .config = .{ .dims = 4, .metric = .cosine, .use_quantization = true, .quantization_bits = 4, .split_algo = .kmeans, .prefer_key_local_leaf_splits = false }, .quantizer = try quantizer_mod.RaBitQuantizer.init(a, 4, 42, .cosine), .prefix = undefined };
+    defer idx.quantizer.deinit();
+    idx.quantizer.ex_bits = 4;
+    idx.prefix = .{ .member_ids = &.{ 1, 2 }, .quantized = .{ .rabit = try idx.quantizer.quantize(&origin, data[0..8], 2) } };
+    defer idx.prefix.quantized.deinit(a);
+    var ids = [_]u64{ 1, 2, 3 };
+    const node: types.Node = .{ .id = 2, .is_leaf = true, .level = 1, .parent = 1, .centroid = &.{}, .children = &.{}, .members = &ids };
+    var matrix: [12]f32 = undefined;
+    var opts: hbc_runtime.BatchInsertOptions = .{ .skip_vector_store = true, .assume_absent_ids = true, .batch_vectors = .{ .ptr = &idx, .getFn = Mock.get } };
+    var reused = (try prepareSplitReuse(&idx, &node, opts, &matrix)) orelse return error.ExpectedSplitReuse;
+    defer reused.deinit(a);
+    var exact = try idx.quantizer.quantize(&origin, &data, 3);
+    defer exact.deinit(a);
+    try std.testing.expectEqualDeep(exact, reused.rabit);
+    try std.testing.expectEqualSlices(f32, data[8..], matrix[8..]);
+    try vec.validateUnitVectorSet(&.{ .dims = 4, .count = 3, .data = &matrix });
+    opts.assume_absent_ids = false;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    opts.assume_absent_ids = true;
+    opts.recompute_coalesced_centroids = true;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    opts.recompute_coalesced_centroids = false;
+    idx.config.quantization_bits = 1;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    idx.config.quantization_bits = 4;
+    var root = node;
+    root.parent = 0;
+    try std.testing.expect(try prepareSplitReuse(&idx, &root, opts, &matrix) == null);
+    idx.update = true;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    idx.update = false;
+    ids = .{ 2, 1, 3 };
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    ids = .{ 1, 2, 4 };
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+}
+
+test "duplicate partition distances preserve weighted splits and collision safety" {
+    const a = std.testing.allocator;
+    const d = 768;
+    const n = 512;
+    const data = try a.alloc(f32, n * d);
+    defer a.free(data);
+    const set = vec.Set{ .count = n, .dims = d, .data = data };
+    var ids: [n]u64 = undefined;
+    var slots: [n]u64 = undefined;
+    var scratch: [n]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(17);
+    const rand = rng.random();
+    for ([_]usize{ n, 73, 1, 0, 73 }, 0..) |unique, case| {
+        const reconstructed = case == 4;
+        if (unique == 73) rng = std.Random.DefaultPrng.init(17);
+        for (&ids, 0..) |*id, i| {
+            id.* = 1000 + i;
+            const row = data[i * d ..][0..d];
+            if (unique == 0) {
+                @memset(row, 0);
+                row[1 + i] = 1; // all fingerprints collide
+            } else if (i < unique) {
+                for (row) |*x| x.* = rand.floatNorm(f32);
+                _ = vec.normalize(row);
+            } else @memcpy(row, set.atConst(i % unique));
+        }
+        if (reconstructed) {
+            // Same 73 source vectors, but the last 64 are fresh appends.
+            const codec = try @import("antfly_vector").rabitq_ex.Codec.init(d, 4, .cosine);
+            const code = try a.alloc(u8, codec.rowBytes());
+            defer a.free(code);
+            var center: [d]f32 = undefined;
+            for (&center) |*x| x.* = rand.floatNorm(f32);
+            _ = vec.normalize(&center);
+            for (0..n - 64) |i| {
+                const row = data[i * d ..][0..d];
+                try codec.encodeAlloc(a, &center, row, code);
+                codec.decode(&center, code, row);
+                _ = vec.normalize(row);
+            }
+        }
+        const reps = splitRepresentatives(a, &set, &slots, &scratch);
+        defer if (reps) |r| a.free(r);
+        try std.testing.expectEqual(unique == 1 or unique == 73, reps != null);
+        var ns = [_]u64{ 0, 0 };
+        const runs = if (builtin.mode == .fast) 40 else 2;
+        for (0..runs) |seed| {
+            var splits: [2]SplitResult = undefined;
+            var completed: usize = 0;
+            defer for (splits[0..completed]) |s| {
+                a.free(s.c1);
+                a.free(s.c2);
+                a.free(s.g1);
+                a.free(s.g2);
+            };
+            for (0..2) |j| {
+                const mode = (seed + j) % 2;
+                var index = .{ .alloc = a, .config = types.HBCConfig{ .metric = .cosine, .dims = d }, .rng = @import("antfly_vector").go_rand.GoPcg.init(seed, 42) };
+                const start = kmeans.monotonicNs();
+                splits[j] = try splitVectorSetKmeansImpl(&index, &set, &ids, mode == 1);
+                ns[mode] += kmeans.monotonicNs() -| start;
+                completed += 1;
+            }
+            try std.testing.expect(splits[0].g1.len > 0 and splits[0].g2.len > 0);
+            try std.testing.expectEqual(n, splits[0].g1.len + splits[0].g2.len);
+            try std.testing.expectEqualSlices(u64, splits[0].g1, splits[1].g1);
+            try std.testing.expectEqualSlices(u64, splits[0].g2, splits[1].g2);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(splits[0].c1), std.mem.sliceAsBytes(splits[1].c1));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(splits[0].c2), std.mem.sliceAsBytes(splits[1].c2));
+        }
+        if (builtin.mode == .fast) std.debug.print("split_distances unique={} reconstructed={} runs={} control_ns={} adaptive_ns={}\n", .{ unique, reconstructed, runs, ns[0], ns[1] });
+    }
+}
+
+test "four bit split routing guards repeated codes per leaf" {
+    var center: [16]f32 = @splat(0);
+    var counts: [13]u32 = @splat(0);
+    var words = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var codes = proto.RaBitQuantizedVectorSet{ .centroid = &center, .code_counts = &counts, .ex_bits = 4, .ex_codes = &words };
+    const a = std.testing.allocator;
+    try std.testing.expect(!repetitiveSplitCodes(a, &codes));
+    words[12] = 1;
+    words[11] = 1;
+    try std.testing.expect(!repetitiveSplitCodes(a, &codes));
+    words[10] = 2;
+    try std.testing.expect(repetitiveSplitCodes(a, &codes));
+    codes.code_counts = counts[0..12];
+    try std.testing.expect(repetitiveSplitCodes(a, &codes));
+    @memset(&words, 0);
+    try std.testing.expect(repetitiveSplitCodes(a, &codes));
+    for (&words, 0..) |*word, i| word.* = i;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expect(repetitiveSplitCodes(failing.allocator(), &codes));
+}
+
+test "four bit split routing against exhaustive cosine" {
+    const a = std.testing.allocator;
+    const d = 768;
+    const n = 512;
+    const av = @import("antfly_vector");
+    const codec = try av.rabitq_ex.Codec.init(d, 4, .cosine);
+    const original = try a.alloc(f32, n * d);
+    defer a.free(original);
+    const decoded = try a.alloc(f32, n * d);
+    defer a.free(decoded);
+    const mixed = try a.alloc(f32, n * d);
+    defer a.free(mixed);
+    const code = try a.alloc(u8, codec.rowBytes());
+    defer a.free(code);
+    const Item = struct {
+        row: usize,
+        score: f32,
+        fn less(_: void, x: @This(), y: @This()) bool {
+            return if (x.score == y.score) x.row < y.row else x.score < y.score;
+        }
+    };
+    var ids: [n]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i;
+    var prng = std.Random.DefaultPrng.init(8135);
+    const random = prng.random();
+    for ([_]f32{ 0, 0.12, 0.4 }) |signal| {
+        var axis: [d]f32 = undefined;
+        var origin: [d]f32 = undefined;
+        for (&axis, &origin) |*x, *y| {
+            x.* = random.floatNorm(f32);
+            y.* = random.floatNorm(f32);
+        }
+        _ = vec.normalize(&axis);
+        _ = vec.normalize(&origin);
+        var residual_error: [n]f32 = undefined;
+        var decoded_norm: [n]f32 = undefined;
+        var origin_dot: [n]f32 = undefined;
+        for (0..n) |i| {
+            const row = original[i * d ..][0..d];
+            const approx = decoded[i * d ..][0..d];
+            const side = if (i % 2 == 0) signal else -signal;
+            for (row, axis, origin) |*x, b, c| x.* = random.floatNorm(f32) * 0.036 + c + side * b;
+            _ = vec.normalize(row);
+            try codec.encodeAlloc(a, &origin, row, code);
+            codec.decode(&origin, code, approx);
+            const factors = code[codec.codeBytes()..];
+            const cosine: f32 = @bitCast(std.mem.readInt(u32, factors[8..12], .little));
+            origin_dot[i] = @bitCast(std.mem.readInt(u32, factors[12..16], .little));
+            residual_error[i] = codec.rowResidualNorm(code) * @sqrt(@max(0, 2 - 2 * cosine));
+            decoded_norm[i] = vec.norm(approx);
+            _ = vec.normalize(approx);
+        }
+        var queries: [64][d]f32 = undefined;
+        for (&queries, 0..) |*q, i| {
+            for (q, axis, origin) |*x, b, c| x.* = random.floatNorm(f32) * 0.036 + c + (if (i % 2 == 0) signal else -signal) * b;
+            _ = vec.normalize(q);
+        }
+        const parent_radius = coveringRadiusForMatrix(.cosine, &origin, original, n);
+        for ([_]u64{ 17, 31, 83 }) |seed| {
+            var control: [n]bool = undefined;
+            var margin: [n]Item = undefined;
+            for ([_]usize{ n, 0, 64, 128 }) |exact| {
+                @memcpy(mixed, decoded);
+                if (exact == n) @memcpy(mixed, original) else for (margin[0..exact]) |item| {
+                    const start = item.row * d;
+                    @memcpy(mixed[start..][0..d], original[start..][0..d]);
+                }
+                var index = .{ .alloc = a, .config = types.HBCConfig{ .metric = .cosine, .dims = d }, .rng = av.go_rand.GoPcg.init(seed, 42) };
+                const split = try splitVectorSetKmeans(&index, &.{ .dims = d, .count = n, .data = mixed }, &ids);
+                defer a.free(split.c1);
+                defer a.free(split.c2);
+                defer a.free(split.g1);
+                defer a.free(split.g2);
+                var left: [n]bool = @splat(false);
+                for (split.g1) |id| left[id] = true;
+                if (exact == n) control = left;
+                var changed: usize = 0;
+                for (0..n) |i| {
+                    changed += @intFromBool(left[i] != control[i]);
+                    if (exact == 0) {
+                        const v = decoded[i * d ..][0..d];
+                        margin[i] = .{ .row = i, .score = @abs(vec.dot(v, split.c1) - vec.dot(v, split.c2)) };
+                    }
+                }
+                if (exact == 0) std.mem.sort(Item, &margin, {}, Item.less);
+                // Never publish a radius measured on reconstructions. Count
+                // original rows that would fall outside that pruning bound.
+                var outside: usize = 0;
+                var radius_fetches: usize = 0;
+                for ([_][]const u64{ split.g1, split.g2 }, [_][]const f32{ split.c1, split.c2 }) |group, center| {
+                    // Synthetic unit-vector experiment only. The origin dot
+                    // is stored exactly up to rounding. Only the component
+                    // perpendicular to the origin incurs reconstruction error.
+                    // This slack is empirical, not a production error proof.
+                    if (exact == 0) {
+                        const along = vec.dot(center, &origin);
+                        var perp: [d]f32 = undefined;
+                        for (&perp, center, origin) |*p, c, o| p.* = c - along * o;
+                        const length = vec.norm(&perp);
+                        var bounds: [n]Item = undefined;
+                        for (group, 0..) |id, j| {
+                            const i: usize = @intCast(id);
+                            const approx = decoded[i * d ..][0..d];
+                            const lower = along * origin_dot[i] + decoded_norm[i] * vec.dot(approx, &perp) - length * residual_error[i] - 0.0001;
+                            bounds[j] = .{ .row = i, .score = lower };
+                        }
+                        std.mem.sort(Item, bounds[0..group.len], {}, Item.less);
+                        var worst = std.math.inf(f32);
+                        for (bounds[0..group.len]) |candidate| {
+                            if (candidate.score >= worst) break;
+                            const i = candidate.row;
+                            worst = @min(worst, vec.dot(center, original[i * d ..][0..d]));
+                            radius_fetches += 1;
+                        }
+                        for (group) |id| {
+                            const off = @as(usize, @intCast(id)) * d;
+                            try std.testing.expect(vec.dot(center, original[off..][0..d]) >= worst);
+                        }
+                    }
+                    const child = try a.alloc(f32, group.len * d);
+                    defer a.free(child);
+                    for (group, 0..) |id, j| {
+                        const off = @as(usize, @intCast(id)) * d;
+                        @memcpy(child[j * d ..][0..d], mixed[off..][0..d]);
+                    }
+                    const radius = coveringRadiusForMatrix(.cosine, center, child, group.len);
+                    const inherited = inheritedCosineRadius(&origin, parent_radius, center);
+                    for (group) |id| {
+                        const off = @as(usize, @intCast(id)) * d;
+                        const row = original[off..][0..d];
+                        var dot: f64 = 0;
+                        var xx: f64 = 0;
+                        var cc: f64 = 0;
+                        for (row, center) |x, c| {
+                            dot += @as(f64, x) * c;
+                            xx += @as(f64, x) * x;
+                            cc += @as(f64, c) * c;
+                        }
+                        const squared = 2 - 2 * dot / @sqrt(xx * cc);
+                        try std.testing.expect(squared <= @as(f64, inherited) * inherited);
+                        if (squared > @as(f64, radius) * radius) outside += 1;
+                    }
+                }
+                if (exact == n) try std.testing.expectEqual(0, outside);
+                if (exact == 0) std.debug.print("split_radius signal={d:.2} seed={} fetches={} total={}\n", .{ signal, seed, radius_fetches, n });
+                var hits: usize = 0;
+                var hits10: usize = 0;
+                for (&queries) |*q| {
+                    var rank: [n]Item = undefined;
+                    for (&rank, 0..) |*r, i| r.* = .{ .row = i, .score = -vec.dot(q, original[i * d ..][0..d]) };
+                    std.mem.sort(Item, &rank, {}, Item.less);
+                    const go_left = vec.dot(q, split.c1) >= vec.dot(q, split.c2);
+                    for (rank[0..100], 0..) |item, j| {
+                        if (left[item.row] == go_left) {
+                            hits += 1;
+                            hits10 += @intFromBool(j < 10);
+                        }
+                    }
+                }
+                std.debug.print("split_route signal={d:.2} seed={} exact={} changed={} hits10={} hits100={} outside={}\n", .{ signal, seed, exact, @min(changed, n - changed), hits10, hits, outside });
+            }
+        }
+    }
 }
 
 test "e-means leaf split preserves balance members and exact means" {

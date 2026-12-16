@@ -124,6 +124,12 @@ pub const Stats = struct {
     unreferenced_payload_bytes_at_collection: u64 = 0,
     checkpoint_bytes_read: u64 = 0,
     checkpoint_bytes_written: u64 = 0,
+    sharing_rows: u64 = 0,
+    sharing_matches: u64 = 0,
+    sharing_directory_bytes: u64 = 0,
+    sharing_peak_scratch_bytes: u64 = 0,
+    sharing_bind_ns: u64 = 0,
+    sharing_pressure_events: u64 = 0,
 };
 
 pub const magic = "AFVREF01";
@@ -234,6 +240,22 @@ pub const Reference = struct {
     }
 
     /// Validate the exact artifact identity without allocating its envelope.
+    /// Try both encodings of unsourced inputs without inferring authorship.
+    /// A different origin, key or payload must fall back to the actual row.
+    pub fn matchesUnsourced(key: []const u8, digest: Digest, vector: []const f32) bool {
+        if (vector.len == 0 or vector.len > (std.math.maxInt(u32) - 4) / 4) return false;
+        for ([_]bool{ true, false }) |authored| {
+            const candidate: Reference = .{
+                .header = codec.denseHeaderBytes(null, authored, false, @intCast(4 + 4 * vector.len)),
+                .dims = @intCast(vector.len),
+                .digest = digest,
+            };
+            candidate.validateVector(key, vector) catch continue;
+            return true;
+        }
+        return false;
+    }
+
     pub fn validateVector(self: Reference, key: []const u8, vector: []const f32) !void {
         if (vector.len != self.dims) return error.VectorReferenceIdentityMismatch;
         var hasher = @import("antfly_hash").Sha256.init(.{});

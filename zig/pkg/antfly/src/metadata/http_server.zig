@@ -2418,6 +2418,7 @@ pub const MetadataHttpServer = struct {
         ) catch return ctx.status(400).text("invalid forwarding context")) orelse return ctx.status(400).text("missing forwarding context");
         var context = systemCatalogRequestContext(ctx, forwarding.remaining_ms);
         context.setting_admin = admin_grant;
+        if (input == .native_memory_create or input == .native_memory_drop) context.native_service = .memory;
         context.row_policy_install_authority = cursor_read or input == .policy_install_snapshot or input == .policy_publication_status or input == .policy_publication_work or input == .policy_publication_mutate or input == .policy_publication_begin;
         context.fk_generation_publication_authority = fk_publication_read or input == .sql_completion_reference_mutate or input == .fk_generation_publication_begin or input == .fk_generation_publication_mutate or input == .fk_initial_create_begin or input == .fk_initial_create_mutate;
         context.index_publication_authority = input.isRelationalIndexOwnerCall();
@@ -4832,6 +4833,7 @@ const ParsedRuntimeIndexStatus = struct {
     term_count: ?u64 = null,
     edge_count: ?u64 = null,
     graph_counts_pending: ?bool = null,
+    graph_relation_drops: ?@import("antfly_local_sources").common_index_repair_status.GraphRelationDrops = null,
     node_count: ?u64 = null,
     root_node: ?u64 = null,
     publication_target_count: ?u64 = null,
@@ -4848,6 +4850,8 @@ const ParsedRuntimeIndexStatus = struct {
     backfill_progress_millis: ?u16 = null,
     replay_applied_sequence: ?u64 = null,
     replay_target_sequence: ?u64 = null,
+    capacity_blocked: ?bool = null,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: ?bool = null,
     dense_vector_projection_pending: ?bool = null,
     dense_native_storage_phase: ?metadata_table_manager.DenseNativeStoragePhase = null,
@@ -5313,6 +5317,7 @@ fn cloneParsedRuntimeIndexStatus(
         .term_count = parsed.term_count orelse 0,
         .edge_count = parsed.edge_count orelse 0,
         .graph_counts_pending = parsed.graph_counts_pending orelse false,
+        .graph_relation_drops = parsed.graph_relation_drops orelse .{},
         .node_count = parsed.node_count orelse 0,
         .root_node = parsed.root_node orelse 0,
         .publication_target_count = parsed.publication_target_count orelse 0,
@@ -5329,6 +5334,8 @@ fn cloneParsedRuntimeIndexStatus(
         .backfill_progress_millis = parsed.backfill_progress_millis orelse 0,
         .replay_applied_sequence = parsed.replay_applied_sequence orelse 0,
         .replay_target_sequence = parsed.replay_target_sequence orelse 0,
+        .capacity_blocked = parsed.capacity_blocked orelse false,
+        .floor_shortfall_bytes = parsed.floor_shortfall_bytes,
         .replay_catch_up_required = parsed.replay_catch_up_required orelse false,
         .dense_vector_projection_pending = parsed.dense_vector_projection_pending orelse false,
         .dense_native_storage_phase = parsed.dense_native_storage_phase orelse .legacy,

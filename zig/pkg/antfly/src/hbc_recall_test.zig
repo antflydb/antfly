@@ -301,6 +301,7 @@ fn calculateHBCRecallMetric(
         .rerank_policy = .always,
         .quantizer_seed = 42,
         .use_random_ortho_trans = randomize,
+        .quantization_bits = 1,
         .no_sync = true,
         .max_cached_nodes = 10_000,
         .max_cached_vectors = 10_000,

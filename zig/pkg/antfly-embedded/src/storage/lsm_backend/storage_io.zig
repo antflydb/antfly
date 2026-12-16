@@ -1045,6 +1045,26 @@ pub const Storage = struct {
         return self.vtable.supports_native_path_locks;
     }
 
+    /// Best effort for an already published WAL only. Never create, resize,
+    /// truncate or replace a file. Only the owner of this native vtable may
+    /// touch the descriptor and its admission permits directly.
+    pub fn reserveWalExtent(self: Storage, path: []const u8, bytes: u64) bool {
+        if (comptime builtin.os.tag != .linux) return false;
+        if (self.vtable != &ThreadedNativeStorage.threaded_only_vtable or bytes == 0 or bytes > @import("../wal_io_policy.zig").max_extent) return false;
+        const state: *NativeStorageState = @ptrCast(@alignCast(self.ptr));
+        var permit = (state.tryAcquireFdPermits(1) catch return false) orelse return false;
+        defer permit.release();
+        const opts = std.Io.Dir.OpenFileOptions{ .mode = .write_only, .follow_symlinks = false };
+        const file = (if (std.fs.path.isAbsolute(path))
+            std.Io.Dir.openFileAbsolute(permit.io, path, opts)
+        else
+            std.Io.Dir.cwd().openFile(permit.io, path, opts)) catch return false;
+        defer file.close(permit.io);
+        // FALLOC_FL_KEEP_SIZE leaves EOF and the committed prefix untouched
+        // even when a foreground append races the allocation.
+        return std.os.linux.fallocate(file.handle, 1, 0, @intCast(bytes)) == 0;
+    }
+
     pub fn supportsHostPathGenerationPublication(self: Storage) bool {
         return self.vtable.supports_host_path_generation_publication;
     }
@@ -3238,6 +3258,8 @@ fn listNamesWithIo(allocator: Allocator, io: anytype, path: []const u8, kind: st
     return try names.toOwnedSlice(allocator);
 }
 
+var append_sync_demand: @import("../wal_io_policy.zig").Demand = .{};
+
 fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
     const trace = @import("../db/write_stall_trace.zig");
     trace.sourcePhase("lsm_append_open");
@@ -3247,7 +3269,9 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
     };
     defer file.close(io);
 
+    trace.sourcePhase("lsm_append_stat");
     const size = (try file.stat(io)).size;
+    trace.sourcePhase("lsm_append_seek");
     var file_buf: [4096]u8 = undefined;
     var writer = file.writer(io, &file_buf);
     writer.seekTo(size) catch |err| {
@@ -3269,6 +3293,8 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
     };
     trace.sourcePhase("lsm_append_written");
     if (sync) {
+        append_sync_demand.enter();
+        defer append_sync_demand.leave();
         trace.sourcePhase("lsm_append_fsync");
         file.sync(io) catch |err| {
             std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
@@ -3685,7 +3711,20 @@ const NativeMappedArtifact = struct {
     }
 
     fn mapFd(state: *NativeStorageState, allocator: Allocator, path: []const u8, fd: std.posix.fd_t, identity: NativeFileIdentity) !@import("../../segment_source.zig").MappedArtifact {
-        const size = std.math.cast(usize, try fileSizeFromFd(fd)) orelse return error.FileTooBig;
+        var file_stamp: ?[32]u8 = null;
+        const length = if (std.mem.endsWith(u8, path, ".afvb") and
+            (builtin.is_test or @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_METADATA")))
+        blk: {
+            const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+            const stat = file.stat(state.threaded.io()) catch break :blk try fileSizeFromFd(fd);
+            var stamp: [32]u8 = undefined;
+            std.mem.writeInt(u64, stamp[0..8], identity.device, .little);
+            std.mem.writeInt(u64, stamp[8..16], identity.inode, .little);
+            std.mem.writeInt(i128, stamp[16..32], stat.ctime.nanoseconds, .little);
+            file_stamp = stamp;
+            break :blk stat.size;
+        } else try fileSizeFromFd(fd);
+        const size = std.math.cast(usize, length) orelse return error.FileTooBig;
         if (size == 0) return error.EmptySegment;
         const owned_path = try allocator.dupe(u8, path);
         errdefer allocator.free(owned_path);
@@ -3695,9 +3734,17 @@ const NativeMappedArtifact = struct {
             error.MemoryMappingNotSupported => return error.MappedArtifactUnavailable,
             else => return err,
         };
-        std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+        errdefer std.posix.munmap(bytes);
+        const Advice = @import("../dense_perf_experiments.zig").FrozenMappingAdvice;
+        if (Advice.normal(.posting) and std.mem.endsWith(u8, path, ".afps")) {
+            try Advice.apply(bytes, .posting);
+        } else if (Advice.normal(.vector) and std.mem.endsWith(u8, path, ".afvb")) {
+            try Advice.apply(bytes, .vector);
+        } else {
+            std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+        }
         self.* = .{ .allocator = allocator, .state = state, .path = owned_path, .identity = identity };
-        return .{ .bytes = bytes, .context = self, .release = release, .try_read_into = tryReadInto };
+        return .{ .bytes = bytes, .file_stamp = file_stamp, .context = self, .release = release, .try_read_into = tryReadInto };
     }
 
     fn tryReadInto(raw: *anyopaque, offset: usize, out: []u8) !bool {
@@ -4458,6 +4505,13 @@ const NativeAtomicWriteSink = struct {
         std.debug.assert(self.file_sync == null);
         // Only this inode's fsync and close leave the owner thread. Keep sink
         // allocation, rename, and all writer/manifest state on the builder.
+        // Under foreground pressure stop launching additional background
+        // workers. Complete this shard inline so even sustained arrivals
+        // cannot starve the checkpoint. Already started syncs still join.
+        if (append_sync_demand.serializeBuilder() and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SYNC_PRIORITY")) {
+            self.file_sync = .{ .any_future = null, .result = self.syncCheckpointFile() };
+            return;
+        }
         if (checkpoint_sync_workers.fetchAdd(1, .acquire) < 8) {
             if (self.state.threaded.io().concurrent(syncOnWorker, .{self})) |future| {
                 self.file_sync = future;
@@ -6409,4 +6463,24 @@ test "generation tree accounting respects directory boundaries (#1210)" {
     defer a.free(file);
     try native_storage.writeFileAbsolute(file, "123456789");
     try std.testing.expectEqual(@as(u64, 9), try native_storage.treeBytes(a, path));
+}
+
+test "sealed vector WAL recovers multiple extents without exposing reserved tails" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var temp = try TestDirectory.init("keep-size-wal");
+    defer temp.cleanup();
+    const path = temp.path();
+    var native = try NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    try std.testing.expect(!storage.reserveWalExtent(path, 1 << 20));
+    try storage.appendFileAbsolute(a, path, "prefix", true);
+    try std.testing.expect(!storage.reserveWalExtent(path, 25 << 20));
+    if (!storage.reserveWalExtent(path, 8 << 20)) return error.SkipZigTest;
+    try std.testing.expectEqual(6, try storage.fileSize(path));
+    try storage.appendFileAbsolute(a, path, "suffix", true);
+    const data = try storage.readFileAlloc(a, path, 13);
+    defer a.free(data);
+    try std.testing.expectEqualStrings("prefixsuffix", data);
 }

@@ -65,6 +65,7 @@ pub const Executor = struct {
         pause_worker: *const fn (ptr: *anyopaque, name: []const u8) anyerror!bool,
         resume_worker: *const fn (ptr: *anyopaque, name: []const u8) void,
         remove_worker: *const fn (ptr: *anyopaque, name: []const u8) void,
+        capacity_blocked: ?*const fn (*anyopaque, []const u8) bool = null,
         applied_sequence: *const fn (ptr: *anyopaque, name: []const u8) ?u64,
         adopt_durable_progress: *const fn (*anyopaque, []const u8, u64) bool,
         advance_applied_sequence_if_contiguous: *const fn (ptr: *anyopaque, name: []const u8, sequence: u64) bool,
@@ -132,6 +133,11 @@ pub const Executor = struct {
 
     pub fn removeWorker(self: *Executor, name: []const u8) void {
         self.vtable.remove_worker(self.ptr, name);
+    }
+
+    pub fn capacityBlocked(self: *Executor, name: []const u8) bool {
+        const check = self.vtable.capacity_blocked orelse return false;
+        return check(self.ptr, name);
     }
 
     pub fn appliedSequence(self: *Executor, name: []const u8) ?u64 {
@@ -820,6 +826,7 @@ const io_threaded_vtable = Executor.VTable{
     .pause_worker = ioThreadedPauseWorker,
     .resume_worker = ioThreadedResumeWorker,
     .remove_worker = ioThreadedRemoveWorker,
+    .capacity_blocked = ioThreadedCapacityBlocked,
     .applied_sequence = ioThreadedAppliedSequence,
     .adopt_durable_progress = ioThreadedAdoptDurableProgress,
     .advance_applied_sequence_if_contiguous = ioThreadedAdvanceAppliedSequenceIfContiguous,
@@ -879,6 +886,12 @@ fn ioThreadedResumeWorker(ptr: *anyopaque, name: []const u8) void {
 fn ioThreadedRemoveWorker(ptr: *anyopaque, name: []const u8) void {
     const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
     runtime.removeWorker(name);
+}
+
+fn ioThreadedCapacityBlocked(ptr: *anyopaque, name: []const u8) bool {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    if (comptime !@hasDecl(io_threaded_runtime_mod.DerivedRuntime, "capacityBlocked")) return false;
+    return runtime.capacityBlocked(name);
 }
 
 fn ioThreadedAppliedSequence(ptr: *anyopaque, name: []const u8) ?u64 {

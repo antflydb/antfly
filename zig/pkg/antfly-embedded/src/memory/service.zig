@@ -166,7 +166,36 @@ pub const Backend = struct {
     /// the configuration; execution always validates the pinned revisions.
     qualify_models: ?*const fn (*anyopaque, A, t.Config) anyerror!t.Models = null,
 };
+pub const Rejection = struct {
+    id: [256]u8 = undefined,
+    len: usize,
+    category: []const u8,
+};
+
+fn rejectedEvidence(a: A, body: []const u8, policy: screening.Config) !?Rejection {
+    const input = try parse(t.ObservationRequest, a, body);
+    if (input.evidence.len > t.max_items) return null;
+    var config = policy;
+    config.mode = .redact;
+    for (input.evidence) |item| {
+        const report = (try screening.typed(t.Evidence, a, item, config)).report;
+        if (report.redactions == 0 or item.id.len > 256) continue;
+        try t.validateId(item.id);
+        _ = try screening.text(a, item.id, policy, true);
+        inline for (.{ "known_tokens", "private_keys", "credential_assignments", "credential_urls", "sensitive_fields", "custom" }) |category| {
+            if (@field(report, category) != 0) {
+                var rejection = Rejection{ .len = item.id.len, .category = category };
+                @memcpy(rejection.id[0..item.id.len], item.id);
+                return rejection;
+            }
+        }
+    }
+    return null;
+}
+
 pub const Context = struct {
+    assertion_index: ?*?usize = null,
+    rejection: ?*?Rejection = null,
     branch: []const u8 = "",
     table_id: u64 = 0,
     database: []const u8 = "default",
@@ -307,6 +336,7 @@ pub const Service = struct {
         } else {
             const row = state_row orelse return error.MemorySpaceNotFound;
             run.state = try parse(t.State, a, row.json);
+            if (run.state.deleting) return error.MemorySpaceNotFound;
             if (run.state.identity_format > 3) return error.MemoryCorruptState;
             if (run.state.table_id != 0 and self.context.table_id != 0 and run.state.table_id != self.context.table_id) return error.MemorySpaceBindingChanged;
             if (run.state.space.len > 0 and self.context.space.len > 0 and (!eql(u8, run.state.space, self.context.space) or !eql(u8, run.state.database, self.context.database) or !eql(u8, run.state.namespace, self.context.namespace))) return error.MemorySpaceBindingChanged;
@@ -374,7 +404,12 @@ pub const Service = struct {
         var admitted_body = body;
         var intake_report: screening.Report = .{};
         if (screenedAction(action)) {
-            const admitted = try screenBody(a, action, body, run.state.config.intake_screening);
+            const admitted = screenBody(a, action, body, run.state.config.intake_screening) catch |err| {
+                if (err == error.MemorySecretDetected and action == .observe) {
+                    if (self.context.rejection) |out| out.* = rejectedEvidence(a, body, run.state.config.intake_screening) catch null;
+                }
+                return err;
+            };
             admitted_body = admitted.value;
             intake_report = admitted.report;
         }
@@ -449,8 +484,8 @@ pub const Service = struct {
                 const embedding_changed = (config.features.semantic_recall or config.semantic_discovery.enabled) and (!(run.state.config.features.semantic_recall or run.state.config.semantic_discovery.enabled) or !valueEqual(?t.Model, run.state.config.models.embedder, config.models.embedder));
                 const rebuild = config.features.semantic_recall and (!run.state.config.features.semantic_recall or embedding_changed);
                 config.embedding_generation = if (embedding_changed) config.generation else run.state.config.embedding_generation;
-                try run.configurationTransition(config, false);
                 if (rebuild) {
+                    try run.configurationTransition(config, false);
                     run.state.pending_config = config;
                     op.phase = .pending;
                     op.assertions_ready = false;
@@ -461,6 +496,10 @@ pub const Service = struct {
             .observe => {
                 var request = try parse(t.ObservationRequest, a, admitted_body);
                 const original = try parse(t.ObservationRequest, a, body);
+                if (request.recorded_at) |at| {
+                    if (at > self.context.now_ms or at < 0) return error.InvalidMemoryRequest;
+                    run.import_time = at;
+                }
                 run.original_evidence = original.evidence;
                 const sources = try a.dupe(t.Evidence, request.evidence);
                 for (sources, original.evidence) |*source, supplied| {
@@ -475,7 +514,13 @@ pub const Service = struct {
             },
             .assertions => {
                 const request = try parse(t.AssertionRequest, a, admitted_body);
-                try run.assertions(request.assertions, false);
+                if (request.append_support) |support| {
+                    if (request.assertions.len != 0) return error.InvalidMemoryRequest;
+                    try run.appendSupport(support);
+                } else {
+                    if (request.assertions.len == 0) return error.InvalidMemoryRequest;
+                    try run.assertions(request.assertions, false);
+                }
                 op.duplicate_ids = try run.writeDuplicateSignals(request.assertions);
                 op.near_duplicate_ids = try run.writeNearDuplicateSignals(request.assertions);
             },
@@ -577,7 +622,22 @@ pub const Service = struct {
         return try alloc.dupe(u8, output.?);
     }
 
-    fn validate(self: Service, a: A, requested: t.Config, has_digest_key: bool) !t.Config {
+    /// Fence concurrent control writers before retiring the catalog binding.
+    /// A retry can resume the same deletion, never a new incarnation.
+    pub fn beginDelete(self: Service, a: A, expected_revision: u64, table_id: u64) !void {
+        try self.context.requireGrant(.admin);
+        if (self.context.branch.len != 0 or table_id == 0 or table_id != self.context.table_id) return error.MemorySpaceBindingChanged;
+        const row = (try self.backend.get(self.backend.ptr, a, "control")) orelse return error.MemorySpaceNotFound;
+        var state = try parse(t.State, a, row.json);
+        if (state.table_id != table_id or !eql(u8, state.space, self.context.space) or !eql(u8, state.database, self.context.database) or !eql(u8, state.namespace, self.context.namespace)) return error.MemorySpaceBindingChanged;
+        if (state.revision != expected_revision) return error.MemoryRevisionConflict;
+        try self.context.finish();
+        if (state.deleting) return;
+        state.deleting = true;
+        try self.backend.commit(self.backend.ptr, a, row, &.{.{ .key = "control", .json = try std.json.Stringify.valueAlloc(a, state, .{}) }});
+    }
+
+    pub fn validate(self: Service, a: A, requested: t.Config, has_digest_key: bool) !t.Config {
         var config = requested;
         var screening_config = config.intake_screening;
         screening_config.mode = .reject;
@@ -675,6 +735,7 @@ const Run = struct {
     capturing_resources: ?*ResourceSet = null,
     intake_report: screening.Report = .{},
     intake_redacted_evidence: ResourceSet = .empty,
+    import_time: ?i64 = null,
     original_evidence: []const t.Evidence = &.{},
     processing_failure: ?anyerror = null,
     defer_timeouts: bool = false,
@@ -1908,6 +1969,7 @@ const Run = struct {
             const pending = (try self.read(t.Operation, try key(self.a, "operation", id))) orelse return error.MemoryNotFound;
             return operationGrant(pending);
         }
+        if (action == .observe and (try parse(t.ObservationRequest, self.a, body)).recorded_at != null) return .admin;
         if (action == .forget) {
             const request = try parse(t.Forget, self.a, body);
             if (request.all or request.source_ids.len > 0) return .admin;
@@ -2480,8 +2542,25 @@ const Run = struct {
         for (claim.support_sets) |support| if (try self.supportVisibleTime(support.evidence, support.depends_on, known, valid, 0)) return support;
         return error.MemoryEvidenceRequired;
     }
+    fn recallProgress(self: *Run) !?t.RecallProgress {
+        if (self.service.backend.search_assertions == null) return null;
+        const index = (try self.read(t.RecallIndex, "assertion-recall-index")) orelse t.RecallIndex{};
+        const current = index.version == t.recall_index_version and index.generation == self.state.config.generation;
+        // Bound inspection even when ingestion outpaces the indexer.
+        const pending = try self.backendScan("assertion-recall-work/", null, t.max_items);
+        const blocked = try self.backendScan("assertion-recall-blocked/", null, t.max_items);
+        return .{
+            .ready = current and index.complete and pending.rows.len == 0,
+            .backfill_complete = current and index.backfill_complete,
+            .pending_items = pending.rows.len,
+            .blocked_items = blocked.rows.len,
+            .counts_truncated = pending.next != null or blocked.next != null,
+            .last_progress_at = if (current) index.last_progress_at else null,
+        };
+    }
+
     fn inspect(self: *Run, request: operations.Page) ![]const u8 {
-        return self.encode(t.Inspection{ .state = .{ .table_id = self.state.table_id, .database = self.state.database, .namespace = self.state.namespace, .space = self.state.space, .config = self.state.config, .pending_config = self.state.pending_config, .revision = self.state.revision, .owner = self.state.owner, .created_at = self.state.created_at }, .capabilities = .{ .native = true, .model_free = true, .generator_available = self.service.backend.generate != null, .embedder_available = self.service.backend.embed != null }, .statistics = try self.statistics(request) });
+        return self.encode(t.Inspection{ .state = .{ .recall_index = try self.recallProgress(), .table_id = self.state.table_id, .database = self.state.database, .namespace = self.state.namespace, .space = self.state.space, .config = self.state.config, .pending_config = self.state.pending_config, .revision = self.state.revision, .owner = self.state.owner, .created_at = self.state.created_at }, .capabilities = .{ .native = true, .model_free = true, .generator_available = self.service.backend.generate != null, .embedder_available = self.service.backend.embed != null }, .statistics = try self.statistics(request) });
     }
     fn addCount(self: *Run, map: *std.StringArrayHashMapUnmanaged(u32), name: []const u8) !void {
         const entry = try map.getOrPut(self.a, name);
@@ -2748,6 +2827,7 @@ const Run = struct {
             self.intake_report.add(screened_source.report);
             materialization_report.add(screened_source.report);
             source = screened_source.value;
+            try normalizeMetadata(&source.metadata);
             try t.validateId(source.id);
             // An ungrouped observation is its own logical source. Its default
             // version is a digest of screened evidence, never wall-clock state.
@@ -2783,7 +2863,7 @@ const Run = struct {
                     try self.authorize(old.owner, .private);
                     if (!valueEqual(t.Evidence, old.evidence, source)) return error.MemoryEvidenceConflict;
                 }
-                try self.put(path, existing orelse t.StoredEvidence{ .materialization = if (materialization_report.redactions > 0) .{ .screening = materialization_report, .text_redacted = self.intake_redacted_evidence.contains(source.id), .text_sha256 = try textDigest(self.a, source.text) } else null, .evidence = source, .owner = self.service.context.principal, .recorded_at = self.service.context.now_ms, .revision = self.state.revision });
+                try self.put(path, existing orelse t.StoredEvidence{ .materialization = if (materialization_report.redactions > 0) .{ .screening = materialization_report, .text_redacted = self.intake_redacted_evidence.contains(source.id), .text_sha256 = try textDigest(self.a, source.text) } else null, .evidence = source, .owner = self.service.context.principal, .recorded_at = self.import_time orelse self.service.context.now_ms, .revision = self.state.revision });
             }
             try self.indexEpisode((try self.evidence(source.id)).?);
             const expires = self.evidenceExpiry((try self.evidence(source.id)).?);
@@ -2867,16 +2947,29 @@ const Run = struct {
         }
         return levels;
     }
-    fn validateAssertion(self: *Run, claim: t.Assertion, generated: bool) anyerror!void {
-        try t.validateId(claim.id);
-        try t.validateId(claim.subject);
-        try t.validateId(claim.predicate);
-        try self.validateOntology(claim);
-        if (claim.value.len == 0 or claim.statement.len == 0 or claim.statement.len > t.max_text_bytes or !std.unicode.utf8ValidateSlice(claim.statement)) return error.InvalidMemoryAssertion;
-        if (claim.evidence.len == 0 or claim.evidence.len > t.max_items or claim.depends_on.len > t.max_items) return error.InvalidMemoryAssertion;
-        if (claim.valid_from != null and claim.valid_to != null and claim.valid_from.? >= claim.valid_to.?) return error.InvalidMemoryAssertion;
-        if (try self.read(bool, try key(self.a, "forgotten-assertion", claim.id)) != null) return error.MemoryForgotten;
-        for (claim.evidence) |ref| {
+    fn appendSupport(self: *Run, request: t.AppendSupport) !void {
+        try t.validateId(request.id);
+        var record = (try self.assertion(request.id)) orelse return error.MemoryNotFound;
+        try self.authorize(record.owner, .private);
+        if (record.revision != request.expected_revision) return error.MemoryRevisionConflict;
+        if (!try self.retained(record, 0)) return error.MemoryForgotten;
+        const claim = record.assertion;
+        if (std.mem.startsWith(u8, claim.producer, "managed:") or claim.kind == .summary or claim.kind == .procedural) return error.MemoryProducerConflict;
+        const added = t.Support{ .evidence = request.evidence };
+        if (claim.depends_on.len == 0 and valueEqual([]const t.EvidenceRef, claim.evidence, request.evidence)) return;
+        for (claim.support_sets) |prior| if (valueEqual(t.Support, prior, added)) return;
+        if (claim.support_sets.len >= t.max_items) return error.MemoryInputTooLarge;
+        try self.validateSupportEvidence(request.evidence, claim.visibility, false);
+        record.assertion.support_sets = try std.mem.concat(self.a, t.Support, &.{ claim.support_sets, &.{added} });
+        for (request.evidence) |ref| try self.put(try dependencyKey(self.a, "evidence", ref.id, request.id), .{ .child = request.id });
+        const reasons = try self.reasonBindings(record);
+        record.revision = self.state.revision;
+        try self.putAssertionWithReasons(record, reasons);
+        try self.invalidate("assertion", request.id);
+    }
+    fn validateSupportEvidence(self: *Run, refs: []const t.EvidenceRef, visibility: t.Visibility, generated: bool) !void {
+        if (refs.len == 0 or refs.len > t.max_items) return error.InvalidMemoryAssertion;
+        for (refs) |ref| {
             try self.supportStep();
             const source = (try self.evidence(ref.id)) orelse return error.MemoryEvidenceRequired;
             try self.authorize(source.owner, source.evidence.visibility);
@@ -2884,12 +2977,24 @@ const Run = struct {
             // Every admitted branch owns a producer path. An external claim
             // cannot borrow managed evidence through an alternative branch.
             if (!generated and source.evidence.managed) return error.MemoryProducerConflict;
-            if (claim.visibility == .team and source.evidence.visibility == .private) return error.MemoryVisibilityConflict;
+            if (visibility == .team and source.evidence.visibility == .private) return error.MemoryVisibilityConflict;
             if (ref.span != null and self.intake_redacted_evidence.contains(ref.id)) return error.InvalidMemorySpan;
             if (ref.span) |span| {
                 if (span.start >= span.end or span.end > source.evidence.text.len or !std.unicode.utf8ValidateSlice(source.evidence.text[span.start..span.end])) return error.InvalidMemorySpan;
             }
         }
+    }
+    fn validateAssertion(self: *Run, claim: t.Assertion, generated: bool) anyerror!void {
+        try validateMetadata(claim.metadata);
+        try t.validateId(claim.id);
+        try t.validateId(claim.subject);
+        try t.validateId(claim.predicate);
+        try self.validateOntology(claim);
+        if (claim.value.len == 0 or claim.statement.len == 0 or claim.statement.len > t.max_text_bytes or !std.unicode.utf8ValidateSlice(claim.statement)) return error.InvalidMemoryAssertion;
+        if (claim.depends_on.len > t.max_items) return error.InvalidMemoryAssertion;
+        if (claim.valid_from != null and claim.valid_to != null and claim.valid_from.? >= claim.valid_to.?) return error.InvalidMemoryAssertion;
+        if (try self.read(bool, try key(self.a, "forgotten-assertion", claim.id)) != null) return error.MemoryForgotten;
+        try self.validateSupportEvidence(claim.evidence, claim.visibility, generated);
         for (claim.depends_on) |dependency| {
             try self.supportStep();
             if (eql(u8, dependency, claim.id)) return error.MemoryDependencyCycle;
@@ -2931,10 +3036,14 @@ const Run = struct {
         const claims = try self.screenTyped([]const t.Assertion, input);
         if (self.intake_report.redactions != before) for (claims) |claim| if (claim.embedding != null) return error.MemoryEmbeddingMismatch;
         if (claims.len > self.state.config.max_output_items) return error.MemoryInputTooLarge;
-        for (claims) |original| {
+        for (claims, 0..) |original, index| {
+            errdefer if (!generated) {
+                if (self.service.context.assertion_index) |out| out.* = index;
+            };
             var claim = original;
             if (!generated and std.mem.startsWith(u8, claim.producer, "managed:")) return error.MemoryProducerConflict;
             if (generated) claim.producer = try std.fmt.allocPrint(self.a, "managed:{d}", .{self.state.config.generation});
+            try normalizeMetadata(&claim.metadata);
             const input_hash = try hash(self.a, claim);
             var embedding_inputs: ResourceSet = .empty;
             if (self.state.config.features.semantic_recall and claim.embedding == null) {
@@ -2967,7 +3076,7 @@ const Run = struct {
             if (claim.embedding) |embedding| try self.putVector(self.state.config, claim, embedding);
             claim.embedding = null;
             claim.embedding_model = null;
-            const record: t.StoredAssertion = .{ .assertion = claim, .input_hash = input_hash, .asserted_valid_to = claim.valid_to, .owner = self.service.context.principal, .recorded_from = self.service.context.now_ms, .revision = self.state.revision, .config_generation = self.state.config.generation };
+            const record: t.StoredAssertion = .{ .assertion = claim, .input_hash = input_hash, .asserted_valid_to = claim.valid_to, .owner = self.service.context.principal, .recorded_from = self.import_time orelse self.service.context.now_ms, .revision = self.state.revision, .config_generation = self.state.config.generation };
             try self.putAssertionWithReasons(record, .{ .assertion = model_decision });
             if (claim.kind == .summary or claim.kind == .procedural) try self.put(try dependencyKey(self.a, "entity", claim.subject, claim.id), .{ .child = claim.id });
             for (claim.evidence) |ref| try self.put(try dependencyKey(self.a, "evidence", ref.id, claim.id), .{ .child = claim.id });
@@ -3759,25 +3868,56 @@ const Run = struct {
     }
     // Semantic configuration changes are atomic and bounded independently of
     // vector backfills. A rejection leaves the old ontology and beliefs intact.
+    fn predicateFor(config: t.Config, name: []const u8) ?t.Predicate {
+        for (config.predicates) |predicate| if (eql(u8, predicate.name, name)) return predicate;
+        return null;
+    }
     fn configurationTransition(self: *Run, replacement: t.Config, publish: bool) !void {
         const previous = self.state.config;
-        if (eql(u8, try self.encode(.{ previous.ontology_pack, previous.predicates, previous.source_rules, previous.features.reconciliation, previous.ontology_version, previous.policy_version }), try self.encode(.{ replacement.ontology_pack, replacement.predicates, replacement.source_rules, replacement.features.reconciliation, replacement.ontology_version, replacement.policy_version }))) return;
+        if (eql(u8, try self.encode(.{ previous.ontology_pack, previous.predicates, previous.source_rules, previous.features.reconciliation, previous.features.prefer_authority, previous.ontology_version, previous.policy_version }), try self.encode(.{ replacement.ontology_pack, replacement.predicates, replacement.source_rules, replacement.features.reconciliation, replacement.features.prefer_authority, replacement.ontology_version, replacement.policy_version }))) return;
+        const predicates_only = previous.ontology_pack == replacement.ontology_pack and
+            previous.features.reconciliation == replacement.features.reconciliation and
+            previous.features.prefer_authority == replacement.features.prefer_authority and
+            valueEqual([]const t.SourceRule, previous.source_rules, replacement.source_rules) and
+            valueEqual(@TypeOf(previous.ontology_version), previous.ontology_version, replacement.ontology_version) and
+            valueEqual(@TypeOf(previous.policy_version), previous.policy_version, replacement.policy_version);
         self.state.config = replacement;
         defer self.state.config = previous;
         var affected: std.StringHashMapUnmanaged(t.StoredAssertion) = .empty;
+        var sizes: std.StringHashMapUnmanaged(usize) = .empty;
+        var scan_arena = std.heap.ArenaAllocator.init(self.lexical_allocator);
+        defer scan_arena.deinit();
+        const scan_alloc = scan_arena.allocator();
         var after: ?[]const u8 = null;
         while (true) {
             try self.service.context.check();
-            const page = try self.backendScan("assertion/", after, 64);
+            const page = try self.service.backend.scan(self.service.backend.ptr, scan_alloc, "assertion/", after, 64);
             for (page.rows) |row| {
-                const record = try parse(t.StoredAssertion, self.a, row.json);
+                try self.chargeRead(row.json.len);
+                if (predicates_only) {
+                    const candidate = try parse(t.StoredAssertion, scan_alloc, row.json);
+                    const predicate = candidate.assertion.predicate;
+                    if (valueEqual(?t.Predicate, predicateFor(previous, predicate), predicateFor(replacement, predicate))) continue;
+                }
+                const record = try parse(t.StoredAssertion, self.a, try self.a.dupe(u8, row.json));
                 if (!try self.publicationCandidate(record)) continue;
-                if (affected.count() >= t.max_items) return error.MemoryWorkLimit;
+                // Reconciliation compares pairs inside a canonical group. Bound
+                // that fanout separately from the total atomic publication.
+                if (affected.count() >= 4096) return error.MemoryWorkLimit;
+                var canonical_claim = record.assertion;
+                canonical_claim.subject = (try self.canonical(canonical_claim.subject)) orelse canonical_claim.subject;
+                const size = try sizes.getOrPut(self.a, try groupPrefix(self.a, canonical_claim, record.owner));
+                if (!size.found_existing) size.value_ptr.* = 0;
+                if (size.value_ptr.* >= t.max_items) return error.MemoryWorkLimit;
+                size.value_ptr.* += 1;
                 try self.validateOntology(record.assertion);
                 try affected.put(self.a, record.assertion.id, record);
             }
-            after = page.next;
-            if (after == null) break;
+            const next = page.next orelse break;
+            const cursor = try self.a.dupe(u8, next);
+            if (after) |prior| self.a.free(prior);
+            after = cursor;
+            _ = scan_arena.reset(.retain_capacity);
         }
         if (publish) try self.rebuildBeliefs(&affected);
     }
@@ -5807,7 +5947,8 @@ const Run = struct {
         };
         try self.put(try self.reasonKey(value.assertion.id, value.revision), reasons);
         var record = try self.retainedRecord(value);
-        record.recorded_at = self.service.context.now_ms;
+        // Never expose a later claim or correction before it was known.
+        record.recorded_at = @max(value.recorded_at, self.import_time orelse self.service.context.now_ms);
         try self.put(try key(self.a, "assertion", record.assertion.id), record);
         try self.put(try historyKey(self.a, record.assertion.id, self.state.revision), record);
         try self.indexRestatement(record);
@@ -5917,10 +6058,45 @@ const Run = struct {
         if (self.objectTyped(claim.predicate) and try self.canonical(claim.value) == null) return;
         if (incoming.lifecycle != .active or incoming.stale or claim.modality != .actual or claim.role == .hypothesized or claim.stability != .settled or !self.singlePredicate(claim.predicate)) return;
         if (!try self.retained(incoming, 0)) return;
-        for (try self.canonicalGroup(claim, incoming.owner)) |candidate| {
+        const group = try self.canonicalGroup(claim, incoming.owner);
+        // Check vetoes before changing any competing claim. Group iteration
+        // order must not let a withdrawn restatement displace an active fact.
+        if (self.state.config.features.prefer_authority) for (group) |old| {
+            try self.service.context.check();
+            if (eql(u8, old.assertion.id, claim.id) or old.stale) continue;
+            self.authorize(old.owner, old.assertion.visibility) catch continue;
+            if (!try self.sameCanonicalGroup(claim, old.assertion)) return error.MemoryCorruptState;
+            const withdrawn = old.lifecycle == .retracted and old.explicit_disposition != null;
+            if (withdrawn) {
+                if (!try self.sameCanonicalValue(claim, old.assertion)) continue;
+            } else {
+                if (old.lifecycle != .active or old.assertion.modality != .actual or old.assertion.role == .hypothesized or old.assertion.stability != .settled) continue;
+                if (try self.sameCanonicalValue(claim, old.assertion) or !intervalsOverlap(claim, old.assertion)) continue;
+            }
+            if (!try self.retained(old, 0)) continue;
+            const valid = if (!withdrawn and old.assertion.valid_from != null and (claim.valid_from == null or old.assertion.valid_from.? > claim.valid_from.?)) old.assertion.valid_from else claim.valid_from;
+            const prior = (try self.authority(old.assertion, valid)) orelse continue;
+            const fresh = (try self.authority(claim, valid)) orelse continue;
+            if (prior < fresh or (!withdrawn and prior == fresh)) continue;
+            var current = incoming;
+            current.lifecycle = .superseded;
+            current.reason = if (withdrawn) "An explicit retraction covers this value" else "Higher-authority assertion takes precedence";
+            if (!withdrawn) {
+                current.superseded_by = old.assertion.id;
+                current.superseded_valid_at = old.assertion.valid_from;
+                if (old.assertion.valid_from) |start| if (claim.valid_from == null or claim.valid_from.? < start) {
+                    current.assertion.valid_to = start;
+                };
+            }
+            current.revision = self.state.revision;
+            try self.putAssertion(current);
+            return;
+        };
+        for (group) |candidate| {
             try self.service.context.check();
             if (eql(u8, candidate.assertion.id, claim.id)) continue;
             var old = (try self.assertion(candidate.assertion.id)) orelse continue;
+            if (self.state.config.features.prefer_authority and old.lifecycle == .superseded and old.assertion.valid_to == null) continue;
             if (old.explicit_disposition) |baseline| if (baseline.lifecycle == .superseded or baseline.lifecycle == .retracted) continue;
             if (old.lifecycle == .retracted or old.stale or old.assertion.modality != .actual or old.assertion.role == .hypothesized or old.assertion.stability != .settled) continue;
             if (try self.canonical(old.assertion.subject) == null) continue;
@@ -5941,7 +6117,17 @@ const Run = struct {
             // Unknown business validity is never inferred from ingestion
             // order. Competing unknown/simultaneous assertions are disputed.
             var current = (try self.assertion(claim.id)).?;
-            if (self.state.config.features.reconciliation == .deterministic and claim.valid_from != null and old.assertion.valid_from != null and claim.valid_from.? != old.assertion.valid_from.?) {
+            if (self.state.config.features.prefer_authority and incoming_authority != previous_authority) {
+                const loser = if (incoming_authority < previous_authority) &current else &old;
+                const winner = if (incoming_authority < previous_authority) old else current;
+                loser.lifecycle = .superseded;
+                loser.superseded_by = winner.assertion.id;
+                loser.superseded_valid_at = winner.assertion.valid_from;
+                loser.reason = "Higher-authority assertion takes precedence";
+                if (winner.assertion.valid_from) |start| if (loser.assertion.valid_from == null or loser.assertion.valid_from.? < start) {
+                    loser.assertion.valid_to = start;
+                };
+            } else if (self.state.config.features.reconciliation == .deterministic and claim.valid_from != null and old.assertion.valid_from != null and claim.valid_from.? != old.assertion.valid_from.?) {
                 const newer = claim.valid_from.? > old.assertion.valid_from.?;
                 if ((newer and incoming_authority < previous_authority) or (!newer and previous_authority < incoming_authority)) {
                     try self.conflict(&old, claim.id, "Overlapping assertions have conflicting source authority");
@@ -6420,6 +6606,9 @@ const Run = struct {
         const page = try self.backendScan(if (initial) "assertion/" else if (blocked) "assertion-recall-blocked/" else "assertion-recall-work/", if (initial or blocked) index.cursor else null, 8);
         var position = if (initial or blocked) index.cursor else null;
         var progressed = false;
+        // Retrying a denied source advances the scan cursor, but only
+        // resolving or removing blocked work constitutes new progress.
+        var resolved_blocked = false;
         var yielded = false;
         for (page.rows) |row| {
             const checkpoint = try self.a.dupe(Change, self.changes.items);
@@ -6428,10 +6617,13 @@ const Run = struct {
                 break :blk (try self.assertion(work.id)) orelse {
                     try self.remove(row.key);
                     progressed = true;
+                    resolved_blocked = blocked;
                     continue;
                 };
             };
-            self.recallRecord(record) catch |err| {
+            if (self.recallRecord(record)) |_| {
+                resolved_blocked = blocked;
+            } else |err| {
                 if (err == error.MemorySourceAccessDenied) {
                     try self.resetChanges(checkpoint);
                     try self.put(try key(self.a, "assertion-recall-blocked", record.assertion.id), .{ .id = record.assertion.id });
@@ -6449,7 +6641,7 @@ const Run = struct {
                     yielded = true;
                     break;
                 } else return err;
-            };
+            }
             position = row.key;
             progressed = true;
         }
@@ -6459,6 +6651,7 @@ const Run = struct {
         } else if (blocked) index.cursor = if (yielded) position else page.next;
         index.next_retry_at = self.service.context.now_ms +| (if (blocked and page.next != null) @as(i64, 0) else resource_check_interval_ms);
         index.yield_to_semantic = true;
+        if ((progressed and !blocked) or resolved_blocked) index.last_progress_at = self.service.context.now_ms;
         self.recall_ready_after_commit = index.backfill_complete and !yielded;
         try self.put("assertion-recall-index", index);
     }
@@ -7973,7 +8166,8 @@ const Run = struct {
         var selected: std.ArrayList(Hit) = .empty;
         var bytes: usize = 0;
         var omitted: usize = 0;
-        for (hits.items) |hit| {
+        for (hits.items) |candidate| {
+            var hit = candidate;
             var duplicate = false;
             if (!request.include_history and request.valid_at == null and request.known_at == null) for (selected.items) |present| {
                 const left = hit.memory.assertion;
@@ -7987,6 +8181,12 @@ const Run = struct {
                 omitted += 1;
                 continue;
             }
+            var metadata: std.ArrayList(t.EvidenceMetadata) = .empty;
+            for (hit.citations) |citation| {
+                const source = (try self.evidence(citation.id)) orelse continue;
+                if (source.evidence.metadata) |value| try metadata.append(self.a, .{ .id = citation.id, .metadata = value });
+            }
+            hit.evidence_metadata = metadata.items;
             // UTF-8 bytes are a conservative token upper bound. Include the
             // complete rendered object, including citations and metadata.
             const size = try encodedSize(hit);
@@ -8970,9 +9170,13 @@ fn explicitDisposition(record: t.StoredAssertion) t.ExplicitDisposition {
 
 fn matchesTime(request: t.Recall, record: t.StoredAssertion, now: i64) bool {
     if (record.stale) return false;
+    if (request.lifecycle) |wanted| if (record.lifecycle != wanted) return false;
     if (!request.include_history and request.valid_at == null and (record.lifecycle == .superseded or record.lifecycle == .retracted)) return false;
     if (request.valid_at orelse if (!request.include_history) now else null) |time| {
         if (record.lifecycle == .retracted) return false;
+        if (record.lifecycle == .superseded) {
+            if (record.superseded_valid_at) |end| if (end <= time) return false;
+        }
         if (record.assertion.valid_from) |start| if (start > time) return false;
         if (record.assertion.valid_to) |end| if (end <= time) return false;
     }
@@ -9093,6 +9297,30 @@ fn cosine(left: []const f32, right: []const f32) !f64 {
         rn += @as(f64, r) * r;
     }
     return if (ln == 0 or rn == 0) 0 else @max(0, dot / @sqrt(ln * rn));
+}
+
+// JSON object order is not part of an immutable record's identity. Sort
+// the screened request once before deriving source versions and claim hashes.
+fn normalizeMetadata(metadata: *?std.json.Value) !void {
+    try validateMetadata(metadata.*);
+    const value = if (metadata.*) |*v| v else return;
+    const Order = struct {
+        keys: [][]const u8,
+        pub fn lessThan(self: @This(), lhs: usize, rhs: usize) bool {
+            return std.mem.lessThan(u8, self.keys[lhs], self.keys[rhs]);
+        }
+    };
+    if (value.object.count() > 1) value.object.sort(Order{ .keys = value.object.keys() });
+}
+
+fn validateMetadata(metadata: ?std.json.Value) !void {
+    const value = metadata orelse return;
+    if (value != .object) return error.InvalidMemoryRequest;
+    for (value.object.values()) |item| switch (item) {
+        .string, .bool, .integer, .float, .number_string => {},
+        else => return error.InvalidMemoryRequest,
+    };
+    if (try encodedSize(value) > 4096) return error.MemoryInputTooLarge;
 }
 
 fn encodedSize(value: anytype) !usize {
@@ -9694,4 +9922,18 @@ test "memory preparation proof cache owns compact metadata across scratch reuse 
     try std.testing.expectEqual(@as(usize, 0), hit.raw_policy.assertion.preconditions.len);
     try std.testing.expect(hit.raw_policy.assertion.expected_outcome == null);
     try std.testing.expect(try reader.preparationClaim("excess", &cache) == null);
+}
+
+test "application metadata is bounded and scalar and round trips" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const evidence = try parse(t.Evidence, a,
+        \\{"id":"e","metadata":{"score":0.9,"run":"one","reviewed":true}}
+    );
+    try validateMetadata(evidence.metadata);
+    const encoded = try std.json.Stringify.valueAlloc(a, evidence, .{});
+    try std.testing.expect(@import("value_equal.zig").equal(t.Evidence, evidence, try parse(t.Evidence, a, encoded)));
+    try std.testing.expectError(error.InvalidMemoryRequest, validateMetadata(try parse(std.json.Value, a, "{\"nested\":{}}")));
+    try std.testing.expectError(error.MemoryInputTooLarge, validateMetadata(try parse(std.json.Value, a, "{\"x\":\"" ++ @as([4096]u8, @splat(97)) ++ "\"}")));
 }

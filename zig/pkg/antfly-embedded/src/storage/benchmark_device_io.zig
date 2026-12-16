@@ -15,6 +15,42 @@
 
 const std = @import("std");
 
+/// Consecutive intervals on one thread. Samples are cgroup totals, so
+/// overlapping workers contribute to the same interval. Nested scopes
+/// (e.g. opening an index and reading its manifest) are not additive.
+pub const RestartTrace = struct {
+    const platform = @import("antfly_platform");
+    start_ns: u64,
+    previous: ?Device,
+
+    pub fn begin() ?RestartTrace {
+        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return null;
+        if (platform.env.getenv("ANTFLY_BENCH_RESTART_PATH") == null) return null;
+        const initial = Device.baseline() catch |err| {
+            std.debug.print("passage_restart_io_error phase=baseline err={s}\n", .{@errorName(err)});
+            return null;
+        };
+        return .{ .start_ns = platform.time.monotonicNs(), .previous = initial };
+    }
+
+    pub fn mark(self: *RestartTrace, comptime phase: []const u8) void {
+        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return;
+        const elapsed = platform.time.monotonicNs() -| self.start_ns;
+        const current = Device.sample() catch |err| blk: {
+            std.debug.print("passage_restart_io_error phase={s} err={s}\n", .{ phase, @errorName(err) });
+            break :blk null;
+        };
+        const measured = current != null and self.previous != null and
+            current.?.reads >= self.previous.?.reads and current.?.bytes >= self.previous.?.bytes;
+        std.debug.print("passage_restart_stage phase={s} elapsed_ns={} reads={?} bytes={?}\n", .{
+            phase,                                                           elapsed,
+            if (measured) current.?.reads - self.previous.?.reads else null, if (measured) current.?.bytes - self.previous.?.bytes else null,
+        });
+        self.previous = current;
+        self.start_ns = platform.time.monotonicNs();
+    }
+};
+
 pub const Device = struct {
     reads: u64,
     bytes: u64,
@@ -23,18 +59,49 @@ pub const Device = struct {
         return sampleWithIo(std.testing.io);
     }
 
+    /// Linux creates a cgroup device row on its first accounted I/O. The
+    /// closing sample must still observe the selected device.
+    pub fn baseline() !?@This() {
+        return sample() catch |err| try initialCounterError(err);
+    }
+
+    fn initialCounterError(err: anyerror) !@This() {
+        return switch (err) {
+            error.MissingBenchmarkDevice, error.UnaccountedBenchmarkDevice => .{ .reads = 0, .bytes = 0 },
+            else => err,
+        };
+    }
+
     pub fn sampleWithIo(io: std.Io) !?@This() {
         const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return null;
-        const counters = try std.Io.Dir.cwd().openFile(io, "/sys/fs/cgroup/io.stat", .{});
+        return try sampleFile(io, "/sys/fs/cgroup/io.stat", std.mem.span(dev));
+    }
+
+    /// Optional read-only mount of the competing recovery cgroup's io.stat.
+    /// Use an already-active device so a missing/wrong cgroup fails the run.
+    pub fn recoverySample() !?@This() {
+        const path = std.c.getenv("ANTFLY_BENCH_RECOVERY_IO_STAT") orelse return null;
+        const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return error.MissingBenchmarkDevice;
+        return try sampleFile(std.testing.io, std.mem.span(path), std.mem.span(dev));
+    }
+
+    fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
+        const counters = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer counters.close(io);
         var buffer: [4096]u8 = undefined;
         var reader = counters.readerStreaming(io, &buffer);
         const raw = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
         defer std.heap.page_allocator.free(raw);
+        return parseCounters(raw, dev);
+    }
+
+    fn parseCounters(raw: []const u8, dev: []const u8) !@This() {
         var lines = std.mem.tokenizeScalar(u8, raw, '\n');
         while (lines.next()) |line| {
             var fields = std.mem.tokenizeScalar(u8, line, ' ');
-            if (!std.mem.eql(u8, fields.next() orelse continue, std.mem.span(dev))) continue;
+            if (!std.mem.eql(u8, fields.next() orelse continue, dev)) continue;
+            // Setting io.max may create a device-only row before the first I/O.
+            if (std.mem.trim(u8, fields.rest(), " \t").len == 0) return error.UnaccountedBenchmarkDevice;
             var reads: ?u64 = null;
             var bytes: ?u64 = null;
             while (fields.next()) |field| {
@@ -46,3 +113,184 @@ pub const Device = struct {
         return error.MissingBenchmarkDevice;
     }
 };
+
+test "recovery sampler reads the selected device from the mounted peer counters" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "io.stat", .data = "253:0 rbytes=123 rios=7\n253:16 rios=89 rbytes=4567\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "io.stat", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqual(Device{ .reads = 89, .bytes = 4567 }, try Device.sampleFile(io, path, "253:16"));
+    try std.testing.expectError(error.MissingBenchmarkDevice, Device.sampleFile(io, path, "253:17"));
+}
+
+test "capped device has an accounting baseline before the first I/O" {
+    const empty = Device.parseCounters("253:16 \n", "253:16");
+    try std.testing.expectError(error.UnaccountedBenchmarkDevice, empty);
+    try std.testing.expectEqual(Device{ .reads = 0, .bytes = 0 }, try Device.initialCounterError(error.UnaccountedBenchmarkDevice));
+    try std.testing.expectError(error.MissingDeviceCounter, Device.parseCounters("253:16 rbytes=4096\n", "253:16"));
+    try std.testing.expectError(error.MissingDeviceCounter, Device.initialCounterError(error.MissingDeviceCounter));
+    try std.testing.expectEqual(Device{ .reads = 1, .bytes = 4096 }, try Device.parseCounters("253:1 \n253:16 rbytes=4096 rios=1\n", "253:16"));
+}
+
+/// Matched-VM negative control for the 834-vector replacement split.
+/// Qualification is about amplification and its latency consequence together.
+pub const SplitWave = struct {
+    ns: u64,
+    io: Device,
+
+    pub fn verifyControl(cold: SplitWave, warm: SplitWave, payload_bytes: usize) !void {
+        if (warm.io.reads != 0 or warm.io.bytes != 0) return error.WarmControlReadFromDevice;
+        if (payload_bytes == 0 or cold.io.bytes / payload_bytes < 16 or cold.io.reads < 10_000)
+            return error.ColdControlMissingReadAmplification;
+        if (warm.ns == 0 or cold.ns < 500 * std.time.ns_per_ms or cold.ns / warm.ns < 10)
+            return error.ColdControlMissingLatencyTail;
+    }
+};
+
+test "retained split signature rejects warm, compacted and delay-only controls" {
+    const cold: SplitWave = .{ .ns = 732020290, .io = .{ .reads = 24159, .bytes = 98955264 } };
+    const warm: SplitWave = .{ .ns = 4688516, .io = .{ .reads = 0, .bytes = 0 } };
+    const bytes = 834 * 768 * @sizeOf(f32);
+    try SplitWave.verifyControl(cold, warm, bytes);
+    try std.testing.expectError(error.ColdControlMissingReadAmplification, SplitWave.verifyControl(warm, warm, bytes));
+    try std.testing.expectError(error.ColdControlMissingReadAmplification, SplitWave.verifyControl(.{ .ns = cold.ns, .io = .{ .reads = 500, .bytes = bytes } }, warm, bytes));
+    try std.testing.expectError(error.ColdControlMissingLatencyTail, SplitWave.verifyControl(.{ .ns = warm.ns, .io = cold.io }, warm, bytes));
+    try std.testing.expectError(error.WarmControlReadFromDevice, SplitWave.verifyControl(cold, cold, bytes));
+}
+
+/// Only for private benchmark fixtures. Reject an unverified cold sample.
+pub fn evictMappedFile(alloc: std.mem.Allocator, file: std.Io.File, mapping: []align(std.heap.page_size_min) u8) !usize {
+    if (@import("builtin").os.tag != .linux) return error.RequiresLinux;
+    try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
+    if (std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED) != 0) return error.EvictionFailed;
+    const pages = try std.math.divCeil(usize, mapping.len, std.heap.pageSize());
+    const residency = try alloc.alloc(u8, pages);
+    defer alloc.free(residency);
+    if (std.os.linux.mincore(mapping.ptr, mapping.len, residency.ptr) != 0) return error.ResidencyUnavailable;
+    for (residency) |page| if (page & 1 != 0) return error.FixturePagesStillResident;
+    return pages;
+}
+
+test "cold benchmark verifies zero resident file pages before reading" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "pages", .{ .read = true });
+    defer file.close(io);
+    const bytes: [128 * 1024]u8 = @splat(91);
+    try file.writeStreamingAll(io, &bytes);
+    try file.sync(io);
+    const mapping = try std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    defer std.posix.munmap(mapping);
+    try std.testing.expectEqual(@as(u8, 91), mapping[0]);
+    try std.testing.expectEqual(try std.math.divCeil(usize, bytes.len, std.heap.pageSize()), try evictMappedFile(std.testing.allocator, file, mapping));
+    try std.testing.expectEqualSlices(u8, &bytes, mapping);
+}
+
+/// Sample outside timed intervals. VmHWM includes all generation setup.
+pub fn waveResidentMemory(warm: bool, after: bool) !void {
+    if (@import("builtin").os.tag != .linux or std.c.getenv("ANTFLY_BENCH_WAVE_RSS") == null) return;
+    const io = std.testing.io;
+    const file = try std.Io.Dir.cwd().openFile(io, "/proc/self/status", .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var stream = file.readerStreaming(io, &buffer);
+    const raw = try stream.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
+    defer std.heap.page_allocator.free(raw);
+    const counts = try residentCounts(raw);
+    std.debug.print("passage_resident warm={} after={} rss_kib={d} anon_kib={d} file_kib={d} peak_kib={d}\n", .{ warm, after, counts[0], counts[1], counts[2], counts[3] });
+}
+
+fn residentCounts(raw: []const u8) ![4]u64 {
+    var counts: [4]u64 = @splat(0);
+    var seen: [4]bool = @splat(false);
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const name = fields.next() orelse continue;
+        for ([_][]const u8{ "VmRSS:", "RssAnon:", "RssFile:", "VmHWM:" }, 0..) |label, i| {
+            if (!std.mem.eql(u8, name, label)) continue;
+            if (seen[i]) return error.InvalidMemorySample;
+            seen[i] = true;
+            counts[i] = try std.fmt.parseInt(u64, fields.next() orelse return error.InvalidMemorySample, 10);
+            if (!std.mem.eql(u8, fields.next() orelse return error.InvalidMemorySample, "kB")) return error.InvalidMemorySample;
+        }
+    }
+    for (seen) |present| if (!present) return error.InvalidMemorySample;
+    return counts;
+}
+
+test "wave RSS separates anonymous and file pages from lifetime peak" {
+    const sample = "VmHWM:\t902 kB\nVmRSS: 345 kB\nRssFile: 245 kB\nRssAnon: 100 kB\n";
+    try std.testing.expectEqual([4]u64{ 345, 100, 245, 902 }, try residentCounts(sample));
+    try std.testing.expectError(error.InvalidMemorySample, residentCounts("VmRSS: 123 kB"));
+    try std.testing.expectError(error.InvalidMemorySample, residentCounts(sample ++ "VmRSS: 123 kB"));
+    try std.testing.expectError(error.InvalidMemorySample, residentCounts("VmRSS: 123 B\nRssAnon: 100 kB\nRssFile: 23 kB\nVmHWM: 123 kB"));
+}
+
+/// Call only after syncing disposable scratch files. A completed sync
+/// may race page release. Never start timing until mincore confirms
+/// every page is absent, including on the last attempt.
+pub fn evictSyncedFixture(alloc: std.mem.Allocator, file: std.Io.File, map: []align(std.heap.page_size_min) u8) !usize {
+    return evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .file = file, .map = map });
+}
+
+fn evictReconstructedFile(file: anytype) !usize {
+    for ([_]u64{ 1, 4, 16, 64 }) |delay| {
+        return file.evict() catch |err| switch (err) {
+            error.FixturePagesStillResident => {
+                try file.wait(delay);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return file.evict();
+}
+
+const ReconstructedFile = struct {
+    alloc: std.mem.Allocator,
+    file: std.Io.File,
+    map: []align(std.heap.page_size_min) u8,
+
+    fn evict(self: @This()) !usize {
+        return evictMappedFile(self.alloc, self.file, self.map);
+    }
+
+    fn wait(self: @This(), delay: u64) !void {
+        try self.file.sync(std.testing.io);
+        try std.testing.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+    }
+};
+
+test "cold reconstructed files require verified eviction even after transient residency" {
+    const Probe = struct {
+        remaining: usize,
+        waited: u64 = 0,
+        unavailable: bool = false,
+        fn evict(self: *@This()) !usize {
+            if (self.unavailable) return error.ResidencyUnavailable;
+            if (self.remaining == 0) return 42;
+            self.remaining -= 1;
+            return error.FixturePagesStillResident;
+        }
+        fn wait(self: *@This(), delay: u64) !void {
+            self.waited += delay;
+        }
+    };
+    var transient = Probe{ .remaining = 1 };
+    try std.testing.expectEqual(42, try evictReconstructedFile(&transient));
+    try std.testing.expectEqual(1, transient.waited);
+    var last = Probe{ .remaining = 4 };
+    try std.testing.expectEqual(42, try evictReconstructedFile(&last));
+    try std.testing.expectEqual(85, last.waited);
+    var pinned = Probe{ .remaining = 5 };
+    try std.testing.expectError(error.FixturePagesStillResident, evictReconstructedFile(&pinned));
+    try std.testing.expectEqual(85, pinned.waited);
+    var unavailable = Probe{ .remaining = 0, .unavailable = true };
+    try std.testing.expectError(error.ResidencyUnavailable, evictReconstructedFile(&unavailable));
+    try std.testing.expectEqual(0, unavailable.waited);
+}

@@ -598,6 +598,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     vector_projection_bounds_mod.addImport("antfly_vector", vector_mod);
     vector_projection_bounds_mod.addImport("antfly_vector_index", vectorindex_mod);
     vector_projection_bounds_mod.addImport("antfly_platform", platform_mod);
+    vector_projection_bounds_mod.addImport("antfly_hash", hash_mod);
     const vector_projection_bounds_bench = b.addExecutable(.{
         .name = "vector_projection_bounds_bench",
         .root_module = vector_projection_bounds_mod,

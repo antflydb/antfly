@@ -573,6 +573,7 @@ fn chunkInputDirect(alloc: Allocator, cfg: chunking_types.Config, input: RemoteI
     fixed_cfg.text.min_chars = cfg.text.min_chars;
     if (cfg.text.target_tokens > 0) fixed_cfg.text.target_tokens = @intCast(cfg.text.target_tokens);
     if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0) fixed_cfg.text.overlap_tokens = @intCast(cfg.text.overlap_tokens);
+    fixed_cfg.text.hard_separator = cfg.text.hard_separator;
     if (cfg.text.separator.len > 0) fixed_cfg.text.separator = cfg.text.separator;
     if (cfg.audio.window_duration_ms > 0) fixed_cfg.audio.window_duration_ms = @intCast(cfg.audio.window_duration_ms);
     if (cfg.audio.overlap_duration_ms > 0) fixed_cfg.audio.overlap_duration_ms = @intCast(cfg.audio.overlap_duration_ms);
@@ -657,10 +658,11 @@ fn encodeChunkRequest(
         .model = cfg.model,
         .max_chunks = if (cfg.replay != null and !cfg.page) 1 else if (cfg.max_chunks > 0) cfg.max_chunks else null,
         .threshold = cfg.threshold,
-        .text = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0 or cfg.text.min_chars > 0 or cfg.text.separator.len > 0) .{
+        .text = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0 or cfg.text.min_chars > 0 or cfg.text.hard_separator or cfg.text.separator.len > 0) .{
             .target_tokens = if (cfg.text.target_tokens > 0) cfg.text.target_tokens else null,
             .overlap_tokens = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0) cfg.text.overlap_tokens else null,
             .min_chars = if (cfg.text.min_chars > 0) cfg.text.min_chars else null,
+            .hard_separator = if (cfg.text.hard_separator) true else null,
             .separator = if (cfg.text.separator.len > 0) cfg.text.separator else null,
         } else null,
         .audio = if (cfg.audio.window_duration_ms > 0 or cfg.audio.overlap_duration_ms > 0) .{
@@ -855,8 +857,18 @@ fn decodeModelChunks(a: Allocator, response: inference_api.ChunkEmbeddingRespons
         if (!std.mem.eql(u8, item.descriptor.id, (inference_chunker.planning.Identity{ .plan = plan, .source = source }).cursor(ordinal, &cursor))) return error.InvalidChunkerResponse;
         const raw = item.descriptor.coordinates;
         var coordinates = inference_chunker.planning.Coordinates{ .kind = std.meta.stringToEnum(inference_chunker.planning.Kind, raw.kind) orelse return error.InvalidChunkerResponse };
-        inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "speaker_index", "raster_width", "raster_height" }) |name| {
+        inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "raster_width", "raster_height" }) |name| {
             if (@field(raw, name)) |number| @field(coordinates, name) = std.math.cast(@typeInfo(@TypeOf(@field(coordinates, name))).optional.child, number) orelse return error.InvalidChunkerResponse;
+        }
+        if (raw.speaker) |label| coordinates.speaker = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
+        if (raw.speakers) |labels| {
+            var set: inference_chunker.diarization.SpeakerSet = .{};
+            for (labels) |label| {
+                const id = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
+                if (id.index >= inference_chunker.diarization.max_speakers) return error.InvalidChunkerResponse;
+                set.add(@intCast(id.index));
+            }
+            coordinates.speakers = set;
         }
         var owned_pictures: ?[]u64 = null;
         defer if (owned_pictures) |pictures| a.free(pictures);

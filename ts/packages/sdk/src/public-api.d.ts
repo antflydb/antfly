@@ -5549,15 +5549,17 @@ export interface paths {
          *
          *     Named `outputs` independently embed, transcribe, classify, or diarize
          *     each source. A `diarize` target returns source-scoped `speaker_spans`
-         *     without ASR. On transcription outputs, `diarize: true` enables the same
-         *     source-scoped voice identities. Set `policy.audio_speaker_turns: true`
-         *     with a diarization-enabled boundary target to split audio at detected
-         *     turns while respecting model limits. Speaker analysis runs before the
-         *     first chunk only as far as that chunk requires; matching outputs share
-         *     embeddings and timelines. Continuations reuse cached speaker state and
-         *     boundary directories, with durable checkpoints for recovery. Adding speaker
-         *     annotations alone preserves parent IDs; enabling speaker boundaries
-         *     binds the speaker model revision and settings into the plan.
+         *     (which may overlap) without ASR. On transcription outputs, a
+         *     `diarization` object labels phrases with the same source-scoped
+         *     speakers. Set `policy.audio_speaker_turns: true` with a
+         *     diarization-enabled boundary target to close audio or video windows
+         *     at speaker turns while respecting model limits. Speaker analysis runs
+         *     before the first chunk only as far as that chunk requires; matching
+         *     outputs share one timeline. Continuations reuse cached speaker state
+         *     and boundary directories, with durable checkpoints for recovery.
+         *     Adding speaker annotations alone preserves parent IDs; enabling
+         *     speaker boundaries binds the diarizer revision and settings into the
+         *     plan.
          *
          *     ## Models
          *
@@ -6823,6 +6825,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/memory/v1/spaces/{space}/join": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["joinMemoryClaims"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/memory/v1/spaces": {
         parameters: {
             query?: never;
@@ -6849,7 +6867,7 @@ export interface paths {
         get: operations["getMemorySpace"];
         put: operations["putMemorySpace"];
         post?: never;
-        delete?: never;
+        delete: operations["deleteMemorySpace"];
         options?: never;
         head?: never;
         patch: operations["configureMemorySpace"];
@@ -9872,6 +9890,20 @@ export interface components {
             /** @description Human-readable last extraction or materialization error summary, when available. */
             last_error_message?: string | null;
             reprocess?: components["schemas"]["DocumentArtifactReprocessStatus"];
+            /** @description Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact. */
+            resolution?: {
+                config_generation?: number;
+                skipped_mentions?: number;
+                entities?: {
+                    local_id?: string;
+                    decision?: string;
+                    confidence?: number;
+                    doc_ref?: {
+                        table?: string;
+                        key?: string;
+                    };
+                }[];
+            };
             /** @description Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it. */
             manifest_json?: string;
             /** @description Optional opaque JSON state for incremental processing. Present only for raw detail responses. */
@@ -12132,8 +12164,10 @@ export interface components {
             _end_time_ms?: number;
             /** @description The extraction unit this chunk belongs to, e.g. `page:000003`. */
             _parent_unit_id?: string;
-            /** @description Diarized speaker, `SPEAKER_NN` as reads label it, or its index. */
-            _speaker?: string | number;
+            /** @description The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it. */
+            _speaker?: string;
+            /** @description Every diarized speaker heard in the chunk, ordered by speaking time. */
+            _speakers?: string[];
         };
         /**
          * @description One unit of a rich document extraction seed. Only data the caller has
@@ -12197,8 +12231,10 @@ export interface components {
             char_end: number;
             start_ms: number;
             end_ms: number;
-            /** @description `SPEAKER_NN` or a speaker index. */
-            speaker?: string | number;
+            /** @description Dominant speaker of the span, `SPEAKER_NN`. */
+            speaker?: string;
+            /** @description Every speaker heard during the span; more than one for overlapping speech. */
+            speakers?: string[];
         };
         /**
          * @description In-place document transformation using MongoDB-style operators. Transforms are applied atomically
@@ -17545,6 +17581,11 @@ export interface components {
             enum?: string[];
             /** @enum {string} */
             dtype?: "str" | "list";
+            /**
+             * @description Only admit choices mentioned literally in the input for GLiNER boundary extraction. Requires choices or enum.
+             * @default false
+             */
+            require_literal?: boolean;
             choices?: string[];
             description?: string;
             threshold?: components["schemas"]["ExtractionProbability"];
@@ -18950,15 +18991,17 @@ export interface components {
         TextChunkOptions: {
             /** @description Target number of tokens per chunk. */
             target_tokens?: number;
-            /** @description Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers. */
+            /** @description Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less. */
             overlap_tokens?: number;
             /**
              * @description Minimum non-whitespace Unicode scalar values in a fixed text chunk. Shorter chunks are omitted before storage and embedding; original source offsets are preserved. Zero disables filtering (default). Does not filter model-aware media windows or image/audio chunks.
              * @default 0
              */
             min_chars?: number;
-            /** @description Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers. */
+            /** @description Preferred split point. Short sections may share a chunk by default. */
             separator?: string;
+            /** @description Prevent packing and overlap across the separator in fixed text chunk requests. */
+            hard_separator?: boolean;
         };
         /** @description Options specific to audio chunking. */
         AudioChunkOptions: {
@@ -18985,28 +19028,13 @@ export interface components {
              */
             allow_partial?: boolean;
         };
-        /** @description Source-wide online speaker clustering on a fixed 1.5 s grid with 3 s embedding windows. Identities are stable within a source and recipe. Silence and ambiguous voices remain unassigned. Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct the required prefix deterministically. */
-        ChunkDiarizationConfig: {
-            /** @description Speaker ONNX registry reference; defaults to 3D-Speaker CAM++. For kind=diarize the target model selects the speaker model. */
+        /** @description Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true. */
+        DiarizationConfig: {
+            /** @description Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer. */
             model?: string;
-            /** @description Optional SHA-256 pin of the speaker ONNX file, including when paired with a transcription model. */
+            /** @description Optional SHA-256 pin of the diarization model revision. */
             model_identity?: string;
-            /**
-             * Format: float
-             * @default 0.45
-             */
-            similarity_threshold?: number;
-            /**
-             * Format: float
-             * @default 0.03
-             */
-            ambiguity_margin?: number;
-            /**
-             * Format: float
-             * @default 0.01
-             */
-            min_rms?: number;
-            /** @default 64 */
+            /** @description Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers. */
             max_speakers?: number;
         };
         ChunkOutputTarget: {
@@ -19033,13 +19061,8 @@ export interface components {
             task_type?: string;
             dimensions?: number;
             language?: string;
-            /**
-             * @description Convenience option on transcription outputs; enables source-wide diarization with the default speaker model.
-             * @default false
-             */
-            diarize?: boolean;
-            /** @description Speaker settings for diarize or transcribe outputs; also accepted on the selected audio embedding boundary with audio_speaker_turns=true. */
-            diarization?: components["schemas"]["ChunkDiarizationConfig"];
+            /** @description Speaker diarization for transcribe outputs, and settings for diarize outputs; also accepted on the selected audio embedding boundary with audio_speaker_turns=true. Present (even empty) enables diarization on a transcribe output. */
+            diarization?: components["schemas"]["DiarizationConfig"];
             /** @default 5 */
             top_k?: number;
         };
@@ -19088,7 +19111,7 @@ export interface components {
             /** @default 0 */
             tile_overlap?: number;
             /**
-             * @description Split audio chunks at detected speaker transitions, additionally respecting the boundary model limits. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
+             * @description Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
              * @default false
              */
             audio_speaker_turns?: boolean;
@@ -19865,6 +19888,15 @@ export interface components {
             /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
             max_ocr_recovery_regions?: number;
         };
+        /** @description Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it. */
+        TranscriberDiarizationConfig: {
+            /** @description Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. */
+            model?: string;
+            /** @description Optional SHA-256 pin of the diarization model revision. */
+            model_identity?: string;
+            /** @description Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled. */
+            max_speakers?: number;
+        };
         /**
          * @description Speech-to-text provider for the `transcriber` enrichment shorthand.
          *
@@ -19911,11 +19943,8 @@ export interface components {
              * @default true
              */
             timestamps?: boolean;
-            /**
-             * @description Request speaker labels on transcript segments where the provider supports them.
-             * @default false
-             */
-            diarization?: boolean;
+            /** @description Label transcript phrases with their speakers. Present (even empty) enables diarization: locally with the Antfly diarizer whatever the recognizer, or by the provider where it supports speakers. Chunks then carry _speaker when one person spoke and _speakers listing everyone who did. */
+            diarization?: components["schemas"]["TranscriberDiarizationConfig"];
             /** @description Largest recording fetched from a URL, in bytes. Defaults to 128 MiB, which covers a one hour voice memo or podcast. */
             max_download_bytes?: number;
             /**
@@ -19974,7 +20003,7 @@ export interface components {
             refresh?: components["schemas"]["EnrichmentRefreshConfig"];
             /** @description Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity. */
             execution?: components["schemas"]["ExecutionPolicy"];
-            /** @description Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json. */
+            /** @description Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization the phrases also carry who spoke them; a chunk in which one person spoke emits _speaker, and every diarized chunk emits _speakers listing everyone who spoke in it. content_type defaults to application/json. */
             transcriber?: components["schemas"]["TranscriberEnrichmentConfig"];
         };
         /** @description Textual artifact stream consumed by a full-text index, with an optional source-local projection. */
@@ -20206,7 +20235,7 @@ export interface components {
             mem_only?: boolean;
             /**
              * @description RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created.
-             *     HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore
+             *     HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore
              *     candidates, which improves recall and reduces exact reranking at the cost of index size
              *     (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation
              *     of vectors.
@@ -20503,6 +20532,7 @@ export interface components {
             /** @description For a single choice, require this gap between the highest and second-highest cosine similarities. For multi_choice, require every score to be at least this distance from its own selection threshold; otherwise abstain. */
             min_margin?: number;
         };
+        /** @description GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION], [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions. Input text is unrestricted. */
         ChoiceDecisionQuestion: {
             /** @enum {string} */
             type: "choice";
@@ -22071,7 +22101,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -22535,7 +22578,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -22681,6 +22737,24 @@ export interface components {
              * @description Total number of edges in the graph
              */
             total_edges?: number;
+            /** @description Cumulative relation skips during materialization since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at its first failing endpoint. */
+            dropped_relations?: {
+                /**
+                 * Format: uint64
+                 * @description Endpoint has no matching mention or usable document reference.
+                 */
+                unmatched?: number;
+                /**
+                 * Format: uint64
+                 * @description Repeated mention text without a unique exact span match.
+                 */
+                ambiguous?: number;
+                /**
+                 * Format: uint64
+                 * @description Matched mention awaiting a canonical document identity.
+                 */
+                unresolved?: number;
+            };
             /** @description True while ownership cleanup is pending on any observed shard. Counts are physical upper bounds until cleanup completes; serving adjacency already enforces ownership. */
             counts_pending?: boolean;
             /** @description Count of edges per edge type */
@@ -22784,7 +22858,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -22973,7 +23060,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -26265,6 +26365,8 @@ export interface components {
             object: "chunk";
             /** @description Position of this chunk object in the response data array. */
             index: number;
+            /** @description Zero-based separator section containing the start of a text chunk, including empty sections. */
+            section_index?: number;
         };
         InferenceRerankRequest: {
             /**
@@ -26395,8 +26497,10 @@ export interface components {
              * @description Exclusive end UTF-8 byte offset in the containing read result text.
              */
             text_end: number;
-            /** @description Speaker label when diarization was requested and established. */
+            /** @description Dominant speaker of the segment when diarization was requested and established. */
             speaker?: string | null;
+            /** @description Every speaker heard during the segment when diarization was requested; more than one for overlapping speech. */
+            speakers?: string[] | null;
         };
         /** @description Recognition evidence for the audio track only. Video frames are not captioned. Absent segments and speakers make no alignment or speaker claim. */
         InferenceAudioReadMetadata: {
@@ -26410,9 +26514,13 @@ export interface components {
             language_source?: "forced" | "detected" | "unknown";
             segments?: components["schemas"]["InferenceAudioReadSegment"][] | null;
             speakers?: string[] | null;
+            /** @description Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged. */
+            speakers_saturated?: boolean | null;
         };
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
+            /** @description Return document source fingerprints and page counts without processing pages. */
+            metadata_only?: boolean;
             /**
              * @description Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
              * @example lightonai/LightOnOCR-3-0.8B
@@ -26711,6 +26819,8 @@ export interface components {
             style?: components["schemas"]["InferenceDictationStyle"];
             /** @description Preferred spellings for names and terms the recognizer tends to miss. */
             dictionary?: string[];
+            /** @description Label each segment with its speaker. Streaming dictation uses the 1.04 s low-latency diarizer profile and sends labels only on finished segments, never revising them; a speaker change closes the open segment. A single response uses the offline profile. */
+            diarization?: components["schemas"]["DiarizationConfig"];
             /** @description Where the text will be inserted, for example "email to a customer". Steers tone and formatting. */
             context?: string;
             /** @description Extra cleanup instructions appended to the built-in rules. */
@@ -26741,8 +26851,10 @@ export interface components {
             end_ms: number;
             /** @description Word spans estimated inside the phrase by distributing its duration over word lengths. */
             words: components["schemas"]["InferenceDictationWord"][];
-            /** @description Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio. */
+            /** @description Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio. */
             speaker?: string;
+            /** @description Every speaker heard during the phrase; more than one for overlapping speech. Absent without diarization. */
+            speakers?: string[];
         };
         InferenceDictationTranscript: {
             /** @description Raw transcript before cleanup. */
@@ -26844,6 +26956,8 @@ export interface components {
             partial_interval_ms?: number;
             /** @description Continuous speech that forces a segment boundary. Default 25000. */
             max_segment_ms?: number;
+            /** @description Label final events with their speaker using the 1.04 s low-latency diarizer profile. Partial events carry no speaker; final events carry it once the diarizer has heard past the segment end, and labels are never revised. A speaker change closes the open segment like silence does. */
+            diarization?: components["schemas"]["DiarizationConfig"];
             /**
              * @description Emit partial hypotheses for the open segment.
              * @default true
@@ -26913,6 +27027,10 @@ export interface components {
             language?: string;
             /** @description Word spans on the session timeline. Empty for partial events. */
             words?: components["schemas"]["InferenceDictationWord"][];
+            /** @description Dominant speaker of a final event when the session diarizes. Absent on partial events. */
+            speaker?: string;
+            /** @description Every speaker heard during a final event; more than one for overlapping speech. */
+            speakers?: string[];
         };
         /**
          * @description One Server-Sent Event on a session event stream. `session.open` starts
@@ -28630,7 +28748,10 @@ export interface components {
             actor?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -28814,7 +28935,10 @@ export interface components {
             reason?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -28868,7 +28992,10 @@ export interface components {
             relevant_ids?: string[];
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -29398,6 +29525,8 @@ export interface components {
                  * @enum {string}
                  */
                 reconciliation?: "explicit" | "deterministic" | "model";
+                /** @default false */
+                prefer_authority?: boolean;
             };
             intake_screening?: components["schemas"]["MemoryIntakeScreening"];
             models?: {
@@ -29602,6 +29731,13 @@ export interface components {
              * @default null
              */
             expires_at?: number | null;
+            /**
+             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+             * @default null
+             */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
         };
         MemoryAssertion: {
             id: string;
@@ -29646,7 +29782,10 @@ export interface components {
             valid_to?: number | null;
             evidence: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -29658,7 +29797,10 @@ export interface components {
             support_sets?: {
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -29696,8 +29838,20 @@ export interface components {
             } | null;
             /** @default null */
             reconciliation_reason?: string | null;
+            /**
+             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+             * @default null
+             */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
         };
         MemoryObservationRequest: {
+            /**
+             * Format: int64
+             * @default null
+             */
+            recorded_at?: number | null;
             /** @default false */
             scoped_evidence_ids?: boolean;
             /** @default null */
@@ -29780,7 +29934,10 @@ export interface components {
                 visibility?: "private" | "team";
                 evidence?: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -29799,7 +29956,10 @@ export interface components {
                 entity_id: string;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -29815,7 +29975,26 @@ export interface components {
             }[];
         };
         MemoryAssertionRequest: {
-            assertions: components["schemas"]["MemoryAssertion"][];
+            assertions?: components["schemas"]["MemoryAssertion"][];
+            /** @default null */
+            append_support?: {
+                id: string;
+                /** Format: uint64 */
+                expected_revision: number;
+                evidence: {
+                    id: string;
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
+                    span?: {
+                        /** Format: uint32 */
+                        start: number;
+                        /** Format: uint32 */
+                        end: number;
+                    } | null;
+                }[];
+            } | null;
         };
         MemoryCorrection: {
             id: string;
@@ -29831,7 +30010,10 @@ export interface components {
             reason: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -29855,6 +30037,11 @@ export interface components {
             detail?: string;
         };
         MemoryRecallRequest: {
+            /**
+             * @default null
+             * @enum {string|null}
+             */
+            lifecycle?: "active" | "disputed" | "superseded" | "retracted" | null;
             /** @default null */
             graph?: {
                 entity_seeds?: string[];
@@ -30046,7 +30233,10 @@ export interface components {
                 valid_to?: number | null;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -30058,7 +30248,10 @@ export interface components {
                 support_sets?: {
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -30096,6 +30289,13 @@ export interface components {
                 } | null;
                 /** @default null */
                 reconciliation_reason?: string | null;
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
             };
             input_hash?: string;
             /**
@@ -30112,7 +30312,10 @@ export interface components {
                     recorded_at: number;
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -30186,7 +30389,10 @@ export interface components {
             visibility?: "private" | "team";
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30431,7 +30637,10 @@ export interface components {
                     };
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -30443,7 +30652,10 @@ export interface components {
             }[] | null;
             evidence: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30507,7 +30719,10 @@ export interface components {
             actor?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30531,7 +30746,10 @@ export interface components {
             reason?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30577,7 +30795,10 @@ export interface components {
                 visibility?: "private" | "team";
                 evidence?: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -30612,7 +30833,10 @@ export interface components {
                 };
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -30635,7 +30859,10 @@ export interface components {
             entity_id: string;
             evidence: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30788,6 +31015,13 @@ export interface components {
                          * @default null
                          */
                         expires_at?: number | null;
+                        /**
+                         * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                         * @default null
+                         */
+                        metadata?: {
+                            [key: string]: unknown;
+                        } | null;
                     };
                     owner: string;
                     /** Format: int64 */
@@ -30930,6 +31164,13 @@ export interface components {
                              * @default null
                              */
                             expires_at?: number | null;
+                            /**
+                             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                             * @default null
+                             */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
                         };
                         owner: string;
                         /** Format: int64 */
@@ -31002,7 +31243,10 @@ export interface components {
                 valid_to?: number | null;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -31014,7 +31258,10 @@ export interface components {
                 support_sets?: {
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31052,6 +31299,13 @@ export interface components {
                 } | null;
                 /** @default null */
                 reconciliation_reason?: string | null;
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
             };
             actor?: string;
         };
@@ -31080,7 +31334,10 @@ export interface components {
                     };
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31134,7 +31391,10 @@ export interface components {
                 valid_to?: number | null;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -31146,7 +31406,10 @@ export interface components {
                 support_sets?: {
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31184,6 +31447,13 @@ export interface components {
                 } | null;
                 /** @default null */
                 reconciliation_reason?: string | null;
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
             };
             owner: string;
             actor: string;
@@ -31218,7 +31488,10 @@ export interface components {
             } | null;
             verdict_evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -31248,6 +31521,13 @@ export interface components {
         };
         MemoryRecallResult: {
             items: {
+                evidence_metadata?: {
+                    id: string;
+                    /** @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object. */
+                    metadata: {
+                        [key: string]: unknown;
+                    };
+                }[];
                 memory: {
                     assertion: {
                         id: string;
@@ -31292,7 +31572,10 @@ export interface components {
                         valid_to?: number | null;
                         evidence: {
                             id: string;
-                            /** @default null */
+                            /**
+                             * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                             * @default null
+                             */
                             span?: {
                                 /** Format: uint32 */
                                 start: number;
@@ -31304,7 +31587,10 @@ export interface components {
                         support_sets?: {
                             evidence: {
                                 id: string;
-                                /** @default null */
+                                /**
+                                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                                 * @default null
+                                 */
                                 span?: {
                                     /** Format: uint32 */
                                     start: number;
@@ -31342,6 +31628,13 @@ export interface components {
                         } | null;
                         /** @default null */
                         reconciliation_reason?: string | null;
+                        /**
+                         * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                         * @default null
+                         */
+                        metadata?: {
+                            [key: string]: unknown;
+                        } | null;
                     };
                     input_hash?: string;
                     /**
@@ -31358,7 +31651,10 @@ export interface components {
                             recorded_at: number;
                             evidence: {
                                 id: string;
-                                /** @default null */
+                                /**
+                                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                                 * @default null
+                                 */
                                 span?: {
                                     /** Format: uint32 */
                                     start: number;
@@ -31429,7 +31725,10 @@ export interface components {
                 historical: boolean;
                 citations: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -31462,7 +31761,10 @@ export interface components {
                     visibility?: "private" | "team";
                     evidence?: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31497,7 +31799,10 @@ export interface components {
                     };
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31640,6 +31945,13 @@ export interface components {
                              * @default null
                              */
                             expires_at?: number | null;
+                            /**
+                             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                             * @default null
+                             */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
                         };
                         owner: string;
                         /** Format: int64 */
@@ -31715,7 +32027,10 @@ export interface components {
                     valid_to?: number | null;
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31727,7 +32042,10 @@ export interface components {
                     support_sets?: {
                         evidence: {
                             id: string;
-                            /** @default null */
+                            /**
+                             * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                             * @default null
+                             */
                             span?: {
                                 /** Format: uint32 */
                                 start: number;
@@ -31765,6 +32083,13 @@ export interface components {
                     } | null;
                     /** @default null */
                     reconciliation_reason?: string | null;
+                    /**
+                     * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                     * @default null
+                     */
+                    metadata?: {
+                        [key: string]: unknown;
+                    } | null;
                 };
                 input_hash?: string;
                 /**
@@ -31781,7 +32106,10 @@ export interface components {
                         recorded_at: number;
                         evidence: {
                             id: string;
-                            /** @default null */
+                            /**
+                             * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                             * @default null
+                             */
                             span?: {
                                 /** Format: uint32 */
                                 start: number;
@@ -31862,7 +32190,10 @@ export interface components {
                     visibility?: "private" | "team";
                     evidence?: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31941,6 +32272,8 @@ export interface components {
                          * @enum {string}
                          */
                         reconciliation?: "explicit" | "deterministic" | "model";
+                        /** @default false */
+                        prefer_authority?: boolean;
                     };
                     intake_screening?: {
                         /**
@@ -32135,6 +32468,8 @@ export interface components {
                          * @enum {string}
                          */
                         reconciliation?: "explicit" | "deterministic" | "model";
+                        /** @default false */
+                        prefer_authority?: boolean;
                     };
                     intake_screening?: {
                         /**
@@ -32295,6 +32630,18 @@ export interface components {
                 owner: string;
                 /** Format: int64 */
                 created_at: number;
+                /** @default null */
+                recall_index?: {
+                    ready: boolean;
+                    backfill_complete: boolean;
+                    /** Format: uint64 */
+                    pending_items: number;
+                    /** Format: uint64 */
+                    blocked_items: number;
+                    counts_truncated: boolean;
+                    /** Format: int64 */
+                    last_progress_at: number | null;
+                } | null;
             };
             capabilities: {
                 native: boolean;
@@ -32509,6 +32856,34 @@ export interface components {
             /** Format: uint64 */
             config_generation: number;
         };
+        MemoryJoinRequest: {
+            table: string;
+            query: {
+                [key: string]: unknown;
+            };
+            /** @description Traversal name to join on node keys instead of hit IDs. */
+            graph?: string;
+            claims?: components["schemas"]["MemoryRecallRequest"];
+        };
+        MemoryJoinResult: {
+            claims: components["schemas"]["MemoryRecordPage"];
+            result: {
+                [key: string]: unknown;
+            };
+            matches: {
+                row: number;
+                claim: number;
+            }[];
+        };
+        MemoryDeleteSpaceRequest: {
+            /** Format: uint64 */
+            expected_revision: number;
+            /** Format: uint64 */
+            table_id: number;
+        };
+        MemoryDeleteSpaceResult: {
+            deleted: boolean;
+        };
         MemoryCreateSpaceRequest: {
             space: string;
             config?: components["schemas"]["MemorySpaceConfig"];
@@ -32521,6 +32896,8 @@ export interface components {
             code: string;
             error: string;
             retryable: boolean;
+            evidence_id?: string;
+            detector?: string;
         };
         ChangefeedCursor: string;
         ChangefeedError: {
@@ -32750,8 +33127,10 @@ export interface components {
         };
         /** @description Original-source coordinates; time intervals are half-open integer nanoseconds and text spans are UTF-8 byte offsets. */
         ChunkCoordinates: {
-            /** @description Source-scoped speaker of a chunk made with audio_speaker_turns; omitted for unassigned intervals. */
-            speaker_index?: number;
+            /** @description The one source-scoped speaker heard in a chunk made with audio_speaker_turns; omitted when nobody or several people spoke. */
+            speaker?: string;
+            /** @description Every speaker heard in a chunk made with audio_speaker_turns, ordered by speaking time. */
+            speakers?: string[];
             /** @enum {string} */
             kind: "text" | "pdf" | "image" | "gif" | "audio" | "video";
             /** Format: int64 */
@@ -32804,13 +33183,14 @@ export interface components {
             coordinates: components["schemas"]["ChunkCoordinates"];
             input_tokens: number;
         };
+        /** @description One continuous stretch of one speaker's speech. Spans of different speakers may overlap. */
         ChunkSpeakerSpan: {
             /** Format: int64 */
             start_ns: number;
             /** Format: int64 */
             end_ns: number;
-            /** @description Source-scoped voice index in order of first appearance; absent for silence or ambiguous audio. */
-            speaker_index?: number;
+            /** @description Source-scoped speaker in order of first appearance. */
+            speaker: string;
         };
         ChunkTranscriptSpan: {
             text: string;
@@ -32818,8 +33198,10 @@ export interface components {
             start_ns: number;
             /** Format: int64 */
             end_ns: number;
-            /** @description Source-scoped when the output carries speaker_scope=source. Older receipts without that marker use sub-window-local numbering. */
-            speaker_index?: number;
+            /** @description Dominant source-scoped speaker of the phrase; absent when no speaker was established. */
+            speaker?: string;
+            /** @description Every speaker heard during the phrase, more than one for overlapping speech. */
+            speakers?: string[];
         };
         ChunkOutputLabel: {
             label: string;
@@ -32827,15 +33209,12 @@ export interface components {
             score: number;
         };
         ChunkOutputResult: {
-            /** @description SHA-256 of the speaker ONNX bytes used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries. */
+            /** @description SHA-256 revision of the diarization model used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries. */
             speaker_model_revision?: string;
-            /**
-             * @description Speaker indices are shared across all windows of this source and diarization recipe.
-             * @enum {string}
-             */
-            speaker_scope?: "source";
-            /** @description Timed voice annotations for kind=diarize, including unassigned intervals. No transcript is required. */
+            /** @description Speech of each speaker in this window for kind=diarize, ordered by start then speaker. Spans may overlap; silence has no span. No transcript is required. */
             speaker_spans?: components["schemas"]["ChunkSpeakerSpan"][];
+            /** @description Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate. */
+            speakers_saturated?: boolean;
             name: string;
             /** @enum {string} */
             kind: "embedding" | "transcribe" | "classify" | "diarize";
@@ -33131,14 +33510,23 @@ export interface components {
         };
         /** @description A trained decider request or a constrained generator request. */
         DecisionRequest: components["schemas"]["InferenceDecideRequest"] | components["schemas"]["GeneratedDecideRequest"];
-        /** @description Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted to satisfy an option. */
+        /** @description Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it. */
+        AudioDiarizationOptions: {
+            /** @description Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. */
+            model?: string;
+            /** @description Optional SHA-256 pin of the diarization model revision. */
+            model_identity?: string;
+            /** @description Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled. */
+            max_speakers?: number;
+        };
+        /** @description Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option. */
         AudioReadOptions: {
             /** @description Force recognition in this language (e.g. en). Omitted means detect language where supported; this is not a translation or cleanup request. Gemma does not support language control or detection metadata. */
             language?: string;
             /** @description Request phrase timestamps in milliseconds relative to the original source recording. Defaults to false. Does not imply word alignment. */
             timestamps?: boolean;
-            /** @description Request speaker labels and temporal segments. Defaults to false. Whisper requires the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp decoding. */
-            diarization?: boolean;
+            /** @description Request speaker labels (SPEAKER_00, ... in order of first appearance) from the local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A missing diarization model is an explicit error. */
+            diarization?: components["schemas"]["AudioDiarizationOptions"];
         };
         DocumentSource: {
             /** @description Image-only perspective correction. Four clockwise corners in original image-edge pixels, ordered top-left, top-right, bottom-right, bottom-left. OCR evidence remains in original source coordinates. */
@@ -49858,6 +50246,120 @@ export interface operations {
             };
         };
     };
+    joinMemoryClaims: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Database"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Namespace"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Memory-Branch"?: string;
+            };
+            path: {
+                space: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryJoinRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted durable operation or requested memory result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryJoinResult"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+        };
+    };
     createMemorySpace: {
         parameters: {
             query?: never;
@@ -50116,6 +50618,122 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MemoryOperation"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+        };
+    };
+    deleteMemorySpace: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Database"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Namespace"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Memory-Branch"?: string;
+                /** @description Stable per-principal operation key. Conflicting reuse returns 409. */
+                "Idempotency-Key": string;
+            };
+            path: {
+                space: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryDeleteSpaceRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted durable operation or requested memory result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryDeleteSpaceResult"];
                 };
             };
             /** @description Memory validation, authorization, concurrency, capability, or execution error. */
@@ -55251,6 +55869,7 @@ export interface operations {
             query?: {
                 cursor?: string;
                 limit?: number;
+                lifecycle?: "active" | "disputed" | "superseded" | "retracted";
                 subject?: string;
                 predicate?: string;
                 scope?: string;

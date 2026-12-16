@@ -68,8 +68,9 @@ pub const Config = struct {
     /// Ask the provider for timestamped segments (on by default where the
     /// provider supports them).
     timestamps: ?bool = null,
-    /// Ask the provider for speaker labels where it supports them.
-    diarization: ?bool = null,
+    /// Label transcript phrases with their speakers; present (even empty)
+    /// enables it, locally or by the provider where it supports speakers.
+    diarization: ?Diarization = null,
     /// Explicitly permit Speech asset preparation. Disabled by default.
     download_assets: bool = false,
 
@@ -90,11 +91,15 @@ pub const Config = struct {
             try cloudflare.modelId(self.model orelse return error.UnsupportedCloudflareModel);
             if (self.gateway_id) |id| try cloudflare.identifier(id);
         } else if (self.account_id != null or self.gateway_id != null) return error.InvalidCloudflareConfig;
+        if (self.diarization) |d| {
+            try validateSpeakerLimit(d.max_speakers);
+            if (self.provider == .vertex and (d.model != null or d.model_identity != null)) return error.UnsupportedTranscriptionOptions;
+        }
         if (self.provider != .apple) return;
         if (self.model != null) return error.InvalidAppleTranscribingConfig;
         if (self.api_key != null or self.bearer_token != null or self.capability_token != null or self.capability_revision != null or
             self.base_url != null or self.url != null or self.api_url != null or self.project_id != null or self.location != null or self.credentials_path != null or
-            self.framed_attachments or self.use_enhanced != null or self.enable_automatic_punctuation != null or (self.diarization orelse false))
+            self.framed_attachments or self.use_enhanced != null or self.enable_automatic_punctuation != null or self.diarization != null)
             return error.UnsupportedAppleTranscriptionOptions;
         if (self.max_download_bytes) |limit| if (limit > default_max_download_bytes) return error.AppleNativeInputTooLarge;
     }
@@ -235,6 +240,7 @@ pub const Transcriber = struct {
     };
 
     pub fn transcribe(self: Transcriber, alloc: Allocator, req: Request) !Response {
+        if (req.diarization) |d| try validateSpeakerLimit(d.max_speakers);
         return try self.vtable.transcribe(self.ptr, alloc, req);
     }
 
@@ -393,12 +399,14 @@ pub fn cloneConfig(alloc: Allocator, cfg: Config) !Config {
     inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |reflected_name, field_type| {
         if (comptime configOwnsText(field_type)) @field(owned, reflected_name) = null;
     }
+    owned.diarization = null;
     errdefer deinitConfig(alloc, &owned);
     inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |reflected_name, field_type| {
         if (comptime configOwnsText(field_type)) {
             @field(owned, reflected_name) = try dupOpt(alloc, @field(cfg, reflected_name));
         }
     }
+    if (cfg.diarization) |d| owned.diarization = try dupeDiarization(alloc, d);
     return owned;
 }
 
@@ -406,6 +414,7 @@ pub fn deinitConfig(alloc: Allocator, cfg: *Config) void {
     inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |reflected_name, field_type| {
         if (comptime configOwnsText(field_type)) freeOpt(alloc, @field(cfg, reflected_name));
     }
+    freeDiarization(alloc, cfg.diarization);
     cfg.* = undefined;
 }
 
@@ -531,6 +540,7 @@ fn cloneResponse(alloc: Allocator, value: Response) !Response {
             target.end_ms = source.end_ms;
             target.text = try dupOpt(alloc, source.text);
             target.speaker = try dupOpt(alloc, source.speaker);
+            if (source.speakers) |labels| target.speakers = try dupLabels(alloc, labels);
             if (source.words) |words| {
                 const copied = try alloc.alloc(WordTimestamp, words.len);
                 for (copied) |*word| word.* = .{};
@@ -566,6 +576,10 @@ fn deinitConfigValue(alloc: Allocator, cfg: Config) void {
 pub fn deinitSegment(alloc: Allocator, segment: *Segment) void {
     freeOpt(alloc, segment.text);
     freeOpt(alloc, segment.speaker);
+    if (segment.speakers) |labels| {
+        for (labels) |label| alloc.free(label);
+        alloc.free(@constCast(labels));
+    }
     if (segment.words) |words| {
         for (words) |word| {
             var owned = word;
@@ -644,7 +658,7 @@ const AppleTranscriberState = struct {
         try apple_native.checkAvailable();
         if (state.options.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
         const started = apple_native.time.monotonicNs();
-        if (request.diarization orelse false) return error.UnsupportedAppleTranscriptionOptions;
+        if (request.diarization != null) return error.UnsupportedAppleTranscriptionOptions;
         const json_request = try std.json.Stringify.valueAlloc(alloc, .{
             .language = request.language orelse state.cfg.language_code orelse "en-US",
             .timestamps = request.timestamps orelse state.cfg.timestamps orelse true,
@@ -747,7 +761,7 @@ test "Apple transcription converts WebM Opus to mono PCM WAV" {
 
 test "Apple transcription validates native options and owns cloned timestamps" {
     try (Config{ .provider = .apple }).validate();
-    try std.testing.expectError(error.UnsupportedAppleTranscriptionOptions, (Config{ .provider = .apple, .diarization = true }).validate());
+    try std.testing.expectError(error.UnsupportedAppleTranscriptionOptions, (Config{ .provider = .apple, .diarization = .{} }).validate());
     try std.testing.expectError(error.InvalidAppleTranscribingConfig, (Config{ .provider = .apple, .model = "whisper-1" }).validate());
     try std.testing.expectError(error.InvalidAppleTranscribingConfig, (Config{ .provider = .apple, .model = "speech-transcriber" }).validate());
     try std.testing.expectError(error.InvalidAppleTranscribingConfig, (Config{ .provider = .apple, .model = "" }).validate());
@@ -824,11 +838,43 @@ test "Apple transcription recognizes a recording with phrase and word timestamps
 pub const RequestDefaults = struct {
     language: ?[]const u8,
     timestamps: ?bool,
-    diarization: ?bool,
+    diarization: ?Diarization,
 };
 
+fn validateSpeakerLimit(limit: ?i64) !void {
+    if (limit) |n| if (n < 1 or n > 8) return error.UnsupportedTranscriptionOptions;
+}
+
+/// Request-level diarization settings; present means diarize.
+pub const Diarization = audio.STTDiarization;
+
+/// The diarization a provider configuration asks for by default.
+pub fn configDiarization(cfg: Config) ?Diarization {
+    return cfg.diarization;
+}
+
+fn dupeDiarization(alloc: Allocator, d: Diarization) !Diarization {
+    const model = try dupOpt(alloc, d.model);
+    errdefer freeOpt(alloc, model);
+    return .{ .model = model, .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers };
+}
+
+fn freeDiarization(alloc: Allocator, value: ?Diarization) void {
+    const d = value orelse return;
+    freeOpt(alloc, d.model);
+    freeOpt(alloc, d.model_identity);
+}
+
+/// Read-option form of request diarization settings.
+pub const ReadDiarization = @typeInfo(@FieldType(inference_api.AudioReadOptions, "diarization")).optional.child;
+
+pub fn readDiarization(value: ?Diarization) ?ReadDiarization {
+    const d = value orelse return null;
+    return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+}
+
 pub fn requestDefaults(cfg: Config) RequestDefaults {
-    return .{ .language = cfg.language_code, .timestamps = cfg.timestamps, .diarization = cfg.diarization };
+    return .{ .language = cfg.language_code, .timestamps = cfg.timestamps, .diarization = configDiarization(cfg) };
 }
 
 /// Request overrides win, including explicit false values. Borrowed defaults
@@ -870,7 +916,8 @@ const AntflyTranscriberState = struct {
     cancellation: ?httpx.CancellationToken = null,
     framed_attachments: bool = false,
     /// Provider-level default for speaker labels; a request may override it.
-    diarization: ?bool = null,
+    /// Owned strings.
+    diarization: ?Diarization = null,
     timestamps: ?bool = null,
 
     fn init(alloc: Allocator, http: *httpx.Client, cfg: Config, options: RemoteOptions) !Transcriber {
@@ -910,9 +957,10 @@ const AntflyTranscriberState = struct {
             .max_download_bytes = cfg.max_download_bytes,
             .cancellation = options.cancellation,
             .framed_attachments = cfg.framed_attachments,
-            .diarization = cfg.diarization,
             .timestamps = cfg.timestamps,
         };
+        errdefer freeDiarization(alloc, state.diarization);
+        if (cfg.diarization) |d| state.diarization = try dupeDiarization(alloc, d);
         if (cfg.bearer_token orelse cfg.api_key) |token| {
             try state.setBearer(token);
         }
@@ -934,6 +982,7 @@ const AntflyTranscriberState = struct {
         freeOpt(self.alloc, self.capability_token);
         freeOpt(self.alloc, self.capability_revision);
         freeOpt(self.alloc, self.source_table);
+        freeDiarization(self.alloc, self.diarization);
         if (self.auth_header) |header| self.alloc.free(header[1]);
         self.alloc.destroy(self);
     }
@@ -957,7 +1006,7 @@ const AntflyTranscriberState = struct {
         const body = try antflyAudioReadBodyAlloc(alloc, self.model, .{
             .language = req.language orelse self.language_code,
             .timestamps = req.timestamps orelse self.timestamps,
-            .diarization = req.diarization orelse self.diarization,
+            .diarization = readDiarization(req.diarization orelse self.diarization),
         }, audio_bytes, self.framed_attachments);
         defer alloc.free(body);
 
@@ -1121,10 +1170,19 @@ test "audio read adapter preserves native capability failures" {
 /// selected backend, including every configured fallback.
 pub fn validateReadOptions(cfg: Config, options: inference_api.AudioReadOptions) !void {
     if (options.language) |language| if (std.mem.trim(u8, language, " \t\r\n").len == 0) return error.InvalidTranscriptionLanguage;
+    if (options.diarization) |d| {
+        validateSpeakerLimit(d.max_speakers) catch return error.UnsupportedAudioReadCapability;
+        if (cfg.provider == .vertex and (d.model != null or d.model_identity != null)) return error.UnsupportedAudioReadCapability;
+    }
     if (cfg.provider == .antfly) return;
-    if ((options.diarization orelse false) and cfg.provider != .vertex) return error.UnsupportedAudioReadCapability;
+    if (options.diarization != null and cfg.provider != .vertex) return error.UnsupportedAudioReadCapability;
     if ((options.timestamps orelse false) and cfg.provider == .openai and
         !std.mem.eql(u8, std.mem.trim(u8, cfg.effectiveModel().?, " \t\r\n"), "whisper-1")) return error.UnsupportedAudioReadCapability;
+}
+
+fn appendDistinctSpeaker(a: Allocator, speakers: *std.ArrayList([]const u8), label: []const u8) !void {
+    for (speakers.items) |existing| if (std.mem.eql(u8, existing, label)) return;
+    try speakers.append(a, label);
 }
 
 /// A hosted recognizer participates in read through the same STT adapter used
@@ -1138,7 +1196,7 @@ pub fn readResponseJsonAlloc(a: Allocator, model: []const u8, cfg: Config, respo
     defer segments.deinit(a);
     var speakers = std.ArrayList([]const u8).empty;
     defer speakers.deinit(a);
-    const alignment = (options.timestamps orelse false) or (options.diarization orelse false);
+    const alignment = (options.timestamps orelse false) or options.diarization != null;
     if (alignment) {
         const phrases = response.segments orelse if (text.len == 0) &.{} else return error.UnsupportedAudioReadCapability;
         var cursor: usize = 0;
@@ -1151,16 +1209,13 @@ pub fn readResponseJsonAlloc(a: Allocator, model: []const u8, cfg: Config, respo
             if (response.duration_ms) |duration| if (end > duration) return error.InvalidInferenceResponse;
             const offset = std.mem.indexOfPos(u8, text, cursor, content) orelse return error.InvalidInferenceResponse;
             cursor = offset + content.len;
-            const speaker = if (options.diarization orelse false) phrase.speaker orelse return error.UnsupportedAudioReadCapability else null;
-            if (speaker) |label| {
-                var known = false;
-                for (speakers.items) |existing| if (std.mem.eql(u8, existing, label)) {
-                    known = true;
-                    break;
-                };
-                if (!known) try speakers.append(a, label);
+            const speaker = if (options.diarization != null) phrase.speaker orelse return error.UnsupportedAudioReadCapability else null;
+            const overlap = if (options.diarization != null) phrase.speakers else null;
+            if (speaker) |primary| {
+                try appendDistinctSpeaker(a, &speakers, primary);
+                for (overlap orelse &.{}) |label| try appendDistinctSpeaker(a, &speakers, label);
             }
-            try segments.append(a, .{ .text = content, .granularity = .{ .value = "phrase" }, .text_start = @intCast(offset), .text_end = @intCast(cursor), .start_ms = start, .end_ms = end, .speaker = .fromNullable(speaker) });
+            try segments.append(a, .{ .text = content, .granularity = .{ .value = "phrase" }, .text_start = @intCast(offset), .text_end = @intCast(cursor), .start_ms = start, .end_ms = end, .speaker = .fromNullable(speaker), .speakers = .fromNullable(overlap) });
         }
         if (text.len > 0 and segments.items.len == 0) return error.UnsupportedAudioReadCapability;
     }
@@ -1179,7 +1234,8 @@ pub fn readResponseJsonAlloc(a: Allocator, model: []const u8, cfg: Config, respo
             .language = .fromNullable(options.language orelse response.language),
             .language_source = if (options.language != null) "forced" else if (response.language != null and (cfg.provider == .openai or cfg.provider == .cloudflare)) "detected" else "unknown",
             .segments = .fromNullable(if (alignment) segments.items else null),
-            .speakers = .fromNullable(if (options.diarization orelse false) speakers.items else null),
+            .speakers = .fromNullable(if (options.diarization != null) speakers.items else null),
+            .speakers_saturated = .fromNullable(if (options.diarization != null) response.speakers_saturated else null),
         } },
     }};
     return std.json.Stringify.valueAlloc(a, inference_api.ReadResponse{ .object = "list", .model = model, .data = &items, .usage = null }, .{});
@@ -1189,7 +1245,7 @@ test "audio read hosted adapters preserve temporal evidence and reject unsupport
     const a = std.testing.allocator;
     const cfg = Config{ .provider = .openai, .model = "whisper-1" };
     try validateReadOptions(cfg, .{ .language = "en", .timestamps = true });
-    try std.testing.expectError(error.UnsupportedAudioReadCapability, validateReadOptions(cfg, .{ .diarization = true }));
+    try std.testing.expectError(error.UnsupportedAudioReadCapability, validateReadOptions(cfg, .{ .diarization = .{} }));
     try std.testing.expectError(error.UnsupportedAudioReadCapability, validateReadOptions(.{ .provider = .openai, .model = "gpt-4o-mini-transcribe" }, .{ .timestamps = true }));
     const json = try readResponseJsonAlloc(a, "transcribers/meeting", cfg, .{
         .text = "hello",
@@ -1220,6 +1276,7 @@ pub fn fromReadObjectAlloc(alloc: Allocator, first: inference_api.types.ReadObje
     var response = Response{
         .text = try alloc.dupe(u8, first.text),
         .duration_ms = if (metadata) |value| value.duration_ms else null,
+        .speakers_saturated = if (metadata) |value| value.speakers_saturated.valueOrNull() else null,
     };
     errdefer deinitResponse(alloc, &response);
     response.status = try dupOpt(alloc, first.status);
@@ -1245,16 +1302,35 @@ fn antflySegmentsAlloc(alloc: Allocator, api_segments: []const inference_api.typ
         errdefer alloc.free(words);
         const text = try alloc.dupe(u8, api_segment.text);
         errdefer alloc.free(text);
+        const speaker = try dupOpt(alloc, api_segment.speaker.valueOrNull());
+        errdefer freeOpt(alloc, speaker);
+        const speakers = if (api_segment.speakers.valueOrNull()) |labels| try dupLabels(alloc, labels) else null;
         segments[i] = .{
             .text = text,
             .start_ms = api_segment.start_ms,
             .end_ms = api_segment.end_ms,
             .words = words,
-            .speaker = try dupOpt(alloc, api_segment.speaker.valueOrNull()),
+            .speaker = speaker,
+            .speakers = speakers,
         };
         filled += 1;
     }
     return segments;
+}
+
+/// Owned copies of speaker labels. Caller frees each label and the slice.
+pub fn dupLabels(alloc: Allocator, labels: []const []const u8) ![]const []const u8 {
+    const out = try alloc.alloc([]const u8, labels.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |label| alloc.free(label);
+        alloc.free(out);
+    }
+    for (labels, out) |label, *slot| {
+        slot.* = try alloc.dupe(u8, label);
+        filled += 1;
+    }
+    return out;
 }
 
 /// The speakers a diarized inference response reports, in its order.
@@ -1285,7 +1361,7 @@ const CloudflareTranscriberState = struct {
 
     fn init(a: Allocator, http: *httpx.Client, cfg: Config, options: RemoteOptions) !Transcriber {
         if (!std.mem.eql(u8, cfg.model.?, "@cf/openai/whisper-large-v3-turbo")) return error.UnsupportedCloudflareModel;
-        if ((cfg.diarization orelse false) or cfg.use_enhanced != null or cfg.enable_automatic_punctuation != null) return error.UnsupportedTranscriptionOptions;
+        if (cfg.diarization != null or cfg.use_enhanced != null or cfg.enable_automatic_punctuation != null) return error.UnsupportedTranscriptionOptions;
         const self = try a.create(@This());
         errdefer a.destroy(self);
         self.* = .{ .alloc = a, .http = http, .cfg = try cloneConfig(a, cfg), .options = options };
@@ -1298,7 +1374,7 @@ const CloudflareTranscriberState = struct {
     }
     fn transcribe(raw: *anyopaque, a: Allocator, req: Request) anyerror!Response {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (req.diarization orelse false) return error.UnsupportedTranscriptionOptions;
+        if (req.diarization != null) return error.UnsupportedTranscriptionOptions;
         const control = google_auth.RequestControl.fromTimeout(self.options.timeout_ms, self.options.cancellation);
         var content = try resolveAudioContentWithContext(a, self.http.io, req.url, self.cfg.max_download_bytes, self.options, control);
         defer content.deinit(a);
@@ -1452,7 +1528,7 @@ const OpenAiTranscriberState = struct {
 
     fn transcribe(ptr: *anyopaque, alloc: Allocator, req: Request) anyerror!Response {
         const self: *OpenAiTranscriberState = @ptrCast(@alignCast(ptr));
-        if (req.diarization orelse false) return error.UnsupportedTranscriptionOptions;
+        if (req.diarization != null) return error.UnsupportedTranscriptionOptions;
         const control = google_auth.RequestControl.fromTimeout(self.options.timeout_ms, self.options.cancellation);
         var content = try resolveAudioContentWithContext(alloc, self.http.io, req.url, self.max_download_bytes, self.options, control);
         defer content.deinit(alloc);
@@ -1568,6 +1644,7 @@ const VertexTranscriberState = struct {
     /// must get them even when the caller says nothing about them.
     timestamps: ?bool = null,
     diarization: ?bool = null,
+    max_speakers: ?u8 = null,
 
     fn init(alloc: Allocator, http: *httpx.Client, cfg: Config, options: RemoteOptions) !Transcriber {
         const state = try alloc.create(VertexTranscriberState);
@@ -1586,7 +1663,8 @@ const VertexTranscriberState = struct {
             .max_response_bytes = cfg.max_response_bytes,
             .max_download_bytes = cfg.max_download_bytes,
             .timestamps = cfg.timestamps,
-            .diarization = cfg.diarization,
+            .diarization = cfg.diarization != null,
+            .max_speakers = if (cfg.diarization) |d| if (d.max_speakers) |n| @intCast(n) else null else null,
         };
         errdefer state.deinitState();
         state.base_url = (try cfg.effectiveEndpointAlloc(alloc)).?;
@@ -1662,6 +1740,7 @@ const VertexTranscriberState = struct {
     }
 
     fn transcribe(ptr: *anyopaque, alloc: Allocator, req: Request) anyerror!Response {
+        if (req.diarization) |d| if (d.model != null or d.model_identity != null) return error.UnsupportedTranscriptionOptions;
         const self: *VertexTranscriberState = @ptrCast(@alignCast(ptr));
         const control = google_auth.RequestControl.fromTimeout(self.options.timeout_ms, self.options.cancellation);
         var content = try resolveAudioContentWithContext(alloc, self.http.io, req.url, self.max_download_bytes, self.options, control);
@@ -1671,7 +1750,7 @@ const VertexTranscriberState = struct {
         const language = req.language orelse self.language_code;
         const DiarizationConfig = struct {
             minSpeakerCount: u32 = 1,
-            maxSpeakerCount: u32 = 6,
+            maxSpeakerCount: u32 = 8,
         };
         const RecognitionFeatures = struct {
             enableWordTimeOffsets: bool,
@@ -1692,14 +1771,15 @@ const VertexTranscriberState = struct {
         // Request first, then what the provider was registered with, then
         // the default.
         const want_timestamps = req.timestamps orelse self.timestamps orelse true;
-        const want_diarization = req.diarization orelse self.diarization orelse false;
+        const want_diarization = req.diarization != null or (self.diarization orelse false);
+        const max_speakers: u32 = if (req.diarization) |d| if (d.max_speakers) |n| @intCast(n) else self.max_speakers orelse 8 else self.max_speakers orelse 8;
         const recognition_config: RecognitionConfig = .{
             .model = self.model,
             .languageCodes = &languages,
             .features = .{
                 .enableWordTimeOffsets = want_timestamps or want_diarization,
                 .enableAutomaticPunctuation = self.enable_automatic_punctuation,
-                .diarizationConfig = if (want_diarization) DiarizationConfig{} else null,
+                .diarizationConfig = if (want_diarization) DiarizationConfig{ .maxSpeakerCount = max_speakers } else null,
             },
         };
         var headers = std.ArrayList([2][]const u8).empty;
@@ -2026,20 +2106,20 @@ test "vertex applies request, then provider config, then default" {
     const io = io_impl.io();
 
     // A provider registered with diarization on must send it even when the
-    // request says nothing, and a request may still override it.
+    // request says nothing; a request's own settings (e.g. max_speakers) win.
     const Case = struct {
-        config_diarization: ?bool,
+        config_diarization: ?Diarization,
         config_timestamps: ?bool,
-        request_diarization: ?bool,
+        request_diarization: ?Diarization,
         request_timestamps: ?bool,
         expect_diarization: bool,
         expect_word_offsets: bool,
     };
     const cases = [_]Case{
-        .{ .config_diarization = true, .config_timestamps = null, .request_diarization = null, .request_timestamps = null, .expect_diarization = true, .expect_word_offsets = true },
+        .{ .config_diarization = .{}, .config_timestamps = null, .request_diarization = null, .request_timestamps = null, .expect_diarization = true, .expect_word_offsets = true },
         .{ .config_diarization = null, .config_timestamps = null, .request_diarization = null, .request_timestamps = null, .expect_diarization = false, .expect_word_offsets = true },
         .{ .config_diarization = null, .config_timestamps = false, .request_diarization = null, .request_timestamps = null, .expect_diarization = false, .expect_word_offsets = false },
-        .{ .config_diarization = true, .config_timestamps = null, .request_diarization = false, .request_timestamps = null, .expect_diarization = false, .expect_word_offsets = true },
+        .{ .config_diarization = null, .config_timestamps = null, .request_diarization = .{ .max_speakers = 3 }, .request_timestamps = null, .expect_diarization = true, .expect_word_offsets = true },
         .{ .config_diarization = null, .config_timestamps = false, .request_diarization = null, .request_timestamps = true, .expect_diarization = false, .expect_word_offsets = true },
     };
 
@@ -2403,7 +2483,7 @@ test "transcribing runtime loads antfly provider and transcribes data uri input"
             const options = parsed_request.value.object.get("audio_options").?.object;
             try std.testing.expectEqualStrings("fr", options.get("language").?.string);
             try std.testing.expect(options.get("timestamps").?.bool);
-            try std.testing.expect(options.get("diarization").?.bool);
+            try std.testing.expect(options.get("diarization").? == .object);
         }
     };
     var server = try httpx.TestServer.start(alloc, io, &.{
@@ -2420,7 +2500,7 @@ test "transcribing runtime loads antfly provider and transcribes data uri input"
         \\  "whisper-local": { "provider": "antfly", "api_url": "
     ;
     const suffix =
-        \\", "model": "openai/whisper-base", "api_key": "antfly-secret", "language_code": "fr", "timestamps": true, "diarization": true }
+        \\", "model": "openai/whisper-base", "api_key": "antfly-secret", "language_code": "fr", "timestamps": true, "diarization": {} }
         \\}
     ;
     const cfg_json = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ raw, api_url, suffix });
@@ -2696,14 +2776,14 @@ test "registered provider config keeps every option, not only its strings" {
         .max_download_bytes = 4096,
         .max_response_bytes = 8192,
         .timestamps = false,
-        .diarization = true,
+        .diarization = .{},
     });
 
     const stored = try registry.getConfig("speech");
     try std.testing.expectEqual(@as(?usize, 4096), stored.max_download_bytes);
     try std.testing.expectEqual(@as(?usize, 8192), stored.max_response_bytes);
     try std.testing.expectEqual(@as(?bool, false), stored.timestamps);
-    try std.testing.expectEqual(@as(?bool, true), stored.diarization);
+    try std.testing.expect(stored.diarization != null);
     // Owned text is copied, so the caller's buffer can go away or change.
     @memset(&model_buf, 'x');
     try std.testing.expectEqualStrings("openai/whisper-base", stored.model.?);
@@ -2762,7 +2842,7 @@ test "remote antfly transcription asks for diarization and keeps the labels" {
                 .provider = .antfly,
                 .model = "whisper",
                 .url = url,
-            }, .{ .url = "gs://private/must-not-fetch.wav", .diarization = true }, .{ .resolved_audio = "fake", .resolved_audio_content_type = "audio/wav" }) catch |err| {
+            }, .{ .url = "gs://private/must-not-fetch.wav", .diarization = .{} }, .{ .resolved_audio = "fake", .resolved_audio_content_type = "audio/wav" }) catch |err| {
                 err_out.* = err;
                 return;
             };
@@ -2793,7 +2873,7 @@ test "remote antfly transcription asks for diarization and keeps the labels" {
 fn expectAntflyTranscriberDiarization(req: httpx.testing_mod.RequestInfo) !void {
     try std.testing.expect(std.mem.indexOf(u8, req.body, "\"audio\":\"ZmFrZQ==\"") != null);
     try std.testing.expectEqual(httpx.Method.POST, req.method);
-    try std.testing.expect(std.mem.indexOf(u8, req.body, "\"diarization\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req.body, "\"diarization\":{") != null);
 }
 
 const framed_audio_fixture = "RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x00\x00";
@@ -2822,15 +2902,15 @@ fn canonicalName(name: []const u8) []const u8 {
 }
 
 test "transcribing named defaults preserve explicit request overrides" {
-    const cfg = Config{ .provider = .antfly, .model = "whisper", .language_code = "fr", .timestamps = true, .diarization = true };
+    const cfg = Config{ .provider = .antfly, .model = "whisper", .language_code = "fr", .timestamps = true, .diarization = .{} };
     const inherited = withRequestDefaults(cfg, .{ .url = "data:audio/wav;base64,AA==" });
     try std.testing.expectEqualStrings("fr", inherited.language.?);
     try std.testing.expect(inherited.timestamps.?);
-    try std.testing.expect(inherited.diarization.?);
-    const overridden = withRequestDefaults(cfg, .{ .url = "data:audio/wav;base64,AA==", .language = "de", .timestamps = false, .diarization = false });
+    try std.testing.expect(inherited.diarization != null);
+    const overridden = withRequestDefaults(cfg, .{ .url = "data:audio/wav;base64,AA==", .language = "de", .timestamps = false, .diarization = .{ .max_speakers = 2 } });
     try std.testing.expectEqualStrings("de", overridden.language.?);
     try std.testing.expect(!overridden.timestamps.?);
-    try std.testing.expect(!overridden.diarization.?);
+    try std.testing.expectEqual(@as(?i64, 2), overridden.diarization.?.max_speakers);
 }
 
 test "OpenAI uploads Ogg Opus using its container filename" {
@@ -3199,4 +3279,35 @@ test "native transcription clones every evidence field with allocation rollback"
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+test "overlap and saturation survive transcription cloning and read conversion" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            const labels = [_][]const u8{ "SPEAKER_01", "SPEAKER_00" };
+            var copy = try cloneResponse(a, .{ .text = "hi", .speakers_saturated = true, .segments = &.{.{ .text = "hi", .start_ms = 0, .end_ms = 100, .speaker = labels[0], .speakers = &labels }} });
+            defer deinitResponse(a, &copy);
+            const json = try readResponseJsonAlloc(a, "speech", .{ .provider = .antfly }, copy, .{ .diarization = .{} });
+            defer a.free(json);
+            var parsed = try std.json.parseFromSlice(inference_api.ReadResponse, a, json, .{});
+            defer parsed.deinit();
+            var result = try fromReadObjectAlloc(a, parsed.value.data[0]);
+            defer deinitResponse(a, &result);
+            try std.testing.expectEqual(true, result.speakers_saturated.?);
+            try std.testing.expectEqual(2, result.speakers.?.len);
+            try std.testing.expectEqualStrings(labels[1], result.segments.?[0].speakers.?[1]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+test "diarization rejects out-of-range limits and unsupported Vertex model pins" {
+    const cfg = Config{ .provider = .vertex };
+    for ([_]i64{ -1, 0, 9 }) |n| {
+        try std.testing.expectError(error.UnsupportedAudioReadCapability, validateReadOptions(cfg, .{ .diarization = .{ .max_speakers = n } }));
+        try std.testing.expectError(error.UnsupportedTranscriptionOptions, (Config{ .provider = .vertex, .diarization = .{ .max_speakers = n } }).validate());
+    }
+    try std.testing.expectError(error.UnsupportedAudioReadCapability, validateReadOptions(cfg, .{ .diarization = .{ .model_identity = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }));
+    try std.testing.expectError(error.UnsupportedTranscriptionOptions, (Config{ .provider = .vertex, .diarization = .{ .model = "local" } }).validate());
+    try validateReadOptions(cfg, .{ .diarization = .{ .max_speakers = 8 } });
 }

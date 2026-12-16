@@ -4,8 +4,8 @@ export class WebGPUOps {
   constructor() {
     globalThis.inferenceFixture.gpus.push(this);
   }
-  async init() {
-    return globalThis.inferenceFixture.initGpu(this);
+  async init(options) {
+    return globalThis.inferenceFixture.initGpu(this, options);
   }
   destroy() {
     this.destroyed = (this.destroyed ?? 0) + 1;

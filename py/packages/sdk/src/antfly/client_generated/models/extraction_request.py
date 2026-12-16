@@ -35,8 +35,8 @@ class ExtractionRequest:
                 unknown fields and validates all references before model execution.
             audio_options (AudioReadOptions | Unset): Recognition options, checked against every selected backend and
                 fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma
-                supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is
-                substituted to satisfy an option.
+                supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a
+                whole. No backend is substituted to satisfy an option.
             schema_version (ExtractionSchemaVersion | Unset): Omission preserves the legacy extraction contract. Version 2
                 opts into strict mixed-task schemas, per-input replacements and explicit offsets; the selected model/runtime
                 must support every requested feature.

@@ -556,7 +556,9 @@ pub const Store = struct {
         // Positional batches retain a read lease outside SourceLock. Copying
         // every segment's metadata for each bounded batch makes lease creation
         // grow with the entire table instead of the requested vectors.
-        if (self.shared_catalog or self.usesPublishedReads()) try opened.shareSegmentCatalog();
+        if (self.shared_catalog or self.usesPublishedReads()) {
+            try opened.prepareSourceSegmentCatalog(if (opened == &self.opened) null else &self.opened);
+        }
         // Even without published readers, the first writer needs a successor.
         try opened.shareRecoveredWal();
     }
@@ -1478,6 +1480,7 @@ pub const Store = struct {
             try result.configureDirectory();
             return result;
         }
+        var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
         const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
         const start = if (profile_open) time.monotonicNs() else 0;
         const opened = blk: {
@@ -1490,20 +1493,35 @@ pub const Store = struct {
         var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts };
         errdefer result.deinit();
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
+        if (restart_trace) |*trace| trace.mark("source_blocks");
         const has_receipt = try result.loadCheckpointReceipt();
         if (!has_receipt and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
         result.background_checkpoint = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_BACKGROUND_CHECKPOINT", policy.managed_checkpoint);
         const inventory_end = if (profile_open) time.monotonicNs() else 0;
+        if (restart_trace) |*trace| trace.mark("source_inventory");
         // This is the table's writable startup owner, before any builder can
         // reserve a generation. A clean liveness receipt must not hide files
         // left by a crash during an unpublished incremental copy.
         _ = try result.opened.store.reclaimStartupFiles();
         const reclaim_end = if (profile_open) time.monotonicNs() else 0;
+        if (restart_trace) |*trace| trace.mark("source_reclaim");
         try result.configureLocationCache();
         try result.configureDirectory();
-        if (profile_open) std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={}", .{
-            result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, time.monotonicNs() -| reclaim_end,
-        });
+        if (restart_trace) |*trace| trace.mark("source_directory");
+        if (profile_open) {
+            const directory_end = time.monotonicNs();
+            var compact_blocks: usize = 0;
+            var compact_bytes: u64 = 0;
+            for (result.opened.readers) |reader| {
+                const bytes = reader.compact.len + reader.residentDigestBytes();
+                if (bytes == 0) continue;
+                compact_blocks += 1;
+                compact_bytes += bytes;
+            }
+            std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={}", .{
+                result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes,
+            });
+        }
         return result;
     }
 
@@ -2010,6 +2028,7 @@ pub const Store = struct {
 
     fn prepareBatchMode(self: *Store, prepared: []const payload.Prepared, allow_checkpoint: bool) !void {
         if (self.read_only) return error.ReadOnly;
+        @import("db/write_stall_trace.zig").sourcePhase("source_capacity_check");
         const reserve = self.migration_disk_reserve.load(.acquire);
         if (reserve != 0) {
             var bytes: u64 = 0;
@@ -2019,6 +2038,7 @@ pub const Store = struct {
         }
         // Decode independent artifact envelopes before entering source writer
         // exclusion. Each request has its own allocator reservation.
+        @import("db/write_stall_trace.zig").sourcePhase("source_decode");
         var local_budget: ?resources.BudgetedAllocator = if (self.group_commit and self.preparation_manager != null)
             resources.BudgetedAllocator.initReclaiming(self.preparation_manager.?, .dense_source_payload_state, self.preparation_alloc, 1)
         else
@@ -2501,7 +2521,7 @@ pub const Store = struct {
         }
     }
 
-    fn reserveBaseRewrite(self: *Store, input: *const native.Store, bytes: u64) !?resources.CapacityReservation {
+    fn reserveCheckpointGrowth(self: *Store, input: *const native.Store, bytes: u64, wal_limit: ?u64) !?resources.CapacityReservation {
         const manager = self.preparation_manager orelse return null;
         const probe = self.capacity_source orelse manager.capacitySource();
         var observation: resources.CapacityObservation = .{};
@@ -2518,7 +2538,25 @@ pub const Store = struct {
             const capacity = try @import("antfly_platform").filesystem.capacity(input.root_dir);
             observation = .{ .available_bytes = capacity.available_bytes, .capacity_bytes = capacity.total_bytes };
         } else return null;
-        return try manager.reserveCapacity(self.alloc, domain, bytes, observation, time.monotonicNs());
+        const claim = if (wal_limit) |limit| @import("wal_io_policy.zig").extent(bytes, limit, observation.available_bytes) else bytes;
+        if (wal_limit != null and claim == 0) return null;
+        return try manager.reserveCapacity(self.alloc, domain, claim, observation, time.monotonicNs());
+    }
+
+    fn reserveSuccessorWal(self: *Store, input: *const native.Store, limit: u64) void {
+        if (comptime @import("builtin").os.tag != .linux) return;
+        if (!experimentEnabled("ANTFLY_EXPERIMENT_WAL_EXTENTS")) return;
+        const sealed = input.manifest.?.sealed_wals;
+        if (sealed.count == 0) return;
+        const prior = sealed.items[sealed.count - 1].committed_bytes;
+        var lease = (self.reserveCheckpointGrowth(input, prior, limit) catch return) orelse return;
+        defer lease.release();
+        const path = native.checkpointWalPathAlloc(self.alloc, input.root_dir, input.wal_generation) catch return;
+        defer self.alloc.free(path);
+        const ok = input.storage.reserveWalExtent(path, lease.bytes);
+        if (@import("db/write_stall_trace.zig").enabled()) {
+            std.log.info("antfly_wal_extent generation={d} requested={d} reserved={}", .{ input.wal_generation, lease.bytes, ok });
+        }
     }
 
     /// Called with SourceLock held, and returns with it held on every path.
@@ -2530,7 +2568,8 @@ pub const Store = struct {
         // Seal the cut so publication can retain later WAL extents without
         // reading and copying their payloads. This is an authority update,
         // not a new artifact version, and existing read views remain valid.
-        _ = self.opened.store.sealWal() catch |err| {
+        const wal_limit = self.wal_admission_bytes;
+        const rotated = self.opened.store.sealWal() catch |err| {
             self.setPoisoned(self.opened.store.poisoned);
             return err;
         };
@@ -2569,7 +2608,7 @@ pub const Store = struct {
         if (online) if (base_shards) |shards| {
             const copies: u64 = if (shards == input.store.manifest.?.shard_count) 1 else 2;
             const estimated = (input_bytes +| @as(u64, shards) * 4096) *| copies;
-            disk_reservation = self.reserveBaseRewrite(&input.store, estimated) catch |err| {
+            disk_reservation = self.reserveCheckpointGrowth(&input.store, estimated, null) catch |err| {
                 // Sync already made the WAL durable. Leave the optional base
                 // pending even when the capacity probe itself is unavailable.
                 if (maintenance_stop != null) return err;
@@ -2577,6 +2616,13 @@ pub const Store = struct {
                 return;
             };
         };
+        // The previous prefix and successor are now pinned. Perform optional
+        // capacity checks and physical allocation outside source admission,
+        // after accounting for competing base output on this filesystem.
+        if (rotated) self.reserveSuccessorWal(&input.store, wal_limit);
+        var sharing = native.CheckpointSharing.init(self.alloc);
+        defer if (sharing) |*c| c.deinit();
+        const capture = if (sharing) |*c| c else null;
         var base_build: ?native.StagedBaseBuild = null;
         defer if (base_build) |*build| build.deinit();
         var wal_build: ?native.StagedWalCheckpoint = null;
@@ -2592,13 +2638,14 @@ pub const Store = struct {
             // Searches resolve exact vectors from this base as soon as it is published.
             // Let the kernel reclaim online output under normal memory pressure.
             traceCheckpointStage(trace_id, "stage_base");
-            base_build = try input.stageDeltasToBaseWithCacheIntent(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential);
+            base_build = try input.stageBaseCapturing(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential, capture);
             if (base_build == null) return;
         } else {
             traceCheckpointStage(trace_id, "stage_wal");
-            wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
+            wal_build = try input.stageWalCapturing(true, self.append_only, capture);
             if (wal_build == null) return;
         }
+        if (capture) |c| c.releaseSamples();
         // The staged files are immutable. Check their contents before closing
         // write admission. Publication below still binds the current WAL suffix
         // and verifies each descriptor against its retained reader.
@@ -2618,6 +2665,8 @@ pub const Store = struct {
             reader.* = try native.validateStagedBlock(&input.store, block);
             validated_count += 1;
         }
+        const bind_start = time.monotonicNs();
+        const shared_bytes = if (capture) |c| c.attach(validated, &input, base_build != null) catch 0 else 0;
         const staged_at = time.monotonicNs();
         self.lock();
         locked = true;
@@ -2671,6 +2720,14 @@ pub const Store = struct {
         publication_owned = false;
         traceCheckpointStage(trace_id, "refresh_directory");
         self.refreshDirectory(false, false);
+        if (capture) |c| {
+            self.stats.sharing_rows +|= c.live;
+            self.stats.sharing_matches +|= c.hits.items.len;
+            self.stats.sharing_directory_bytes +|= shared_bytes;
+            self.stats.sharing_peak_scratch_bytes = @max(self.stats.sharing_peak_scratch_bytes, c.peak);
+            self.stats.sharing_bind_ns +|= staged_at -| bind_start;
+            if (c.pressure or c.disabled) self.stats.sharing_pressure_events +|= 1;
+        }
         self.stats.checkpoint_bytes_read += input_bytes;
         for (build.staged) |block| self.stats.checkpoint_bytes_written += block.bytes;
         const committed_at = time.monotonicNs();
@@ -2683,6 +2740,18 @@ pub const Store = struct {
         traceCheckpointStage(trace_id, "retire");
         previous.deinit();
         prepared.reclaimObsolete();
+        // The successor has been committed and writer admission is open.
+        // Retain the builder reservation and validated leases until the
+        // optional cache is installed. A failed cache write never changes
+        // the outcome of an already durable checkpoint.
+        const metadata_start = time.monotonicNs();
+        if (native.metadataEnabled() and !stage.cancelled())
+            native.cacheCheckpoint(&input.store, validated, capture) catch {};
+        if (capture) |c| if (experimentEnabled("ANTFLY_BENCH_METRICS")) {
+            std.log.info("antfly_bench_source_sharing rows={} matches={} candidate_bytes={} directory_bytes={} peak_scratch={} pressure={} stopped={} disabled={} bind_ns={} metadata_ns={}", .{
+                c.live, c.hits.items.len, c.matched_bytes, shared_bytes, c.peak, c.pressure, c.stopped, c.disabled, staged_at -| bind_start, time.monotonicNs() -| metadata_start,
+            });
+        };
         if (experimentEnabled("ANTFLY_BENCH_METRICS")) std.log.info("antfly_bench_source_checkpoint base={any} stage_ns={d} prepare_ns={d} commit_ns={d}", .{
             base_shards != null, staged_at -| started, prepared_at -| staged_at, committed_at -| prepared_at,
         });
@@ -2779,10 +2848,15 @@ pub const Store = struct {
         return self.collectStepWithPolicy(primary, budget_bytes, true);
     }
 
-    /// A periodic mark with no known garbage may wait for a gap between
-    /// readers. Actual debt and a collection already in progress keep their
-    /// normal admission, including persisted reclaim deadlines.
-    pub fn backgroundCollectionAdmission(self: *Store) enum { idle, opportunistic, required } {
+    // Taking DB.apply cannot complete another owner's checkpoint or resolve a
+    // pending primary commit. Recheck all these fences inside the actual step.
+    fn collectionOwnerBusyLocked(self: *const Store) bool {
+        return self.checkpoint_running or self.retiring != null or self.stats.unresolved_primary_commits != 0;
+    }
+
+    /// New marks may wait for a gap between readers. Preserve the
+    /// admission deadline and let a collection in progress continue.
+    pub fn backgroundCollectionAdmission(self: *Store) enum { idle, opportunistic, bounded, required } {
         if (self.backgroundCollectionStepBytes() == 0) return .idle;
         self.lock();
         defer self.mutex.unlock();
@@ -2791,14 +2865,20 @@ pub const Store = struct {
             self.background_admission_deferred_ns = null;
             return .idle;
         }
-        if (self.poisoned or self.collection != null or self.marking != null or self.retiring != null or
-            self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
-            self.stats.unreferenced_payload_bytes_at_collection != 0) return .required;
-        // Even an audit with no previously recorded debt eventually runs
-        // under continuous serving. Use the existing storage GC age budget.
+        if (self.poisoned) return .required;
+        if (self.migration_retention.load(.acquire) or self.collectionOwnerBusyLocked()) return .opportunistic;
+        // The timer survives admission timeouts. A successful turn or an
+        // idle observation resets it. Even continuous contention eventually
+        // grants ordinary fair writer admission using the GC age budget.
         const first = self.background_admission_deferred_ns orelse now;
         self.background_admission_deferred_ns = first;
-        return if (now -| first >= self.garbage_max_age_ns) .required else .opportunistic;
+        if (now -| first >= self.garbage_max_age_ns) return .required;
+        if (self.collection != null or self.marking != null) return .bounded;
+        // A new mark cannot select its primary cut with a pinned session.
+        if (self.active_sessions.load(.acquire) != 0) return .opportunistic;
+        if (self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
+            self.stats.unreferenced_payload_bytes_at_collection != 0) return .bounded;
+        return .opportunistic;
     }
 
     fn shouldDeferMark(self: *const Store, now: u64) bool {
@@ -2853,11 +2933,9 @@ pub const Store = struct {
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         if (self.migration_retention.load(.acquire)) return false;
-        if (self.checkpoint_running or self.retiring != null) {
-            self.stats.collection_deferrals += 1;
-            return false;
-        }
-        if ((self.collection == null and self.marking == null and self.active_sessions.load(.acquire) != 0) or self.stats.unresolved_primary_commits != 0) {
+        if (self.collectionOwnerBusyLocked() or
+            (self.collection == null and self.marking == null and self.active_sessions.load(.acquire) != 0))
+        {
             self.stats.collection_deferrals += 1;
             return false;
         }
@@ -7399,10 +7477,38 @@ test "background collection admission preserves debt and bounds audit deferral" 
     try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
     try std.testing.expect(store.background_admission_deferred_ns != null);
     store.obsolete_debt = 1;
-    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
     store.obsolete_debt = 0;
     store.garbage_deadline_seconds = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
+    {
+        const session = store.interface();
+        session.retain();
+        defer session.release();
+        try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+        // A continuous stream of overlapping sessions must not starve GC.
+        store.garbage_max_age_ns = 0;
+        try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+        store.garbage_max_age_ns = std.math.maxInt(u64);
+    }
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
+    store.checkpoint_running = true;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    store.checkpoint_running = false;
+    store.stats.unresolved_primary_commits = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    store.stats.unresolved_primary_commits = 0;
+    store.migration_retention.store(true, .release);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    store.migration_retention.store(false, .release);
+    // Retry the same debt without restarting the fairness clock.
+    const first = store.background_admission_deferred_ns.?;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
+    try std.testing.expectEqual(first, store.background_admission_deferred_ns.?);
+    store.garbage_max_age_ns = 0;
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.garbage_max_age_ns = std.math.maxInt(u64);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
     store.garbage_deadline_seconds = null;
     store.garbage_max_age_ns = 0;
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
@@ -8391,5 +8497,317 @@ test "durable passage writes during vector reads benchmark" {
             std.mem.sort(u64, &elapsed, {}, std.sort.asc(u64));
             std.debug.print("PASSAGE_WAL batches=32 rows=4096 reads={d} p95_ns={d} max_ns={d}\n", .{ probe.reads, elapsed[30], elapsed[31] });
         }
+    }
+}
+
+test "source vector payloads published readers and WAL suffix progress during metadata publication" {
+    if (@import("builtin").os.tag != .linux and (@import("builtin").os.tag != .macos or !@import("builtin").link_libc)) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("metadata-publication");
+    defer directory.cleanup();
+    var disk = try lsm.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    native.test_use_metadata = true;
+    defer native.test_use_metadata = false;
+    const Probe = struct {
+        var underlying: lsm.Storage = undefined;
+        var owner: *Store = undefined;
+        var suffix: payload.Prepared = undefined;
+        var appended = false;
+        var failed_cache = false;
+        fn begin(_: *anyopaque, a: Allocator, path: []const u8) !lsm.storage_io.AtomicWriteSink {
+            if (std.mem.endsWith(u8, path, ".afvmeta")) {
+                if (!owner.mutex.tryLock()) return error.WriterStillExcluded;
+                const blocked = owner.checkpointBlocksAppend();
+                owner.mutex.unlock();
+                if (blocked) return error.WriterStillExcluded;
+                if (appended) {
+                    failed_cache = true;
+                    return error.NoSpaceLeft;
+                }
+                try Store.prepare(owner, &.{suffix});
+                appended = true;
+            }
+            return underlying.beginAtomicWrite(a, path);
+        }
+    };
+    Probe.underlying = disk.storage();
+    var wrapper = Probe.underlying;
+    var table = wrapper.vtable.*;
+    table.begin_atomic_write = Probe.begin;
+    wrapper.vtable = &table;
+    const suffix = try codec.encodeDenseEmbeddingAlloc(alloc, 1000, &.{ 1, 2 });
+    defer alloc.free(suffix);
+    Probe.suffix = .{ .artifact = suffix, .reference = try payload.Reference.forArtifact("late", suffix) };
+    Probe.appended = false;
+    Probe.failed_cache = false;
+    const batch = try alloc.alloc(payload.Prepared, 512);
+    defer alloc.free(batch);
+    var n: usize = 0;
+    defer for (batch[0..n]) |item| alloc.free(item.artifact);
+    for (batch, 0..) |*item, i| {
+        const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, @intCast(i + 1), &.{ @floatFromInt(i), 3 });
+        item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("early", artifact) };
+        n += 1;
+    }
+    {
+        var source = try Store.open(alloc, wrapper, directory.path(), false);
+        defer source.deinit();
+        Probe.owner = &source;
+        source.append_only = true;
+        try Store.prepare(&source, batch);
+        try source.checkpointOnline();
+        try std.testing.expect(Probe.appended);
+        try std.testing.expect(source.opened.store.wal_has_mutations);
+    }
+    {
+        var source = try Store.open(alloc, wrapper, directory.path(), false);
+        defer source.deinit();
+        Probe.owner = &source;
+        source.append_only = true;
+        try std.testing.expect(source.opened.readers.len >= 64);
+        for (source.opened.readers) |reader| try std.testing.expect(reader.compact.len != 0);
+        var snapshot = try source.snapshot(alloc);
+        defer snapshot.deinit();
+        try source.checkpointOnline();
+        try std.testing.expect(Probe.failed_cache);
+        try std.testing.expect(!source.poisoned);
+        const old = try Store.resolveFrom(&snapshot, alloc, "early", batch[0].reference);
+        defer alloc.free(old);
+        try std.testing.expectEqualSlices(u8, batch[0].artifact, old);
+    }
+    var recovered = try Store.open(alloc, disk.storage(), directory.path(), true);
+    defer recovered.deinit();
+    const late = try Store.resolveFrom(&recovered.opened, alloc, "late", Probe.suffix.reference);
+    defer alloc.free(late);
+    try std.testing.expectEqualSlices(u8, suffix, late);
+    for (batch) |item| {
+        const early = try Store.resolveFrom(&recovered.opened, alloc, "early", item.reference);
+        defer alloc.free(early);
+        try std.testing.expectEqualSlices(u8, item.artifact, early);
+    }
+}
+
+// Resolve through the ANN reference map, not a direct source lookup. A
+// duplicate physical vector must never replace the logical version or key.
+fn verifyLiveSharing(alloc: Allocator, source: *native.Opened, batch: []const payload.Prepared) !usize {
+    return measureLiveSharing(alloc, source, batch, false);
+}
+
+fn measureLiveSharing(alloc: Allocator, source: *native.Opened, batch: []const payload.Prepared, measure: bool) !usize {
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const path = "/logical-references";
+    const records = try alloc.alloc(native.BatchRecord, batch.len);
+    defer alloc.free(records);
+    for (records, batch, 0..) |*r, *item, i| r.* = .{
+        .kind = .upsert,
+        .key = &item.reference.digest,
+        .source_sequence = 1,
+        .revision = i + 101,
+        .reference = .{ .dims = item.reference.dims, .digest = item.reference.digest },
+    };
+    {
+        var store = try native.Store.open(alloc, memory.storage(), path);
+        defer store.deinit();
+        try store.publishEmptyBase(1, 0, .{ .shard_count = 16, .encoding = .artifact_reference });
+        try store.appendBatch(try store.nextBatchId(), records, 1, .{});
+    }
+    var logical = try native.Store.openWithBlocks(alloc, memory.storage(), path);
+    defer logical.deinit();
+    logical.external_payloads = source;
+    if (measure and @import("builtin").os.tag == .linux) {
+        const bench = @import("benchmark_device_io.zig");
+        const io = std.testing.io;
+        var pages: usize = 0;
+        for (source.blocks, source.readers) |block, reader| {
+            const path_name = try native.checkpointBlockPathAlloc(alloc, source.store.root_dir, reader.generation, reader.shard_id);
+            defer alloc.free(path_name);
+            const file = try std.Io.Dir.cwd().openFile(io, path_name, .{});
+            defer file.close(io);
+            pages += try bench.evictMappedFile(alloc, file, block.shared.payload.mapped.bytes);
+        }
+        // Same deterministic permutation in all arms. Include lookup of
+        // logical IDs, location validation, payload access and verification.
+        for ([_]bool{ false, true, true }) |warm| {
+            const before = (try bench.Device.baseline()) orelse return error.MissingBenchmarkDevice;
+            var hits: usize = 0;
+            const start = time.monotonicNs();
+            for (0..1334) |n| {
+                const k = (n * 7919) % batch.len;
+                const r = records[k];
+                const found = try logical.locateMatrixPayload(r.key, vector_block.keyHash(r.key), &hits);
+                if (found != .vector) return error.MissingCommittedVectorPayload;
+                const resolved = try logical.viewExact(found.vector);
+                if (resolved.revision != r.revision or resolved.source_sequence != r.source_sequence or
+                    !std.mem.eql(u8, batch[k].artifact[codec.header_len + 4 ..], resolved.bytes)) return error.VectorReferenceIdentityMismatch;
+            }
+            const elapsed = time.monotonicNs() - start;
+            const after = (try bench.Device.sample()).?;
+            std.debug.print("STREAM_PROBE warm={} pages={} redirects={} ns={} reads={} bytes={}\n", .{
+                warm, pages, hits, elapsed, after.reads - before.reads, after.bytes - before.bytes,
+            });
+        }
+        try bench.waveResidentMemory(false, true);
+    }
+    var redirects: usize = 0;
+    for (records, batch) |r, item| {
+        const found = try logical.locateMatrixPayload(r.key, vector_block.keyHash(r.key), &redirects);
+        try std.testing.expect(found == .vector);
+        const resolved = try logical.viewExact(found.vector);
+        try std.testing.expectEqual(r.revision, resolved.revision);
+        try std.testing.expectEqual(r.source_sequence, resolved.source_sequence);
+        try std.testing.expectEqualSlices(u8, item.artifact[codec.header_len + 4 ..], resolved.bytes);
+    }
+    return redirects;
+}
+
+const SharingDistribution = enum { unique, repeated, mixed };
+
+fn measureSharingCheckpoint(alloc: Allocator, rows: usize, distribution: SharingDistribution, sharing: bool, measure: bool) !void {
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("incremental-payload-sharing");
+    defer directory.cleanup();
+    var disk = try lsm.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    native.test_use_metadata = true;
+    native.test_share_payloads = sharing;
+    defer {
+        native.test_use_metadata = false;
+        native.test_share_payloads = false;
+    }
+    const batch = try alloc.alloc(payload.Prepared, rows);
+    defer alloc.free(batch);
+    var count: usize = 0;
+    defer for (batch[0..count]) |item| alloc.free(item.artifact);
+    var coords: [768]f32 = @splat(0.5);
+    for (batch, 0..) |*item, i| {
+        coords[0] = @floatFromInt(switch (distribution) {
+            .unique => i,
+            .repeated => i % 64,
+            // 64 hot values among 49,152 singletons at 65,536 rows.
+            .mixed => if (i % 4 == 0) (i / 4) % 64 else i + 64,
+        });
+        const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, i + 1, &coords);
+        item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("checkpoint", artifact) };
+        count += 1;
+    }
+    const Device = @import("benchmark_device_io.zig").Device;
+    {
+        var source = try Store.open(alloc, disk.storage(), directory.path(), false);
+        defer source.deinit();
+        source.append_only = true;
+        source.background_checkpoint = false;
+        // Keep the whole mixed generation inside the timed checkpoint.
+        // This is a fixture setting, never a change to production admission.
+        if (distribution == .mixed) source.wal_admission_bytes = 256 * 1024 * 1024;
+        const starting_generation = source.opened.store.manifest.?.latest_generation;
+        var pos: usize = 0;
+        while (pos < rows) : (pos += 128) try Store.prepare(&source, batch[pos..][0..128]);
+        try std.testing.expect(source.opened.store.wal_has_mutations);
+        try std.testing.expectEqual(starting_generation, source.opened.store.manifest.?.latest_generation);
+        if (!measure and distribution == .repeated and sharing) {
+            // Stop after all private aliases have been constructed, before
+            // manifest publication. A reopened reader must see the WAL.
+            const Fault = struct {
+                fn stop(_: *Store, phase: Store.CheckpointPhase) !void {
+                    if (phase == .publication) return error.InterruptedPublication;
+                }
+            };
+            source.checkpoint_test_hook = Fault.stop;
+            try std.testing.expectError(error.InterruptedPublication, source.checkpointOnline());
+            source.checkpoint_test_hook = null;
+            var rollback = try Store.open(alloc, disk.storage(), directory.path(), true);
+            defer rollback.deinit();
+            try std.testing.expectEqual(0, try verifyLiveSharing(alloc, &rollback.opened, batch));
+            try std.testing.expectEqual(starting_generation, rollback.opened.store.manifest.?.latest_generation);
+        }
+        const before = if (measure) try Device.baseline() else null;
+        const start = time.monotonicNs();
+        try source.checkpointOnline();
+        const elapsed = time.monotonicNs() - start;
+        const after = if (measure) try Device.sample() else null;
+        try std.testing.expect(!source.opened.store.wal_has_mutations);
+        const path = try std.fmt.allocPrint(alloc, "{s}/metadata-{d}.afvmeta", .{ directory.path(), source.opened.store.manifest.?.latest_generation });
+        defer alloc.free(path);
+        const image_size = try disk.storage().fileSize(path);
+        var live = try source.snapshot(alloc);
+        defer live.deinit();
+        const aliases = try measureLiveSharing(alloc, &live, batch, measure);
+        if (sharing and distribution != .unique) {
+            try std.testing.expect(aliases > 0);
+            try std.testing.expectEqual(source.stats.sharing_matches, aliases);
+        } else try std.testing.expectEqual(0, aliases);
+        if (!measure and distribution == .repeated and sharing) {
+            var restored_directory = try @import("../common/test_directory.zig").TestDirectory.init("restored-sharing");
+            defer restored_directory.cleanup();
+            var wal_budget: u64 = 0;
+            _ = try source.sealQuerySnapshot(std.testing.io, restored_directory.path(), &wal_budget, .none);
+            // Rebuild at a different shard count. Keep the old reader alive
+            // through retirement and compare both logical generations.
+            {
+                source.lock();
+                defer source.mutex.unlock();
+                try source.checkpointSnapshotLocked(256, false, null);
+            }
+            try std.testing.expect(source.opened.store.manifest.?.latest_generation > live.store.manifest.?.latest_generation);
+            try std.testing.expectEqual(aliases, try verifyLiveSharing(alloc, &live, batch));
+            try std.testing.expectEqual(aliases, try verifyLiveSharing(alloc, &source.opened, batch));
+            var restored = try Store.open(alloc, disk.storage(), restored_directory.path(), true);
+            defer restored.deinit();
+            // The portable snapshot intentionally contains no optional cache.
+            try std.testing.expectEqual(0, try verifyLiveSharing(alloc, &restored.opened, batch));
+            native.test_share_payloads = false;
+            defer native.test_share_payloads = true;
+            native.test_use_metadata = false;
+            defer native.test_use_metadata = true;
+            var legacy = try Store.open(alloc, disk.storage(), directory.path(), true);
+            defer legacy.deinit();
+            try std.testing.expectEqual(0, try verifyLiveSharing(alloc, &legacy.opened, batch));
+        }
+        if (measure) std.debug.print("LIVE_SHARING rows={} aliases={} directory_bytes={} peak_scratch={} bind_ns={} pressure={}\n", .{
+            rows, aliases, source.stats.sharing_directory_bytes, source.stats.sharing_peak_scratch_bytes, source.stats.sharing_bind_ns, source.stats.sharing_pressure_events,
+        });
+        if (measure) {
+            const io = before orelse return error.MissingBenchmarkDevice;
+            const end = after orelse return error.MissingBenchmarkDevice;
+            std.debug.print("INCREMENTAL_CHECKPOINT rows={} distribution={s} sharing={} ns={} block_bytes={} image_bytes={} reads={} bytes={}\n", .{ rows, @tagName(distribution), sharing, elapsed, source.stats.checkpoint_bytes_written, image_size, end.reads - io.reads, end.bytes - io.bytes });
+        }
+    }
+    var recovered = try Store.open(alloc, disk.storage(), directory.path(), true);
+    defer recovered.deinit();
+    var mapped: usize = 0;
+    var redirected: usize = 0;
+    for (recovered.opened.blocks, recovered.opened.readers) |block, reader| {
+        try std.testing.expect(reader.compact.len > 0);
+        mapped += reader.count;
+        const slots = block.shared.representatives;
+        if (!sharing or distribution == .unique) try std.testing.expectEqual(0, slots.len);
+        for (0..slots.len / 8) |row| {
+            const slot = slots[row * 8 ..][0..8];
+            if (std.mem.readInt(u32, slot[4..8], .little) != 0) redirected += 1;
+        }
+    }
+    if (!measure) try std.testing.expectEqual(redirected, try verifyLiveSharing(alloc, &recovered.opened, batch));
+    try std.testing.expectEqual(rows, mapped);
+    if (sharing and distribution == .mixed) {
+        try std.testing.expect(redirected > 0 and redirected <= rows / 4 - 64);
+    } else try std.testing.expectEqual(if (sharing and distribution == .repeated) rows - 64 else 0, redirected);
+    if (measure) std.debug.print("INCREMENTAL_REOPEN redirects={}\n", .{redirected});
+    for (batch) |item| {
+        const actual = try Store.resolveFrom(&recovered.opened, alloc, "checkpoint", item.reference);
+        defer alloc.free(actual);
+        try std.testing.expectEqualSlices(u8, item.artifact, actual);
+    }
+}
+
+test "source vector payloads published readers and WAL suffix progress with streaming payload sharing" {
+    if (@import("builtin").os.tag != .linux and (@import("builtin").os.tag != .macos or !@import("builtin").link_libc)) return error.SkipZigTest;
+    for ([_]SharingDistribution{ .unique, .repeated, .mixed }) |distribution| try measureSharingCheckpoint(std.testing.allocator, 512, distribution, true, false);
+}
+
+test "source checkpoint foreground write latency benchmark incremental payload sharing" {
+    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_INCREMENTAL_SHARING")) return error.SkipZigTest;
+    for ([_]SharingDistribution{ .unique, .repeated, .mixed }) |distribution| {
+        for ([_]bool{ false, true, true, false }) |sharing| try measureSharingCheckpoint(std.heap.smp_allocator, if (distribution == .mixed) 65536 else 8192, distribution, sharing, true);
     }
 }

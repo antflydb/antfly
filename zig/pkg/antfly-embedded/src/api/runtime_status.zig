@@ -140,12 +140,7 @@ pub const LocalTableRuntimeStatus = struct {
     }
 };
 
-pub const LsmStorageStats = struct {
-    maintenance: lsm_backend.Backend.MaintenanceStats = .{},
-    write: lsm_backend.Backend.WriteStats = .{},
-    maintenance_score: u64 = 0,
-    maintenance_debt_hint: u64 = 0,
-};
+pub const LsmStorageStats = lsm_backend.Backend.Status;
 
 pub fn statusHasRuntimeFacts(status: LocalTableRuntimeStatus) bool {
     return switch (status.metadata.source) {
@@ -158,7 +153,22 @@ pub fn statusRuntimeFresh(status: LocalTableRuntimeStatus) bool {
     return statusHasRuntimeFacts(status) and status.metadata.freshness == .fresh;
 }
 
+/// A sample of the two local cold-open reservations. Never persisted in
+/// runtime facts or used to satisfy a read barrier or index coverage proof.
+pub const OpeningGroups = struct {
+    pub const Group = struct { id: u64, primary_readable: bool };
+    slots: [2]?Group = @splat(null),
+
+    pub fn find(self: @This(), id: u64) ?Group {
+        for (self.slots) |slot| if (slot) |g| {
+            if (g.id == id) return g;
+        };
+        return null;
+    }
+};
+
 pub const LocalTableRuntimeStatuses = struct {
+    opening: OpeningGroups = .{},
     items: []LocalTableRuntimeStatus = &.{},
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
@@ -179,7 +189,7 @@ pub const LocalTableRuntimeStatuses = struct {
             items[i] = try item.clone(alloc);
             initialized += 1;
         }
-        return .{ .items = items };
+        return .{ .items = items, .opening = self.opening };
     }
 };
 
@@ -4848,6 +4858,7 @@ fn preserveIndexArtifactVisibility(dst: *db_mod.types.DBIndexStats, cached: db_m
     dst.term_count = cached.term_count;
     dst.edge_count = cached.edge_count;
     dst.graph_counts_pending = cached.graph_counts_pending;
+    dst.graph_relation_drops = cached.graph_relation_drops;
     dst.node_count = cached.node_count;
     dst.root_node = cached.root_node;
     dst.publication_target_count = cached.publication_target_count;

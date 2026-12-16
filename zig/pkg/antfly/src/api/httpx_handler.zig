@@ -1887,6 +1887,7 @@ pub const AntflyApiHandler = struct {
             try root_server.post(path, memory_handler);
             try root_server.put(path, memory_handler);
             try root_server.patch(path, memory_handler);
+            try root_server.delete(path, memory_handler);
         }
         if (include_contextual) {
             try self.registerContextualRoutes(root_server, include_probes);
@@ -2552,7 +2553,7 @@ pub const AntflyApiHandler = struct {
         module.memory.types.validateId(name) catch |err| return memoryFailure(ctx, err);
         var query_body: std.json.ObjectMap = .empty;
         if (ctx.request.method == .GET) {
-            inline for (.{ "cursor", "start", "subject", "predicate", "scope", "task", "environment", "kind", "relationship", "target_id", "missing_relationship" }) |field| if (try ctx.queryDecoded(field)) |decoded| {
+            inline for (.{ "lifecycle", "cursor", "start", "subject", "predicate", "scope", "task", "environment", "kind", "relationship", "target_id", "missing_relationship" }) |field| if (try ctx.queryDecoded(field)) |decoded| {
                 try query_body.put(a, field, .{ .string = decoded });
             };
             inline for (.{ "limit", "valid_at", "known_at", "token_budget" }) |field| if (ctx.query(field)) |v| {
@@ -2564,6 +2565,15 @@ pub const AntflyApiHandler = struct {
                 try query_body.put(a, field, .{ .bool = std.mem.eql(u8, v, "true") });
             };
         }
+        if (selected.action == .list and !selected.join) {
+            var fields = std.mem.tokenizeScalar(u8, ctx.request.uri.query orelse "", '&');
+            var count: usize = 0;
+            while (fields.next()) |pair| {
+                if (!query_body.contains(std.mem.sliceTo(pair, '='))) return memoryFailure(ctx, error.InvalidMemoryRequest);
+                count += 1;
+            }
+            if (count != query_body.count()) return memoryFailure(ctx, error.InvalidMemoryRequest);
+        }
         const body = if (create) |input| try std.json.Stringify.valueAlloc(a, input.config, .{}) else if (ctx.request.method == .GET) try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = query_body }, .{}) else raw_body;
         const body_value = switch (try parseJsonBody(std.json.Value, a, body, .{ .parse_numbers = false })) {
             .value => |value| value,
@@ -2571,17 +2581,37 @@ pub const AntflyApiHandler = struct {
         };
         const identifier = (try decodePathParamOrBadRequest(ctx, selected.id)) orelse return ctx.text("invalid memory id");
         defer ctx.allocator.free(identifier);
+        const join = if (selected.join) switch (try parseJsonBody(module.Join, a, body, .{ .parse_numbers = false })) {
+            .value => |value| value,
+            .invalid => |problem| return memoryInvalidJson(ctx, problem),
+        } else null;
+        const database = ctx.header("x-antfly-database") orelse "default";
+        const namespace = ctx.header("x-antfly-namespace") orelse "public";
+        const join_table = if (join) |input| (system_catalog.Target{
+            .database = database,
+            .namespace = namespace,
+            .table = input.table,
+        }).resourceNameAlloc(a) catch |err| return memoryFailure(ctx, err) else null;
         var response = try self.api_server.executeMemoryService(name, .{
             .branch = ctx.header("x-antfly-memory-branch") orelse "",
-            .database = ctx.header("x-antfly-database") orelse "default",
-            .namespace = ctx.header("x-antfly-namespace") orelse "public",
+            .database = database,
+            .namespace = namespace,
             .action = selected.action,
+            .delete_space = selected.delete_space,
             .id = identifier,
-            .body = body_value,
+            .body = if (join) |input| try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, input.claims, .{}), .{}) else body_value,
             .idempotency_key = ctx.header("idempotency-key") orelse "",
         }, identity, tableMutationContext(ctx, &identity));
         defer response.deinit(self.api_server.alloc);
         if (response.status == 503 or response.status == 429) try ctx.setHeader("Retry-After", "1");
+        if (response.status == 200) if (join) |input| {
+            var cancellation = requestCancellation(ctx);
+            var result = try self.api_server.handlePublicTableQueryWithContentTypeCancellation(join_table.?, try std.json.Stringify.valueAlloc(a, input.query, .{}), "application/json", identity, &cancellation);
+            defer result.deinit(self.api_server.alloc);
+            if (result.status != 200) return jsonResponse(ctx, result.status, result.body);
+            const joined = module.joinPages(a, response.body, result.body, input.graph) catch |err| return memoryFailure(ctx, err);
+            return jsonResponse(ctx, 200, joined);
+        };
         return jsonResponse(ctx, response.status, response.body);
     }
 
@@ -3296,6 +3326,7 @@ pub const AntflyApiHandler = struct {
     /// this is only the shared wire projection at the `httpx` boundary.
     fn sharedInternalHttpErrorSpec(err: anyerror) ?InternalHttpErrorSpec {
         return switch (err) {
+            error.CapacityUnavailable => .{ .status = 503, .message = "CapacityUnavailable" },
             error.IndexRebuilding => .{ .status = 503, .message = "IndexRebuilding" },
             error.IncompletePublishedSnapshot => .{ .status = 503, .message = "IncompletePublishedSnapshot" },
             error.ResourceBudgetExceeded => .{ .status = 413, .message = "inspection limit exceeded" },
@@ -15897,7 +15928,7 @@ const SchemaReconcileWriteSource = struct {
 };
 
 test "typed internal HTTP errors preserve conflict semantics" {
-    for ([_]anyerror{ error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+    for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
         const availability = AntflyApiHandler.sharedInternalHttpErrorSpec(failure).?;
         try std.testing.expectEqual(@as(u16, 503), availability.status);
         try std.testing.expectEqualStrings(@errorName(failure), availability.message);
@@ -18340,52 +18371,115 @@ test "httpx production path sheds 128 abandoned queries and preserves control re
     try std.testing.expectEqual(@as(u16, 200), recovered.status.code);
 }
 
-/// Exercise the public lookup against the test's paused group-local owner.
-pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void {
-    const alloc = std.testing.allocator;
-    var auth = try initTestAuthManager(alloc);
-    try bindTestAuthManager(alloc, &auth);
-    defer auth.manager.deinit();
-    defer auth.policy_store.deinit();
-    defer auth.store.deinit();
-    var permission = try usermgr.Permission.initOwned(alloc, .table, "docs", .read);
-    defer permission.deinit(alloc);
-    var status = LookupStatusSource{};
-    var server = ApiHttpServer.init(alloc, .{ .auth_enabled = true, .deployment_mode = .standalone, .user_manager = &auth.manager }, status.iface(), reads, null);
-    defer server.deinit();
-    var handler = AntflyApiHandler{ .api_server = &server };
-    for ([_][]const u8{ "east", "west" }, [_][]const u8{ "last", "other" }) |tenant, own| {
-        var user = try auth.manager.createUser(tenant, tenant, &.{permission});
-        defer user.deinit(alloc);
-        const restriction = try std.fmt.allocPrint(alloc, "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
-        defer alloc.free(restriction);
-        try auth.manager.setRowFilter(tenant, "docs", restriction);
-        var key = try auth.manager.createApiKey(tenant, "recovery", &.{permission}, &.{}, null);
-        defer key.deinit(alloc);
-        const header = try std.fmt.allocPrint(alloc, "ApiKey {s}", .{key.encoded});
-        defer alloc.free(header);
-        for ([_][]const u8{ "last", "other", "absent" }) |id| {
-            const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}?consistency=stale", .{id});
-            defer alloc.free(url);
-            var request = try httpx.Request.init(alloc, .GET, url);
-            defer request.deinit();
-            try request.headers.append("authorization", header);
-            var ctx = httpx.Context.init(alloc, undefined, &request);
-            defer ctx.deinit();
-            var result = try handler.lookupKey(&ctx, "docs", id, .{});
-            defer result.deinit();
-            if (std.mem.eql(u8, own, id)) {
-                try std.testing.expectEqual(@as(u16, 200), result.status.code);
-                var row = try std.json.parseFromSlice(struct { tenant: []const u8 }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
-                defer row.deinit();
-                try std.testing.expectEqualStrings(tenant, row.value.tenant);
-            } else {
-                try std.testing.expectEqual(@as(u16, 404), result.status.code);
-                try std.testing.expectEqualStrings("not found", result.body.?);
+/// Holds the same server, row filters and API keys across the recovery transition.
+pub const RecoveryDocumentProbe = struct {
+    auth: TestAuthManager,
+    status: LookupStatusSource = .{},
+    server: ApiHttpServer,
+    headers: [2]?[]u8 = .{ null, null },
+
+    const tenants = [_][]const u8{ "east", "west" };
+
+    pub fn init(self: *@This(), reads: table_reads.TableReadSource) !void {
+        const alloc = std.testing.allocator;
+        self.* = .{ .auth = try initTestAuthManager(alloc), .server = undefined };
+        errdefer self.auth.store.deinit();
+        errdefer self.auth.policy_store.deinit();
+        try bindTestAuthManager(alloc, &self.auth);
+        errdefer self.auth.manager.deinit();
+        self.server = ApiHttpServer.init(alloc, .{ .auth_enabled = true, .deployment_mode = .standalone, .user_manager = &self.auth.manager }, self.status.iface(), reads, null);
+        errdefer self.server.deinit();
+        errdefer self.freeHeaders();
+        var permission = try usermgr.Permission.initOwned(alloc, .table, "docs", .read);
+        defer permission.deinit(alloc);
+        for (tenants, 0..) |tenant, i| {
+            var user = try self.auth.manager.createUser(tenant, tenant, &.{permission});
+            defer user.deinit(alloc);
+            const restriction = try std.fmt.allocPrint(alloc, "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
+            defer alloc.free(restriction);
+            try self.auth.manager.setRowFilter(tenant, "docs", restriction);
+            var key = try self.auth.manager.createApiKey(tenant, "recovery", &.{permission}, &.{}, null);
+            defer key.deinit(alloc);
+            self.headers[i] = try std.fmt.allocPrint(alloc, "ApiKey {s}", .{key.encoded});
+        }
+    }
+
+    fn freeHeaders(self: *@This()) void {
+        for (self.headers) |header| if (header) |value| std.testing.allocator.free(value);
+    }
+
+    pub fn deinit(self: *@This()) void {
+        self.freeHeaders();
+        self.server.deinit();
+        self.auth.manager.deinit();
+        self.auth.policy_store.deinit();
+        self.auth.store.deinit();
+    }
+
+    pub fn checkStorageBusy(self: *@This(), id: []const u8, query: []const u8) !void {
+        const alloc = std.testing.allocator;
+        var handler = AntflyApiHandler{ .api_server = &self.server };
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}{s}", .{ id, query });
+        defer alloc.free(url);
+        var request = try httpx.Request.init(alloc, .GET, url);
+        defer request.deinit();
+        try request.headers.append("authorization", self.headers[0].?);
+        var ctx = httpx.Context.init(alloc, undefined, &request);
+        defer ctx.deinit();
+        var result = try handler.lookupKey(&ctx, "docs", id, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u16, 503), result.status.code);
+        try std.testing.expectEqualStrings(public_table_http.storage_read_temporarily_unavailable_body, result.body.?);
+        try std.testing.expectEqualStrings("1", result.header("Retry-After").?);
+    }
+
+    pub fn check(self: *@This(), query: []const u8, expect_unavailable: bool) !void {
+        return self.checkPolicy(query, expect_unavailable, true);
+    }
+
+    pub fn setEastVisible(self: *@This(), visible: bool) !void {
+        const policy = if (visible) "{\"term\":{\"tenant\":\"east\"}}" else "{\"term\":{\"tenant\":\"unassigned\"}}";
+        try self.auth.manager.setRowFilter("east", "docs", policy);
+    }
+
+    pub fn checkPolicy(self: *@This(), query: []const u8, expect_unavailable: bool, east_visible: bool) !void {
+        return self.checkPrimary(query, expect_unavailable, east_visible, false);
+    }
+
+    pub fn checkPrimary(self: *@This(), query: []const u8, expect_unavailable: bool, east_visible: bool, restored: bool) !void {
+        const alloc = std.testing.allocator;
+        var handler = AntflyApiHandler{ .api_server = &self.server };
+        const own_keys: [2][]const u8 = if (restored) .{ "other", "last" } else .{ "last", "other" };
+        for (tenants, own_keys, 0..) |tenant, own, i| {
+            for ([_][]const u8{ "last", "other", "absent" }) |id| {
+                const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}{s}", .{ id, query });
+                defer alloc.free(url);
+                var request = try httpx.Request.init(alloc, .GET, url);
+                defer request.deinit();
+                try request.headers.append("authorization", self.headers[i].?);
+                var ctx = httpx.Context.init(alloc, undefined, &request);
+                defer ctx.deinit();
+                var result = try handler.lookupKey(&ctx, "docs", id, .{});
+                defer result.deinit();
+                if (expect_unavailable) {
+                    try std.testing.expectEqual(@as(u16, 503), result.status.code);
+                    try std.testing.expectEqualStrings("group leader unavailable", result.body.?);
+                    continue;
+                }
+                if (std.mem.eql(u8, own, id) and (i != 0 or east_visible)) {
+                    try std.testing.expectEqual(@as(u16, 200), result.status.code);
+                    var row = try std.json.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
+                    defer row.deinit();
+                    try std.testing.expectEqualStrings(tenant, row.value.tenant);
+                    if (restored or std.mem.eql(u8, id, "last")) try std.testing.expectEqualStrings(if (restored) "restored" else "ack", row.value.title orelse return error.MissingAcknowledgedContents);
+                } else {
+                    try std.testing.expectEqual(@as(u16, 404), result.status.code);
+                    try std.testing.expectEqualStrings("not found", result.body.?);
+                }
             }
         }
     }
-}
+};
 
 test "httpx antfly routes require auth and enforce admin middleware" {
     const alloc = std.testing.allocator;
@@ -25819,6 +25913,21 @@ test "native memory HTTP and MCP share persistent storage and private provenance
     defer accepted.deinit();
     if (accepted.status.code != 200) std.debug.print("memory HTTP: {s}\n", .{accepted.body orelse ""});
     try std.testing.expectEqual(@as(u16, 200), accepted.status.code);
+    for ([_][]const u8{ "lifecycle=disputed", "typo=disputed", "lifecycle=active&lifecycle=disputed" }, 0..) |query, index| {
+        const list_url = try std.fmt.allocPrint(a, "{s}/memory/v1/spaces/team/memories?{s}", .{ base, query });
+        defer a.free(list_url);
+        var listed = try requestWithRetry(&client, threaded.io(), .GET, list_url, "", &.{}, 20);
+        defer listed.deinit();
+        try std.testing.expectEqual(@as(u16, if (index == 0) 200 else 400), listed.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, listed.body.?, "Terraform") == null);
+    }
+    var screened = try requestWithRetry(&client, threaded.io(), .POST, url,
+        \\{"evidence":[{"id":"sensitive-note","source_id":"note","source_version":"1","text":"password=synthetic-fixture"}]}
+    , &.{ .{ "content-type", "application/json" }, .{ "idempotency-key", "reject-batch" } }, 20);
+    defer screened.deinit();
+    try std.testing.expectEqual(@as(u16, 400), screened.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, screened.body.?, "sensitive-note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, screened.body.?, "synthetic-fixture") == null);
     const feed_url = try std.fmt.allocPrint(a, "{s}/memory/v1/spaces/team/changes?start=beginning&limit=16", .{base});
     defer a.free(feed_url);
     var feed = try requestWithRetry(&client, threaded.io(), .GET, feed_url, "", &.{}, 20);
@@ -28078,7 +28187,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         const body = try std.json.Stringify.valueAlloc(a, .{ .request = .{
             .model = case.selector,
             .audio = "AAAA",
-            .audio_options = .{ .timestamps = false, .diarization = false },
+            .audio_options = .{ .timestamps = false, .diarization = .{} },
         } }, .{});
         defer a.free(body);
         request.body = body;
@@ -28096,7 +28205,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         try std.testing.expectEqualStrings(case.backend, effective.object.get("model").?.string);
         const options = effective.object.get("audio_options").?.object;
         try std.testing.expect(!options.get("timestamps").?.bool);
-        try std.testing.expect(!options.get("diarization").?.bool);
+        try std.testing.expect(options.get("diarization").? == .object);
         if (case.language) try std.testing.expectEqualStrings("fr", options.get("language").?.string);
         try server.scheduleDocumentsOnce();
         const expected = index + 2;

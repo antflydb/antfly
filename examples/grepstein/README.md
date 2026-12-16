@@ -272,6 +272,60 @@ run at the coordinator through its default endpoint or `--inference-url`.
 The existing 4B profile remains the default until the accuracy and throughput
 comparison passes on the same pages.
 
+For a reproducible local comparison, `lightonocr-coordinator.example.json`
+pins the four reader revisions tested with v0.3.10. Run the coordinator
+from the directory containing `models/` and serve the pinned models on a
+separate local process at `http://127.0.0.1:18971/ai/v1`. The E2B verifier
+and E4B fallback share a model family and can make correlated errors.
+Check the replacement against the original image before promotion.
+
+Save the single-image coordinator response from `/ai/v1/read` privately.
+Check the image digest, reader identities, events and expected literals.
+For a known flat HTML table, supply both dimensions including header rows.
+
+```sh
+python3 check_ocr_pilot.py page.png response.json \
+  --require EFTA00006821 --rows 64 --columns 10
+```
+
+This example checks a specific call-detail page. Its footer and all 64 rows
+can survive even when the reader drops redacted cells and shifts the values.
+The dimension check expects one table with explicit cell tags and no merged
+cells. Omit both dimensions for a text page. Compare the reported definition
+and runtime with the intended deployment and inspect cell values separately.
+A successful check alone does not qualify a backfill.
+
+Screen saved image responses from older standalone or composed readers with
+`python3 check_ocr_pilot.py --audit responses/*.json`. It prints one JSON line
+per suspect page with the filename, zero-based position in the response array
+and reason. Unreadable JSON or an invalid batch is flagged at file level.
+Exit code 1 means review is needed. Match positions to the original
+request before planning any repair. Complex tables, merged cells, omitted HTML
+end tags and genuinely blank pages also require review. Consistently missing
+columns can escape detection without known dimensions. The audit neither
+contacts the server nor schedules repairs.
+
+OCR also requires Markdown rows to match the header width. Preserve blank
+cells explicitly and escape literal pipes. A short or surplus row is unresolved
+even if generation stopped normally. The offline audit checks flat Markdown
+tables as well as HTML.
+
+For verifier qualification, save the candidate and independent verifier
+responses for the **same image or crop**. Run the following offline, repeating
+`--compare` for each matched pair.
+
+```sh
+python3 check_ocr_pilot.py --compare accurate.json verifier.json
+```
+
+The counts distinguish exact text after trimming, identical words with matching
+or different cell layouts, changed words and cases needing manual review.
+Incomplete pages, malformed tables and mismatched source hashes when both
+are present count as needing review, even for identical text. The comparison
+is diagnostic. Inspect originals and record the model revisions
+and source hashes separately. Equal words can still hide shifted values. The
+runtime still requires exact text and the existing source and structure checks.
+
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
 boundary. The synthetic probe does not establish corpus coverage.

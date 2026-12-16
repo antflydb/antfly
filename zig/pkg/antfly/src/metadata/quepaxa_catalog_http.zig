@@ -1391,6 +1391,7 @@ fn AdapterFor(comptime Group: type) type {
                 .restore_coordinator_ack,
                 => return retryUnapplied(&session, request, submitBackupRestore, .{ a, request, input }),
                 .native_memory_create => |create| return retryUnapplied(&session, request, operations.createNativeMemory, .{ a, request, create }),
+                .native_memory_drop => |drop| return retryUnapplied(&session, request, operations.dropNativeMemory, .{ a, request, drop }),
                 .mutate => |mutation| {
                     if (!supportsOrdinaryCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, mutateOrdinaryCatalog, .{ a, request, mutation });
@@ -1929,6 +1930,7 @@ fn AdapterFor(comptime Group: type) type {
                     .metadata_epoch = index,
                     .table_topology_protocol_version = Catalog.table_topology_version,
                     .runtime_status_protocol_ready_version = runtime_status_protocol.current_record_version,
+                    .runtime_status_graph_relation_drops_supported = true,
                     .metrics = .{},
                 },
             };

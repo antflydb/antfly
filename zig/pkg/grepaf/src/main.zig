@@ -18,6 +18,7 @@ const grep = @import("grepaf");
 const help =
     \\Usage: grepaf [OPTIONS] PATTERN [PATH ...]
     \\       grepaf --ask QUESTION --model MODEL [OPTIONS] [PATH ...]
+    \\       grepaf --source NAME --ask QUESTION [--answer] [--allow-live]
     \\       grepaf workspace serve [DISCOVERY OPTIONS] [PATH ...]
     \\
     \\Native local-file grep and decision-based source search. No index required.
@@ -61,15 +62,18 @@ const help =
     \\      --engine ENGINE       default, pcre2, auto
     \\  -z, --search-zip           Native streaming compressed-file search
     \\      --dictionary PATH     Brotli/LZ4/Zstandard external dictionary
-    \\      --source-endpoint URL Discover sources from an ordinary Antfly catalog table
-    \\      --source-table TABLE  Catalog table (default: antfly_sources)
+    \\      --url URL Discover sources from an ordinary Antfly catalog table
+    \\      --catalog-table TABLE  Catalog table (default: antfly_sources)
     \\      --artifact NAME       Select a source text/artifact stream (repeatable)
     \\      --all-artifacts       Search every configured text/artifact stream
     \\      --source-principal ID Additional local reader identity (repeatable)
-    \\      --source-catalog FILE Portable source profile (no Cloud dependency)
-    \\      --source-list        List catalog source IDs, aliases and status (also --json)
+    \\      --catalog FILE Portable source profile
+    \\      sources                 List connected sources (also --json)
+    \\      doctor                  Check the connection and source readiness
+    \\      --search TEXT        Ranked top results from selected sources (requires a source service)
+    \\      --allow-live         Consent to send this query to selected live providers
     \\      --source NAME        Select by alias/ID (repeatable); use --source all for every source
-    \\      --cloud-cli PATH     Cloud CLI executable (default antfly-cloud)
+    \\      --profile NAME          Select an Antfly connection profile
     \\      --table-config PATH  Versioned Antfly table connection JSON
     \\      --table NAME         Select a configured table (repeatable)
     \\      --table-filter JSON  Server-side structured filter
@@ -93,6 +97,10 @@ const help =
     \\      --debug / --trace      Search/discovery diagnostics
     \\
     \\      --ask QUESTION        Judge source regions using Antfly decisions
+    \\      --ask Q --allow-live  Judge ranked source results at the source service
+    \\      --decider NAME       Named source decision model
+    \\      --generator NAME     Named source answer generator
+    \\      --answer              Generate a cited answer for --ask using ranked source evidence
     \\      --decision-context shared-v1  Share context with supporting Decision APIs
     \\      --backend local       In-process native libantfly inference
     \\      --library PATH        Native inference shared library
@@ -130,7 +138,7 @@ const help =
     \\Exit: 0 matches, 1 no matches, 2 errors/incomplete search.
     \\ask QUERY uses jevgrep-style option meanings: -n result files, -T file
     \\threshold, -t region threshold, -f policy, -b broad, -q suppress progress.
-    \\auth, doctor, skill, files, and cache clear provide setup and inspection.
+    \\auth, decision-doctor, skill, files, and cache clear provide setup and inspection.
     \\Line and region probabilities have distinct scopes in semantic output.
     \\
 ;
@@ -143,7 +151,12 @@ pub fn runMain(init: std.process.Init) u8 {
     return run(init) catch |err| {
         if (err != error.BrokenPipe) {
             std.debug.print("grepaf: {s} (see --help)\n", .{@errorName(err)});
-            if (err == error.ReservedSourceSelectorAll) std.debug.print("The catalog contains a source named 'all'. Use --source-list to inspect its identifiers, or rename it before using --source all.\n", .{});
+            if (err == error.AnswerRequiresAsk) std.debug.print("Use --source NAME --ask QUESTION --answer.\n", .{});
+            if (err == error.GeneratorRequiresAnswer) std.debug.print("Use --generator with --ask QUESTION --answer.\n", .{});
+            if (err == error.LiveSourceRequiresRankedSearch) std.debug.print("Use --search for ranked results from a live source.\n", .{});
+            if (err == error.LiveSearchRequiresAllowLive) std.debug.print("Pass --allow-live to share this query with the listed providers.\n", .{});
+            if (err == error.SourceServiceRequired) std.debug.print("Configure sources_url in your profile or set ANTFLY_SOURCES_URL and ANTFLY_SOURCES_TOKEN.\n", .{});
+            if (err == error.ReservedSourceSelectorAll) std.debug.print("The catalog contains a source named 'all'. Use sources to inspect its identifiers, or rename it before using --source all.\n", .{});
             if (err == error.JevRequiresAntflyGateway) std.debug.print("Configure Jev as an Antfly gateway decider; use --provider antfly --model deciders/NAME.\n", .{});
             if (err == error.UseEnvironmentCredential) std.debug.print("Export OPENAI_API_KEY, ANTFLY_API_KEY, or GREPAF_TOKEN; auth saves a profile without tokens.\n", .{});
         }
@@ -174,7 +187,7 @@ fn run(init: std.process.Init) !u8 {
         try setup.installSkill(persistent, init.io, init.environ_map, args.items[1..]);
         return 0;
     }
-    const doctor = args.items.len > 0 and std.mem.eql(u8, args.items[0], "doctor");
+    const doctor = args.items.len > 0 and std.mem.eql(u8, args.items[0], "decision-doctor");
     if (doctor) {
         _ = args.orderedRemove(0);
         try args.insertSlice(a, 0, &.{ "--ask", "The target contains the word synthetic" });
@@ -207,6 +220,7 @@ fn run(init: std.process.Init) !u8 {
             var lines = std.mem.splitScalar(u8, bytes, '\n');
             while (lines.next()) |raw| {
                 const line = std.mem.trim(u8, raw, " \t\r");
+                if (std.mem.eql(u8, line, "--allow-live")) return error.LiveConsentRequiresCommandLine;
                 if (line.len > 0 and line[0] != '#') try configured.append(a, line);
             }
         }
@@ -217,20 +231,21 @@ fn run(init: std.process.Init) !u8 {
     } else try configured.appendSlice(a, args.items);
     try o.parse(a, configured.items);
     if (workspace_service and o.indexed()) return error.UnsupportedIndexedWorkspace;
-    var cloud_session: ?grep.cloud.Session = null;
-    defer if (cloud_session) |*session| session.deinit();
+    var source_session: ?grep.connection.Session = null;
+    defer if (source_session) |*session| session.deinit();
     const catalog_output = grep.catalog.Output.fromOptions(&o);
     if (o.sourced() and !o.help and !o.version and o.generate == null and !o.pcre2_version) {
         const discovered = if (o.source_catalog) |path|
             try grep.catalog.loadOutput(persistent, init.io, path, catalog_output)
-        else if (o.source_endpoint) |endpoint|
-            try grep.catalog.discoverOutput(persistent, init.io, endpoint, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, null, catalog_output)
-        else cloud: {
-            cloud_session = try grep.cloud.Session.init(a, init.io, o.cloud_cli orelse "antfly-cloud");
-            const session = &cloud_session.?;
-            o.cloud_session = session;
-            o.table_token = session.token();
-            break :cloud try session.discoverOutput(persistent, o.timeout_ms, catalog_output);
+        else remote: {
+            const profile = try grep.connection.resolve(persistent, a, init.io, init.environ_map, &o);
+            if (try grep.federation.run(persistent, init.io, init.environ_map, profile, &o)) |status| return status;
+            source_session = try grep.connection.Session.init(a, init.io, profile, o.table_token);
+            const session = &source_session.?;
+            const discovered_page = try grep.catalog.discoverOutput(persistent, init.io, profile.url, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, session, catalog_output);
+            if (session.token().len > 0) o.table_token = session.token();
+            if (session.fenced() or profile.credential_command.len > 0) o.source_session = session;
+            break :remote discovered_page;
         };
         if (o.source_list) {
             try std.Io.File.stdout().writeStreamingAll(init.io, discovered);

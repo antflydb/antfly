@@ -1834,6 +1834,8 @@ pub const ReconcileState = enum(u32) {
 /// A staged request requires a successful publication callback before any
 /// mutation. Older owners reject this request version before inspecting it.
 pub const staged_reconcile_version = abi_version ^ 0x4000_0000;
+/// A shared inspection must never fall through to ordinary configuration.
+pub const inspect_reconcile_version = abi_version ^ 0x2000_0000;
 
 pub const ReconcileRequest = extern struct {
     version: u32 = abi_version,

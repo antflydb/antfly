@@ -14,12 +14,12 @@ order: 3
 
 ## The Result
 
-Each document you write is chunked and embedded for search, and GLiNER extracts the components it mentions and how they relate. Mentions of the same name in different documents resolve to one entity, so one query reaches from an entity to every related entity and section:
+Each document you write is chunked and embedded for search, and GLiNER extracts the components it mentions and how they relate. Mentions of the same name in different documents resolve to one entity, so one query reaches from an entity to every related entity and section, and each relation names the section that states it:
 
 ```json
 {"key": "entity/backup_service", "table": "entities", "depth": 1,
  "document": {"canonical_name": "backup service", "entity_type": "component"},
- "path_edges": [{"type": "depends_on", "weight": 0.985,
+ "path_edges": [{"type": "depends_on", "weight": 0.985, "owner_document": "backups",
    "from": {"key": "entity/storage_engine", "table": "entities"},
    "to": {"key": "entity/backup_service", "table": "entities"}, "direction": "in"}]}
 ```
@@ -53,7 +53,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/entities \
 
 ### 2. Create the Docs Table
 
-`chunk_vectors` chunks and embeds each `body` for semantic search. `knowledge` is a graph index: an `extractor` produces entities and relations per document, `source` turns each relation into an edge, and the resolver gives every mention a key such as `entity/storage_engine`, adding a `mentions` edge from the document to it.
+`chunk_vectors` chunks and embeds each `body` for semantic search. `knowledge` is a graph index: an `extractor` produces entities and relations per document, `source` turns each relation into an edge, and the resolver gives every mention a key such as `entity/storage_engine`, adding a `mentions` edge from the document to it. `edge_id` ties each relation edge to the document that produced it, so results name that document as the edge's `owner_document`.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/docs \
@@ -89,7 +89,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/docs \
       "source": {
         "artifact": "relations", "path": "$.relations[*]",
         "format": "extraction_relation", "mention_edge_type": "mentions",
-        "edge": {"type": "{{ _item.type }}", "weight": "{{ _item.score }}"}
+        "edge": {"type": "{{ _item.type }}", "weight": "{{ _item.score }}", "edge_id": "{{ _doc.key }}"}
       },
       "edge_types": [{"name": "mentions"}, {"name": "depends_on"}, {"name": "implements"}, {"name": "owns"}],
       "resolvers": [{
@@ -122,6 +122,14 @@ antfly index wait --table docs --index knowledge --until complete --timeout 10m
 ```
 
 On an Apple silicon laptop both waits return in under 30 seconds for these three documents. The `entities` table now holds one document per entity, such as `{"canonical_name": "Raft", "entity_type": "protocol"}`.
+
+Check `status.dropped_relations` on `GET /db/v1/tables/docs/indexes/knowledge` to see which relations the graph skipped. Readiness tells you whether indexing has caught up. A ready index can still have skipped relations.
+
+- `unmatched` means an endpoint had no matching entity or usable document reference.
+- `ambiguous` means the same text appeared more than once and the endpoint's `start` and `end` did not identify exactly one mention. Provide an `entity_index` or an exact span in the same units as the entity.
+- `unresolved` means a mention matched but lacked a canonical key. Resolver replay can add this edge later.
+
+Each render counts a skipped relation once, at the first endpoint that failed. These counters accumulate while each shard's index is open and reset when it reopens. Replaying a document can count the same skip again. Reprocess existing artifacts to recover edges that were skipped before span matching was available.
 
 ### 5. Search, Then Walk the Graph
 
@@ -160,9 +168,151 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/docs/query \
 }'
 ```
 
-The result is `entity/backup_service` over a `depends_on` edge, plus the `storage` and `backups` sections over `mentions` edges.
+The result is `entity/backup_service` over a `depends_on` edge whose `owner_document` is `backups`, the section that states the dependency, plus the `storage` and `backups` sections over `mentions` edges.
+
+### Audit the source documents behind a relationship
+
+For a one-hop traversal, set `include_paths` to true and `deduplicate_nodes` to false. This keeps separate paths when two documents connect the same entities.
+
+```json
+{
+  "limit": 0,
+  "graph_queries": {
+    "evidence": {
+      "index": "knowledge",
+      "traverse": {
+        "start": {"identities": [{"table": "entities", "key": "entity/storage_engine"}]},
+        "direction": "out", "max_depth": 1,
+        "deduplicate_nodes": false, "include_paths": true, "limit": 100
+      }
+    }
+  }
+}
+```
+
+Read `path_edges[0]` on each returned node for its type, weight, edge ID, and owner document. Check `stats.truncated` before counting sources. A traversal is bounded by its result and work limits.
+
+### Write cross-table edges directly
+
+For a graph index named `links` on `tasks` with an `assigned` edge type, send this batch to `POST /db/v1/tables/tasks/batch`.
+
+```json
+{
+  "inserts": {
+    "task/paint": {
+      "title": "Order paint",
+      "_edges": {
+        "links": {
+          "assigned": [
+            {"target": {"table": "people", "key": "person/ada"}, "edge_id": "assignee"}
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+A string target such as `"target": "person/ada"` refers to a key in `tasks` by default. For a string target, you can specify the destination table in `target_table` or `metadata.target_table`. Choose one form per edge. Edge objects accept only `target`, `target_table`, `edge_id`, `weight`, and `metadata`. Put custom fields inside `metadata`. Antfly stores the table in the edge metadata and rejects duplicate routing declarations.
+
+To find Ada's tasks, query the `links` index on `tasks` with `"direction": "in"` and `"start": {"identities": [{"table": "people", "key": "person/ada"}]}`. This excludes assignments to the same key in `tasks`. If an earlier version ignored a top-level `target_table`, rewrite those edges with the intended destination.
+
+## Choose how mentions match entities
+
+Choose a resolver before creating the docs table. The following examples change `indexes.knowledge.resolvers[0]` in step 2. Keep the other properties unless the example replaces them.
+
+### Exact keys and aliases
+
+Step 2 uses `"key_template": "entity/{{ slug _entity.text }}"`. Without a `scorer`, the resolver looks up the rendered key. An existing key yields `match`. A new key creates an entity. Mentions of the same name share one node across types. Its `labels` collect the observed types while its original `entity_type` and any curated canonical name stay intact.
+
+For a known abbreviation, add `aliases` to redirect a rendered key without a scorer.
+
+```json
+{"aliases": [{"key": "entity/afb", "target": "entity/afb_format"}]}
+```
+
+### Separate names by label
+
+If a component and a protocol can share a name, replace `key_template` so that “Relay” becomes `component/relay` or `protocol/relay`.
+
+```json
+{"key_template": "{{ lower _entity.label }}/{{ slug _entity.text }}"}
+```
+
+To route only certain mentions to a resolver, set its `labels` to a list such as `["component", "protocol"]`. Give sibling resolvers for the same source artifact disjoint label lists. A resolver with an empty list handles unclaimed labels.
+
+### Score spelling variants
+
+To compare “Relay” with “Relai”, add these properties to the original name-based resolver in step 2.
+
+```json
+{
+  "candidate_search": "prefix",
+  "candidate_key_prefix": "entity/",
+  "candidate_limit": 32,
+  "type_must_match": true,
+  "scorer": {
+    "comparisons": [{
+      "name": "name", "left": "m.text", "right": "c.canonical_name",
+      "levels": [
+        {"when": "exact", "weight": 8},
+        {"when": "jaro_winkler > 0.85", "weight": 1},
+        {"else": true, "weight": -8}
+      ]
+    }],
+    "combine": {"bias": 0},
+    "decision": {"match": 0.95, "review": 0.6}
+  }
+}
+```
+
+The scorer compares each mention with up to 32 candidates. An exact name clears the match threshold. A similar name scoring weight 1 has probability about 0.73 and goes to review. Tune these example weights on labeled pairs before relying on automatic merges.
+
+With a scorer, `exact_key` checks the rendered key alone. `prefix` searches a bounded set under a shared key prefix. End `candidate_key_prefix` with `/`. The key template and all alias keys and targets must start with that prefix.
+
+For vector search, create a dense index over `canonical_name` on the destination table. Set `candidate_search` to `ann` and `candidate_ann_index` to the index name. Set `name_embedding` to the name of the embedding artifact used by that index and `name_embedding_dims` to its vector dimension. For a shorthand index with no separate artifact name, use the index name for both lookups. A model ID alone won't select the configured embedder.
+
+The default `type_must_match: true` filters scored candidates. Use a label in the key template when new keys also need to stay separate by type.
+
+### Ask a model about uncertain pairs
+
+Add `adjudicate` alongside the preceding `scorer` after configuring a decision model that returns choice probabilities. The model sees only the highest-scoring candidate, and only if its score falls in the review band. Clear matches and nonmatches skip this step.
+
+```json
+{
+  "adjudicate": {
+    "decider": {"provider": "antfly", "model": "convaiinnovations/laya"},
+    "template": "A: {{m.text}}\nB: {{c.canonical_name}}",
+    "question": {
+      "type": "choice", "name": "same",
+      "instructions": "Do these names identify the same entity?",
+      "choices": [{"value": "same"}, {"value": "different"}]
+    },
+    "accept": {"choice": "same", "min_probability": 0.9},
+    "reject": {"choice": "different", "min_probability": 0.9},
+    "on_failure": "review",
+    "max_pairs": 32, "max_input_bytes": 16384,
+    "timeout_ms": 10000, "budget_ms": 10000
+  }
+}
+```
+
+With this policy, a confident “same” links the mention and a confident “different” creates a new identity. A model failure or a choice below 0.9 leaves the pair for review.
+
+### Review a mention or correct an entity
+
+List pending mentions with `GET /db/v1/tables/docs/resolvers/entities/reviews`. Pass each non-null `next_cursor` as `cursor`, even after an empty page. Stop when `next_cursor` is `null`. To link just the “Relai” mention to “Relay”, send `{"decision":"match","key":"entity/relay"}` to `POST /db/v1/tables/docs/resolvers/entities/reviews/{id}` with the URL-encoded review ID. If the review is stale, fetch the current list before deciding again.
+
+For entity-wide corrections, append `:merge`, `:unmerge`, `:suppress` or `:unsuppress` to `POST /db/v1/tables/entities/entities/{key}`. URL-encode the entity key, including any slashes. Inspect redirects and suppressions with `GET /db/v1/tables/docs/resolvers/entities/redirects` and `GET /db/v1/tables/docs/resolvers/entities/suppressions`.
 
 ## Multiple Seeds and Permissions
+
+For all directions (`in`, `out` and `both`), `start.keys` selects documents in
+the queried table. To start from a resolved entity in another table, pass
+`start.identities` with its `table` and `key`. Cross-table results use the
+logical table name, so you can reuse that pair in the next traversal.
+A graph validation error can include the operation name and a JSON pointer
+such as `/graph_queries/neighbors/traverse/fields`.
 
 With `include_paths: true`, traversal keeps a separate visited set for each
 start node. For seeds `a` and `b` on `a -> b -> c`, one request can return both
@@ -186,9 +336,79 @@ string arrays. Query-string predicates use the same full-text index and analyzer
 as ordinary retrieval, so the permission fields must be indexed for that form.
 Authenticated row permissions continue to intersect with the node filter.
 
+## Extract relations per sentence
+
+Add `units` to the extractor producer’s `config` alongside its model and
+schema. The following example removes a literal speaker prefix, then keeps
+sentences whose probability for `yes` is at least 0.4, even if the top choice
+is `no`.
+
+```json
+{
+  "units": {
+    "split": "sentence",
+    "strip_prefix": "Chair:",
+    "gate": {
+      "model": "fastino/GLiNER2.5-Decide",
+      "question": {
+        "type": "choice", "name": "vote",
+        "instructions": "Does this sentence record a vote?",
+        "choices": [{"value": "yes"}, {"value": "no"}]
+      },
+      "value": "yes",
+      "min_probability": 0.4
+    }
+  }
+}
+```
+
+Omit the gate to extract every unit. Use `line` for newline-delimited input.
+Sentence splitting also breaks after a period, question mark or exclamation
+point followed by whitespace. Use lines for text with frequent abbreviations.
+This mode produces entities and relations. Each carries `unit_start` and
+`unit_end` in UTF-8 bytes of the original field or rendered template, after
+trimming and prefix removal. Entity spans use that same coordinate system.
+The end offset is exclusive.
+
+## Review ambiguous names
+
+With `candidate_search` set to `ann`, add
+`"blocking": {"index": "names", "field": "surname"}` to the resolver’s
+`scorer` to supplement vector search with a full-text match on an indexed
+field. Each search can return up to `candidate_limit` documents. The resolver
+combines the results by key before scoring. This requires a candidate source
+that supports text search.
+
+When distinct canonical destinations share the top match probability,
+the resolver returns `review` with the document references in `alternatives`.
+Set `scorer.decision.ambiguity_margin` to include nearby probabilities.
+For example, `0.02` includes candidates within two percentage points of the
+winner. The default is zero. The review queue lists alternatives in descending
+probability order. Aliases of the same survivor count once, at their highest
+probability. Ties use table and key order.
+
+## Recreate an index with a different resolver namespace
+
+Dropping a graph index retires its resolver and retains its table, key
+template and merges. Reusing the name with a different destination table
+or key template can return HTTP 409. Inspect the retained resolver with
+`GET /db/v1/tables/fr-docs/resolvers`. Reuse its settings or choose a new
+resolver name to preserve the old namespace.
+
+To migrate the retired resolver, first save any merge decisions you need.
+**The following request discards existing merges.** Send it before creating
+the replacement index, then use the same table and template in that index.
+
+```http
+POST /db/v1/tables/fr-docs/resolvers/entities:namespace
+Content-Type: application/json
+
+{"table":"fr-ents","key_template":"{{ lower _entity.label }}/{{ slug _entity.text }}","reset_merges":true}
+```
+
 ## Tradeoffs
 
-The extraction schema decides what the graph can answer. GLiNER only finds the entity labels and relation types you list, so name the things your readers ask about ("component", "protocol") rather than generic labels, and keep relation types few and specific. `min_confidence` trades recall for precision: below about 0.5, weak mentions mint entities that connect unrelated sections. The resolver keys entities by name alone, so "the storage engine" in two documents becomes one node, but two different things with the same name also merge. The embedder and the extractor share Antfly Inference's memory, so extraction can wait while chunks are embedded; the graph lags the vector index during a large ingest.
+The extraction schema decides what the graph can answer. GLiNER only finds the entity labels and relation types you list, so name the things your readers ask about ("component", "protocol") rather than generic labels, and keep relation types few and specific. `min_confidence` trades recall for precision: below about 0.5, weak mentions mint entities that connect unrelated sections. This example keys entities by name alone, so "the storage engine" in two documents becomes one node, but two different things with the same name also merge. With `edge_id` set to the document key, a relation stated in two sections is two edges, each with its own `owner_document`; without `edge_id` they merge into one edge that names no section. "Graph Sources and Edge Ownership" in [Artifact-Backed Indexes](/docs/guides/artifact-indexes) covers the choice. The embedder and the extractor share Antfly Inference's memory, so extraction can wait while chunks are embedded; the graph lags the vector index during a large ingest.
 
 ## Use Agent Skills
 
@@ -206,3 +426,20 @@ Then prompt it with the outcome, for example "build a knowledge graph of the com
 - The [antfly-docs-knowledge-base example](https://github.com/antflydb/antfly/tree/main/examples/antfly-docs-knowledge-base) builds the same graph over Antfly's own docs, on embedded Antfly Lite or a server.
 - [Tree and Graph Navigation](/docs/guides/graph-navigation) to let the retrieval agent walk this graph when it answers a question.
 - [Artifact-Backed Indexes](/docs/guides/artifact-indexes) for edge metadata, temporal filters, and path queries over the same index.
+
+### Inspect a document's resolved mentions
+
+For a resolver with `resolution_artifact` set to `people_res`, request
+`GET /db/v1/tables/notes/documents/note-1/artifacts/people_res`.
+The `resolution.entities` array contains one record per resolved mention,
+including `local_id`, `decision`, `confidence`, and `doc_ref` with the
+destination table and key. Check the decision before treating a reference
+as an accepted match. The response also reports `resolution.skipped_mentions`.
+With `?detail=raw`, `manifest_json` contains the same resolution as a JSON
+string. Use the configured name directly, without constructing internal
+per-mention keys.
+
+To refresh a range, send `{"limit":10}` to
+`POST /db/v1/tables/notes/artifacts/people_res/reprocess`.
+This refreshes the source artifact, so other consumers of that source can
+also run. Follow the normal reprocess continuation for larger tables.

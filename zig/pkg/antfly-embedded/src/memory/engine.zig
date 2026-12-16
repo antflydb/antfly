@@ -141,6 +141,7 @@ pub const TransactionCommitter = struct {
 const transaction = @import("../api/transaction_contract.zig");
 
 pub const Routed = struct {
+    entropy_io: ?std.Io = null,
     table: []const u8,
     reads: reads_mod.TableReadSource,
     writes: writes_mod.TableWriteSource,
@@ -153,10 +154,11 @@ pub const Routed = struct {
     request: @import("../api/operation.zig").RequestContext = .{},
 
     pub fn backend(self: *Routed) service.Backend {
-        return .{ .ptr = self, .random_bytes = if (self.request.fanout_io != null or self.request.deadline_io != null) randomBytes else null, .get = get, .get_metadata = getMetadata, .get_many = getMany, .get_many_metadata = getManyMetadata, .scan = scan, .scan_metadata = scanMetadata, .commit = commit, .resource = if (self.resource_fn != null) resource else null, .neighbors = neighbors, .ensure_vector_index = ensureVectorIndex, .drop_index = dropIndex, .ensure_text_index = ensureTextIndex, .search_assertions = searchAssertions };
+        return .{ .ptr = self, .random_bytes = if (self.entropy_io != null or self.request.fanout_io != null or self.request.deadline_io != null) randomBytes else null, .get = get, .get_metadata = getMetadata, .get_many = getMany, .get_many_metadata = getManyMetadata, .scan = scan, .scan_metadata = scanMetadata, .commit = commit, .resource = if (self.resource_fn != null) resource else null, .neighbors = neighbors, .ensure_vector_index = ensureVectorIndex, .drop_index = dropIndex, .ensure_text_index = ensureTextIndex, .search_assertions = searchAssertions };
     }
     fn randomBytes(ptr: *anyopaque, bytes: []u8) !void {
         const self: *Routed = @ptrCast(@alignCast(ptr));
+        if (self.entropy_io) |io| return @import("antfly_platform").entropy.fill(io, bytes) catch error.MemoryCapabilityUnavailable;
         const borrow = self.request.fanout_io orelse self.request.deadline_io orelse return error.MemoryCapabilityUnavailable;
         var receiver = try borrow.receive();
         @import("antfly_platform").entropy.fill(receiver.io(), bytes) catch return error.MemoryCapabilityUnavailable;

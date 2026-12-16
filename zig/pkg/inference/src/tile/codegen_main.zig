@@ -24,6 +24,8 @@ const std = @import("std");
 const gpu = @import("antfly_tile").gpu;
 const whisper = @import("whisper_logits.zig");
 const gpu_model = @import("antfly_tile").gpu_model;
+const wgsl = @import("antfly_tile").wgsl;
+const fexpr = @import("antfly_tile").fexpr;
 const whisper_model = @import("whisper_model.zig");
 
 const File = struct { path: []const u8, data: []const u8 };
@@ -39,6 +41,33 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/generated/tile_whisper_logits.cu", .data = gpu.renderCuda(whisper.kernel) },
     .{ .path = "src/ops/metal/generated/tile_whisper_model.metal", .data = gpu_model.renderModule(whisper_model.kernels, .metal, "src/tile/whisper_model.zig") },
     .{ .path = "src/ops/cuda/generated/tile_whisper_model.cu", .data = gpu_model.renderModule(whisper_model.kernels, .cuda, "src/tile/whisper_model.zig") },
+    .{ .path = "web/shaders/generated/tile_gemm_f32.wgsl", .data = wgsl.renderGemm(.{ .name = "tile_gemm_f32" }) },
+    .{ .path = "web/shaders/generated/tile_gemm_f32_rows4.wgsl", .data = wgsl.renderGemm(.{ .name = "tile_gemm_f32_rows4", .tile_m = 4, .tile_n = 256, .tile_k = 8, .reg_m = 4, .reg_n = 1 }) },
+    .{ .path = "web/shaders/generated/tile_layer_norm.wgsl", .data = wgsl.renderLayerNorm(.{ .name = "tile_layer_norm", .threads = 256 }) },
+    .{ .path = "web/shaders/generated/tile_rms_norm.wgsl", .data = wgsl.renderRmsNorm(.{ .name = "tile_rms_norm", .threads = 256 }) },
+    .{ .path = "web/shaders/generated/tile_im2col.wgsl", .data = wgsl.renderIm2col("tile_im2col", 256) },
+    .{ .path = "web/shaders/generated/tile_relu.wgsl", .data = wgsl.renderElementwise(.{ .name = "tile_relu", .expr = fexpr.FExpr.maxWith(.acc, .{ .lit = 0 }) }) },
+    .{ .path = "web/shaders/generated/tile_silu.wgsl", .data = wgsl.renderElementwise(.{ .name = "tile_silu", .expr = fexpr.FExpr.siluOf(.acc) }) },
+    .{ .path = "web/shaders/generated/tile_sigmoid.wgsl", .data = wgsl.renderElementwise(.{ .name = "tile_sigmoid", .expr = wgsl.sigmoidOf(.acc) }) },
+    .{ .path = "web/shaders/generated/tile_gelu.wgsl", .data = wgsl.renderElementwise(.{ .name = "tile_gelu", .expr = fexpr.FExpr.geluOf(.acc) }) },
+    .{ .path = "web/shaders/generated/tile_scale.wgsl", .data = wgsl.renderElementwise(.{ .name = "tile_scale", .expr = fexpr.FExpr.times(.acc, fexpr.operand("scale")) }) },
+    .{ .path = "web/shaders/generated/tile_glu_rows.wgsl", .data = wgsl.renderGatedRows("tile_glu_rows", fexpr.FExpr.times(.acc, wgsl.sigmoidOf(.gate))) },
+    .{ .path = "web/shaders/generated/tile_copy.wgsl", .data = wgsl.renderCopy("tile_copy") },
+    .{ .path = "web/shaders/generated/tile_add_layer_norm.wgsl", .data = wgsl.renderAddLayerNorm(.{ .name = "tile_add_layer_norm", .threads = 256 }) },
+    .{ .path = "web/shaders/generated/tile_gated_depthwise_silu.wgsl", .data = wgsl.renderGatedDepthwiseSilu("tile_gated_depthwise_silu") },
+    .{ .path = "web/shaders/generated/tile_conv2d.wgsl", .data = wgsl.renderConv2d("tile_conv2d") },
+    .{ .path = "web/shaders/generated/tile_softmax.wgsl", .data = wgsl.renderRowReduce("tile_softmax", .softmax) },
+    .{ .path = "web/shaders/generated/tile_log_softmax.wgsl", .data = wgsl.renderRowReduce("tile_log_softmax", .log_softmax) },
+    .{ .path = "web/shaders/generated/tile_row_sum.wgsl", .data = wgsl.renderRowReduce("tile_row_sum", .sum) },
+    .{ .path = "web/shaders/generated/tile_row_max.wgsl", .data = wgsl.renderRowReduce("tile_row_max", .max) },
+    .{ .path = "web/shaders/generated/tile_row_mean.wgsl", .data = wgsl.renderRowReduce("tile_row_mean", .mean) },
+    .{ .path = "web/shaders/generated/tile_rope.wgsl", .data = wgsl.renderRope("tile_rope") },
+    .{ .path = "web/shaders/generated/tile_embed.wgsl", .data = wgsl.renderEmbed("tile_embed") },
+    .{ .path = "web/shaders/generated/tile_argmax.wgsl", .data = wgsl.renderArgmax("tile_argmax") },
+    .{ .path = "web/shaders/generated/tile_flash_attention.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention" }) },
+    .{ .path = "web/shaders/generated/tile_flash_attention_decode.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention_decode", .queries = 1, .keys = 64 }) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 64 }) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 128 }) },
 };
 
 /// Generated regions inside hand-maintained files, by family.

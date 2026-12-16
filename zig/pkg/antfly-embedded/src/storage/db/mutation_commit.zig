@@ -4902,7 +4902,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     dag_merge_copy,
                 ) catch |err| {
                     if (opts.prepared_commit_disposition) |d| {
-                        if (d.deferred_source != null) d.source_mutation = snapshot_mutation.retain();
+                        if (d.deferred_source != null) {
+                            d.source_mutation = snapshot_mutation.retain();
+                            if (err == error.VectorPayloadAdmissionPending and !elide_semantic_noop_replay) {
+                                if (profile) |active_profile| active_profile.deferred_source_reservations += 1;
+                            }
+                        }
                     }
                     stage_span.end();
                     return err;

@@ -235,6 +235,7 @@ pub const VTable = struct {
     snapshotLsmMaintenanceStats: *const fn (self: *DB) Outcome(@import("lsm_backend/mod.zig").Backend.MaintenanceStats),
     snapshotLsmOwnerStatsAlloc: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome([]DB.LsmOwnerStats),
     trySnapshotLsmOwnerStatsAlloc: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(?[]DB.LsmOwnerStats),
+    trySnapshotLsmStatus: *const fn (self: *DB) Outcome(?@import("lsm_backend/mod.zig").Backend.Status),
     trySnapshotLsmMaintenanceStats: *const fn (self: *DB) Outcome(?@import("lsm_backend/mod.zig").Backend.MaintenanceStats),
     snapshotLsmWriteStats: *const fn (self: *DB) Outcome(@import("lsm_backend/mod.zig").Backend.WriteStats),
     trySnapshotLsmWriteStats: *const fn (self: *DB) Outcome(?@import("lsm_backend/mod.zig").Backend.WriteStats),
@@ -689,6 +690,7 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 84 adds the committed reprocess acceptance and its write option.
 /// Version 85 includes durable retry diagnostics and extraction receipt publication fencing.
 /// Version 86 carries resumable progress across repair result layouts.
+/// Version 87 adds optional, combined LSM status sampling.
 pub const descriptor_version: u32 = 87;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
