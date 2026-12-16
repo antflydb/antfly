@@ -2576,6 +2576,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .opening_observer = .{ .ptr = self, .sample = openingGroups },
             .ptr = self,
             .strict_read_index_absence = true,
+            .standalone_statement_owner = self.standalone_snapshot_owner,
             .remote_statement_fences_safe = self.read_safety_barrier.vtable.capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
             .supports_sql_range_guards = true,
             .vtable = &.{
@@ -11790,7 +11791,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
             return .{
                 .ptr = retained,
-                .vtable = &.{ .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .release = RoutedRankedRead.close },
+                .vtable = &.{ .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close },
                 .read_revision = native.read_revision,
                 .target_revision = native.target_revision,
                 .identity_generation = native.identity_generation,
@@ -11950,6 +11951,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             errdefer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, values);
             try self.check();
             return values;
+        }
+        fn temporal(raw: *anyopaque, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            const result = try self.native.temporalReduce(a, shards);
+            errdefer a.free(result);
+            try self.check();
+            return result;
         }
         fn search(raw: *anyopaque, a: std.mem.Allocator, lists: []const Read.Stats) !db_types.SearchResult {
             const self: *@This() = @ptrCast(@alignCast(raw));

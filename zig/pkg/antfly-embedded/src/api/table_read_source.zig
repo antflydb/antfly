@@ -298,6 +298,9 @@ pub const TableReadSource = struct {
 
     /// Requires a retained Raft ownership proof, not only a local apply lock.
     remote_statement_fences_safe: bool = false,
+    /// One non-replicated process owns all participating ranges. This
+    /// never authorizes a remote capture or a standby read.
+    standalone_statement_owner: bool = false,
     /// Retained statement snapshots carry durable native range observations.
     /// Callback availability alone does not certify serializable reads.
     supports_sql_range_guards: bool = false,

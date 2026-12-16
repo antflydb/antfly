@@ -694,7 +694,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 86 carries resumable progress across repair result layouts.
 /// Version 87 adds optional, combined LSM status sampling.
 /// Version 90 binds ranked readers to the captured physical key range.
-pub const descriptor_version: u32 = 91;
+/// Version 92 adds temporal reduction to the pinned statement callback table.
+pub const descriptor_version: u32 = 92;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
