@@ -55367,7 +55367,7 @@ pub const DB = struct {
             try self.searchLockedWithExecutionContextRaw(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink);
         errdefer result.deinit();
         const finalize_start = if (dense_profile_sink != null) platform_time.monotonicNs() else 0;
-        if (conditional_source) try self.hydrateFieldProjection(alloc, req, &result);
+        if (conditional_source) try self.hydrateFieldProjection(alloc, req, &result, null);
         if (req.profile and req.value_search_work == null) {
             result.value_search_profile_json = try value_work.profileAlloc(alloc);
         }
@@ -55376,8 +55376,9 @@ pub const DB = struct {
         return result;
     }
 
-    /// Final scalar projection shares one pinned transaction per bounded window.
-    fn hydrateFieldProjection(self: *DB, alloc: Allocator, req: types.SearchRequest, result: *types.SearchResult) !void {
+    /// Statement projections borrow the same primary transaction and schema
+    /// for every window. Legacy callers acquire a read per bounded window.
+    fn hydrateFieldProjection(self: *DB, alloc: Allocator, req: types.SearchRequest, result: *types.SearchResult, pinned: ?PinnedSearchRead) !void {
         const protocol = @import("../../api/field_projection.zig");
         var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
         defer arena.deinit();
@@ -55388,8 +55389,9 @@ pub const DB = struct {
         var public_plan = try @import("document_query.zig").PublicPlan.init(arena.allocator(), db_query_search.searchLookupOptions(req));
         defer public_plan.deinit();
         const operands = try @import("field_projection_source.zig").OperandPlans.init(arena.allocator(), plan);
-        var schema = self.core.acquireSchemaView();
-        defer if (schema) |*view| view.release();
+        var owned_schema = if (pinned == null) self.core.acquireSchemaView() else null;
+        defer if (owned_schema) |*view| view.release();
+        const schema = if (pinned) |read| read.schema else owned_schema;
         var start: usize = 0;
         var metadata_rows: usize = 0;
         var certificate_rows: usize = 0;
@@ -55399,8 +55401,9 @@ pub const DB = struct {
             var window = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
             defer window.deinit();
             const temp = window.allocator();
-            var txn = try self.core.store.beginReadTxn();
-            defer txn.abort();
+            var owned_txn = if (pinned == null) try self.core.store.beginReadTxn() else null;
+            defer if (owned_txn) |*read| read.abort();
+            const txn = if (pinned) |read| read.txn else &owned_txn.?;
             const conditional = @import("../conditional_source.zig");
             var keys: [64][]const u8 = undefined;
             var ids: [64][]const u8 = undefined;
@@ -55421,9 +55424,9 @@ pub const DB = struct {
                 var row_arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
                 defer row_arena.deinit();
                 const a = row_arena.allocator();
-                var row: @import("field_projection_source.zig").Row = .{ .a = a, .txn = &txn, .physical = keys[i], .id = hit.id, .authority = authorities.rows[i], .req = req, .public_plan = &public_plan, .operands = &operands };
+                var row: @import("field_projection_source.zig").Row = .{ .a = a, .txn = txn, .physical = keys[i], .id = hit.id, .authority = authorities.rows[i], .req = req, .public_plan = &public_plan, .operands = &operands };
                 defer row.deinit();
-                if (try source_batch.at(&txn, i, keys[0 .. end - start], ids[0 .. end - start], authorities.rows[0 .. end - start], req, &operands)) |prepared| row.attach(prepared);
+                if (try source_batch.at(txn, i, keys[0 .. end - start], ids[0 .. end - start], authorities.rows[0 .. end - start], req, &operands)) |prepared| row.attach(prepared);
                 const previous = if (hit.computed_json) |bytes| try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) else null;
                 const encoded = try plan.evaluateEncoded(a, alloc, row.source(), previous, protocol.requestLimits(&req));
                 errdefer alloc.free(encoded);
@@ -60653,7 +60656,7 @@ pub const DB = struct {
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
             req.dense != null or (direct == null and req.query != .match_all) or req.doc_filter_bindings.len != 0 or
             req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
-            req.primary_text_index_name != null or req.defer_stored_projection or req.offset != 0) return error.UnsupportedQueryRequest;
+            req.primary_text_index_name != null or req.offset != 0) return error.UnsupportedQueryRequest;
         var shape = req;
         shape.read_mode = .published;
         shape.minimum_revision = null;
@@ -60667,6 +60670,28 @@ pub const DB = struct {
         shape.parsed_filter = null;
         shape.parsed_exclusion = null;
         shape.parsed_filters = null;
+        const project = @import("../../api/field_projection.zig").storageEligible(req);
+        if (project) {
+            shape.field_projection_json = "";
+            shape.field_projection_plan = null;
+            shape.field_projection_transport = false;
+        }
+        // A coordinator can defer projection by requesting the full primary
+        // afterimage from the worker. TextStatement.many reads it from the
+        // same transaction as a projected hit. Keep the actual request intact.
+        if (req.include_all_fields and req.fields.len == 0) shape.include_stored = false;
+        // For a primary text index every hit already represents one source.
+        // There are no child matches to hydrate. beginTextStatement rejects
+        // chunk and artifact indexes before this shape can execute.
+        if (req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and
+            req.hierarchy_grouped_matches and req.return_mode == .parent_with_chunks and !req.hierarchy_match_include_all_fields)
+        {
+            const defaults = types.SearchRequest{};
+            inline for (.{ "return_mode", "hierarchy_omit_implicit_source_ancestor_document", "hierarchy_grouped_matches", "hierarchy_match_include_all_fields", "hierarchy_match_fields", "max_chunks_per_parent" }) |field| {
+                @field(shape, field) = @field(defaults, field);
+            }
+        }
+        if (req.return_mode == .member) shape.return_mode = .parent;
         if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
         const named = if (req.full_text_queries.len == 1) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
@@ -60683,6 +60708,13 @@ pub const DB = struct {
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         const request = reader.request;
         var scoped = request;
+        if (project) {
+            if (reader.schema) |view| {
+                const schema = view.tableSchema();
+                if (schema.external_base_source != null or schema.storage_mode == .relational) return error.UnsupportedQueryRequest;
+            }
+            scoped.include_stored = false;
+        }
         scoped.index_name = reader.source.name;
         scoped.full_text_queries = &.{};
         if (direct == null) scoped.full_text = term;
@@ -60702,6 +60734,7 @@ pub const DB = struct {
         });
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(request);
+        if (project) try self.hydrateFieldProjection(a, request, &result, .{ .txn = &reader.txn, .schema = reader.schema });
         try externalizeSearchResultArtifactIds(a, &result);
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.ranked = platform_time.monotonicNs();
@@ -136754,6 +136787,64 @@ test "published text query pins no readers after admission timeout or cancellati
     }
 }
 
+test "published text query pins public source projection across worker transport" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("published-pinned-projection");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "source_text", .kind = .full_text, .config_json = "{\"field\":\"tenant\"}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "ready", .value = "{\"page\":\"before\",\"tenant\":\"archive\"}" },
+        .{ .key = "foreign", .value = "{\"page\":\"unrelated\",\"tenant\":\"other\"}" },
+    }, .sync_level = .full_index });
+    {
+        const contract = @import("../../api/query_contract.zig");
+        for ([_][]const u8{
+            \\{"full_text_index":"text","full_text_search":{"query":"archive"},"fields":["page"],"filter_query":{"bool":{"filter":[{"term":{"path":"/tenant","value":"archive"}}]}},"limit":1,"consistency":{"mode":"published"}}
+            ,
+            \\{"full_text_index":"source_text","full_text_search":{"query":"archive"},"fields":["page"],"filter_query":{"bool":{"filter":[{"term":{"path":"/tenant","value":"archive"}}]}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":1,"fields":["tenant"]}}},"consistency":{"mode":"published"}}
+        }) |body| {
+            var public = try contract.parsePublicQueryRequest(a, null, "docs", body);
+            defer public.deinit(a);
+            const wire = try @import("../../api/query_execution_contract.zig").encodeQueryRequest(a, public.req);
+            defer a.free(wire);
+            var worker = try contract.parseQueryRequest(a, null, "docs", wire);
+            defer worker.deinit(a);
+            for ([_]types.SearchRequest{ public.req, worker.req }) |execution| {
+                var result = try db.search(a, execution);
+                defer result.deinit();
+                try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+                var response = try contract.encodeQueryResponses(a, "docs", public.req, .{}, result);
+                defer response.deinit(a);
+                var parsed = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+                defer parsed.deinit();
+                const entry = parsed.value.object.get("responses").?.array.items[0].object;
+                const source = entry.get("hits").?.object.get("hits").?.array.items[0].object.get("_source").?.object;
+                try std.testing.expectEqualStrings("before", source.get("page").?.string);
+                try std.testing.expect(!source.contains("tenant"));
+                const proof = entry.get("consistency").?.object;
+                const freshness = entry.get("freshness").?.object;
+                try std.testing.expectEqualStrings("published", proof.get("mode").?.string);
+                try std.testing.expectEqual(proof.get("read_revision").?.integer, freshness.get("target_revision").?.integer);
+                try std.testing.expect(freshness.get("caught_up").?.bool);
+                if (public.req.hierarchy_grouped_matches) {
+                    try std.testing.expectEqualStrings("source_text", proof.get("index").?.string);
+                    const config = proof.get("config").?.object;
+                    try std.testing.expectEqualStrings("full_text", config.get("type").?.string);
+                    try std.testing.expectEqualStrings("tenant", config.get("field").?.string);
+                }
+            }
+        }
+    }
+}
+
 test "published text query pins primary while a writer replaces it" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("published-pinned-text");
@@ -136786,7 +136877,11 @@ test "published text query pins primary while a writer replaces it" {
             self.outcome = verify(self.db, "before");
         }
         fn verify(database: *DB, expected: []const u8) !void {
-            var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1 };
+            var public = try @import("../../api/query_contract.zig").parsePublicQueryRequest(a, null, "docs",
+                \\{"full_text_index":"text","full_text_search":{"match":"archive","field":"tenant"},"fields":["page"],"limit":1}
+            );
+            defer public.deinit(a);
+            var request = public.req;
             // Exercise the public key scope through the same held statement
             // before, during and after replay, including replacement of a term.
             request.filter_doc_ids_positive = true;
