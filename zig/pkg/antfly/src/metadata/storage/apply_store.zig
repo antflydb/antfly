@@ -21985,6 +21985,12 @@ pub const ApplyStore = struct {
         for (request.owners, groups) |owner, *group| group.* = owner.group_id;
         var txn = try self.beginOwnerReadinessTxn(metadata_group_id);
         defer txn.abort();
+        const cut = try readCatalogCursorTxn(&txn, metadata_group_id);
+        var result: @import("../api.zig").OwnerReadiness = .{
+            .status = .topology_changed,
+            .metadata_group_id = metadata_group_id,
+            .metadata_incarnation = cut.metadata_incarnation,
+        };
         const stores = try self.readSelectedStoresTxn(a, metadata_group_id, groups, true, budget, &txn);
         var ranges: std.ArrayListUnmanaged(metadata.RangeRecord) = .empty;
         var placements: std.ArrayListUnmanaged(raft_reconciler.PlacementIntent) = .empty;
@@ -21992,11 +21998,11 @@ pub const ApplyStore = struct {
             try budget.checkpoint();
             var key: [192]u8 = undefined;
             const encoded = txn.get(try rangeKeyForGroup(&key, metadata_group_id, owner.group_id)) catch |err| switch (err) {
-                error.NotFound => return .{ .status = .topology_changed },
+                error.NotFound => return result,
                 else => return err,
             };
             const range = try decodeRangeRecord(a, encoded);
-            if (range.table_id != request.table_id or metadata_table_manager.rangeDocIdentityShardId(range) != owner.shard_id or metadata_table_manager.rangeDocIdentityRangeId(range) != owner.range_id) return .{ .status = .topology_changed };
+            if (range.table_id != request.table_id or metadata_table_manager.rangeDocIdentityShardId(range) != owner.shard_id or metadata_table_manager.rangeDocIdentityRangeId(range) != owner.range_id) return result;
             try ranges.append(a, range);
             const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ metadata_group_id, owner.group_id });
             const rows = try docstore.DocStore.scanPrefixTxn(a, &txn, prefix);
@@ -22008,10 +22014,14 @@ pub const ApplyStore = struct {
         }
         const statuses = try @import("../state.zig").mergeHealthyGroupStatuses(a, &.{}, ranges.items, placements.items, &.{}, stores, &.{}, &.{}, &.{}, &.{});
         for (ranges.items) |range| for (statuses) |status| {
-            if (status.group_id == range.group_id and !@import("../../api/table_catalog.zig").ownerIdentityReady(status, range)) return .{ .status = .identity_unavailable };
+            if (status.group_id == range.group_id and !@import("../../api/table_catalog.zig").ownerIdentityReady(status, range)) {
+                result.status = .identity_unavailable;
+                return result;
+            }
         };
         try budget.checkpoint();
-        return .{ .status = .ready };
+        result.status = .ready;
+        return result;
     }
 
     pub fn readStore(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, store_id: u64, reports: bool) !?metadata.StoreRecord {

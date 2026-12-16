@@ -3488,6 +3488,29 @@ pub fn callSqlPublication(svc: anytype, alloc: std.mem.Allocator, context: opera
     };
 }
 
+pub fn callGraphPreparation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_graph_preparation_read => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlGraphPreparationRead(alloc, svc.metadata_group_id, request, context);
+        },
+        .sql_graph_preparation_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate(alloc);
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlGraphPreparationOutcome(alloc, svc.metadata_group_id, request);
+        },
+        .sql_graph_preparation_admit => |request| @import("graph_preparation_service.zig").admit(svc, alloc, context, request),
+        else => unreachable,
+    };
+}
+
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
@@ -3682,23 +3705,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_extension_snapshot,
         .sql_extension_outcome,
         => callSqlExtension(svc, alloc, context, input),
-        .sql_graph_preparation_read => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlGraphPreparationRead(alloc, svc.metadata_group_id, request, context);
-        },
-        .sql_graph_preparation_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate(alloc);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlGraphPreparationOutcome(alloc, svc.metadata_group_id, request);
-        },
-        .sql_graph_preparation_admit => |request| @import("graph_preparation_service.zig").admit(svc, alloc, context, request),
+        .sql_graph_preparation_read, .sql_graph_preparation_outcome, .sql_graph_preparation_admit => callGraphPreparation(svc, alloc, context, input),
         .sql_sequence_prepare,
         .sql_sequence_mutate,
         .sql_column_sequence_handoffs,

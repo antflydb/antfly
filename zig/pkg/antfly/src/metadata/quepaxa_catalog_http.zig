@@ -283,7 +283,10 @@ fn AdapterFor(comptime Group: type) type {
         fn ownerReadiness(raw: *anyopaque, input: api.OwnerReadinessRequest, request: operation.RequestContext) !api.OwnerReadiness {
             const self: *Group = @ptrCast(@alignCast(raw));
             try read(self, request);
-            return self.store.ownerReadiness(self.peer.alloc, self.peer.log.config.group, input, try budget(request));
+            const cfg = self.peer.log.config;
+            const result = try self.store.ownerReadiness(self.peer.alloc, cfg.group, input, try budget(request));
+            if (!std.meta.eql(result.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
+            return result;
         }
 
         fn decisionAdmission(raw: *anyopaque, input: api.DecisionAdmissionRequest, request: operation.RequestContext) !api.DecisionAdmission {
@@ -1315,6 +1318,8 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => return retryUnapplied(&session, request, callSqlRelationLifecycle, .{ a, request, input }),
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
+                .sql_graph_preparation_read, .sql_graph_preparation_outcome => return operations.callGraphPreparation(&session, a, request, input),
+                .sql_graph_preparation_admit => return retryUnapplied(&session, request, operations.callGraphPreparation, .{ a, request, input }),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
                 .sql_publication_capture_work => return operations.callSqlPublication(&session, a, request, input),
                 .sql_publication_slot_control => return retryUnapplied(&session, request, operations.callSqlPublication, .{ a, request, input }),

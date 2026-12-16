@@ -2986,6 +2986,29 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(1, admin.value.ranges.len);
     try std.testing.expectEqual(projected.value.tables[0].table_id, admin.value.tables[0].table_id);
     try std.testing.expectEqual(group, admin.value.status.metadata_group_id);
+    const table_manager = antfly.metadata.table_manager;
+    const selected_range = admin.value.ranges[0];
+    var selected_owner: [1]antfly.metadata_api.OwnerReadinessRequest.Owner = .{.{
+        .group_id = selected_range.group_id,
+        .shard_id = table_manager.rangeDocIdentityShardId(selected_range),
+        .range_id = table_manager.rangeDocIdentityRangeId(selected_range),
+    }};
+    const selected = antfly.metadata_api.OwnerReadinessRequest{
+        .table_id = admin.value.tables[0].table_id,
+        .owners = &selected_owner,
+    };
+    var ready = try client.fetchOwnerReadiness(follower_uri, selected, null);
+    defer ready.deinit();
+    try std.testing.expectEqual(.ready, ready.value.status);
+    try std.testing.expectEqual(group, ready.value.metadata_group_id);
+    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), ready.value.metadata_incarnation);
+
+    selected_owner[0].range_id ^= 1;
+    var changed = try client.fetchOwnerReadiness(follower_uri, selected, null);
+    defer changed.deinit();
+    try std.testing.expectEqual(.topology_changed, changed.value.status);
+    try std.testing.expectEqual(group, changed.value.metadata_group_id);
+    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), changed.value.metadata_incarnation);
     try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), admin.value.status.metadata_incarnation);
     try std.testing.expect(admin.value.status.metadata_epoch >= registration_cut.index);
     const recovered_head = try client.fetchLinearizableHead(follower_uri);
