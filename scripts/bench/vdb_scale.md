@@ -76,3 +76,11 @@ Each replacement progress record includes `serving_completed` for slots that
 finished since the previous sample. Pending requests can cross intervals.
 The final arrival check requires one outcome per slot through the end of
 the catch-up window. An unexpected scheduler exception fails the run.
+
+`wal_comparison` divides total published posting segment bytes by total
+captured posting WAL prefix bytes across uniquely matched positive-prefix
+builds. Match generation, sequence and kind together. Exclude ambiguous
+matches across tables, zero-prefix maintenance and unmatched handoffs.
+All handoffs still contribute to total written bytes. The ratio describes
+posting reconstruction only. It excludes the primary store and does not
+measure device write amplification.
