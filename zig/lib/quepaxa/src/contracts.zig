@@ -1453,6 +1453,76 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     }
 }
 
+test "windowed commands recheck the ordered slot and survive cold compaction" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const base = Log.retry_window_slots - 1;
+    const config: Log.Config = .{
+        .node = 1,
+        .group = 7,
+        .epoch = 1,
+        .members = .{ 1, 2, 3 },
+        .application = 42,
+        .ordered_membership = true,
+        .incarnation = @splat(19),
+        .snapshot_base = .{ .index = base, .hash = @splat(41) },
+    };
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    var source = try Log.create(a, &wal, config);
+    defer source.deinit();
+
+    const delayed = Log.windowedRequest(0, 71);
+    const delayed_value = Log.windowedDigest(delayed, "delayed");
+    try std.testing.expectEqual(@as(?Log.RequestReceipt, null), try source.committedWindowedRequest(delayed));
+    try source.retain(delayed_value, delayed, "delayed");
+
+    const live = Log.windowedRequest(base, 72);
+    const live_value = Log.windowedDigest(live, "live");
+    const future = Log.windowedRequest(base + 1, 73);
+    try std.testing.expectError(error.RequestFromFuture, source.proposeWithPayload(base + 1, Log.windowedDigest(future, "future"), future, "future"));
+    try source.catchUp(2, try source.slot(base + 1), live_value, live, "live");
+
+    const next_slot = try source.slot(base + 2);
+    try std.testing.expectError(error.RequestExpired, source.recordWithContent(.{
+        .slot = next_slot,
+        .step = 4,
+        .proposal = .{ .value = delayed_value, .priority = 1, .author = source.local },
+    }, null));
+    try std.testing.expectError(error.RequestExpired, source.catchUp(2, next_slot, delayed_value, delayed, "delayed"));
+    try std.testing.expectError(error.RequestAlreadyCommitted, source.proposeWithPayload(next_slot.index, Log.windowedDigest(live, "different"), live, "different"));
+
+    const expiring = Log.windowedRequest(2, 73);
+    const expiring_value = Log.windowedDigest(expiring, "expiring");
+    try source.catchUp(2, next_slot, expiring_value, expiring, "expiring");
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = next_slot.index, .value = expiring_value }, (try source.committedWindowedRequest(expiring)).?);
+
+    // Equal bits in an opaque request are distinct from the windowed ID.
+    const last_slot = try source.slot(next_slot.index + 1);
+    const legacy_value = Log.digest(live, "opaque");
+    try source.catchUp(2, last_slot, legacy_value, live, "opaque");
+    try std.testing.expectEqual(@as(?u64, last_slot.index), try source.receipt(live, legacy_value));
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = base + 1, .value = live_value }, (try source.committedWindowedRequest(live)).?);
+    try std.testing.expectError(error.RequestExpired, source.committedWindowedRequest(expiring));
+
+    const options: Log.Compaction = .{ .snapshot = .{ .index = last_slot.index, .hash = try source.prefixHash(last_slot.index) }, .key = @splat(29) };
+    var compacted: TestWal = .{ .allocator = a };
+    defer compacted.deinit();
+    const cut = try source.writeCompactedVoter(a, &compacted, options);
+    var cold = try Log.recoverCompactedVoter(a, &compacted, config, cut, options);
+    defer cold.deinit();
+    try cold.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = base + 1, .value = live_value }, (try cold.committedWindowedRequest(live)).?);
+    try std.testing.expectEqual(@as(?u64, last_slot.index), try cold.receipt(live, legacy_value));
+    try std.testing.expectError(error.RequestExpired, cold.committedWindowedRequest(delayed));
+    try std.testing.expectError(error.RequestExpired, cold.committedWindowedRequest(expiring));
+    try std.testing.expectEqual(expiring_value, (try cold.executedCommand(next_slot.index, "expiring")).?.value);
+    const replay = (try cold.next(a, base)).?;
+    defer replay.content.deinit(a);
+    try std.testing.expectEqual(.execute, replay.disposition);
+    try std.testing.expectEqualStrings("live", replay.content.bytes());
+}
+
 test "slot-bound invocations preserve positions without retaining reusable request keys" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, TestWal);
@@ -1786,14 +1856,15 @@ test "a lagging voter stages a donor snapshot with its own identity and custody"
     const shared = Log.digest(1, "both voters learned this");
     const pending = Log.digest(2, "retained only by the recipient");
     const chosen = Log.digest(3, "chosen while the recipient was offline");
-    const tip = Log.digest(4, "last included command");
+    const tip_request = Log.windowedRequest(2, 4);
+    const tip = Log.windowedDigest(tip_request, "last included command");
     const donor_pending = Log.digest(5, "retained only by the donor");
     try recipient.catchUp(2, try recipient.slot(1), shared, 1, "both voters learned this");
     const local_vote: Log.Request = .{ .slot = try recipient.slot(2), .step = 4, .proposal = .{ .value = pending, .priority = 1, .author = 0 } };
     _ = try recipient.recordWithContent(local_vote, .{ .value = pending, .request = 2, .bytes = "retained only by the recipient" });
     try donor.catchUp(3, try donor.slot(1), shared, 1, "both voters learned this");
     try donor.catchUp(3, try donor.slot(2), chosen, 3, "chosen while the recipient was offline");
-    try donor.catchUp(3, try donor.slot(3), tip, 4, "last included command");
+    try donor.catchUp(3, try donor.slot(3), tip, tip_request, "last included command");
     const remote_vote: Log.Request = .{ .slot = try donor.slot(4), .step = 4, .proposal = .{ .value = donor_pending, .priority = 1, .author = 1 } };
     _ = try donor.recordWithContent(remote_vote, .{ .value = donor_pending, .request = 5, .bytes = "retained only by the donor" });
     const options: Log.Compaction = .{ .snapshot = .{ .index = 3, .hash = try donor.prefixHash(3) }, .key = @splat(12) };
@@ -1839,6 +1910,10 @@ test "a lagging voter stages a donor snapshot with its own identity and custody"
     try recovered.confirmCompactedApplication(cut);
     try std.testing.expectEqual(@as(u64, 3), try recovered.readUpperBound());
     try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(3, chosen));
+    try std.testing.expectEqualDeep(
+        Log.RequestReceipt{ .index = 3, .value = tip },
+        (try recovered.committedWindowedRequest(tip_request)).?,
+    );
     try std.testing.expectError(error.HistoricalSlot, recovered.record(local_vote));
     try std.testing.expect((try recovered.recordedValue(remote_vote.slot)) == null);
     try std.testing.expectError(error.MissingPayload, recovered.fetch(a, donor_pending));
@@ -1876,7 +1951,7 @@ test "a lagging voter stages a donor snapshot with its own identity and custody"
     defer accepted.deinit(a);
     try std.testing.expectEqualStrings("custody accepted during staging", accepted.bytes());
 
-    try recipient.catchUp(2, try recipient.slot(3), tip, 4, "last included command");
+    try recipient.catchUp(2, try recipient.slot(3), tip, tip_request, "last included command");
     try std.testing.expect(!try pinned.finishCatchUp(&recipient, &live));
 
     var fork_wal: TestWal = .{ .allocator = a };
@@ -1963,18 +2038,22 @@ test "an ordered imported prefix survives successor installation and cold reopen
     try old.retain(value, 75, "first QuePaxa write");
     try std.testing.expectError(error.HistoricalSlot, old.propose(base.index, value));
     try old.learnFrom(1, try old.slot(base.index + 1), value);
+    const request = Log.windowedRequest(base.index + 1, 81);
+    const windowed = Log.windowedDigest(request, "before voter replacement");
+    try old.catchUp(1, try old.slot(base.index + 2), windowed, request, "before voter replacement");
     const bytes = try qp.membership.encode(a, 2, &.{2});
     defer a.free(bytes);
     const seal = Log.sealDigest(bytes);
     try old.retain(seal, 0, bytes);
-    try old.learnFrom(1, try old.slot(base.index + 2), seal);
+    try old.learnFrom(1, try old.slot(base.index + 3), seal);
 
     var successor_wal: TestWal = .{ .allocator = a };
     defer successor_wal.deinit();
     var successor = try Log.installSuccessor(a, &successor_wal, &old, 2, .{2});
     defer successor.deinit();
-    try std.testing.expectEqual(try old.prefixHash(base.index + 2), try successor.prefixHash(base.index + 2));
-    try successor.learnFrom(2, try successor.slot(base.index + 3), value);
+    try std.testing.expectEqual(try old.prefixHash(base.index + 3), try successor.prefixHash(base.index + 3));
+    try std.testing.expectError(error.RequestAlreadyCommitted, successor.proposeWithPayload(base.index + 4, windowed, request, "before voter replacement"));
+    try successor.learnFrom(2, try successor.slot(base.index + 4), value);
     var expected = successor.config;
     expected.parent = null;
     var reopened = try Log.recoverInstalled(a, &successor_wal, expected);
@@ -1982,7 +2061,8 @@ test "an ordered imported prefix survives successor installation and cold reopen
     try std.testing.expectEqual(base.hash, try reopened.prefixHash(base.index));
     try std.testing.expectError(error.SnapshotRequired, reopened.prefixHash(base.index - 1));
     try std.testing.expectEqual(@as(?u64, base.index + 1), try reopened.receipt(75, value));
-    try std.testing.expectEqual(try successor.prefixHash(base.index + 3), try reopened.prefixHash(base.index + 3));
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = base.index + 2, .value = windowed }, (try reopened.committedWindowedRequest(request)).?);
+    try std.testing.expectEqual(try successor.prefixHash(base.index + 4), try reopened.prefixHash(base.index + 4));
     expected.snapshot_base.?.hash[0] ^= 1;
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &successor_wal, expected));
     expected.snapshot_base = null;

@@ -29,7 +29,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         const first_index = 2;
     };
-    const PayloadKind = enum { command, control, slot_bound };
+    const PayloadKind = enum { command, control, slot_bound, windowed };
     const PayloadIdentity = union(PayloadKind) {
         command: u128,
         control: struct {
@@ -39,6 +39,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             raft_cut: u64 = 0,
         },
         slot_bound: u128,
+        windowed: u128,
 
         fn forCommand(id: u128, slot_bound: bool) @This() {
             return if (slot_bound) .{ .slot_bound = id } else .{ .command = id };
@@ -46,7 +47,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         fn request(self: @This()) u128 {
             return switch (self) {
-                .command, .slot_bound => |id| id,
+                .command, .slot_bound, .windowed => |id| id,
                 .control => 0,
             };
         }
@@ -235,6 +236,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         // An ordered log can recover the full key from the first decided
         // slot. The index stores only that slot and hash-table metadata.
         ordered_requests: std.HashMapUnmanaged(u64, void, OrderedRequestContext, 80) = .{},
+        windowed_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         sparse_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         committed: u64 = 0,
         // An ordered voter cannot record the next unresolved slot before
@@ -412,7 +414,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const value = self.decisionValue(index).?;
                 const payload = self.payloads.get(value).?;
                 const epoch = self.originalEpoch(index);
-                if (key != null and payload.identity != .control and !suffix.contains(value) and
+                if (key != null and payload.identity != .control and payload.identity != .windowed and !suffix.contains(value) and
                     (pending == null or !pending.?.contains(value)))
                 {
                     const extract = archive.compaction.?.fingerprint;
@@ -974,7 +976,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     .command => |content| {
                         const bytes = content.bytes();
                         const kind = try payloadKind(entry.value, next_entry.request, bytes);
-                        if (entry.index <= compaction.snapshot.index and kind != .control) {
+                        // Windowed command frames carry the original identity
+                        // and expiry inputs used to validate the decision.
+                        if (entry.index <= compaction.snapshot.index and kind != .control and kind != .windowed) {
                             const fingerprint = if (kind == .slot_bound)
                                 null
                             else if (compaction.fingerprint) |extract|
@@ -983,9 +987,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                                 null;
                             try batch.copyDecision(entry, next_entry.request, key, fingerprint, kind == .slot_bound);
                         } else {
-                            if (self.activated) return error.ConfigurationSealed;
+                            if (self.activated and (kind != .windowed or entry.epoch != self.config.epoch))
+                                return error.ConfigurationSealed;
                             try batch.flush();
-                            try self.copyInheritedDecision(entry, next_entry.request, bytes);
+                            if (self.activated) {
+                                try self.catchUp(self.config.node, try self.slot(entry.index), entry.value, next_entry.request, bytes);
+                            } else {
+                                try self.copyInheritedDecision(entry, next_entry.request, bytes);
+                            }
                         }
                     },
                     .compacted => |identity| {
@@ -1131,6 +1140,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.prefix_anchors.deinit(a);
             self.inherited_cuts.deinit(a);
             self.ordered_requests.deinit(a);
+            self.windowed_requests.deinit(a);
             self.sparse_requests.deinit(a);
             for (self.decision_pages.items) |page| a.destroy(page);
             self.decision_pages.deinit(a);
@@ -1181,12 +1191,26 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         pub fn slotBoundDigest(request: u128, data: []const u8) u256 {
+            return scopedDigest("QuePaxa slot-bound command v1", request, data);
+        }
+
+        /// Version 1 measures expiration in committed slots. Callers must
+        /// bind the issued key to this log's incarnation before submitting it.
+        pub const retry_window_slots: u64 = 1 << 20;
+
+        pub fn windowedRequest(issued_at: u64, nonce: u64) u128 {
+            return (@as(u128, issued_at) << 64) | nonce;
+        }
+
+        pub fn windowedDigest(request: u128, data: []const u8) u256 {
+            return scopedDigest("QuePaxa windowed command v1", request, data);
+        }
+
+        fn scopedDigest(domain: []const u8, request: u128, data: []const u8) u256 {
             var identity: [16]u8 = undefined;
             std.mem.writeInt(u128, &identity, request, .little);
-            // Ordinary commands hash the opaque ID and bytes with SHA-256.
-            // Keep the slot-bound digest in a distinct hash domain.
             var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update("QuePaxa slot-bound command v1");
+            hash.update(domain);
             hash.update(&identity);
             hash.update(data);
             var output: [32]u8 = undefined;
@@ -1203,10 +1227,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (request == 0 and sealDigest(data) == value) return .control;
             if (request >> 64 != 0 and slotBoundDigest(request, data) == value)
                 return .slot_bound;
+            if (request != 0 and windowedDigest(request, data) == value) return .windowed;
             return error.PayloadDigestMismatch;
         }
 
         fn payloadIdentity(self: *const Self, kind: PayloadKind, request: u128, data: []const u8) !PayloadIdentity {
+            if (kind == .windowed) {
+                if (self.config.incarnation == null) return error.InvalidConfiguration;
+                return .{ .windowed = request };
+            }
             if (kind != .control) return PayloadIdentity.forCommand(request, kind == .slot_bound);
             if (!self.config.ordered_membership) return error.FixedConfiguration;
             if (data.len < 12) return error.InvalidConfiguration;
@@ -1232,10 +1261,20 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             switch (payload.identity) {
                 .command => {},
                 .slot_bound => |id| if (id >> 64 != index) return error.WrongSlot,
+                .windowed => |id| try self.checkWindowedSlot(id, index),
                 .control => |seal| {
                     if (seal.epoch - 1 != self.config.epoch) return error.WrongSuccessor;
                     if (seal.raft_cut != 0 and index != seal.raft_cut) return error.WrongSlot;
                 },
+            }
+        }
+
+        fn checkWindowedSlot(self: *const Self, id: u128, index: u64) !void {
+            const issued_at: u64 = @intCast(id >> 64);
+            if (issued_at >= index) return error.RequestFromFuture;
+            if (index - issued_at > retry_window_slots) return error.RequestExpired;
+            if (self.windowed_requests.get(id)) |first| {
+                if (first < index) return error.RequestAlreadyCommitted;
             }
         }
 
@@ -1276,6 +1315,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 .command => "QPB1",
                 .control => "QPT1",
                 .slot_bound => "QPB2",
+                .windowed => "QPB3",
             });
             std.mem.writeInt(u256, frame[4..36], expected, .big);
             std.mem.writeInt(u128, frame[36..52], request, .little);
@@ -1399,7 +1439,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     };
                     // A terminal decision seals the configuration. A vote
                     // without content can still need a separate payload fetch.
-                    if (payload.identity == .control or content == null or !@hasDecl(Wal, "appendSyncedTriple")) {
+                    if (payload.identity == .control or payload.identity == .windowed or content == null or !@hasDecl(Wal, "appendSyncedTriple")) {
                         try self.learn(try self.slot(index), value);
                     } else {
                         pending_decision = .{ .index = index, .value = value, .request = payload.identity.request() };
@@ -1601,6 +1641,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.prefix_anchors.ensureTotalCapacity(a, next_count / hash_stride);
                 try self.sparse_decisions.ensureUnusedCapacity(a, 1);
             }
+            if (payload.identity == .windowed) return self.windowed_requests.ensureUnusedCapacity(a, 1);
             if (payload.identity != .command) return;
             if (self.config.ordered_membership) {
                 try self.ordered_requests.ensureUnusedCapacityContext(a, 1, .{ .log = self });
@@ -1624,6 +1665,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const offset: usize = @intCast(index - self.baseIndex() - 1);
                 self.decision_pages.items[offset / decision_page_slots][offset % decision_page_slots] = value;
                 self.advanceCommitted(epoch, value);
+                if (payload.identity == .windowed) self.windowed_requests.putAssumeCapacity(request, index);
                 if (indexed) {
                     const entry = self.ordered_requests.getOrPutAssumeCapacityAdapted(request, RequestLookup{ .log = self });
                     if (!entry.found_existing) entry.key_ptr.* = index;
@@ -1646,6 +1688,13 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.committed += 1;
             self.prefix_hash = qp.membership.extend(self.prefix_hash, epoch, value);
             if ((self.committed - self.baseIndex()) % hash_stride == 0) self.prefix_anchors.appendAssumeCapacity(self.prefix_hash);
+            // An ID issued before its first execution must be expired once
+            // that execution is a full window behind the current prefix.
+            if (self.windowed_requests.count() != 0 and self.committed - self.baseIndex() > retry_window_slots) {
+                const old_slot = self.committed - retry_window_slots;
+                const old = self.payloads.get(self.decisionValue(old_slot).?).?.identity;
+                if (old == .windowed) _ = self.windowed_requests.remove(old.windowed);
+            }
         }
 
         /// Upper bound on the index of every local durable vote or learned
@@ -1688,6 +1737,18 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return .{ .index = first, .value = self.decisionValue(first).? };
         }
 
+        /// Expired IDs never become fresh misses, even after index eviction.
+        /// Callers need a quorum-confirmed prefix for an authoritative answer.
+        pub fn committedWindowedRequest(self: *const Self, request: u128) !?RequestReceipt {
+            try self.checkReady();
+            if (self.config.incarnation == null or request == 0) return error.InvalidConfiguration;
+            const issued_at: u64 = @intCast(request >> 64);
+            if (issued_at > self.committed) return error.RequestFromFuture;
+            if (self.committed - issued_at >= retry_window_slots) return error.RequestExpired;
+            const first = self.windowed_requests.get(request) orelse return null;
+            return .{ .index = first, .value = self.decisionValue(first).? };
+        }
+
         /// Resolve an application's logical retry identity from authenticated
         /// archive metadata or the original payload. Missing legacy metadata
         /// cannot be treated as evidence that a fingerprint was absent.
@@ -1725,7 +1786,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const content = try self.fetch(a, value);
             const payload = self.payloads.get(value).?;
             const control = payload.identity == .control;
-            const first = if (control or payload.identity == .slot_bound) index else self.firstRequest(content.request).?;
+            const first = if (payload.identity == .command) self.firstRequest(content.request).? else index;
             var original = try self.slot(index);
             original.configuration = self.originalEpoch(index);
             return .{
@@ -1823,6 +1884,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             switch (payload.identity) {
                 .control => return null,
                 .slot_bound => |id| if (slotBoundDigest(id, bytes) != position.value) return null,
+                .windowed => |id| if (windowedDigest(id, bytes) != position.value) return null,
                 .command => |id| if (self.firstRequest(id) != @as(?u64, index) or
                     digest(id, bytes) != position.value) return null,
             }
@@ -2298,6 +2360,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 entry.index > anchor.index or entry.epoch >= self.config.epoch or
                 entry.epoch != self.inherited_cuts.items.len + 1) return error.InvalidConsensusRecord;
             if (payload.identity == .slot_bound and payload.identity.request() >> 64 != entry.index) return error.WrongSlot;
+            if (payload.identity == .windowed) try self.checkWindowedSlot(payload.identity.windowed, entry.index);
             if (payload.identity == .control) {
                 if (payload.identity.control.raft_cut != 0 or payload.identity.control.epoch != entry.epoch + 1) return error.InvalidConsensusRecord;
                 try self.inherited_cuts.ensureUnusedCapacity(self.store.a, 1);
@@ -2320,6 +2383,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return switch (std.mem.readInt(u32, frame[0..4], .little)) {
                 std.mem.readInt(u32, "QPB1", .little),
                 std.mem.readInt(u32, "QPB2", .little),
+                std.mem.readInt(u32, "QPB3", .little),
                 std.mem.readInt(u32, "QPT1", .little),
                 => true,
                 else => false,
@@ -2336,6 +2400,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 .command => "QPB1",
                 .control => "QPT1",
                 .slot_bound => "QPB2",
+                .windowed => "QPB3",
             })) return error.InvalidConsensusRecord;
             return .{ .value = value, .request = request, .kind = kind };
         }

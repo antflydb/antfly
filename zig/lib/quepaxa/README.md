@@ -45,6 +45,16 @@ Run the agreement check from `zig/` with
 
 ## Ordered log
 
+The log supports windowed command IDs composed of an issuing prefix index and
+a nonce. The caller must bind the ID to the group's incarnation. A command
+can execute once in the next 1,048,576 slots after issuance. A retry lookup
+requires a quorum-confirmed prefix. Once the last eligible slot is committed,
+the lookup returns an expiry error even after the in-memory index evicts the
+ID. Windowed IDs have their own digest and WAL frame so existing opaque IDs
+with the same bits retain their receipts. Compaction and voter catch-up still
+preserve full windowed command frames. Antfly's public write routes currently
+use the existing opaque IDs.
+
 `ReplicaLog(voters, Wal)` stores the command bytes, recorder transitions and learned decisions in one dedicated replica WAL. Provision a fresh replica with `create` and use `recover` on restart. Its first record binds the group, configuration epoch, local node and ordered voter list. A different voter ordering fails recovery. Groups with application ID zero retain the original QPL1 manifest and peer authentication. An explicitly provisioned application writes a QPL2 manifest containing its protocol ID. Its peer key is derived from the shared key, group, epoch, ordered voter set and application ID. A mismatched replica fails WAL recovery or HTTP authentication before taking part in the group.
 
 Commands carry a client-supplied, group-scoped 128-bit request ID. The SHA-256 value covers that ID and the exact command bytes. `retain` verifies and persists content before a vote. A replica missing a payload returns `MissingPayload` so the host can fetch it from a peer. `receive` persists the local quorum decision before returning it. `catchUp` validates the sending member, slot identity and content before installing a remote decision.
