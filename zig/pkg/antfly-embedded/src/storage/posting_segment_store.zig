@@ -784,7 +784,11 @@ pub const Store = struct {
         const path = try self.segmentPathAlloc(segment_generation);
         errdefer self.alloc.free(path);
         var output_sink = try self.storage.beginAtomicWrite(self.alloc, path);
-        output_sink.setCacheIntent(.cold_sequential);
+        // Only the unpublished posting stream participates. WAL and verified
+        // vector builders retain their own durability and readback policies.
+        const small = @import("builtin").os.tag == .linux and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SMALL_POSTING_WRITEBACK");
+        output_sink.setCacheIntent(if (small) .cold_sequential_small else .cold_sequential);
         return .{
             .alloc = self.alloc,
             .storage = self.storage,

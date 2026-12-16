@@ -190,6 +190,16 @@ pub const AtomicWriteCacheIntent = enum {
     /// Bound dirty output during a sequential build. Keep clean file pages
     /// available to serving readers without populating backend-managed caches.
     cached_sequential,
+    /// Like cold_sequential, with less dirty data outstanding per sink.
+    cold_sequential_small,
+
+    fn discardClean(self: AtomicWriteCacheIntent) bool {
+        return self == .cold_sequential or self == .cold_sequential_small;
+    }
+
+    fn writebackWindow(self: AtomicWriteCacheIntent) usize {
+        return if (self == .cold_sequential_small) 16 * 1024 * 1024 else atomic_writeback_chunk;
+    }
 };
 
 /// Keep the public storage hint independent of Zig's OS-specific constant
@@ -198,7 +208,7 @@ pub const AtomicWriteCacheIntent = enum {
 fn linuxWriteCacheAdvice(intent: AtomicWriteCacheIntent) usize {
     return switch (intent) {
         .normal => std.os.linux.POSIX_FADV.NORMAL,
-        .cold_sequential, .cached_sequential => std.os.linux.POSIX_FADV.SEQUENTIAL,
+        .cold_sequential, .cached_sequential, .cold_sequential_small => std.os.linux.POSIX_FADV.SEQUENTIAL,
     };
 }
 
@@ -4347,15 +4357,15 @@ const NativeAtomicWriteSink = struct {
         var consumed: usize = 0;
         while (consumed < bytes.len) {
             const since_drain = self.bytes_written - self.last_writeback_bytes;
-            const until_drain = atomic_writeback_chunk - since_drain;
+            const until_drain = self.cache_intent.writebackWindow() - since_drain;
             const chunk_len = @min(bytes.len - consumed, until_drain);
             try writeAllAtOffset(self.fd, bytes[consumed..][0..chunk_len], @intCast(self.bytes_written));
             self.bytes_written += chunk_len;
             consumed += chunk_len;
-            if (self.bytes_written - self.last_writeback_bytes == atomic_writeback_chunk) {
+            if (self.bytes_written - self.last_writeback_bytes == self.cache_intent.writebackWindow()) {
                 try fs_paths.syncFileFdPortable(self.fd);
                 self.last_writeback_bytes = self.bytes_written;
-                if (builtin.os.tag == .linux and self.cache_intent == .cold_sequential) {
+                if (builtin.os.tag == .linux and self.cache_intent.discardClean()) {
                     _ = std.os.linux.fadvise(self.fd, 0, @intCast(self.last_writeback_bytes), std.os.linux.POSIX_FADV.DONTNEED);
                 }
             }
@@ -4394,7 +4404,7 @@ const NativeAtomicWriteSink = struct {
         self.last_writeback_bytes = self.bytes_written;
         switch (builtin.os.tag) {
             .macos, .ios, .tvos, .watchos, .visionos => {
-                const enabled: usize = if (intent == .cold_sequential) 1 else 0;
+                const enabled: usize = if (intent.discardClean()) 1 else 0;
                 // F_NOCACHE is advisory. Failure must not change durability or
                 // make a portable storage implementation unusable.
                 _ = std.posix.system.fcntl(self.fd, std.posix.F.NOCACHE, enabled);
@@ -4458,7 +4468,7 @@ const NativeAtomicWriteSink = struct {
             self.fd = -1;
         }
         try fs_paths.syncFileFdPortable(self.fd);
-        if (self.cache_intent == .cold_sequential and builtin.os.tag == .linux)
+        if (self.cache_intent.discardClean() and builtin.os.tag == .linux)
             _ = std.os.linux.fadvise(self.fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
     }
 
@@ -5234,6 +5244,43 @@ test "native atomic write sink bounds dirty cached sequential output" {
     const sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
     try std.testing.expectEqual(atomic_writeback_chunk, sink.last_writeback_bytes);
     try std.testing.expectEqual(data.len, writer.len());
+}
+
+test "native atomic write sink small window preserves patches across drains" {
+    if (!supports_posix_fd_cache) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("storage");
+    defer tmp.cleanup();
+    var native = try NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}-drain-{d}", .{ tmp.path(), atomic_write_nonce.fetchAdd(1, .monotonic) });
+    defer native.storage().deleteFileAbsolute(path) catch {};
+    var writer = try native.storage().beginAtomicWrite(alloc, path);
+    var active = true;
+    defer if (active) writer.abort();
+    writer.setCacheIntent(.cold_sequential_small);
+    const window = 16 * 1024 * 1024;
+    const data = try alloc.alloc(u8, 2 * window + 1);
+    defer alloc.free(data);
+    @memset(data, 0x5a);
+    try writer.appendSlice(data[0..13]);
+    try writer.appendSlice(data[13..]);
+    const sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
+    try std.testing.expectEqual(2 * window, sink.last_writeback_bytes);
+    try writer.writeAt(window - 1, "AB");
+    @memcpy(data[window - 1 ..][0..2], "AB");
+    active = false;
+    try writer.finish();
+    try std.testing.expectEqual(data.len, try native.storage().fileSize(path));
+    var buf: [64 * 1024]u8 = undefined;
+    var off: usize = 0;
+    while (off < data.len) {
+        const len = @min(buf.len, data.len - off);
+        try native.storage().readFileRangeInto(alloc, path, off, buf[0..len]);
+        try std.testing.expectEqualSlices(u8, data[off..][0..len], buf[0..len]);
+        off += len;
+    }
 }
 
 test "native atomic write sink supports patching and crc before finish" {

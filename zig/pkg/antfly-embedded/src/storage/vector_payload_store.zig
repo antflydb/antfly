@@ -4665,7 +4665,7 @@ test "source vector payloads retain online consolidation output for serving" {
         fn record(_: *anyopaque, intent: io.AtomicWriteCacheIntent) void {
             switch (intent) {
                 .normal => normal += 1,
-                .cold_sequential => cold += 1,
+                .cold_sequential, .cold_sequential_small => cold += 1,
                 .cached_sequential => cached += 1,
             }
         }

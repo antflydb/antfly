@@ -22,12 +22,13 @@ const leaf = 128 * 1024;
 const leaves = 1536;
 const bytes = leaf * leaves;
 const rounds = 8;
-const Mode = enum { alone, write, release, replay, evict };
+const Mode = enum { alone, write, release, replay, evict, posting64, posting16, vector64, vector_drop };
 extern "c" fn mkstemp(name: [*:0]u8) c_int;
 extern "c" fn unlink(name: [*:0]const u8) c_int;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
 extern "c" fn pread(fd: c_int, buf: [*]u8, len: usize, offset: i64) isize;
+extern "c" fn fsync(fd: c_int) c_int;
 extern "c" fn fdatasync(fd: c_int) c_int;
 extern "c" fn posix_fadvise(fd: c_int, start: i64, len: i64, advice: c_int) c_int;
 extern "c" fn usleep(usec: c_uint) c_int;
@@ -60,6 +61,10 @@ const Writer = struct {
     buf: []u8,
     begin: Event = .unset,
     io: std.Io,
+    // Keep the next 96 MiB of traffic from running ahead of a slow wave.
+    finished: std.atomic.Value(usize) = .init(0),
+    active_ns: u64 = 0,
+    verified_bytes: usize = 0,
     fail: ?anyerror = null,
     ns: u64 = 0,
     progress: std.atomic.Value(usize) = .init(0),
@@ -73,17 +78,57 @@ const Writer = struct {
         w.ns = now() - t;
     }
     fn work(w: *Writer) !void {
+        const readback = w.mode == .vector64 or w.mode == .vector_drop;
+        const chunk: usize = if (w.mode == .posting16) 16 else 64;
+        var expected = std.hash.XxHash64.init(0);
+        var active = now();
         for (0..768) |i| {
+            if (i != 0 and i % 96 == 0) {
+                w.active_ns += now() - active;
+                while (w.finished.load(.acquire) < i / 96) _ = usleep(100);
+                active = now();
+            }
             const off = i * mb;
             if (w.mode == .replay) {
                 if (pread(w.fd, w.buf.ptr, mb, @intCast((i * 193 % 768) * mb)) != mb) return error.ShortRead;
             } else {
                 w.buf[0] = @truncate(i);
                 try write(w.fd, w.buf, off);
-                if (i % 16 == 15) try sync(w.fd, off + mb - 16 * mb, 16 * mb, w.mode == .release);
+                if (w.mode == .write or w.mode == .release) {
+                    if (i % 16 == 15) try sync(w.fd, off + mb - 16 * mb, 16 * mb, w.mode == .release);
+                } else {
+                    if (readback) expected.update(w.buf);
+                    if ((i + 1) % chunk == 0) {
+                        if (fsync(w.fd) != 0) return error.SyncFailed;
+                        const end = off + mb;
+                        if (readback) {
+                            const start = end - chunk * mb;
+                            try w.verify(start, chunk * mb, expected.final());
+                            expected = std.hash.XxHash64.init(0);
+                            if (w.mode == .vector_drop and posix_fadvise(w.fd, @intCast(start), @intCast(chunk * mb), 4) != 0)
+                                return error.AdviceFailed;
+                        } else if (posix_fadvise(w.fd, 0, @intCast(end), 4) != 0) return error.AdviceFailed;
+                    }
+                }
             }
             w.progress.store(i + 1, .release);
         }
+        w.active_ns += now() - active;
+    }
+
+    fn verify(w: *Writer, start: usize, len: usize, expected: u64) !void {
+        const data = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, w.fd, @intCast(start));
+        defer std.posix.munmap(data);
+        var hash = std.hash.XxHash64.init(0);
+        const window = 256 * 1024;
+        for (0..len / window) |index| {
+            const slice = data[index * window ..][0..window];
+            hash.update(slice);
+            if ((index + 1) * window < len)
+                try std.posix.madvise(@alignCast(slice.ptr), window, std.posix.MADV.DONTNEED);
+        }
+        if (hash.final() != expected) return error.ReadbackMismatch;
+        w.verified_bytes += len;
     }
 };
 const View = struct {
@@ -163,7 +208,10 @@ pub fn main(init: std.process.Init) !void {
     var w = Writer{ .io = init.io, .fd = out, .mode = mode, .buf = buf };
     var worker: ?std.Thread = null;
     if (mode != .alone and mode != .evict) worker = try std.Thread.spawn(.{}, Writer.run, .{&w});
-    defer if (worker) |t| t.join();
+    defer if (worker) |t| {
+        w.finished.store(rounds, .release);
+        t.join();
+    };
     w.begin.set(init.io);
     var peak: u64 = 0;
     var wave_peak: u64 = 0;
@@ -196,6 +244,7 @@ pub fn main(init: std.process.Init) !void {
             }
             wave_start = now();
         }
+        w.finished.store(turn + 1, .release);
         wave_peak = @max(wave_peak, now() - wave_start);
         for (readers[0..width]) |r| {
             if (!r.ok) return error.Mismatch;
@@ -209,5 +258,5 @@ pub fn main(init: std.process.Init) !void {
         worker = null;
     }
     if (w.fail) |err| return err;
-    std.debug.print("mode={s} width={} resident={} copy_ns={} slowest_ns={} wave_max_ns={} faults={} reader_input_bytes={} writer_ns={} progress_mib={} verified={}\n", .{ @tagName(mode), width, hot.len, copy_ns, peak, wave_peak, total_faults, sectors * 512, w.ns, w.progress.load(.acquire), width * rounds });
+    std.debug.print("mode={s} width={} resident={} copy_ns={} slowest_ns={} wave_max_ns={} faults={} reader_input_bytes={} writer_ns={} active_ns={} readback_bytes={} progress_mib={} verified={}\n", .{ @tagName(mode), width, hot.len, copy_ns, peak, wave_peak, total_faults, sectors * 512, w.ns, w.active_ns, w.verified_bytes, w.progress.load(.acquire), width * rounds });
 }
