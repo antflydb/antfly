@@ -35100,6 +35100,14 @@ fn testPublishedText(comptime use_lite: bool) !void {
     defer store.close();
     try store.put("doc:a", "original");
     try store.put("doc:b", "original");
+    const original = try text_entry.persistent.writer.acquireStatementSnapshot();
+    defer original.release();
+    {
+        const sibling = try text_entry.persistent.writer.acquireStatementSnapshot();
+        defer sibling.release();
+        try std.testing.expect(original.segments.len > 0);
+        for (original.segments, sibling.segments) |left, right| try std.testing.expect(left.shared == right.shared);
+    }
     var pool: PublishedText.Pool = .{ .io = std.testing.io, .budget = 16 << 20 };
     defer pool.drain();
     try pool.publish(0, 1, .{ .source = try (PinnedTextSource{ .snapshot = try text_entry.persistent.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc), .primary = try store.beginReadTxn(), .text_revision = 1, .primary_revision = 1 }, 1);
@@ -35112,6 +35120,21 @@ fn testPublishedText(comptime use_lite: bool) !void {
     const remote = read.result;
 
     try std.testing.expect(harness.advanced);
+    {
+        const updated = try text_entry.persistent.writer.acquireStatementSnapshot();
+        defer updated.release();
+        const sibling = try text_entry.persistent.writer.acquireStatementSnapshot();
+        defer sibling.release();
+        var changed: usize = 0;
+        for (original.segments, updated.segments, sibling.segments) |before, after, again| {
+            try std.testing.expect(after.shared == again.shared);
+            if (before.liveDocCount() != after.liveDocCount()) {
+                try std.testing.expect(before.shared != after.shared);
+                changed += 1;
+            } else try std.testing.expect(before.shared == after.shared);
+        }
+        try std.testing.expectEqual(@as(usize, 1), changed);
+    }
     try std.testing.expect(pool.peak > pool.used and pool.used > @sizeOf(PublishedText));
 
     try std.testing.expectEqual(@as(usize, 2), remote.hits.len);
