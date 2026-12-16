@@ -634,6 +634,10 @@ pub const RoutingSession = struct {
         }
     }
 
+    pub fn tableRanges(self: *const RoutingSession, table_id: u64) []const *const metadata_table_manager.RangeRecord {
+        return if (self.table_range_refs.get(table_id)) |index| index.ranges else &.{};
+    }
+
     const RepairRoutingView = struct { table_id: u64, fence: u64 };
 
     /// Full-span repair fence, calculated once with the same ordered group

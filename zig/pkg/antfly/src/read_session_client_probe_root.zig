@@ -287,6 +287,7 @@ fn verifyRankedReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeRes
         .limit = 1,
         .cancellation = local.storage_db_types.CancellationToken.fromAtomic(&signal),
     };
+    try db.updateRange(.{ .start = "a", .end = "z" });
     mark(out, "ranked_capture");
     const read = capture: {
         var fence = (try db.tryStatementReadFence()) orelse return error.Backpressured;
@@ -294,6 +295,8 @@ fn verifyRankedReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeRes
         break :capture try db.captureRankedReadAtFence(alloc, &fence, .{ .table = "docs", .table_id = 1, .schema_version = 1, .request = request });
     };
     defer read.deinit();
+    const expected_range = @TypeOf(read).rangeDigest("a", "z");
+    if (!std.mem.eql(u8, &expected_range, &read.range_digest)) return error.UnexpectedRankedRange;
     mark(out, "ranked_replace");
     try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"current\"}" }}, .sync_level = .full_index });
     mark(out, "ranked_score");

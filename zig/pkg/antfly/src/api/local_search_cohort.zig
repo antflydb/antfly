@@ -79,6 +79,7 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
                 .target_revision = target,
                 .schema_version = statement.schemaVersion(),
                 .identity_generation = statement.identity(),
+                .range_digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(statement.owner_range.start, statement.owner_range.end),
             } };
         }
     };

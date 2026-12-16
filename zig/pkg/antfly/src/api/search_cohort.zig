@@ -42,6 +42,7 @@ pub const Proof = struct {
     read_revision: u64,
     target_revision: u64,
     identity_generation: u64,
+    range_digest: ?[32]u8 = null,
 
     fn check(self: Proof, opts: Options, group_id: u64) !void {
         if (self.table_id != opts.table_id or self.group_id != group_id or
