@@ -278,7 +278,7 @@ pub fn algebraicIndexFreshEnoughForName(
     db: *db_mod.DB,
 ) !bool {
     if (comptime storage_engine.enabled) return storage_engine.call("queryAlgebraicIndexFreshEnoughForName", .{ alloc, index_name_opt, db });
-    const entry = db.core.index_manager.algebraicIndex(index_name_opt) orelse return false;
+    const entry = db.core.index_manager.servingAlgebraicIndex(index_name_opt) orelse return false;
     if (entry.index.hasErrors()) return false;
     const target_sequence = db.core.nextDerivedSequence();
     var applied_sequence = try db.core.loadAppliedSequence(alloc, entry.config.name);
@@ -357,9 +357,9 @@ pub fn collectAlgebraicPartialsFromDbForRequest(
     if (comptime storage_engine.enabled) return storage_engine.call("queryCollectAlgebraicPartialsFromDbForRequest", .{ alloc, db, request });
     const generation = try db.currentIdentityReadGenerationForRequest(request.identity_read_generation);
     const entry = if (request.index_name) |index_name|
-        db.core.index_manager.algebraicIndex(index_name) orelse return error.UnsupportedQueryRequest
+        db.core.index_manager.servingAlgebraicIndex(index_name) orelse return error.UnsupportedQueryRequest
     else
-        db.core.index_manager.algebraicIndex(null) orelse return error.UnsupportedQueryRequest;
+        db.core.index_manager.servingAlgebraicIndex(null) orelse return error.UnsupportedQueryRequest;
     if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return error.UnsupportedQueryRequest;
     if (!(try algebraicIndexFreshEnoughForName(alloc, request.index_name, db))) return error.UnsupportedQueryRequest;
     if (request.tensor_program) |*program| {
@@ -522,19 +522,48 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     if (requests.len == 0) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_unsupported_temporal_shape, .{});
     var lease = try db.beginQueryReadLease();
-    defer lease.release();
+    var capturing = true;
+    defer if (capturing) lease.release();
     _ = try db.currentIdentityReadGenerationForRequest(req.identity_read_generation);
     const entry = db_mod.aggregations.resolveTemporalAlgebraicIndex(db.core.index_manager, req.index_name) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_missing_temporal_index, .{});
+    const mutex = entry.apply_mutex;
+    if (!mutex.tryLock()) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+    defer if (capturing) mutex.unlock();
     if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_index_not_ready, .{});
     if (!(try algebraicIndexFreshEnoughForName(a, entry.config.name, db))) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
     var schema = db.core.acquireSchemaView();
     defer if (schema) |*view| view.release();
     const time = @import("antfly_platform").time;
     if (schema) |view| if (!contract.temporalRangeVisibleThroughDeadline(req, constraints, view.tableSchema().ttl_field, view.visibilityTtlDurationNs(), time.realtimeNs(), time.monotonicNs())) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_ttl_visibility, .{});
-    const signature = try std.json.Stringify.valueAlloc(a, .{ .name = entry.index.name, .config = entry.index.config() }, .{});
+    // Pin primary rows and the exact physical namespace together. Only
+    // the small immutable planner metadata survives catalog replacement.
+    const name = try a.dupe(u8, entry.index.name);
+    const namespace = try a.dupe(u8, entry.index.storage_namespace);
+    const config = try std.json.Stringify.valueAlloc(a, entry.index.config(), .{});
+    const ready = entry.index.projection_config_ready;
+    var policy = try lease.retainPolicy();
+    defer policy.release();
+    const store = db.core.store;
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    // Group commit can cross the apply admission boundary. Only certify
+    // the namespace if this transaction has the exact replay watermark.
+    const target = db.core.nextDerivedSequence();
+    if (try store.lastReplaySequenceFromTxn(&txn, 0) != target)
+        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+    capturing = false;
+    mutex.unlock();
+    lease.release();
+
+    try execution.check();
+    try policy.checkCurrent();
+    var index = try db_mod.algebraic.index.Index.openWithStorageNamespace(alloc, name, namespace, config);
+    defer index.close();
+    index.projection_config_ready = ready;
+    const signature = try std.json.Stringify.valueAlloc(a, .{ .name = name, .config = index.config() }, .{});
     var budget = @import("db/aggregations_contract.zig").HistogramOutputBudget{};
     var scan_budget = db_mod.algebraic.index.TemporalScanBudget{ .control = execution };
-    const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget };
+    const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = &txn };
     if (wire.shards_json) |json| {
         if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
         const shards = try std.json.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
@@ -552,15 +581,19 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
             try execution.check();
             var merged = try db_mod.algebraic.distributed.mergePartialsWithControlAlloc(a, partials.items, execution);
             defer merged.deinit(a);
-            results[i] = (try db_mod.aggregations.temporalAggregationFromDistributedPartialsAlloc(a, entry.index, request, constraints, merged, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            results[i] = (try db_mod.aggregations.temporalAggregationFromDistributedPartialsAlloc(a, &index, request, constraints, merged, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
         }
         try execution.check();
-        return std.json.Stringify.valueAlloc(alloc, results, .{});
+        const output = try std.json.Stringify.valueAlloc(alloc, results, .{});
+        errdefer alloc.free(output);
+        try execution.check();
+        try policy.checkCurrent();
+        return output;
     }
     const partials = try a.alloc([]const db_mod.algebraic.distributed.Partial, requests.len);
     var total_cells: usize = 0;
     for (requests, 0..) |request, i| {
-        partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, entry.index, db.core.store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+        partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
         total_cells += partials[i].len;
         if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
     }
@@ -570,5 +603,8 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
         alloc.free(response);
         return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
     }
+    errdefer alloc.free(response);
+    try execution.check();
+    try policy.checkCurrent();
     return response;
 }

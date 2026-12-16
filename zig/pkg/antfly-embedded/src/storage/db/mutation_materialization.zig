@@ -3486,6 +3486,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     publication_context,
                                 );
                             defer if (delete_keys.len > 0) ctx.alloc.free(delete_keys);
+                            // v0.3.x replay uses unversioned text segments.
+                            const entry = ctx.index_manager.textIndexEntry(index_ref.name) orelse return error.IndexNotFound;
+                            if (!applied_first_chunk and delete_keys.len != 0 and collected.docs.items.len != 0)
+                                try entry.persistent.writer.beginReplayPublication();
                             try ctx.index_manager.applyPreparedTextMapperPublicationByNameWithOptions(
                                 ctx.store,
                                 index_ref.name,
@@ -3493,6 +3497,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 &prepared_publication,
                                 text_replay_options,
                             );
+                            if (write_end == collected.docs.items.len)
+                                entry.persistent.writer.finishReplayPublication();
                             applied_chunk = true;
                             const after_apply = try ctx.index_manager.refreshTextPublicationContextAssumeCatalogLocked(
                                 index_ref.name,

@@ -1407,3 +1407,81 @@ def test_sdk_sql_output_aliases_are_unique_and_preserve_results(stateful_api):
         assert names == case["columns"], (case["name"], result)
         assert len(set(names)) == len(names), (case["name"], result)
         assert result["rows"] == case["rows"], (case["name"], result)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_hourly_counts_during_sharded_replacements(stateful_api, indexed):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = stateful_api
+    name = f"series_replace_{indexed}_{time.time_ns()}"
+    schema = _schema()
+    del schema["index_sort"]
+    config = {"num_shards": 4, "schema": schema}
+    if indexed:
+        config["indexes"] = {
+            "counts": {
+                "type": "algebraic",
+                "derive_from_schema": True,
+                "aggregates": [
+                    {
+                        "name": "h",
+                        "op": "count",
+                        "time": "observed_at",
+                        "bucket": "hour",
+                    }
+                ],
+            }
+        }
+    finish_create_table(api, name, api._request("POST", f"/tables/{name}", config))
+    # Each prefix rotates a complete day independently. Even a mix of shard
+    # generations has the same distribution, with exactly one row per key.
+    hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
+    prefixes = ["!", "K", "y", "Ö", "愛"]
+
+    def rotate(offset):
+        api.batch_write(
+            name,
+            inserts={
+                f"{prefix}{h}": {"observed_at": hours[(h + offset) % 24]}
+                for prefix in prefixes
+                for h in range(24)
+            },
+            sync_level="full_index",
+        )
+
+    def check():
+        payload = api.query_table(
+            name,
+            {
+                "limit": 0,
+                "count": True,
+                "profile": True,
+                "aggregations": {
+                    "h": {
+                        "type": "date_histogram",
+                        "field": "observed_at",
+                        "calendar_interval": "hour",
+                        "min_doc_count": 1,
+                    }
+                },
+            },
+        )
+        result = payload.get("responses", [payload])[0]
+        total = result["hits"]["total"]
+        assert total["relation"] == "exact" and total["value"] == 24 * len(prefixes), (
+            result
+        )
+        buckets = result["aggregations"]["h"]["buckets"]
+        assert [(b["key"], b["doc_count"]) for b in buckets] == [
+            (hour, len(prefixes)) for hour in hours
+        ], result
+
+    rotate(0)
+    check()
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        for offset in range(1, 9):
+            replacement = writer.submit(rotate, offset)
+            check()
+            replacement.result()
+    check()

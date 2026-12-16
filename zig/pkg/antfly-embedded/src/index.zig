@@ -4167,6 +4167,9 @@ pub const IndexWriter = struct {
     // Critical sections are a pointer load + refcount op, so a spinlock is
     // appropriate; the heavy release/deinit stays outside it.
     snapshot_mu: std.atomic.Mutex,
+    // Managed replay may install tombstones and several segments in separate
+    // commits. Maintenance follows current, searches retain the complete base.
+    replay_base: ?*IndexSnapshot = null,
     next_segment_id: u64,
     next_epoch: u64,
     retired_segment_cleanup: ?RetiredSegmentCleanup = null,
@@ -4535,6 +4538,7 @@ pub const IndexWriter = struct {
         // never deletes persisted segment files).
         const snap = @atomicLoad(*IndexSnapshot, &self.current, .acquire);
         snap.release();
+        if (self.replay_base) |base| base.release();
     }
 
     /// Get the current snapshot (lock-free read, no ref change).
@@ -4592,6 +4596,37 @@ pub const IndexWriter = struct {
         const snap = self.acquireSnapshotRaw();
         self.maybeMaintainMappedResidency(snap, platform_time.monotonicNs());
         return snap;
+    }
+
+    /// Serialized by the managed index apply guard. A retry after a failed
+    /// chunk must keep the original base until the whole replay succeeds.
+    pub fn beginReplayPublication(self: *IndexWriter) !void {
+        self.lockMutex();
+        defer self.mu.unlock();
+        if (self.replay_base != null) return;
+        const base = try self.acquireStatementSnapshot();
+        self.lockSnapshotMutex();
+        defer self.snapshot_mu.unlock();
+        self.replay_base = base;
+    }
+
+    pub fn finishReplayPublication(self: *IndexWriter) void {
+        self.lockMutex();
+        defer self.mu.unlock();
+        self.lockSnapshotMutex();
+        const base = self.replay_base;
+        self.replay_base = null;
+        self.snapshot_mu.unlock();
+        if (base) |snap| snap.release();
+    }
+
+    // v0.3 mutates deletion masks in place. Reuse the native statement
+    // visibility cells for both pre-replay readers and the replay base.
+    pub fn acquireQuerySnapshot(self: *IndexWriter) !*IndexSnapshot {
+        self.lockMutex();
+        defer self.mu.unlock();
+        if (self.replay_base) |base| return base.retain();
+        return self.acquireStatementSnapshot();
     }
 
     /// Read the published epoch without pinning the snapshot or running
@@ -5973,6 +6008,37 @@ fn buildTestSegmentWithIds(alloc: Allocator, docs: []const TestSegmentDoc) ![]u8
     }
 
     return seg_writer.build();
+}
+
+test "managed replay keeps replacement tombstones private through the last segment" {
+    const a = std.testing.allocator;
+    var writer = try IndexWriter.init(a);
+    defer writer.deinit();
+    const first = try buildTestSegmentWithIds(a, &.{.{ .id = "a", .terms = &.{.{ .term = "old", .freq = 1, .norm = 10 }} }});
+    defer a.free(first);
+    const second = try buildTestSegmentWithIds(a, &.{.{ .id = "b", .terms = &.{.{ .term = "old", .freq = 1, .norm = 10 }} }});
+    defer a.free(second);
+    try writer.addSegment(first);
+    try writer.addSegment(second);
+    const before = try writer.acquireQuerySnapshot();
+    defer before.release();
+    try writer.beginReplayPublication();
+    const deleted = try writer.deleteAllByIdsTracked(a, &.{ "a", "b" });
+    defer IndexWriter.freeDeleteInfos(a, deleted);
+    try std.testing.expectEqual(0, writer.snapshot().liveDocCount());
+    try std.testing.expectEqual(2, before.liveDocCount());
+    try writer.addSegment(first);
+    try writer.beginReplayPublication(); // retry must not expose the prefix
+    const during = try writer.acquireQuerySnapshot();
+    defer during.release();
+    try std.testing.expectEqual(2, during.liveDocCount());
+    try writer.addSegment(second);
+    writer.finishReplayPublication();
+    const after = try writer.acquireQuerySnapshot();
+    defer after.release();
+    try std.testing.expect(after != before);
+    try std.testing.expectEqual(2, after.liveDocCount());
+    try std.testing.expectEqual(2, during.liveDocCount());
 }
 
 test "deleteById removes document from search results" {

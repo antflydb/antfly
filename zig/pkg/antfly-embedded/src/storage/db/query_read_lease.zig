@@ -27,6 +27,10 @@ pub fn For(comptime DB: type, comptime SearchResult: type) type {
         generation_exposed: bool = false,
         row_policy_lease: Source.row_policy_gate.Gate.Lease,
 
+        pub fn retainPolicy(self: *const QueryReadLease) !Source.row_policy_gate.Gate.Lease {
+            return self.row_policy_lease.clone();
+        }
+
         /// Capture a primary typed reader under this lease's existing apply
         /// fence. Do not recursively acquire the fence behind a queued writer.
         pub fn relationalRows(self: *QueryReadLease, alloc: std.mem.Allocator, fields: []const []const u8, schema_version: u32) !DB.RelationalRows.Reader {

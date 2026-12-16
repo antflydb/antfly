@@ -93,6 +93,8 @@ pub const Context = struct {
     /// Scoped to one histogram; nested histograms establish their own reservation.
     histogram_budget_reserved: ?*bool = null,
     temporal_materializations_exact: bool = false,
+    /// Borrowed through the last materialized expression in this statement.
+    statement_txn: ?*docstore_mod.DocStore.Txn = null,
     temporal_scan_budget: ?*algebraic_mod.index.TemporalScanBudget = null,
     control: @import("../../search/query.zig").ExecutionControl = .{},
     index_manager: ?*index_manager_mod.IndexManager = null,
@@ -753,7 +755,7 @@ fn computeAlgebraicAggregation(
 }
 
 fn resolveAlgebraicIndex(manager: *index_manager_mod.IndexManager, preferred_name: ?[]const u8) ?*index_manager_mod.IndexManager.AlgebraicIndex {
-    return manager.algebraicIndex(preferred_name);
+    return manager.servingAlgebraicIndex(preferred_name);
 }
 
 pub fn resolveTemporalAlgebraicIndex(
@@ -761,13 +763,13 @@ pub fn resolveTemporalAlgebraicIndex(
     preferred_name: ?[]const u8,
 ) ?*index_manager_mod.IndexManager.AlgebraicIndex {
     if (preferred_name) |name| {
-        if (manager.algebraicIndex(name)) |entry| return entry;
+        if (manager.servingAlgebraicIndex(name)) |entry| return entry;
         // A captured retrieval name is not an aggregate-index hint. Reuse a
         // unique aggregate index only for an ordinary full-primary projection.
         const text = manager.textIndexEntry(name) orelse return null;
         if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return null;
     }
-    return manager.algebraicIndex(null);
+    return manager.servingAlgebraicIndex(null);
 }
 
 fn isAlgebraicMetricType(agg_type: []const u8) bool {
@@ -16894,7 +16896,10 @@ fn computeTemporalMaterializedAggregation(a: Allocator, index: *algebraic_mod.in
     // The bounded scanner enforces configured and request-wide limits in one pass.
     var local_scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     const scan_budget = ctx.temporal_scan_budget orelse &local_scan_budget;
-    const materialized = (index.scanMaterializedExpressionRowsBounded(store, names, scan_budget) catch |err| switch (err) {
+    const materialized = ((if (ctx.statement_txn) |txn|
+        index.scanMaterializedExpressionRowsBudgetedTxn(txn, names, scan_budget)
+    else
+        index.scanMaterializedExpressionRowsBounded(store, names, scan_budget)) catch |err| switch (err) {
         error.QueryCandidateBudgetExceeded => return null,
         else => return err,
     }) orelse return null;
@@ -16938,6 +16943,12 @@ pub fn tryTemporalMaterializedAggregations(a: Allocator, requests: []const Searc
     };
     var budget = contract.HistogramOutputBudget{};
     var controlled = ctx;
+    var local_txn: ?docstore_mod.DocStore.Txn = null;
+    defer if (local_txn) |*txn| txn.abort();
+    if (controlled.statement_txn == null) {
+        local_txn = try store.beginReadTxn();
+        controlled.statement_txn = &local_txn.?;
+    }
     controlled.histogram_output_budget = &budget;
     var scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     if (controlled.temporal_scan_budget == null) controlled.temporal_scan_budget = &scan_budget;
@@ -17100,6 +17111,21 @@ test "time series grouped materializations merge globally and reduce extra dimen
     legacy_pipeline.min_doc_count = 0;
     legacy_pipeline.aggregations = &legacy_pipeline_children;
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), LegacyAllocation.run, .{ &left, &left_store, legacy_pipeline });
+    {
+        // A commit between the local fold and owner export must not move
+        // either operation beyond the caller's existing statement.
+        var txn = try left_store.beginReadTxn();
+        defer txn.abort();
+        try left.applyBatch(&left_store, .{ .documents = &.{
+            .{ .key = "new_axis", .action = .upsert, .cleaned_value = "{\"device\":\"s4\",\"region\":\"west\",\"ts\":\"2026-11-06T12:01:00Z\",\"v\":70}" },
+        } });
+        const pinned = (try temporalPartialsAlloc(a, &left, &left_store, request, &constraints, .{ .statement_txn = &txn })) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(pinned));
+        const current = (try temporalPartialsAlloc(a, &left, &left_store, request, &constraints, .{})) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(current));
+        try std.testing.expectEqual(lp.len, pinned.len);
+        try std.testing.expectEqual(lp.len + 3, current.len);
+    }
     const limited_config = try std.fmt.allocPrint(a, "{{\"max_result_buckets\":1,{s}", .{config[1..]});
     defer a.free(limited_config);
     var limited = try algebraic_mod.index.Index.open(a, "limited", limited_config);
@@ -17121,7 +17147,10 @@ pub fn temporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, st
     // The bounded scanner enforces configured and request-wide limits in one pass.
     var local_scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     const scan_budget = ctx.temporal_scan_budget orelse &local_scan_budget;
-    const rows = (index.scanMaterializedExpressionRowsBounded(store, names, scan_budget) catch |err| switch (err) {
+    const rows = ((if (ctx.statement_txn) |txn|
+        index.scanMaterializedExpressionRowsBudgetedTxn(txn, names, scan_budget)
+    else
+        index.scanMaterializedExpressionRowsBounded(store, names, scan_budget)) catch |err| switch (err) {
         error.QueryCandidateBudgetExceeded => return null,
         else => return err,
     }) orelse return null;
