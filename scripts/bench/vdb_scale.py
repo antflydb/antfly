@@ -1,0 +1,669 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""VectorDBBench OpenAI 5M lifecycle extension. See vdb_scale.md."""
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import re
+import subprocess
+import threading
+import time
+
+from passage_write_stall import summary
+
+N = 5_000_000
+D = 1536
+FLAGS = (
+    "HOT_ROW_CHUNKS",
+    "SCAN_ROTATION",
+    "SCAN_WINDOWS",
+    "STORAGE_IO",
+    "SOURCE_BASE_FILTER",
+    "EXACT_CACHE",
+)
+TABLES = ("serve", "replacement")
+clock = time.monotonic
+
+
+def training(root, count):
+    import pyarrow.parquet as pq
+    import numpy as np
+
+    remaining = count
+    for part in range(10):
+        if not remaining:
+            return
+        path = root / f"shuffle_train-{part:02}-of-10.parquet"
+        source = pq.ParquetFile(path)
+        if source.metadata.num_rows != 500000:
+            raise ValueError("unexpected part length")
+        for chunk in source.iter_batches(batch_size=256, columns=["id", "emb"]):
+            if not remaining:
+                return
+            for key, vector in zip(chunk.column(0), chunk.column(1), strict=True):
+                if not remaining:
+                    return
+                arr = np.asarray(vector.values.to_numpy(), dtype="<f4")
+                if arr.shape != (D,) or not np.isfinite(arr).all():
+                    raise ValueError("bad embedding")
+                yield int(key.as_py()), base64.b64encode(arr.tobytes()).decode()
+                remaining -= 1
+    if remaining:
+        raise ValueError("incomplete training dataset")
+
+
+def row(key, packed):
+    # Stable synthetic terms with both narrow and broad document frequencies.
+    return {
+        "id": key,
+        "metadata": key,
+        "cohort": f"scope{key % 16}",
+        "body": f"Inventory report for region{key % 97} department{key % 257} in fiscal year {2000 + key % 25}. Quarterly operating cost review for item{key}.",
+        "_embeddings": {"vec": packed},
+    }
+
+
+def queries(root):
+    import pyarrow.parquet as pq
+
+    def read(file, column):
+        table = pq.read_table(root / file, columns=["id", column])
+        data = dict(zip(table[0].to_pylist(), table[1].to_pylist(), strict=True))
+        if len(data) != table.num_rows or len(data) != 1000:
+            raise ValueError("query IDs")
+        return data
+
+    q = read("test.parquet", "emb")
+    truth = read("neighbors.parquet", "neighbors_id")
+    if q.keys() != truth.keys():
+        raise ValueError("unmatched queries")
+    return [(q[i], truth[i]) for i in sorted(q)]
+
+
+def run_cmd(*cmd):
+    return subprocess.check_output(["docker", *cmd], text=True, timeout=180).strip()
+
+
+def wait(check, seconds):
+    import httpx
+
+    start = clock()
+    while True:
+        try:
+            if check():
+                return clock() - start
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code not in (
+                404,
+                503,
+            ):
+                raise
+        if clock() - start >= seconds:
+            raise TimeoutError("readiness deadline")
+        time.sleep(0.1)
+
+
+def dense_ready(s, count):
+    return (
+        s.get("total_indexed") == count
+        and s.get("query_visible_doc_count") == count
+        and s.get("publication", {}).get("complete")
+        and s.get("backfill_state") == "ready"
+        and not any(
+            s.get(k)
+            for k in (
+                "dense_vector_projection_pending",
+                "backfill_active",
+                "dense_publish_pending",
+                "repair",
+            )
+        )
+    )
+
+
+def progress_summary(path):
+    count = 0
+    probes = 0
+    visible_before_consolidation = 0
+    serving_lag = None
+    unknown = 0
+    last = None
+    steps = 0
+    advanced_under_debt = 0
+    for line in path.read_text().splitlines():
+        rec = json.loads(line)
+        if rec["table"] != "replacement":
+            continue
+        count += 1
+        s = rec["dense"]
+        frontier = s.get("dense_posting_frontier")
+        if not frontier:
+            continue
+        d, a, q, c = (
+            frontier[k] for k in ("durable", "applied", "searchable", "consolidated")
+        )
+        if not 0 <= a <= d or any(v is not None and not 0 <= v <= a for v in (c, q)):
+            raise ValueError("invalid frontier")
+        probe = rec.get("probe", {})
+        if probe.get("rank") == 1 and probe.get("term") is True:
+            probes += 1
+            # With no consolidated rows any visible insert proves independence.
+            # Once positive, source sequences and row counts are different units.
+            if c == 0:
+                visible_before_consolidation += 1
+        if q is None:
+            unknown += 1
+            continue
+        serving_lag = max(serving_lag or 0, d - q)
+        if last is not None and q > last:
+            steps += 1
+            if c is not None and q > c:
+                advanced_under_debt += 1
+        last = q
+    return dict(
+        samples=count,
+        matched_probes=probes,
+        matched_with_zero_consolidated=visible_before_consolidation,
+        unknown_searchable=unknown,
+        searchable_advances=steps,
+        advances_ahead_of_consolidation=advanced_under_debt,
+        max_durable_searchable_gap=serving_lag,
+    )
+
+
+def checkpoint_summary(path):
+    waits = []
+    installs = []
+    written = 0
+    with path.open(errors="replace") as lines:
+        for line in lines:
+            if "dense checkpoint handoff " not in line:
+                continue
+            fields = dict(re.findall(r"(\w+)=(\d+)", line))
+            waits.append(int(fields["completed_wait_ns"]) / 1e6)
+            installs.append(int(fields["install_ns"]) / 1e6)
+            written += int(fields["written_bytes"])
+    return dict(
+        count=len(waits),
+        publication_wait_ms=summary(waits),
+        install_ms=summary(installs),
+        written_bytes=written,
+    )
+
+
+def run(a):
+    import httpx
+
+    root = a.output.resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    name = "af-scale-" + hashlib.sha256(str(root).encode()).hexdigest()[:12]
+    binary = a.binary.resolve(strict=True)
+    from vdb_scale_inputs import MANIFEST, digest, stage
+
+    if a.rows == N:
+        stage(a.dataset)
+    q = queries(a.dataset)
+    args = []
+    if a.arm == "candidate":
+        for f in FLAGS:
+            args.extend(["-e", f"ANTFLY_EXPERIMENT_{f}=1"])
+        args.extend(["-e", "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256"])
+    with binary.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    receipt = dict(
+        container=name,
+        binary_sha256=digest,
+        arm=a.arm,
+        flags=args,
+        rows=a.rows,
+        preload=a.preload,
+        batch=a.batch,
+        complete=False,
+        full=a.rows == N,
+        input_manifest_sha256=digest(MANIFEST) if a.rows == N else None,
+        driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        acknowledged=0,
+    )
+
+    def save():
+        tmp = root / "next.json"
+        tmp.write_text(json.dumps(receipt, indent=2))
+        tmp.replace(root / "summary.json")
+
+    save()
+
+    def start():
+        nonlocal client
+        run_cmd("start", name)
+        port = run_cmd("port", name, "8080/tcp").split(":")[-1]
+        client = httpx.Client(
+            base_url=f"http://127.0.0.1:{port}/db/v1/tables/",
+            timeout=180,
+            trust_env=False,
+        )
+
+    client = None
+
+    def call(path, data=None):
+        r = client.get(path) if data is None else client.post(path, json=data)
+        r.raise_for_status()
+        return r.json() if r.content else {}
+
+    def status(table):
+        return call(table + "/indexes/vec")["status"]
+
+    def ready(table, n):
+        s = status(table)
+        if not dense_ready(s, n):
+            return False
+        if not n:
+            return True
+        t = call(table + "/indexes/full_text_index_v0")["status"]
+        return t["total_indexed"] == n and t["replay_applied_sequence"] >= max(
+            t["replay_target_sequence"], s["dense_replay_target_sequence"]
+        )
+
+    def search(table, vec, k=100):
+        res = call(
+            table + "/query",
+            dict(embeddings={"vec": vec}, indexes=["vec"], limit=k, fields=[]),
+        )
+        hits = res.get("responses", [res])[0]["hits"]["hits"]
+        ids = [int(h["_id"].removeprefix("key:")) for h in hits]
+        if len(set(ids)) != k or len(ids) != k:
+            raise ValueError("incomplete vector result")
+        return ids
+
+    def lexical(table, key):
+        res = call(
+            table + "/query",
+            {"full_text_search": {"match": f"item{key}", "field": "body"}, "limit": 1},
+        )
+        hits = res.get("responses", [res])[0]["hits"]["hits"]
+        return bool(hits) and hits[0]["_id"] == f"key:{key}"
+
+    def warm():
+        def probe(i):
+            start = clock()
+            ids = search("serve", q[i % 32][0])
+            elapsed = (clock() - start) * 1000
+            if ids != expected[i % 32]:
+                raise ValueError("ordered hit mismatch")
+            return elapsed
+
+        results = {}
+        for width in (1, 8):
+            with ThreadPoolExecutor(max_workers=width) as pool:
+                start = clock()
+                lat = list(pool.map(probe, range(256)))
+                results[str(width)] = dict(
+                    qps=len(lat) / (clock() - start), ms=summary(lat)
+                )
+        return results
+
+    def stop():
+        t = clock()
+        client.close()
+        run_cmd("stop", "-t", "120", name)
+        code = run_cmd("inspect", "-f", "{{.State.ExitCode}}", name)
+        receipt.setdefault("shutdown", []).append(dict(seconds=clock() - t, code=code))
+        if code != "0":
+            raise RuntimeError("unclean shutdown")
+
+    def sample():
+        raw = run_cmd(
+            "exec",
+            name,
+            "sh",
+            "-ec",
+            "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1",
+        )
+        lines = raw.splitlines()
+        return dict(
+            memory=int(lines[0]),
+            peak=int(lines[1]),
+            io=dict((k, int(v)) for k, v in (x.split(":") for x in lines[2:-1])),
+            disk_free=int(lines[-1].split()[3]) * 1024,
+        )
+
+    stop_read = threading.Event()
+    samples = []
+    writes = []
+
+    def serve():
+        def probe(i, due):
+            try:
+                ids = search("serve", q[i % 32][0])
+                if ids != expected[i % 32]:
+                    raise ValueError("ranking changed")
+                if i % 8 == 0 and not lexical("serve", witness):
+                    raise ValueError("missing term")
+                return {"i": i, "ms": 1000 * (clock() - due)}
+            except Exception as e:
+                return {"i": i, "error": str(e)[:180]}
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            pending = []
+            due = clock()
+            i = 0
+            while not stop_read.wait(max(0, due - clock())):
+                for f in pending.copy():
+                    if f.done():
+                        samples.append(f.result())
+                        pending.remove(f)
+                if len(pending) >= 8 or clock() - due >= 0.5:
+                    samples.append({"i": i, "skip": True})
+                else:
+                    pending.append(pool.submit(probe, i, due))
+                i += 1
+                due += 0.5
+            samples.extend(f.result() for f in pending)
+
+    witnesses = {}
+
+    def record(rec):
+        # Sample the latest acknowledged witness within the indexed row count.
+        # The count selects a probe only. Membership comes from public search.
+        if rec["table"] == "replacement":
+            upper = rec["dense"].get("total_indexed", 0)
+            n = max((n for n in witnesses if n <= upper), default=0)
+            if n:
+                key, vec = witnesses[n]
+                probe = {"row": n}
+                for kind in ("vector", "text"):
+                    try:
+                        if kind == "vector":
+                            hits = search("replacement", vec, 10)
+                            probe["rank"] = hits.index(key) + 1 if key in hits else None
+                        else:
+                            probe["term"] = lexical("replacement", key)
+                    except (ValueError, IndexError, KeyError, httpx.HTTPError) as e:
+                        probe[kind + "_error"] = str(e)[:180]
+                rec["probe"] = probe
+        with (root / "progress.jsonl").open("a") as f:
+            print(json.dumps(rec), file=f)
+
+    def load(table, count):
+        seen = bytearray(N)
+        rows = 0
+        batch = {}
+        started = clock()
+        mark = started
+        for key, v in training(a.dataset, count):
+            if not 0 <= key < N or seen[key]:
+                raise ValueError("duplicate ID")
+            seen[key] = 1
+            rows += 1
+            batch[f"key:{key}"] = row(key, v)
+            if len(batch) < a.batch and rows < count:
+                continue
+            t = clock()
+            result = call(table + "/batch", dict(inserts=batch, sync_level="write"))
+            if result.get("errors"):
+                raise RuntimeError("batch errors")
+            if table == "replacement":
+                writes.append((clock() - t) * 1000)
+                receipt["acknowledged"] = rows
+                if (
+                    rows == count
+                    or rows == a.batch
+                    or rows // 8192 > (rows - len(batch)) // 8192
+                ):
+                    witnesses[rows] = (key, v)
+            batch.clear()
+            if clock() - mark >= 30 or rows == count:
+                mark = clock()
+                rec = dict(
+                    table=table,
+                    rows=rows,
+                    elapsed=mark - started,
+                    dense=status(table),
+                    text=call(table + "/indexes/full_text_index_v0")["status"],
+                    serving=status("serve"),
+                    system=sample(),
+                    host_free=shutil.disk_usage(root).free,
+                )
+                record(rec)
+                print(
+                    table,
+                    rows,
+                    round(rows / (mark - started), 1),
+                    rec["dense"].get("total_indexed"),
+                    rec["text"].get("total_indexed"),
+                    flush=True,
+                )
+                save()
+                if min(rec["host_free"], rec["system"]["disk_free"]) < 18 * 2**30:
+                    raise OSError("disk reserve")
+        return key, v
+
+    run_cmd(
+        "create",
+        "--name",
+        name,
+        "--cpus=4",
+        "--memory=8g",
+        "--memory-swap=8g",
+        "--publish",
+        "127.0.0.1::8080",
+        "-v",
+        f"{binary}:/antfly:ro",
+        "-v",
+        "/data",
+        *args,
+        "python:3.12-alpine",
+        "/antfly",
+        "standalone",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+        "--auth",
+        "false",
+        "--health",
+        "false",
+        "--data-dir",
+        "/data/db",
+    )
+    try:
+        start()
+        wait(lambda: call("") is not None, 60)
+        for table in TABLES:
+            call(
+                table,
+                {
+                    "num_shards": 1,
+                    "schema": {
+                        "default_type": "row",
+                        "document_schemas": {
+                            "row": {
+                                "schema": {
+                                    "type": "object",
+                                    "additionalProperties": True,
+                                    "properties": {
+                                        "body": {
+                                            "type": "string",
+                                            "x-antfly-types": ["text"],
+                                        },
+                                        "cohort": {
+                                            "type": "string",
+                                            "x-antfly-types": ["keyword"],
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                },
+            )
+            call(
+                table + "/indexes/vec",
+                dict(
+                    name="vec",
+                    type="embeddings",
+                    external=True,
+                    dimension=D,
+                    distance_metric="cosine",
+                ),
+            )
+            wait(lambda: ready(table, 0), 120)
+        witness, _ = load("serve", a.preload)
+        wait(lambda: ready("serve", a.preload), 1800)
+        if not lexical("serve", witness):
+            raise ValueError("lexical preload")
+        expected = [search("serve", vec) for vec, _ in q[:32]]
+        receipt["ordered_sha256"] = hashlib.sha256(
+            json.dumps(expected).encode()
+        ).hexdigest()
+        receipt["warm_before"] = warm()
+        receipt["baseline"] = sample()
+        worker = threading.Thread(target=serve)
+        worker.start()
+        try:
+            t = clock()
+            last, packed = load("replacement", a.rows)
+            receipt["rows_per_s"] = a.rows / (clock() - t)
+            last_sample = 0
+
+            def caught_up():
+                nonlocal last_sample
+                done = ready("replacement", a.rows)
+                if done or clock() - last_sample >= 30:
+                    last_sample = clock()
+                    rec = dict(
+                        table="replacement",
+                        phase="drain",
+                        rows=a.rows,
+                        elapsed=clock() - t,
+                        dense=status("replacement"),
+                        serving=status("serve"),
+                        text=call("replacement/indexes/full_text_index_v0")["status"],
+                        system=sample(),
+                    )
+                    record(rec)
+                    print(
+                        "drain",
+                        rec["dense"].get("total_indexed"),
+                        rec["text"].get("total_indexed"),
+                        flush=True,
+                    )
+                    if (
+                        min(shutil.disk_usage(root).free, rec["system"]["disk_free"])
+                        < 18 * 2**30
+                    ):
+                        raise OSError("disk reserve")
+                if not done:
+                    time.sleep(0.9)
+                return done
+
+            receipt["catchup_s"] = wait(caught_up, 7200)
+        finally:
+            stop_read.set()
+            worker.join()
+            receipt["writes_ms"] = summary(writes)
+            receipt["measured_read_rate"] = sum("ms" in s for s in samples) / (
+                clock() - t
+            )
+            (root / "writes_ms.json").write_text(json.dumps(writes))
+            receipt.update(
+                arrivals=len(samples),
+                skips=sum("skip" in s for s in samples),
+                errors=sum("error" in s for s in samples),
+                search_ms=summary([s["ms"] for s in samples if "ms" in s]),
+            )
+            (root / "reads.json").write_text(json.dumps(samples))
+            save()
+        if not lexical("replacement", last) or last not in search(
+            "replacement", packed
+        ):
+            raise ValueError("replacement witness")
+        receipt["before_restart"] = sample()
+        receipt["warm_after"] = warm()
+        receipt["serving_status"] = status("serve")
+        receipt["replacement_status"] = status("replacement")
+        if a.rows == N:
+            lat = []
+            total = 0
+            for vec, truth in q:
+                t = clock()
+                ids = search("replacement", vec)
+                lat.append(1000 * (clock() - t))
+                total += len(set(ids) & set(truth[:100]))
+            receipt.update(
+                recall_at_100=total / (len(q) * 100),
+                query_ms=summary(lat),
+                query_per_s=len(q) * 1000 / sum(lat),
+            )
+        stop()
+        t = clock()
+        start()
+        wait(
+            lambda: (
+                call(f"replacement/documents/key:{last}?fields=id").get("id") == last
+            ),
+            120,
+        )
+        receipt["document_s"] = clock() - t
+        wait(lambda: ready("replacement", a.rows), 1800)
+        if not lexical("replacement", last) or last not in search(
+            "replacement", packed
+        ):
+            raise ValueError("lost replacement")
+        receipt["recovered_witnesses"] = 0
+        for key, _ in witnesses.values():
+            if call(f"replacement/documents/key:{key}?fields=id").get("id") != key:
+                raise ValueError("lost document")
+            receipt["recovered_witnesses"] += 1
+        if any(search("serve", vec) != ids for (vec, _), ids in zip(q, expected)):
+            raise ValueError("restart ranking")
+        stop()
+        receipt["verified"] = (
+            not receipt["errors"] and not receipt["skips"] and receipt["arrivals"] > 0
+        )
+    finally:
+        if client:
+            client.close()
+        if run_cmd("inspect", "-f", "{{.State.Running}}", name) == "true":
+            run_cmd("stop", "-t", "120", name)
+        save()
+        with (root / "server.log").open("w") as f:
+            subprocess.run(
+                ["docker", "logs", name], stdout=f, stderr=subprocess.STDOUT, check=True
+            )
+        receipt["checkpoints"] = checkpoint_summary(root / "server.log")
+        if (root / "progress.jsonl").exists():
+            receipt["progress"] = progress_summary(root / "progress.jsonl")
+        receipt["complete"] = receipt.get("verified", False)
+        save()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for arg in ("dataset", "binary", "output"):
+        p.add_argument("--" + arg, type=Path, required=True)
+    p.add_argument("--arm", choices=["shipping", "candidate"], required=True)
+    p.add_argument("--rows", type=int, default=N)
+    p.add_argument("--preload", type=int, default=65536)
+    p.add_argument("--batch", type=int, default=128)
+    a = p.parse_args()
+    if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):
+        p.error("invalid size")
+    run(a)
