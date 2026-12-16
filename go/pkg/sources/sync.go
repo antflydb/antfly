@@ -251,7 +251,7 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 	body, _ := json.Marshal(map[string]any{"query": documentIDsQuery(ids), "fields": sourceRowFields(), "limit": len(ids), "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
 	raw, err := w.client.Query(ctx, w.table, body)
 	if err != nil {
-		return MergeResult{}, err
+		return MergeResult{}, fmt.Errorf("source merge preflight: %w", err)
 	}
 	hits, err := decodeSyncHits(raw)
 	if err != nil {
@@ -310,7 +310,7 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 		}
 		if err := waitForDocuments(ctx, w.client.Query, w.table, changed, true); err != nil {
 			w.failed = true
-			return result, err
+			return result, fmt.Errorf("source merge visibility: %w", err)
 		}
 		result.Skipped += len(unchanged)
 	}
@@ -383,7 +383,7 @@ func (w *SyncWriter) matchPublicationProofs(ctx context.Context, proofs map[stri
 				proofBatch = max(1, len(keys)/2)
 				continue
 			}
-			return nil, err
+			return nil, fmt.Errorf("source checkpoint verification: %w", err)
 		}
 		hits, err := decodeSyncHits(raw)
 		if err != nil {
@@ -560,7 +560,7 @@ func (w *SyncWriter) verifyRetainedIDs(ctx context.Context, ids []string) error 
 		body, _ := json.Marshal(map[string]any{"query": documentIDsQuery(keys), "fields": []string{"_id"}, "limit": len(keys), "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
 		raw, err := w.client.Query(ctx, w.table, body)
 		if err != nil {
-			return err
+			return fmt.Errorf("source retained ID verification: %w", err)
 		}
 		hits, err := decodeSyncHits(raw)
 		if err != nil {
@@ -591,7 +591,7 @@ func (w *SyncWriter) rangeIsClean(ctx context.Context, ids []string) (clean, ret
 	body, _ := json.Marshal(map[string]any{"filter_prefix": RecordPrefix(w.sourceID), "query": query, "fields": []string{"_id"}, "limit": 1, "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
 	raw, err := w.client.Query(ctx, w.table, body)
 	if err != nil {
-		return false, false, err
+		return false, false, fmt.Errorf("source cleanup range: %w", err)
 	}
 	hits, freshness, err := decodeSyncPage(raw)
 	if err != nil {
