@@ -4807,9 +4807,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     publication_context,
                                 );
                             defer if (delete_keys.len > 0) ctx.alloc.free(delete_keys);
-                            const versioned = if (ctx.index_manager.textIndexEntry(index_ref.name)) |entry| entry.persistent.versioned else false;
+                            const entry = ctx.index_manager.textIndexEntry(index_ref.name) orelse return error.IndexNotFound;
+                            const versioned = entry.persistent.versioned;
                             var deletes = if (versioned) try replay_versions.deletesAlloc(delete_keys) else TextReplayVersions.Deletes{ .keys = delete_keys };
                             defer if (versioned) deletes.deinit(ctx.alloc);
+                            // Non-versioned replay retires every overwritten key in
+                            // the first chunk. Keep the last complete search view
+                            // until all replacement segments are installed.
+                            if (!versioned and !applied_first_chunk and deletes.keys.len != 0 and collected.docs.items.len != 0)
+                                entry.persistent.writer.beginReplayPublication();
                             try ctx.index_manager.applyPreparedTextMapperPublicationByNameWithOptions(
                                 ctx.store,
                                 index_ref.name,
@@ -4818,6 +4824,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 &prepared_publication,
                                 text_replay_options,
                             );
+                            if (!versioned and write_end == collected.docs.items.len)
+                                entry.persistent.writer.finishReplayPublication();
                             applied_chunk = true;
                             const after_apply = try ctx.index_manager.refreshTextPublicationContextAssumeCatalogLocked(
                                 index_ref.name,

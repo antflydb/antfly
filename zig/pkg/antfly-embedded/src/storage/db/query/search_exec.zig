@@ -10382,7 +10382,7 @@ fn sortAndPageMatchAllSortedSegmentsAlloc(
     native_loader: NativeSortValueLoader,
     membership: ?*const SortedSegmentDocMembership,
 ) !types.SearchResult {
-    const snapshot = text_entry.persistent.acquireSnapshot();
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     return sortAndPageMatchAllSortedSnapshotAlloc(alloc, req, executor, constraints, snapshot, plan, native_loader, membership);
 }
@@ -12176,7 +12176,7 @@ pub fn graphIndexedPredicateAlloc(
     const has_range = hasStoredStandardRange(search_query);
     const complete_source = entry.coversPrimaryDocuments() and entry.source_artifact_names.len == 0;
     const projection_current = if (has_range or (complete_source and try patternFilterContainsMatch(parsed, 0))) try isRangeProjectionCurrent(executor, a, entry.config.name) else false;
-    const snapshot = entry.persistent.acquireSnapshot();
+    const snapshot = entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     var deletion_hash = std.hash.Wyhash.init(0);
     for (snapshot.segments) |seg| {
@@ -12800,7 +12800,7 @@ fn collectMixedStructuredFilterAlloc(
     const policy_has_range = if (policy_query) |auth| hasStoredStandardRange(auth) else false;
     const projection_current = if (has_range or policy_has_range or requiresAnalyzedMatch(query) or
         (if (policy_query) |auth| requiresAnalyzedMatch(auth) else false)) try isRangeProjectionCurrent(executor, alloc, entry.config.name) else false;
-    const snapshot = entry.persistent.acquireSnapshot();
+    const snapshot = entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     var deletions = std.hash.Wyhash.init(0);
     for (snapshot.segments) |seg| {
@@ -13539,7 +13539,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
     var execute_ns: u64 = 0;
     var ordinal_ns: u64 = 0;
     const snapshot_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-    const snapshot = text_entry.persistent.acquireSnapshot();
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     var values = ValueExecution{ .a = alloc, .scope = text_entry.valueProjectionScope(), .snapshot = snapshot, .req = if (logical) |l| l.request else .{}, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer values.deinit();
@@ -13709,7 +13709,7 @@ fn collectStructuredFilterTextDocNumsAlloc(
     executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
-    const snapshot = text_entry.persistent.acquireSnapshot();
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -13798,7 +13798,7 @@ fn collectStructuredFilterDocIdsAlloc(
 
     if (hasStoredStandardRange(search_query)) return null;
 
-    const snapshot = text_entry.persistent.acquireSnapshot();
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
@@ -17679,7 +17679,7 @@ pub fn searchTextQuery(
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
         entry.lockAnalysisShared();
         pinned_analysis = entry;
-        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
+        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireQuerySnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
     }) orelse return switch (text_query) {
         .match_all => executor.search_match_all(executor.ctx, alloc, effective_req),
         // Match-none is an index-independent empty relation. Requiring a text
@@ -18940,7 +18940,7 @@ fn collectExplicitStatsAt(
         try executor.check();
         const snapshot = if (pinned) |source| source.snapshot else current: {
             const entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
-            break :current entry.persistent.acquireSnapshot();
+            break :current entry.persistent.acquireQuerySnapshot();
         };
         defer if (pinned == null) snapshot.release();
         if (request.resolved_doc_filter) |filter| {
@@ -19163,7 +19163,7 @@ pub fn collectExplicitBackgroundTextStats(
 
     for (requests, 0..) |request, i| {
         const text_entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
-        const snapshot = text_entry.persistent.acquireSnapshot();
+        const snapshot = text_entry.persistent.acquireQuerySnapshot();
         defer snapshot.release();
         var background_result = try executeBackgroundQuery(alloc, snapshot, request.background_query);
         defer background_result.deinit();
@@ -24565,7 +24565,7 @@ pub fn searchMatchAll(
             );
             return error.UnsupportedQueryRequest;
         };
-        const sort_snapshot = text_entry.persistent.acquireSnapshot();
+        const sort_snapshot = text_entry.persistent.acquireQuerySnapshot();
         defer sort_snapshot.release();
         if (sortedSegmentSelectiveFilterDocValuesDecision(postprocess_req, &native_constraints, sort_snapshot)) |cost_decision| {
             applySortCostModelDecision(&planned_sort, cost_decision);
@@ -24663,7 +24663,7 @@ pub fn searchMatchAll(
         };
         var ordinal_to_text_doc_id = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32).empty;
         defer ordinal_to_text_doc_id.deinit(alloc);
-        const sort_snapshot = text_entry.persistent.acquireSnapshot();
+        const sort_snapshot = text_entry.persistent.acquireQuerySnapshot();
         defer sort_snapshot.release();
         const has_legacy = native_constraints.legacy_filter != .none or native_constraints.legacy_exclude != .none or
             native_constraints.filter_doc_ids.len != 0 or native_constraints.exclude_doc_ids.len != 0;
@@ -35394,7 +35394,7 @@ test "text query drops hits with missing stored documents and lowers total_hits"
 
         fn acquireSource(ctx: ?*anyopaque, _: ?[]const u8) !?PinnedTextSource {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return .{ .snapshot = self.text_entry.persistent.acquireSnapshot(), .name = "ft", .text_analysis = self.text_entry.text_analysis, .runtime_schema = self.text_entry.runtime_schema, .owner = self, .release_owner = releaseSource };
+            return .{ .snapshot = self.text_entry.persistent.acquireQuerySnapshot(), .name = "ft", .text_analysis = self.text_entry.text_analysis, .runtime_schema = self.text_entry.runtime_schema, .owner = self, .release_owner = releaseSource };
         }
         fn releaseSource(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));

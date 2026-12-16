@@ -32,6 +32,31 @@ requires both branches and recorded evidence.
   with positive and negative controls.
 
 
+### Hourly publication gate
+
+#2165 (c3adfd92a1) is integrated with the native reader lifetime. Main
+forks only changed deletion masks. v0.3.x reuses its statement visibility
+cells, since it does not have main's kept-segment publication API. Both
+reject unpublished algebraic generations even with a current watermark.
+Every temporal expression borrows the same primary transaction, and the
+owner releases apply locks before computing partials.
+
+The following focused cases passed on both branches with no leaks.
+
+```sh
+cd zig
+zig build antfly-query-capture-test -Dstrip=true -j1 \
+  -Dtest-filter='db algebraic generation build yields' \
+  -Dtest-filter='managed replay keeps replacement' \
+  -Dtest-filter='time series grouped materializations'
+```
+
+The grouped test inserts a new axis after opening the read. The old
+transaction still exports six cells and a new transaction exports nine.
+The Python negative control catches a half-applied rotation at full mass.
+The distributed concurrency gate remains open until all six HTTP cases
+pass. A passing single-owner export cannot establish cross-shard atomicity.
+
 ### Fenced primary history
 
 The routing generation now witnesses primary vectors independently of

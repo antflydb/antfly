@@ -4250,6 +4250,9 @@ pub const IndexWriter = struct {
     // Critical sections are a pointer load + refcount op, so a spinlock is
     // appropriate; the heavy release/deinit stays outside it.
     snapshot_mu: std.atomic.Mutex,
+    // Managed replay may install tombstones and several segments in separate
+    // commits. Maintenance follows current, searches retain the complete base.
+    replay_base: ?*IndexSnapshot = null,
     next_segment_id: u64,
     next_epoch: u64,
     retired_segment_cleanup: ?RetiredSegmentCleanup = null,
@@ -4670,6 +4673,7 @@ pub const IndexWriter = struct {
         // never deletes persisted segment files).
         const snap = @atomicLoad(*IndexSnapshot, &self.current, .acquire);
         snap.release();
+        if (self.replay_base) |base| base.release();
     }
 
     /// Get the current snapshot (lock-free read, no ref change).
@@ -4735,6 +4739,30 @@ pub const IndexWriter = struct {
 
     pub fn acquireSnapshot(self: *IndexWriter) *IndexSnapshot {
         const snap = self.acquireSnapshotRaw();
+        self.maybeMaintainMappedResidency(snap, platform_time.monotonicNs());
+        return snap;
+    }
+
+    /// Serialized by the managed index apply guard. A retry after a failed
+    /// chunk must keep the original base until the whole replay succeeds.
+    pub fn beginReplayPublication(self: *IndexWriter) void {
+        self.lockSnapshotMutex();
+        defer self.snapshot_mu.unlock();
+        if (self.replay_base == null) self.replay_base = self.snapshot().retain();
+    }
+
+    pub fn finishReplayPublication(self: *IndexWriter) void {
+        self.lockSnapshotMutex();
+        const base = self.replay_base;
+        self.replay_base = null;
+        self.snapshot_mu.unlock();
+        if (base) |snap| snap.release();
+    }
+
+    pub fn acquireQuerySnapshot(self: *IndexWriter) *IndexSnapshot {
+        self.lockSnapshotMutex();
+        const snap = (self.replay_base orelse self.snapshot()).retain();
+        self.snapshot_mu.unlock();
         self.maybeMaintainMappedResidency(snap, platform_time.monotonicNs());
         return snap;
     }
@@ -5500,7 +5528,8 @@ pub const IndexWriter = struct {
     /// lets persistent callers commit the complete batch atomically.
     pub fn deleteAllByIdsTracked(self: *IndexWriter, alloc: Allocator, doc_ids: []const []const u8) ![]DeleteInfo {
         self.lockMutex();
-        defer self.mu.unlock();
+        var locked = true;
+        defer if (locked) self.mu.unlock();
 
         var wanted = std.StringHashMapUnmanaged(void).empty;
         defer wanted.deinit(alloc);
@@ -5509,9 +5538,17 @@ pub const IndexWriter = struct {
         }
 
         const snap = @atomicLoad(*IndexSnapshot, &self.current, .acquire);
+        self.lockSnapshotMutex();
+        const staging = self.replay_base != null;
+        self.snapshot_mu.unlock();
+        var kept: std.ArrayListUnmanaged(KeptDeletion) = .empty;
+        defer {
+            for (kept.items) |*item| item.deinit();
+            kept.deinit(alloc);
+        }
         var delete_infos = std.ArrayListUnmanaged(DeleteInfo).empty;
         errdefer {
-            self.rollbackDeleteInfosLocked(delete_infos.items);
+            if (!staging) self.rollbackDeleteInfosLocked(delete_infos.items);
             for (delete_infos.items) |delete_info| {
                 if (delete_info.bitmap_bytes.len > 0) alloc.free(delete_info.bitmap_bytes);
                 alloc.free(delete_info.local_ids);
@@ -5541,6 +5578,28 @@ pub const IndexWriter = struct {
             if (local_ids.items.len == 0) continue;
 
             const owned_local_ids = try local_ids.toOwnedSlice(alloc);
+            if (staging) {
+                // Changing shared tombstones would also change snapshots pinned
+                // before replay. Fork only touched cells, sharing segment data.
+                errdefer alloc.free(owned_local_ids);
+                const previous = try seg.cloneDeleted(self.alloc);
+                var bitmap = previous orelse roaring.RoaringBitmap.init(self.alloc);
+                errdefer bitmap.deinit();
+                for (owned_local_ids) |id| try bitmap.add(id);
+                const bytes = try bitmap.toBytes(alloc);
+                errdefer alloc.free(bytes);
+                try kept.ensureUnusedCapacity(alloc, 1);
+                try delete_infos.append(alloc, .{
+                    .seg_id = seg.id,
+                    .bitmap_bytes = bytes,
+                    .local_ids = owned_local_ids,
+                    .applied_count = owned_local_ids.len,
+                    .created_bitmap = previous == null,
+                    .deleted_count_incremented = true,
+                });
+                kept.appendAssumeCapacity(.{ .id = seg.id, .bitmap = bitmap });
+                continue;
+            }
             var local_ids_transferred = false;
             errdefer if (!local_ids_transferred) alloc.free(owned_local_ids);
             {
@@ -5575,7 +5634,15 @@ pub const IndexWriter = struct {
                 delete_infos.items[delete_infos.items.len - 1].bitmap_bytes = try seg.shared.deleted.?.toBytes(alloc);
             }
         }
-        return try delete_infos.toOwnedSlice(alloc);
+        const result = try delete_infos.toOwnedSlice(alloc);
+        errdefer freeDeleteInfos(alloc, result);
+        if (kept.items.len != 0) {
+            var publication = try self.buildSegmentReplacement(snap, alloc, &.{}, &.{}, kept.items, true);
+            publication.publish();
+            // publish releases the writer mutex.
+            locked = false;
+        }
+        return result;
     }
 
     /// Sets committed tombstones on this writer's copy of `seg_id`, if it is
@@ -6503,6 +6570,37 @@ fn buildTestSegmentWithIds(alloc: Allocator, docs: []const TestSegmentDoc) ![]u8
     }
 
     return seg_writer.build();
+}
+
+test "managed replay keeps replacement tombstones private through the last segment" {
+    const a = std.testing.allocator;
+    var writer = try IndexWriter.init(a);
+    defer writer.deinit();
+    const first = try buildTestSegmentWithIds(a, &.{.{ .id = "a", .terms = &.{.{ .term = "old", .freq = 1, .norm = 10 }} }});
+    defer a.free(first);
+    const second = try buildTestSegmentWithIds(a, &.{.{ .id = "b", .terms = &.{.{ .term = "old", .freq = 1, .norm = 10 }} }});
+    defer a.free(second);
+    try writer.addSegment(first);
+    try writer.addSegment(second);
+    const before = writer.acquireQuerySnapshot();
+    defer before.release();
+    writer.beginReplayPublication();
+    const deleted = try writer.deleteAllByIdsTracked(a, &.{ "a", "b" });
+    defer IndexWriter.freeDeleteInfos(a, deleted);
+    try std.testing.expectEqual(0, writer.snapshot().liveDocCount());
+    try std.testing.expectEqual(2, before.liveDocCount());
+    try writer.addSegment(first);
+    writer.beginReplayPublication(); // retry must not expose the prefix
+    const during = writer.acquireQuerySnapshot();
+    defer during.release();
+    try std.testing.expectEqual(before, during);
+    try writer.addSegment(second);
+    writer.finishReplayPublication();
+    const after = writer.acquireQuerySnapshot();
+    defer after.release();
+    try std.testing.expect(after != before);
+    try std.testing.expectEqual(2, after.liveDocCount());
+    try std.testing.expectEqual(2, during.liveDocCount());
 }
 
 test "deleteById removes document from search results" {

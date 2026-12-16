@@ -3814,6 +3814,12 @@ pub const PersistentIndex = struct {
         return self.writer.snapshot();
     }
 
+    /// Search sees the last complete replay. Merge and maintenance must
+    /// continue to use acquireSnapshot to track the writer's working tip.
+    pub fn acquireQuerySnapshot(self: *PersistentIndex) *index_mod.IndexSnapshot {
+        return self.writer.acquireQuerySnapshot();
+    }
+
     pub fn acquireSnapshot(self: *PersistentIndex) *index_mod.IndexSnapshot {
         return self.writer.acquireSnapshot();
     }

@@ -25,6 +25,34 @@ import requests
 from conftest import finish_create_table
 
 
+def histogram_errors(key, buckets, expected):
+    if sum(b["doc_count"] for b in buckets) != sum(expected.values()):
+        yield f"{key}_wrong_mass"
+    if (
+        len(buckets) != len(expected)
+        or {b["key"]: b["doc_count"] for b in buckets} != expected
+    ):
+        yield f"{key}_mixed_bins"
+
+
+def test_torn_rotation_preserves_mass_but_changes_hours():
+    # Only half of the twelve prefix owners published the replacement.
+    initial = Counter(i % 24 for i in range(8192))
+    partial = initial.copy()
+    for i in range(120):
+        if i % 12 < 6:
+            partial[i % 24] -= 1
+            partial[(i + 1) % 24] += 1
+
+    def check(counts):
+        buckets = [{"key": k, "doc_count": n} for k, n in counts.items()]
+        return list(histogram_errors("h", buckets, initial))
+
+    assert not check(initial)
+    assert check(partial) == ["h_mixed_bins"]
+    assert check({}) == ["h_wrong_mass", "h_mixed_bins"]
+
+
 @pytest.mark.parametrize(
     "mode,n,shards,rounds",
     [
@@ -120,13 +148,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         for key in keys:
             buckets = result["aggregations"][key].get("buckets", [])
             desired = expected if key == "h" else {hours[0]: n}
-            if sum(b["doc_count"] for b in buckets) != n:
-                errors.append(f"{key}_wrong_mass")
-            if (
-                len(buckets) != len(desired)
-                or {b["key"]: b["doc_count"] for b in buckets} != desired
-            ):
-                errors.append(f"{key}_mixed_bins")
+            errors.extend(histogram_errors(key, buckets, desired))
         route = result.get("profile", {}).get("aggregation_execution")
         if restrict and route != "materialized_temporal":
             errors.append(f"unexpected_{route}")
