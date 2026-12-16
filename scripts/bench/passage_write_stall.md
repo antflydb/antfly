@@ -7595,3 +7595,36 @@ pinned serving layout with identical schedules. Include the number of
 reservations, cumulative bandwidth queue time, end-to-end completion, skipped
 arrivals and replacement progress. A reduction in queue time alone can hide
 slower completion when more callers compete for cold storage.
+
+### Replaying an identical synthetic preload
+
+Run the following from the repository root with a fresh output path for
+every invocation. Use the same executable and input options throughout.
+
+```sh
+set -- python3 scripts/bench/passage_write_stall.py --binary "$ANTFLY" \
+  --filtered --preload 8192 --rows 16384 --dims 768 --verify-replacement
+"$@" --output base --prepare-only
+"$@" --output control --from-preload base
+ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1 "$@" --output incremental --from-preload base
+```
+
+Preparation creates two tables, captures ordered serving IDs as digests,
+then stops the server and hashes the files. Its summary intentionally stays
+incomplete. Each trial copies that stopped database to an independent
+directory, checks the binary, input batches and database digest, and checks
+the scheduled serving rankings against preparation. Compare preload and
+ranking digests across arms. Run each setting separately, then reverse the
+order. A copy followed by hashing can warm the filesystem cache. This tests
+repeated serving during replacement, not cold-start latency.
+
+On Linux, replacement_process_io uses server /proc/PID/io counters from
+the first timed batch through replacement readiness. These bytes can
+include background work. Use device counters for physical request counts.
+A matching ranking checks stability against the fixed preload. Keep the
+independent recall oracle and the full tenant-policy trial separate.
+
+A failed last-write rank check records whether the response was empty or
+returned a different ID. Follow-up ID-only, unfiltered and repeated probes
+in the same process are diagnostic. Even if all three succeed, the original
+failure still fails the trial.

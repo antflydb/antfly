@@ -29,6 +29,10 @@ from urllib.error import HTTPError
 
 from passage_write_stall import (
     LATENCY_METRICS,
+    copy_preload,
+    database_digest,
+    schedule_reads,
+    serving_query,
     Server,
     run,
     await_ack,
@@ -103,7 +107,8 @@ class ReplacementTest(unittest.TestCase):
         seed = {"label": "seed", "_embeddings": {"build_vec": [1, 0]}}
         last = {"label": "last", "_embeddings": {"build_vec": [0, 1]}}
 
-        for expected in ("last", "wrong"):
+        for expected in ("last", "wrong", "transient"):
+            seen = []
 
             def request(path, body=None, *, timeout):
                 self.assertGreater(timeout, 0)
@@ -115,7 +120,11 @@ class ReplacementTest(unittest.TestCase):
                             "total_indexed": 2,
                         }
                     }
-                key = "seed" if "filter_query" in json.loads(body) else expected
+                if query_filter := json.loads(body).get("filter_query"):
+                    key = query_filter["ids"][0]
+                else:
+                    key = "last" if expected == "transient" and seen else expected
+                    seen.append(key)
                 return {"hits": {"hits": [{"_id": key}]}}
 
             server = SimpleNamespace(
@@ -132,6 +141,9 @@ class ReplacementTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "expected top hit"):
                     verify_replacement(server, seed, last, 8, 2, receipt)
                 self.assertNotIn("last_ack_rank", receipt)
+                failure = receipt["last_ack_failure"]
+                self.assertTrue(failure["targeted"]["matched"])
+                self.assertEqual(failure["repeat"]["matched"], expected == "transient")
 
 
 class LatencyBudgetTest(unittest.TestCase):
@@ -251,6 +263,42 @@ class LatencyBudgetTest(unittest.TestCase):
 
 
 class OutstandingWriteTest(unittest.TestCase):
+    def test_preload_order_changes_fail_the_scheduled_probe(self):
+        hits = [{"_id": "a"}, {"_id": "b"}]
+        server = SimpleNamespace(request=lambda *_: {"hits": {"hits": hits}})
+        expected = [serving_query(server, b"{}")]
+        hits.reverse()
+        records = []
+        now = time.monotonic()
+        schedule_reads(
+            server, [b"{}"], now, threading.Event(), records, now, 1, expected
+        )
+        self.assertIn("ranking diverged", records[0]["error"])
+        hits[1] = hits[0]
+        with self.assertRaisesRegex(RuntimeError, "duplicate"):
+            serving_query(server, b"{}")
+
+    def test_preload_copy_is_independent_and_rejects_drift(self):
+        with TemporaryDirectory() as root:
+            source = Path(root)
+            db = source / "db"
+            db.mkdir()
+            (db / "segment").write_bytes(b"base")
+            contract = dict(binary="build", inputs="batches")
+            digest = database_digest(db)
+            (source / "preload.json").write_text(
+                json.dumps(dict(contract=contract, sha256=digest))
+            )
+            arm = source / "arm"
+            self.assertEqual(copy_preload(source, arm, contract), digest)
+            (arm / "segment").write_bytes(b"replacement")
+            self.assertEqual(database_digest(db), digest)
+            with self.assertRaisesRegex(ValueError, "input mismatch"):
+                copy_preload(source, source / "wrong", dict(contract, inputs="changed"))
+            (db / "segment").write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "database mismatch"):
+                copy_preload(source, source / "bad", contract)
+
     def test_timed_out_batch_has_its_own_trace_and_is_never_counted_as_acked(self):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "trial"
