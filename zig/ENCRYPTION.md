@@ -4366,7 +4366,8 @@ source titles. This check cannot establish protection for every encoded
 representation, temporary file or transferred snapshot. Encrypted host
 volumes remain required.
 
-A producer can inherit table permissions from multiple ranked searches.
+A producer can inherit table permissions from multiple ranked searches
+and combine them with direct documents or live filter queries.
 Each search must name a physical full-text index on a simple primary
 field. The host pins its incarnation for the read. For supported term
 filters and Boolean combinations on primary fields, it also pins the
@@ -4376,19 +4377,25 @@ checks each returned corpus identity against the declared source.
 Once inherited audiences activate, the resolver records the sorted,
 distinct table identities in the publication fingerprint and manifest.
 If any search lacks evidence, the producer cannot pass a partial set of
-permissions to a descendant. Mixed source kinds, generated indexes and
-additional query stages still require independent evidence.
+permissions to a descendant. Direct documents and live filters keep their
+own table identities in the source frontier. A descendant inherits the
+union of those tables and the ranked corpora. Generated input artifacts,
+graph traversal and additional query stages still require independent
+evidence.
 
 A top-k result never proves the entire corpus satisfies a reader's row
 filter. The query records incomplete membership even when every returned
 hit is visible. A descendant requires unfiltered access to every corpus.
 Earlier manifests without that evidence cannot be upgraded by a read.
 
-The stripped Debug CLI passed one directory and six encrypted Raft
+The stripped Debug CLI passed one directory and eight encrypted Raft
 ranked snapshot cases. The encrypted runs covered an unfiltered match,
 term and Boolean filters, an unsupported predicate, two proven sources,
-and one proven plus one unproven source. Tests checked access after
-restart and grant changes. A reader missing the second table grant
+one proven plus one unproven source, and ranked search paired with a
+direct document or a live filter. The two mixed cases restricted the
+second table after the reader had already queried the generated index.
+Both required denial through restart and restored access after the
+restriction was removed. A reader missing the second table grant
 could still read public descendant fields, but could neither retrieve
 the digest nor query its generated index through an alias.
 
@@ -10366,6 +10373,14 @@ the shared cache after replacing a store at the same path with a new run key.
 [Backend integration tests](pkg/antfly-embedded/src/storage/lsm_backend.zig)
 · [Database tests](pkg/antfly-embedded/src/storage/db/db.zig)
 
+On a second macOS arm64 host (Apple M4, 16 GiB), commit `68a9a2268f`
+passed 54 tests selected by `zig build lite-native-test -Doptimize=Debug
+-Dstrip=true -Dmetal=false -Dcuda=false -j1 -Dtest-filter=encrypted`
+with no skips. These included cold reopen after full-text and sparse
+index builds, sorted merge scratch, interrupted Lite writes, backup
+stream reads and vector maintenance recovery. This filter selects tests
+by name across the native suite and does not cover every index type.
+
 Each ReleaseFast benchmark ran six paired trials with 8,192 rows, 2 KiB
 values and compression disabled. The protected file occupied 17,185,760 bytes
 versus 17,118,816 bytes for the ordinary run, an increase of 0.39%. Both
@@ -10375,8 +10390,13 @@ readers returned identical bytes. The table gives median elapsed times.
 | --- | ---: | ---: | ---: | ---: |
 | macOS, AES-256-GCM | 8.10 ms | 13.78 ms | 0.218 ms | 1.777 ms |
 | Linux container, generic target, ChaCha20-Poly1305 | 13.00 ms | 38.98 ms | 0.247 ms | 6.648 ms |
+| macOS, Apple M4, AES-256-GCM | 7.34 ms | 12.32 ms | 0.104 ms | 1.661 ms |
 
-Both environments ran on one host. These timings cover the native file layer
+The first two environments ran on one host. The independent M4 run
+used commit `68a9a2268f`, Zig 0.17.0 and a stripped ReleaseFast build
+with one compiler job. The six paired trials alternated write order and
+verified the same logical size and read digest. A second invocation of
+the compiled test also passed. These timings cover the native file layer
 and exclude table queries and KMS calls. From `zig/` run the paired benchmark
 with the following command.
 [Benchmark](pkg/antfly/src/storage_contention_benchmark.zig)

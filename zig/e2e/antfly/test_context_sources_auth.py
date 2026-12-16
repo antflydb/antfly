@@ -1179,6 +1179,8 @@ def test_artifact_row_filter_checks_bound_source_image(
         ("encrypted-raft", "unproven"),
         ("encrypted-raft", "multiple"),
         ("encrypted-raft", "partial"),
+        ("encrypted-raft", "document"),
+        ("encrypted-raft", "live"),
     ],
     indirect=["derived_artifact_auth_api"],
 )
@@ -1229,7 +1231,8 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         "full_text_search": {"field": "title", "match": "horizon"},
         "limit": 1,
     }
-    if predicate in ("term", "multiple", "partial"):
+    mixed = predicate in ("document", "live")
+    if mixed or predicate in ("term", "multiple", "partial"):
         ranking["filter_query"] = {"term": {"org": "one"}}
     elif predicate == "boolean":
         ranking["filter_query"] = {
@@ -1241,7 +1244,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     elif predicate == "unproven":
         ranking["filter_query"] = {"term": {"org-id": "one"}}
     sources = {"ranked": {"query": ranking, "fields": ["title"]}}
-    multiple = predicate in ("multiple", "partial")
+    multiple = mixed or predicate in ("multiple", "partial")
     if multiple:
         api.create_table(
             "ranked_articles",
@@ -1254,7 +1257,11 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             "ranked_articles",
             {
                 "inserts": {
-                    "article": {"org-id": "one", "title": "moon reference article"}
+                    "article": {
+                        "org": "one",
+                        "org-id": "one",
+                        "title": "moon reference article",
+                    }
                 },
                 "sync_level": "full_index",
             },
@@ -1267,7 +1274,21 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         }
         if predicate == "partial":
             second["filter_query"] = {"term": {"org-id": "one"}}
-        sources["articles"] = {"query": second, "fields": ["title"]}
+        if predicate == "document":
+            sources["articles"] = {
+                "document": {"table": "ranked_articles", "key_from": "/article"},
+                "fields": ["title"],
+            }
+        elif predicate == "live":
+            sources["articles"] = {
+                "query": {
+                    "table": "ranked_articles",
+                    "filter_query": {"field": "org", "term": {"$source": "/org"}},
+                },
+                "fields": ["title"],
+            }
+        else:
+            sources["articles"] = {"query": second, "fields": ["title"]}
     registered = api.put(
         "/tables/ranked_outputs/artifacts/brief/enrichment",
         _enrichment(echo_generator, sources),
@@ -1275,7 +1296,12 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     assert registered["context_sources"]["ranked"]["tracking"] == "snapshot"
     api.batch_write(
         "ranked_outputs",
-        {"inserts": {"origin": {"body": "ranked source"}}, "sync_level": "enrichments"},
+        {
+            "inserts": {
+                "origin": {"body": "ranked source", "article": "article", "org": "one"}
+            },
+            "sync_level": "enrichments",
+        },
     )
     assert _wait_until(
         lambda: (
@@ -1436,25 +1462,32 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         timeout=30,
     ), api._server.debug_logs()
 
-    warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/ranked_inputs"
+    filtered_table = "ranked_articles" if mixed else "ranked_inputs"
+    warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/{filtered_table}"
     for restart in (False, True):
         if restart:
             api._server.restart()
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
         if isinstance(api, _EncryptedArtifactApi):
             corpora = [f"srv:{api.get('/tables/ranked_inputs')['table_id']}"]
+            ranked_corpora = corpora.copy()
             if multiple:
                 corpora.append(f"srv:{api.get('/tables/ranked_articles')['table_id']}")
                 corpora.sort()
             output = f"srv:{api.get('/tables/ranked_outputs')['table_id']}"
             publication = api.get(origin_report)["versions"][-1]
             assert not publication.get("inherited_rows")
-            assert len(publication["queries"]) == len(corpora)
-            assert not any(q["complete"] for q in publication["queries"])
+            queries = publication["queries"]
+            assert len(queries) == len(corpora) - int(predicate == "document")
+            assert sum(q["complete"] for q in queries) == int(predicate == "live")
+            if mixed:
+                assert any(entry["key"] == "article" for entry in publication["inputs"])
             if unproven:
                 assert not publication.get("inherited_source_table_ids")
             else:
-                assert publication["inherited_source_table_ids"] == corpora
+                assert publication["inherited_source_table_ids"] == (
+                    ranked_corpora if mixed else corpora
+                )
                 descendant = api.get(base + "/artifacts/digest/dependencies")[
                     "versions"
                 ][-1]
@@ -1486,9 +1519,12 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             assert "brief" in api.get(origin + "?fields=body,_artifacts")["_artifacts"]
             assert api.get(origin_report)["versions"]
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-            api.put(warmed_reader_filter, {"term": {"org": "one"}})
+            api.put(warmed_reader_filter, {"term": {"org": "two" if mixed else "one"}})
             _as(api, unfiltered, unfiltered)
         assert_ranked_denied()
+        if mixed:
+            assert_digest_hidden()
+            assert api.request_raw("GET", origin_report).status_code == 404
         _as(api, reader, reader)
         assert_ranked_denied()
         assert (

@@ -1252,4 +1252,22 @@ test "ranked primary source requires negotiated evidence for the exact corpus" {
         try std.testing.expectEqual(@as(usize, 0), result.inherited_rows.len);
         for (result.queries) |q| try std.testing.expect(!q.complete);
     }
+
+    var mixed = try ctx.parsePublicJson(a,
+        \\{"reference":{"document":{"table":"ref","key_from":"/id"},"fields":["title"]},"ranked":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]}}
+    , "");
+    defer mixed.deinit();
+    const with_key = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"id\":\"missing\"}", .{});
+    for ([_][]const u8{ "srv:42", "srv:43" }) |target| {
+        for (mixed.sources) |*source| @constCast(source).table_id = if (source.kind == .document) "srv:17" else target;
+        var bindings = try ctx.bindForKeyAlloc(a, &mixed, "dep", with_key);
+        defer bindings.deinit();
+        var result = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer result.deinit(a);
+        const matches = std.mem.eql(u8, target, "srv:42");
+        try std.testing.expectEqual(matches, result.inherited_audience_complete);
+        try std.testing.expectEqual(@as(usize, @intFromBool(matches)), result.inherited_source_table_ids.len);
+        try std.testing.expectEqualStrings("srv:17", result.absent[0].table_id);
+        try std.testing.expect(!result.queries[0].complete);
+    }
 }

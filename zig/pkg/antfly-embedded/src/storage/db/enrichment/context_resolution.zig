@@ -360,15 +360,25 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             }
         }
     }
-    // Negotiate once per producer. Only a complete set of ranked sources
-    // can establish a corpus-only audience without generated input captures.
+    // Direct documents and live filters already declare their tables in
+    // the frontier. Only ranked inputs need additional corpus evidence.
+    // Keep generated inputs on their separate capture path.
     const attest_ranked = blk: {
-        if (bindings.items.len == 0 or host.artifact_inputs_fn == null) break :blk false;
+        if (host.artifact_inputs_fn == null) break :blk false;
         const ready = host.artifact_inputs_ready_fn orelse break :blk false;
+        var ranked = false;
         for (bindings.items) |bound| {
-            if (bound.source.kind != .search or bound.source.artifact_names.len != 0 or bound.unsatisfiable) break :blk false;
+            if (bound.source.artifact_names.len != 0) break :blk false;
+            switch (bound.source.kind) {
+                .document, .query => {},
+                .graph => break :blk false,
+                .search => {
+                    if (bound.unsatisfiable) break :blk false;
+                    ranked = true;
+                },
+            }
         }
-        break :blk try ready(host.ptr, a);
+        break :blk ranked and try ready(host.ptr, a);
     };
     var resolved = try a.alloc(ctx.ResolvedSource, bindings.items.len);
     var inputs = std.ArrayListUnmanaged(store.ManifestInput).empty;
