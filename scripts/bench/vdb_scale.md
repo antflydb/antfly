@@ -156,3 +156,13 @@ normalized by replacement rows. Guest I/O and disk growth cover only load
 and drain. Peak cgroup usage includes preload and filesystem cache.
 These diagnostics cannot authorize a default change or replace the
 separate cold, recovery and tenant-isolation qualification.
+
+Distinguish two sequence gaps. The posting frontier reports durability
+inside the vector index. A zero gap between its durable and searchable
+positions can coexist with a large backlog in the primary replay queue.
+The comparison therefore also tracks the peak gap from the source replay
+target to the searchable position. Unknown positions stay unknown.
+A concurrent progress sample requires two adjacent known searchable
+positions, an advance, and a successful active read in that sampling
+interval. This is sampled evidence. The separate rank-one checks establish
+whether new rows were searchable before consolidation.

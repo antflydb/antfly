@@ -24,6 +24,7 @@ from vdb_scale import (
     N,
     arm_args,
     checkpoint_summary,
+    dense_ready,
     device_difference,
     progress_summary,
     serving_counts,
@@ -46,6 +47,64 @@ MATCH = (
 def check(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def source_progress(path, preload):
+    """The primary replay target can lead even a fully synced posting WAL."""
+    out = {
+        "unknown_source_gap": 0,
+        "peak_target_searchable_gap": None,
+        "active_unready_samples": 0,
+        "probe_errors": 0,
+        "frontier_regressions": 0,
+        "samples_with_serving_and_searchable_progress": 0,
+    }
+    previous = {}
+    previous_searchable = None
+    last = None
+    with path.open() as stream:
+        for rec in map(json.loads, stream):
+            if rec["table"] != "replacement":
+                continue
+            last = rec
+            if not dense_ready(rec["serving"], preload):
+                out["active_unready_samples"] += 1
+            probe = rec.get("probe", {})
+            out["probe_errors"] += sum(
+                k in probe for k in ("vector_error", "text_error")
+            )
+            dense = rec["dense"]
+            frontier = dense.get("dense_posting_frontier") or {}
+            target = dense.get("dense_replay_target_sequence")
+            searchable = frontier.get("searchable")
+            if target is None or searchable is None:
+                out["unknown_source_gap"] += 1
+            else:
+                gap = max(0, target - searchable)
+                out["peak_target_searchable_gap"] = max(
+                    out["peak_target_searchable_gap"] or 0, gap
+                )
+            window = rec["serving_completed"]
+            if (
+                searchable is not None
+                and previous_searchable is not None
+                and searchable > previous_searchable
+                and window["slots"] > window["errors"] + window["skips"]
+            ):
+                out["samples_with_serving_and_searchable_progress"] += 1
+            previous_searchable = searchable
+            for name, value in dict(frontier, target=target).items():
+                if value is not None:
+                    if name in previous and previous[name] > value:
+                        out["frontier_regressions"] += 1
+                    previous[name] = value
+    check(last is not None and last.get("phase") == "drain", "missing drain sample")
+    out["final_target"] = last["dense"].get("dense_replay_target_sequence")
+    out["final_searchable"] = (last["dense"].get("dense_posting_frontier") or {}).get(
+        "searchable"
+    )
+    out["final_text_applied"] = last["text"].get("replay_applied_sequence")
+    return out
 
 
 def read(root, device):
@@ -88,6 +147,7 @@ def read(root, device):
         "missing or inconsistent guest I/O",
     )
     metrics = {
+        "source_progress": source_progress(root / "progress.jsonl", r["preload"]),
         "rows_per_s": rows / r["ingestion_s"],
         "tail_rows_per_s": r.get("tail_rows_per_s"),
         "tail_rows": r.get("tail_rows"),
@@ -183,6 +243,23 @@ def review(r, m, control):
     }.items():
         if failed:
             flags.append(issue)
+    progress = m["source_progress"]
+    for field in (
+        "probe_errors",
+        "active_unready_samples",
+        "frontier_regressions",
+        "unknown_source_gap",
+    ):
+        if progress[field]:
+            flags.append(field)
+    if not progress["samples_with_serving_and_searchable_progress"]:
+        flags.append("no_concurrent_progress_sample")
+    target = progress["final_target"]
+    if not target or any(
+        (progress[k] is None or progress[k] < target)
+        for k in ("final_searchable", "final_text_applied")
+    ):
+        flags.append("missing_final_coverage")
     return {"review": flags, "percent_vs_shipping": changes, "metrics": m}
 
 
