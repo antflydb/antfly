@@ -43165,7 +43165,7 @@ pub const DB = struct {
         const entry = self.core.textIndexEntry(index_name) orelse return error.IndexNotFound;
         entry.lockAnalysisShared();
         defer entry.unlockAnalysisShared();
-        const text_snapshot = entry.persistent.acquireSnapshot();
+        const text_snapshot = entry.persistent.acquireQuerySnapshot();
         defer text_snapshot.release();
 
         var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -43237,7 +43237,7 @@ pub const DB = struct {
         const entry = self.core.textIndexEntry(index_name) orelse return error.IndexNotFound;
         entry.lockAnalysisShared();
         defer entry.unlockAnalysisShared();
-        const text_snapshot = entry.persistent.acquireSnapshot();
+        const text_snapshot = entry.persistent.acquireQuerySnapshot();
         defer text_snapshot.release();
         return try text_snapshot.textTermStats(alloc, field, term, doc_ordinal);
     }
@@ -43256,7 +43256,7 @@ pub const DB = struct {
         const entry = self.core.textIndexEntry(index_name) orelse return error.IndexNotFound;
         entry.lockAnalysisShared();
         defer entry.unlockAnalysisShared();
-        const text_snapshot = entry.persistent.acquireSnapshot();
+        const text_snapshot = entry.persistent.acquireQuerySnapshot();
         defer text_snapshot.release();
 
         var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -55247,7 +55247,7 @@ pub const DB = struct {
                 // must still fail closed, including under boolean negation.
                 const primary_count = try range_cardinality.loadOrProveEmpty(alloc, self.core.store);
                 const empty_projection = if (primary_count != null and primary_count.? == 0) empty: {
-                    const empty_snapshot = entry.persistent.acquireSnapshot();
+                    const empty_snapshot = entry.persistent.acquireQuerySnapshot();
                     defer empty_snapshot.release();
                     break :empty empty_snapshot.liveDocCount() == 0;
                 } else false;
@@ -56485,7 +56485,7 @@ pub const DB = struct {
             if (applied < baseline.boundary.?.replay_sequence) return null;
             const target = (try replay_source_mod.artifactTargetAtCut(workspace, &txn, &.{artifact}, applied, null)) orelse return null;
             if (target > applied) return null;
-            break :blk entry.persistent.acquireSnapshot();
+            break :blk entry.persistent.acquireQuerySnapshot();
         };
         defer text_snapshot.release();
         const folded = try std.ascii.allocLowerString(a, fragment);
@@ -134115,8 +134115,34 @@ test "db algebraic generation build yields and resumes from its durable source c
         .name = "analytics_idx",
         .kind = .algebraic,
         .config_json =
-        \\{"version":1,"table":"docs","group_fields":[{"name":"category","path":"category","type":"string"}],"materializations":[]}
+        \\{"version":1,"table":"docs","group_fields":[{"name":"category","path":"category","type":"string"}],"time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
         ,
+    };
+    const Histogram = struct {
+        fn check(db: *DB, published: bool) !void {
+            const a = std.testing.allocator;
+            // Deliberately claim replay freshness. Publication is an independent
+            // requirement, including on a newly reopened runtime.
+            const result = try aggregations_mod.tryTemporalMaterializedAggregations(a, &.{.{
+                .name = "h",
+                .type = "date_histogram",
+                .field = "at",
+                .calendar_interval = "hour",
+                .min_doc_count = 1,
+            }}, .{
+                .index_manager = db.core.index_manager,
+                .doc_store = db.core.store,
+                .algebraic_available = true,
+                .algebraic_scope = .root,
+                .temporal_materializations_exact = true,
+            });
+            defer if (result) |items| aggregations_mod.deinitResults(a, items);
+            try std.testing.expectEqual(published, result != null);
+            if (result) |items| {
+                try std.testing.expectEqual(2, items[0].buckets.len);
+                for (items[0].buckets) |bucket| try std.testing.expectEqual(1, bucket.count);
+            }
+        }
     };
     test_algebraic_repair_rebuild_batch_size = 1;
     defer test_algebraic_repair_rebuild_batch_size = null;
@@ -134136,8 +134162,8 @@ test "db algebraic generation build yields and resumes from its durable source c
         defer db.close();
         try db.batch(.{
             .writes = &.{
-                .{ .key = "doc:a", .value = "{\"category\":\"tools\"}" },
-                .{ .key = "doc:b", .value = "{\"category\":\"books\"}" },
+                .{ .key = "doc:a", .value = "{\"category\":\"tools\",\"at\":\"2026-12-01T01:00:00Z\"}" },
+                .{ .key = "doc:b", .value = "{\"category\":\"books\",\"at\":\"2026-12-01T02:00:00Z\"}" },
             },
             .sync_level = .write,
         });
@@ -134150,6 +134176,8 @@ test "db algebraic generation build yields and resumes from its durable source c
         try std.testing.expect(!first.repaired);
         try std.testing.expectEqual(@as(u64, 1), first.documents_reprocessed);
 
+        try Histogram.check(&db, false);
+        try std.testing.expect(aggregations_mod.resolveTemporalAlgebraicIndex(db.core.index_manager, cfg.name) == null);
         var state = try db.loadIndexRepairState(alloc);
         defer state.deinit(alloc);
         const intent = state.entries.items[0].intent;
@@ -134174,6 +134202,7 @@ test "db algebraic generation build yields and resumes from its durable source c
     });
     defer reopened.close();
     try std.testing.expectEqual(repair_id, (try reopened.indexRepairIdForIndex(alloc, cfg.name)).?);
+    try Histogram.check(&reopened, false);
     var repaired = false;
     for (0..16) |_| {
         const step = try reopened.advanceIndexRepairIntent(alloc, repair_id, repair_completion_test_options);
@@ -134185,6 +134214,7 @@ test "db algebraic generation build yields and resumes from its durable source c
         try std.testing.expectEqual(@as(u64, 0), step.next_retry_at_ms);
     }
     try std.testing.expect(repaired);
+    try Histogram.check(&reopened, true);
     const active = reopened.core.index_manager.algebraicIndex(cfg.name) orelse return error.TestUnexpectedResult;
     var tools = (try active.index.resolvedDocFilterForFilterJsonAlloc(
         reopened.core.store,
@@ -134204,6 +134234,17 @@ test "db algebraic generation build yields and resumes from its durable source c
         .ordinals => |ordinals| try std.testing.expectEqual(@as(usize, 1), ordinals.len),
         else => return error.ExpectedOrdinalDocSet,
     }
+
+    try std.testing.expect(try reopened.deleteIndex(cfg.name));
+    reopened.backend_runtime.durable_jobs.drainOwner(reopened.repair_cleanup_owner_id);
+    const replacement = (try reopened.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
+    try Histogram.check(&reopened, false);
+    for (0..16) |_| {
+        const step = try reopened.advanceIndexRepairIntent(alloc, replacement, repair_completion_test_options);
+        if (step.repaired) break;
+        try std.testing.expect(!step.terminal);
+    } else return error.TestUnexpectedResult;
+    try Histogram.check(&reopened, true);
 }
 
 test "db forced algebraic repair persists an operator generation intent before execution" {
@@ -170207,7 +170248,7 @@ test "lite bounded reader integration publishes full text mappings through db" {
             .{ .id = "kernel-c", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 3, .doc_version = try persistent_mod.DocVersion.of(1 << 20, 0) },
             .{ .id = "kernel-d", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 4, .doc_version = try persistent_mod.DocVersion.of(1 << 20, 1) },
         });
-        const snapshot = entry.persistent.acquireSnapshot();
+        const snapshot = entry.persistent.acquireQuerySnapshot();
         defer snapshot.release();
         // `.native_catalog` segments publish as owned heap buffers inline
         // through the catalog sink (see `indexSegmentOwned`'s

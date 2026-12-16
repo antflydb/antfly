@@ -287,7 +287,7 @@ pub fn algebraicIndexFreshEnoughForName(
     db: *db_mod.DB,
 ) !bool {
     if (comptime storage_engine.enabled) return storage_engine.call("queryAlgebraicIndexFreshEnoughForName", .{ alloc, index_name_opt, db });
-    const entry = db.core.index_manager.algebraicIndex(index_name_opt) orelse return false;
+    const entry = db.core.index_manager.servingAlgebraicIndex(index_name_opt) orelse return false;
     if (entry.index.hasErrors()) return false;
     const target_sequence = db.core.nextDerivedSequence();
     var applied_sequence = try db.core.loadAppliedSequence(alloc, entry.config.name);
@@ -366,9 +366,9 @@ pub fn collectAlgebraicPartialsFromDbForRequest(
     if (comptime storage_engine.enabled) return storage_engine.call("queryCollectAlgebraicPartialsFromDbForRequest", .{ alloc, db, request });
     const generation = try db.currentIdentityReadGenerationForRequest(request.identity_read_generation);
     const entry = if (request.index_name) |index_name|
-        db.core.index_manager.algebraicIndex(index_name) orelse return error.UnsupportedQueryRequest
+        db.core.index_manager.servingAlgebraicIndex(index_name) orelse return error.UnsupportedQueryRequest
     else
-        db.core.index_manager.algebraicIndex(null) orelse return error.UnsupportedQueryRequest;
+        db.core.index_manager.servingAlgebraicIndex(null) orelse return error.UnsupportedQueryRequest;
     if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return error.UnsupportedQueryRequest;
     if (!(try algebraicIndexFreshEnoughForName(alloc, request.index_name, db))) return error.UnsupportedQueryRequest;
     if (request.tensor_program) |*program| {
