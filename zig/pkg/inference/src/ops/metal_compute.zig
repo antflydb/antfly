@@ -1504,7 +1504,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool) ?u64 {
         if (buf.mutable_state) return null;
         if (buf.session_projector_source) return buf.cache_identity;
-        if (dense_mirror and !buf.owned and buf.lazy_entry != null) return immutableModelValueIdentity(buf.lazy_entry.?);
+        if ((dense_mirror or getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS")) and !buf.owned and buf.lazy_entry != null) return immutableModelValueIdentity(buf.lazy_entry.?);
         return null;
     }
     pub fn parameterCacheReusable(identity: ?ParameterIdentity) bool {
@@ -7868,6 +7868,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (provider.projector_linear_slots.get(projector)) |entry| {
                 if (entry.declaration == provider.privateSlotDeclaration(.linear, entry.slot) and
                     !metal_runtime.preparedBindingRetired(provider, .linear, entry.slot)) return entry.slot;
+                if (getenvBool("ANTFLY_METAL_TRACE_SLOT_CACHE")) std.log.info("metal_slot_cache: stale slot={d} declaration={d} current={d} retired={}", .{
+                    entry.slot,
+                    entry.declaration,
+                    provider.privateSlotDeclaration(.linear, entry.slot),
+                    metal_runtime.preparedBindingRetired(provider, .linear, entry.slot),
+                });
                 _ = provider.projector_linear_slots.remove(projector);
             }
             try provider.projector_linear_slots.ensureUnusedCapacity(std.heap.c_allocator, 1);
@@ -21921,6 +21927,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             residual,
             request.dim,
             request.eps,
+            1.0,
         )) orelse return null;
         return self.takeTensor(result);
     }
