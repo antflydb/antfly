@@ -1810,6 +1810,47 @@ def test_distributed_memory_worker_recovers_on_cold_data_majority(
             assert progressed["table_id"] == warmed["table_id"]
             assert progressed["config"]["retention_ms"] == 60000
 
+        current = wait_until(lambda: state(survivors[0]), timeout_s=30)
+        assert current, cluster.debug_logs()
+        stale = session.delete(
+            cluster.data_urls[survivors[0]] + path,
+            json={
+                "expected_revision": current["revision"],
+                "table_id": current["table_id"] + 1,
+            },
+            headers={"Idempotency-Key": "delete-memory-stale-table"},
+            timeout=15,
+        )
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["code"] == "MemorySpaceBindingChanged"
+
+        def delete_space():
+            observed = state(survivors[0])
+            if not observed:
+                return None
+            response = session.delete(
+                cluster.data_urls[survivors[0]] + path,
+                json={
+                    "expected_revision": observed["revision"],
+                    "table_id": current["table_id"],
+                },
+                headers={"Idempotency-Key": f"delete-memory-{observed['revision']}"},
+                timeout=15,
+            )
+            if (
+                response.status_code == 409
+                and response.json().get("code") == "MemoryRevisionConflict"
+            ):
+                return None
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()
+
+        assert wait_until(delete_space, timeout_s=30) == {"deleted": True}
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        for voter in survivors:
+            missing = session.get(cluster.data_urls[voter] + path, timeout=10)
+            assert missing.status_code == 404, (missing.text, cluster.debug_logs())
+
 
 @_replication_backends(auth_enabled=True)
 def test_distributed_sql_login_defaults_survive_cold_catalog(
