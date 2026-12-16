@@ -230,11 +230,19 @@ The 8192-token value is the first-call budget, not a retry-only allowance. Keep
 it explicit in the reader file: new tables move this value into the artifact's
 `execution.max_output_tokens_per_item` policy, separate from the semantic producer
 recipe and the deployment's maximum. For existing tables, update that execution
-field through artifact PUT while retaining the stored producer, then use
-`selection: incomplete` in a bounded reprocess job. Completed source artifacts
-are preserved; incomplete PDFs may repeat pages within that source artifact. Dense HTML tables can consume many tokens even
-when their visible word count is modest. Do not change sampling, rendering,
-model revision, or source identity while comparing output-budget policies.
+field through artifact PUT. Preserve the existing non-producer fields and omit
+`producer`, `producer_json` and `transcriber` to retain the stored recipe.
+The reported `ocr_policy.reader_max_tokens` describes the original reader.
+Check the execution override separately. Verify that the deployed reader admits
+the requested limit before retrying.
+
+Start with one known incomplete document. For a bounded reprocess job, set
+`selection: incomplete` and restrict the key range. The job limit bounds rows
+scanned per shard per pass. A successful job means the work was accepted.
+Check the new artifact generation for convergence, attempted pages and remaining
+OCR failures before expanding the range. Keeping the recipe and source unchanged
+allows reuse of completed pages. Changing the model or render policy can rerun
+every page in a selected PDF. Qualify those changes on a separate sample first.
 Use the [same-fixture policy benchmark](../../docs/guides/inference-policy-benchmark.md)
 to measure 4096-then-retry versus 8192-first and compare isolated CPU architectures.
 

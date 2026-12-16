@@ -399,6 +399,24 @@ def check(image, response, required, rows=0, columns=0):
         if model == ALIAS + "accurate":
             expected.extend([("decision", "accurate"), ("reading", model)])
         expected.extend([("decision", "accept"), ("accepted", None)])
+        # The executor accepts the selection. The service can then report
+        # completion of that same page before completing the document.
+        if [e["phase"] for e in events[-3:]] == ["accepted", "accepted", "complete"]:
+            selection, completion, terminal = events[-3:]
+            source = doc["sources"][0].get("id")
+            require(
+                source
+                and all(
+                    e.get("source_id") == source
+                    and e.get("page_number") == 1
+                    and all(e.get(k) is None for k in ("action", "model", "finding"))
+                    for e in (selection, completion)
+                )
+                and selection.get("status") is None
+                and completion.get("status") == terminal.get("status") == "complete",
+                "invalid page completion",
+            )
+            expected.append(("accepted", None))
         observed = [
             (
                 e["phase"],
