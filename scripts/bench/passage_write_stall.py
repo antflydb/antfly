@@ -130,6 +130,56 @@ def source_checkpoint_profile(chains):
     }
 
 
+def source_catalog_profile(lines):
+    """Account for all completed eligibility attempts, including admission retries."""
+    pending = {}
+    attempts = []
+    catalogs = []
+    incomplete = 0
+    for line in lines:
+        if "antfly_bench_source_catalog " in line:
+            m = re.search(
+                r"base_filter=(true|false) segments=(\d+) shards=(\d+) filter_bytes=(\d+) prepare_ns=(\d+)",
+                line,
+            )
+            if not m:
+                incomplete += 1
+                continue
+            catalogs.append(
+                dict(
+                    enabled=m[1] == "true",
+                    segments=int(m[2]),
+                    shards=int(m[3]),
+                    filter_bytes=int(m[4]),
+                    prepare_ns=int(m[5]),
+                )
+            )
+        elif "antfly_stall_phase " in line and (
+            "phase=source_prepare " in line or "phase=source_reserve " in line
+        ):
+            m = re.search(
+                r"batch=(\d+) phase=source_(prepare|reserve) at_ns=(\d+)", line
+            )
+            if not m:
+                incomplete += 1
+                continue
+            key, phase, stamp = m[1], m[2], int(m[3])
+            started = pending.pop(key, None)
+            if phase == "prepare":
+                incomplete += int(started is not None)
+                pending[key] = stamp
+            elif started is None or started > stamp:
+                incomplete += 1
+            else:
+                attempts.append((stamp - started) / 1e6)
+    return dict(
+        catalogs=catalogs,
+        attempts=len(attempts),
+        incomplete=incomplete + len(pending),
+        preparation_ms=summary(attempts) if attempts else None,
+    )
+
+
 def row_cache(lines):
     leaves = hits = 0
     for line in lines:
@@ -1487,6 +1537,7 @@ def run(args):
         for k in (
             "HOT_POSTING_MIB",
             "HOT_ROW_CHUNKS",
+            "SOURCE_BASE_FILTER",
             "SMALL_POSTING_WRITEBACK",
             "PHASE_ADMISSION",
             "SCAN_ROTATION",
@@ -1835,6 +1886,8 @@ def run(args):
             with (root / "server.log").open() as stream:
                 receipt["checkpoint_profile"] = checkpoint_profile(stream)
                 restart_offset = stream.tell()
+                stream.seek(0)
+                receipt["source_catalog_profile"] = source_catalog_profile(stream)
         server.start(wait_for_catalog=False)
         receipt["restart_probes"] = {}
         last_batch = json.loads(build[-1].read_bytes())["inserts"]

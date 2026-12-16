@@ -2478,10 +2478,17 @@ pub const Opened = struct {
     /// index pages are known to be hot. WAL successors already own this exact
     /// catalog. A checkpoint can reuse unchanged blocks without faulting them.
     pub fn prepareSourceSegmentCatalog(self: *Opened, previous: ?*const Opened) !void {
+        return self.prepareSourceCatalogWithBase(previous, false);
+    }
+
+    /// New source digests usually miss every segment. A base-only catalog
+    /// can reject these probes too. Seed it while its index is hot so delta
+    /// successors can copy the filter instead of inheriting unknown blocks.
+    pub fn prepareSourceCatalogWithBase(self: *Opened, previous: ?*const Opened, include_base: bool) !void {
         if (self.shared_catalog != null) return;
         try self.shareSegmentCatalog();
         const manifest = self.store.manifest orelse return;
-        if (self.readers.len <= manifest.shard_count) return;
+        if (self.readers.len == 0 or (!include_base and self.readers.len <= manifest.shard_count)) return;
         const Reuse = struct {
             before: ?*const Opened,
             after: *const Opened,
@@ -9945,6 +9952,22 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
     defer first.deinit();
     try first.prepareSourceSegmentCatalog(null);
     try std.testing.expect(first.shared_catalog.?.membership == null);
+    var filtered = try Store.openWithBlocks(a, disk.storage(), root);
+    defer filtered.deinit();
+    try filtered.prepareSourceCatalogWithBase(null, true);
+    const initial = filtered.shared_catalog.?.membership.?;
+    try std.testing.expect(initial.mayContain(0, vector_block.keyHash("old")));
+    // Count negative probes rather than assuming any particular missing
+    // digest cannot collide with the live key in a single filter word.
+    var skipped: usize = 0;
+    for (0..1024) |i| {
+        var digest: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, digest[0..8], i, .little);
+        const hash = vector_block.keyHash(&digest);
+        if (!initial.mayContain(0, hash)) skipped += 1;
+        try std.testing.expect((try filtered.locateHashed(&digest, hash, 1, null)) == .missing);
+    }
+    try std.testing.expect(skipped > 1000);
     try store.appendBatch(1, &.{
         .{ .kind = .tombstone, .key = "old", .source_sequence = 1, .revision = 2 },
         .{ .kind = .upsert, .key = "new", .source_sequence = 1, .revision = 1, .vector = &.{2} },
@@ -9958,6 +9981,16 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
     defer second.deinit();
     try second.prepareSourceSegmentCatalog(&first);
     try std.testing.expect(second.shared_catalog.?.membership != null);
+    var next = try Store.openWithBlocksReusing(a, disk.storage(), root, &filtered);
+    defer next.deinit();
+    try next.prepareSourceCatalogWithBase(&filtered, true);
+    const old_index = next.readerIndexForGenerationShard(1, 0).?;
+    const successor = next.shared_catalog.?.membership.?;
+    try std.testing.expectEqualSlices(u64, initial.words, successor.words[successor.offsets[old_index]..successor.offsets[old_index + 1]]);
+    try std.testing.expect((try next.locateHashed("old", vector_block.keyHash("old"), 1, null)) == .tombstone);
+    try std.testing.expect((try next.get("old", 0, 1)) == .vector);
+    try std.testing.expect((try next.get("new", 1, 1)) == .vector);
+    try std.testing.expect((try filtered.get("old", 1, 1)) == .vector);
     try std.testing.expect((try second.locateHashed("old", vector_block.keyHash("old"), 1, null)) == .tombstone);
     try std.testing.expect((try second.get("old", 0, 1)) == .vector);
     try std.testing.expect((try first.get("old", 1, null)) == .vector);
