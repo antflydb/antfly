@@ -7620,13 +7620,20 @@ pub const DB = struct {
         const alloc = std.testing.allocator;
         var directory = try TestDirectory.init("db");
         defer directory.cleanup();
+        // Drain obsolete files synchronously so their retention timer cannot
+        // become due between the idle check and the L0-only assertions.
+        var options = db_config.primary_lsm_options_default;
+        options.obsolete_retention_ns = 0;
         var db = try DB.open(alloc, directory.path(), .{
+            .primary_backend = .{ .lsm = options },
             .start_optional_runtimes = false,
             .start_index_workers = false,
             .executor = .{ .backend = .manual },
         });
         defer db.close();
         const backend = db.core.primary_store_owner.lsmBackend().?;
+        // A fresh open briefly defers optional compaction (finishOwnerOpen).
+        backend.optional_compaction_resume_ns = 0;
         try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
         for (0..5) |i| {
             var key_buffer: [16]u8 = undefined;
@@ -50257,6 +50264,13 @@ pub const DB = struct {
         fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
             return from(ctx).snapshot.lookupScopedVectorId(document);
         }
+        // Snapshot admission proved all documents visible at this generation.
+        // Do not reopen the live identity store after releasing apply-shared.
+        fn hitOrdinals(ctx: ?*anyopaque, alloc: Allocator, ids: []const []const u8, generation: ?u64) anyerror![]?doc_set.DocOrdinal {
+            const self = from(ctx);
+            if (generation != self.identity_generation) return error.DenseSnapshotNeedsPrimary;
+            return doc_identity.lookupOrdinalsTxnAlloc(alloc, try self.snapshot.documentReadTxn(), ids);
+        }
         fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
             return from(ctx).snapshot.lookupOrdinalMembers(alloc, ordinals);
         }
@@ -50309,7 +50323,7 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
         }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
+            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .lookup_doc_ordinals = hitOrdinals, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
 
@@ -132114,6 +132128,7 @@ test "text merge publication handoff releases index lease before global contenti
     {
         // Force rollback after staging the new writer view, including the
         // retry path which enters with a borrowed per-index lease.
+        @import("antfly_test_error_logs").expectErrorLogs(1);
         var failure = persistent_mod.PersistentIndex.TestMergeCommit{ .fail = true };
         persistent_mod.PersistentIndex.test_merge_commit = &failure;
         defer persistent_mod.PersistentIndex.test_merge_commit = null;
@@ -149236,16 +149251,19 @@ test "document write progresses while vector writer waits for WAL capacity" {
         if (checkpoint_error) |err| return err;
         if (vector_error) |err| return err;
         if (document_error) |err| return err;
-        // The first vector attempt reserved a position before deferring
-        // payload admission. The plain writer committed while it waited.
-        // Only the retry publishes the vector, with a fresh sequence.
+        // WAL capacity forces at least one deferral. The nonblocking source
+        // lock may also defer a retry. Account for every reservation and
+        // ensure neither writer published any extra replay entries.
         const after = db.core.nextDerivedSequence();
-        try std.testing.expectEqual(1, vector_profile.deferred_source_reservations);
+        const deferred = vector_profile.deferred_source_reservations;
+        try std.testing.expect(deferred >= 1);
         try std.testing.expectEqual(0, document_profile.deferred_source_reservations);
+        try std.testing.expectEqual(before + deferred + 2, after);
         try std.testing.expectEqual(after, vector_profile.source_sequence);
-        try std.testing.expectEqual(after - 1, document_profile.source_sequence);
+        try std.testing.expect(document_profile.source_sequence > before + 1 and document_profile.source_sequence < after);
         const report = try PassageReplayInventory.inspect(&db, before, after, &.{after});
-        try std.testing.expectEqual(@as(usize, 1), report.missing);
+        try std.testing.expectEqual(deferred, report.missing);
+        try std.testing.expectEqual(@as(usize, 1), report.documents);
         try std.testing.expectEqual(@as(usize, 1), report.other);
         try std.testing.expectEqual(@as(usize, 1), report.foreground);
     }
@@ -150882,13 +150900,16 @@ test "source vector migration converts legacy ANN generations in both modes" {
                 try std.testing.expectError(error.VectorStoreLifecycleUnsupported, source.startVectorMigration(request));
                 gate.permitted = true;
                 try source.startVectorMigration(request);
-                for (0..256) |_| {
+                const deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s;
+                while (platform_time.monotonicNs() < deadline) {
                     var state = (try vector_migration.load(alloc, source.core.store)).?;
                     defer state.deinit();
                     var result = try source.search(alloc, .{ .index_name = "model", .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 1 }, .limit = 1 });
                     defer result.deinit();
                     try std.testing.expectEqualStrings("a", result.hits[0].id);
                     if (state.value.phase == .complete) break;
+                    // Reclamation observes real-time primary GC backoff.
+                    if (state.value.phase == .reclaiming) try std.testing.io.sleep(.fromMilliseconds(5), .awake);
                     if (state.value.phase == .ready) try source.publishVectorMigration(request.job_id) else try source.advanceVectorMigration(request.job_id);
                 } else return error.VectorMigrationDidNotFinish;
             }
