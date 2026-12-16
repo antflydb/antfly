@@ -163481,12 +163481,19 @@ test "document write progresses while vector writer waits for WAL capacity" {
         // payload admission. The plain writer committed while it waited.
         // Only the retry publishes the vector, with a fresh sequence.
         const after = db.core.nextDerivedSequence();
-        try std.testing.expectEqual(1, vector_profile.deferred_source_reservations);
+        // A retry can also defer on the nonblocking payload mutex. Every
+        // abandoned reservation must account for exactly one journal gap.
+        const deferred_count = vector_profile.deferred_source_reservations;
+        try std.testing.expect(deferred_count >= 1);
         try std.testing.expectEqual(0, document_profile.deferred_source_reservations);
         try std.testing.expectEqual(after, vector_profile.source_sequence);
-        try std.testing.expectEqual(after - 1, document_profile.source_sequence);
-        const report = try PassageReplayInventory.inspect(&db, before, after, &.{after});
-        try std.testing.expectEqual(@as(usize, 1), report.missing);
+        const plain = document_profile.source_sequence;
+        try std.testing.expect(plain > before + 1 and plain < after);
+        try std.testing.expectEqual(deferred_count + 2, after - before);
+        const prior = try PassageReplayInventory.inspect(&db, before, plain - 1, &.{});
+        try std.testing.expectEqual(plain - before - 1, prior.missing);
+        const report = try PassageReplayInventory.inspect(&db, plain - 1, after, &.{after});
+        try std.testing.expectEqual(deferred_count, prior.missing + report.missing);
         try std.testing.expectEqual(@as(usize, 1), report.other);
         try std.testing.expectEqual(@as(usize, 1), report.foreground);
     }
