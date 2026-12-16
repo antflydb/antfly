@@ -7964,3 +7964,22 @@ Both source builds ran with row protection off. They served all 191 scheduled ar
 For ingestion comparisons pass `--require-row-scoring --profile-reads` and set `ANTFLY_BENCH_METRICS=1`. The receipt counts observed row scans between the control and the end of catch-up. The gate rejects missing scans, a protected run without resident hits and an unprotected run with resident hits. Diagnostic log boundaries are approximate. Compare the hit fraction as well as the pass condition.
 
 A separate paired insertion run on the same runtime demonstrates why this check matters. With scan windows enabled, mapped and protected configurations respectively sustained 2,953 and 2,852 rows/s with write p95 of 52.8 and 59.0 ms. Both recovered all rows, with no errors or skips among 203 arrivals. The enabled run recorded zero resident hits across 5,194 logged row scans over the entire run. This pair cannot qualify the cost of protecting an already active mapped row generation.
+
+### Native rows throughout sustained ingestion
+
+Enable `ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1`, `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1`, `ANTFLY_EXPERIMENT_TRIM_ROW_DELTA=1` and `ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1` **before** running `--prepare-only`. A runtime switch cannot retroactively build the serving rows. The harness records the construction settings and hashes the preload manifest. For a gated ingestion run it rejects an old or unmarked manifest before copying. Actual row counters still determine whether scoring exercised the selected path.
+
+On v0.3.x runtime `b039288a50` (Linux arm64 ReleaseFast, four CPUs, 2 GiB, uncapped disk), all four arms copied one stopped synthetic database. Use the same settings above throughout, plus `ANTFLY_BENCH_METRICS=1` and the following `ANTFLY_EXPERIMENT_` settings during ingestion. Set `HOT_POSTING_MIB=256` and enable `SCAN_WINDOWS`, `SCAN_ROTATION`, `SMALL_POSTING_WRITEBACK`, `STORAGE_IO`, `DENSE_CHECKPOINT_YIELD` and `CHECKPOINT_DURING_CAPTURE`. Only protected arms set `HOT_ROW_CHUNKS=1`.
+
+Use `--filtered --preload 65536 --rows 131072 --batch 128 --dims 768 --profile-reads --recall-oracle --timeout 300 --read-burst 1` for preparation and trials. Replace `--prepare-only` with `--from-preload BASE --require-row-scoring --verify-replacement --replacement-warm 1 --idle-seconds 1` for trials. Use a fresh output directory each time. Compare each pair with `python3 passage_throughput.py --row-residency CONTROL/summary.json PROTECTED/summary.json`.
+
+| Order | Row protection | Resident scans | Inserts/s | Write p95 ms | Concurrent read p95 / p99 ms | Catch-up s | Document restart ms | Published MB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | Off | 0% | 2,785 | 59.6 | 160.7 / 306.6 | 4.75 | 126 | 236.0 |
+| A | On | 96.8% | 2,355 | 72.8 | 31.9 / 50.1 | 4.19 | 169 | 231.9 |
+| B | On | 96.7% | 2,201 | 88.7 | 38.8 / 48.6 | 7.75 | 173 | 232.4 |
+| B | Off | 0% | 2,323 | 77.2 | 152.9 / 358.2 | 2.76 | 193 | 291.8 |
+
+Read percentiles include catch-up, at two scheduled arrivals per second. Every arm acknowledged 1,024 batches, observed the last insert at rank one before restart, verified 262,144 rows after restart and exited cleanly both times. All 478 scheduled build reads completed with the expected ordered results. Filtered serving recall@10 was 199/320 in each arm. Synthetic cohorts do not exercise tenant credentials.
+
+The 75–80% reduction in concurrent read p95 came with 15.4% and 5.3% lower insertion throughput. Neither pair meets the less-than-5% throughput regression target. Process read volume rose from 2.17 to 2.21 GB in A and 1.67 to 2.62 GB in B. Protection can shift pressure to other work. These are process totals and cannot identify which files paid that cost. Keep row protection opt-in.

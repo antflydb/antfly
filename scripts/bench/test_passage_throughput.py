@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 from passage_throughput import (
     compare_idle,
+    compare_row_residency,
     checked_search,
     distribution,
     wave,
@@ -30,6 +31,66 @@ from passage_throughput import (
 
 
 class Throughput(unittest.TestCase):
+    def test_residency_compares_the_same_source_and_actual_serving_path(self):
+        def arm(enabled):
+            reads = dict(arrivals=32, skipped=0, errors=0, success_ms={"p95": 12})
+            return dict(
+                binary_sha256="a",
+                preload_sha256="b",
+                preload_manifest_sha256="c",
+                preload_experiment_settings={"POSTING_ROW_DELTAS": "1"},
+                rankings_sha256="d",
+                batch=8,
+                rows=64,
+                preload_per_table=32,
+                read_burst=1,
+                read_rate_hz=2,
+                payload_distribution="unique",
+                read_start_after_batches=0,
+                filtered=True,
+                source_sharing=None,
+                vector_metadata=None,
+                experiment_settings=dict(
+                    POSTING_ROW_DELTAS="1",
+                    HOT_ROW_CHUNKS="1" if enabled else None,
+                    HOT_POSTING_MIB="256",
+                ),
+                complete=True,
+                runtime_wire_failures={"refresh": 0},
+                verified_rows=128,
+                acknowledged_batches=8,
+                shutdown_events=[dict(pid=i, code=0) for i in (1, 2)],
+                continued_read_replacement=dict(last_ack_rank=1, reads=2, pid=1),
+                serving_only=reads,
+                during_build=reads,
+                build_row_cache=dict(leaves=20, resident=17 if enabled else 0),
+                checkpoint_profile=dict(
+                    posting=dict(
+                        incomplete=0, failures=0, canceled=0, published_bytes=2048
+                    )
+                ),
+                ingest_rows_per_s=950 if enabled else 1000,
+                write_ms=dict(p95=30),
+                catchup_after_last_ack_s=1,
+                restart_probes=dict(document=dict(first_success_ms=50)),
+                peak_server_rss_bytes=2048,
+                replacement_process_io={},
+            )
+
+        control = arm(False)
+        result = compare_row_residency(control, arm(True))
+        self.assertEqual(result["candidate_over_control"]["rows_s"], 0.95)
+        for field, value in (
+            ("preload_manifest_sha256", "other"),
+            ("acknowledged_batches", 7),
+            ("build_row_cache", dict(leaves=20, resident=0)),
+            ("ingest_rows_per_s", float("nan")),
+            ("continued_read_replacement", dict(last_ack_rank=1, reads=3, pid=2)),
+            ("shutdown_events", [dict(pid=1, code=0)]),
+        ):
+            with self.assertRaises(ValueError):
+                compare_row_residency(control, dict(arm(True), **{field: value}))
+
     def test_idle_pair_rejects_wrong_order_overwrites_and_absent_reclamation(self):
         def arm(enabled):
             def wave():
