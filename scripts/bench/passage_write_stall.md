@@ -8015,13 +8015,16 @@ reads separately at the device.
 
 The optional cache admits repeated mapped float32 serving payloads. It shares
 the existing 2,048 slots of up to 16 KiB each with projection pages. A short
-vector still occupies one slot. Replay and checkpoint reads bypass admission.
+vector still occupies one slot. New exact allocations round up to a host
+page, so a 3,072-byte vector reserves 4 KiB on a 4 KiB host. A larger
+allocation can be reused until reclamation. A slot can grow only when no
+reader holds a lease. Replay and checkpoint reads bypass admission.
 Each hit validates the current reader and payload checksum and uses the
 request's source sequence and revision. A reclaimed slot or failed allocation
 falls back to the mapped file. This targets repeat access under pressure and
 does not reduce compulsory reads for new vectors.
 
-Two synthetic comparisons used Linux arm64 ReleaseFast runtime
+Before page-sized allocation, two synthetic comparisons used Linux arm64 ReleaseFast runtime
 `eb24bc9f3e`, four CPUs, 2 GiB RAM, no swap and uncapped disk. Each pair
 used its own stopped preload. Use 65,536 rows per table, 131,072 inserts
 in batches of 128, 768 dimensions, two filtered searches per second,
