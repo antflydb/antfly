@@ -5438,6 +5438,10 @@ const ExperimentalPostingCheckpointBuild = struct {
     segment_generation: u64,
     covered_source_sequence: u64,
     flattened_wal_bytes: u64,
+    // A scan-only retry must never turn unrelated aged row manifests into
+    // a successful publication. That consumes a delta slot, resets backoff,
+    // and can force a full rewrite without repairing a single scan.
+    scan_only: bool = false,
     wal_generation: u64,
     staging_store: posting_segment_store_mod.Store,
     resource_manager: ?*resource_manager_mod.ResourceManager,
@@ -5685,7 +5689,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.projection_source,
             &writer,
             self.kind == .compact_deltas,
-            .{ .generation = self.segment_generation },
+            if (self.scan_only) null else .{ .generation = self.segment_generation },
         );
         self.delta_append_ns = elapsedSince(append_start);
         // Report completed scan work even when no rows can be published.
@@ -6058,6 +6062,7 @@ pub const HBCIndex = struct {
     /// completed build; only one may detach and destroy it.
     experimental_posting_checkpoint_build_mu: std.atomic.Mutex = .unlocked,
     native_acceleration_retry: NativeAccelerationRetry = .{},
+    row_repack_retry: NativeAccelerationRetry = .{},
     experimental_posting_overlay_collapsed_wal_bytes: u64 = 0,
     experimental_posting_capture_started_ns: u64 = 0,
     row_checkpoint_schedule: RowCheckpointSchedule = .{},
@@ -8922,6 +8927,7 @@ pub const HBCIndex = struct {
         self.external_vector_projection_build_loader = loader;
         self.external_vector_projection_build_required = required;
         self.native_acceleration_retry = .{};
+        self.row_repack_retry = .{};
     }
 
     pub fn setExternalVectorProjectionBuildLifecycle(
@@ -8934,6 +8940,7 @@ pub const HBCIndex = struct {
         self.external_vector_projection_build_begin = begin;
         self.external_vector_projection_build_end = end;
         self.native_acceleration_retry = .{};
+        self.row_repack_retry = .{};
     }
 
     pub fn hasExternalVectorLoader(self: *const HBCIndex) bool {
@@ -8948,6 +8955,7 @@ pub const HBCIndex = struct {
         self.external_vector_ctx = ctx;
         self.external_vector_projection_build_revision = revision;
         self.native_acceleration_retry = .{};
+        self.row_repack_retry = .{};
     }
 
     fn nativeProjectionBuildRevision(self: *HBCIndex) u64 {
@@ -10569,8 +10577,11 @@ pub const HBCIndex = struct {
             source_generation.release();
             return error.PostingCheckpointSourceBoundaryMismatch;
         }
+        const scan_only = trigger == .acceleration and kind == .delta and source_wal_bytes == 0;
+        // Row debt can mature while the projection revision stays unchanged.
+        const retry = if (scan_only) &self.native_acceleration_retry else &self.row_repack_retry;
         if (kind == .delta and source_wal_bytes == 0 and
-            !self.native_acceleration_retry.ready(nowNs(), source_generation.search_view.publish_generation, projection_revision))
+            !retry.ready(nowNs(), source_generation.search_view.publish_generation, projection_revision))
         {
             source_generation.release();
             return false;
@@ -10629,6 +10640,7 @@ pub const HBCIndex = struct {
             .segment_generation = segment_generation,
             .covered_source_sequence = source_sequence,
             .flattened_wal_bytes = source_wal_bytes,
+            .scan_only = scan_only,
             .wal_generation = posting_store.wal_generation,
             .staging_store = staging_store,
             .resource_manager = self.resource_manager,
@@ -10673,7 +10685,9 @@ pub const HBCIndex = struct {
             _ = manager.dense_checkpoint_builders.fetchAdd(1, .release);
             build.counted_for_replay = true;
         }
-        self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
+        // Unproductive scan probes have their own retry timer. Only a
+        // successful publication should restart the row quiet period.
+        if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s}", .{
             build.segment_generation,
@@ -10767,11 +10781,12 @@ pub const HBCIndex = struct {
             if (build.kind != .delta or build.flattened_wal_bytes != 0 or
                 result.source_value_count != 0 or result.scan_build.written_rows != 0)
                 return error.MissingPostingCheckpoint;
-            self.native_acceleration_retry.deferUnchanged(nowNs(), build.source_generation.search_view.publish_generation, build.projection_revision);
+            const retry = if (build.scan_only) &self.native_acceleration_retry else &self.row_repack_retry;
+            retry.deferUnchanged(nowNs(), build.source_generation.search_view.publish_generation, build.projection_revision);
             std.log.info("dense posting acceleration deferred without publication sequence={} pending_projection={} retry_ms={}", .{
                 build.covered_source_sequence,
                 result.scan_build.deferred_projection,
-                self.native_acceleration_retry.delay_ns / std.time.ns_per_ms,
+                retry.delay_ns / std.time.ns_per_ms,
             });
             return false;
         };
@@ -10803,6 +10818,7 @@ pub const HBCIndex = struct {
             build.rebase_stage_ns,    self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start,
         });
         self.native_acceleration_retry = .{};
+        self.row_repack_retry = .{};
         std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
@@ -14260,6 +14276,14 @@ pub const HBCIndex = struct {
         if (!self.nativePostingBaseHasVectors()) return try self.requestInitialNativePostingBase();
         if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
             self.experimentalPostingCheckpointBuildPresent()) return false;
+        // Avoid walking every manifest while an unchanged generation is
+        // backing off. Recheck under the builder lock before staging.
+        if (self.native_acceleration_retry.not_before_ns > nowNs()) {
+            const current = self.retainCurrentExperimentalPostingReadGeneration() orelse return false;
+            defer current.release();
+            if (current.wal_committed_bytes.load(.acquire) == 0 and
+                !self.native_acceleration_retry.ready(nowNs(), current.search_view.publish_generation, self.nativeProjectionBuildRevision())) return false;
+        }
         if (!self.nativePostingAccelerationPending()) return false;
         if (self.experimental_posting_write_store == null) self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         const store = &self.experimental_posting_write_store.?;
@@ -33832,6 +33856,31 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             }
             try Fixture.checkpoint(&idx, .delta);
             try Fixture.check(&idx, &.{});
+            // A scan retry on a clean row generation cannot repack leaves or
+            // advance CURRENT. Its backoff must leave row maintenance runnable.
+            {
+                const store = &idx.experimental_posting_write_store.?;
+                const previous = store.latestSegmentGeneration();
+                const activity = idx.row_checkpoint_schedule.last_checkpoint_activity.load(.acquire);
+                try std.testing.expectEqual(0, store.wal_committed_bytes);
+                try std.testing.expect(try idx.startPostingCheckpointFor(store, .delta, .acceleration));
+                const scan = idx.experimental_posting_checkpoint_build.?;
+                scan.awaitCompletion();
+                if (scan.build_error) |err| return err;
+                try std.testing.expect(scan.scan_only);
+                try std.testing.expectEqual(0, scan.result.?.source_value_count);
+                try std.testing.expectEqual(0, scan.result.?.scan_build.written_rows);
+                try std.testing.expect(!try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+                try std.testing.expectEqual(previous, store.latestSegmentGeneration());
+                try std.testing.expectEqual(activity, idx.row_checkpoint_schedule.last_checkpoint_activity.load(.acquire));
+                idx.native_acceleration_retry.not_before_ns = std.math.maxInt(u64);
+                try std.testing.expect(!try idx.startPostingCheckpointFor(store, .delta, .acceleration));
+                try std.testing.expect(try idx.startPostingCheckpointFor(store, .delta, .row_idle));
+                const row = idx.experimental_posting_checkpoint_build.?;
+                row.awaitCompletion();
+                try std.testing.expect(!row.scan_only);
+                _ = try idx.publishReadyExperimentalPostingCheckpointForRecovery();
+            }
             // Inject only the size and clock for a real, tiny native chain.
             // The admission checks, builder and publication are unmodified.
             try std.testing.expect(!try idx.startIdleRowReclamation());
