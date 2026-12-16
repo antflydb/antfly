@@ -17895,6 +17895,59 @@ pub const ApiHttpServer = struct {
     /// public queries. A successful table creation or write should not expose
     /// an internal read-cache installation race to the next lookup, while
     /// remote/read-only deployments still fail fast and callers can cancel.
+    /// Authorize the complete row before returning a caller-selected projection.
+    /// Special fields require storage projection, so bind that second read to
+    /// the exact primary bytes and version that satisfied the credential filter.
+    pub fn lookupVisibleDocument(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        source: table_reads.TableReadSource,
+        table: []const u8,
+        key: []const u8,
+        opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+        context: api_operation.RequestContext,
+        identity: ?AuthenticatedIdentity,
+    ) !?table_reads.LookupResponse {
+        const filter = (try resolveEffectiveRowFilterJson(alloc, identity, table)) orelse
+            return self.lookupWithReadinessRetry(alloc, source, table, key, opts, consistency, context);
+        defer alloc.free(filter);
+        var complete = opts;
+        complete.fields = &.{};
+        complete.include_all_fields = true;
+        const projected = opts.fields.len != 0;
+        const selection = @import("antfly_local_sources").storage_db_query_projection.buildFieldSelectionPlan(opts.fields, opts.include_all_fields).special;
+        const storage_projection = selection.all_artifacts or selection.all_chunks or selection.all_embeddings;
+        complete.include_primary_digest = storage_projection;
+        var row = (try self.lookupWithReadinessRetry(alloc, source, table, key, complete, consistency, context)) orelse return null;
+        var retain_row = false;
+        defer if (!retain_row) row.deinit(alloc);
+        if (!try self.docJsonMatchesRowFilter(key, row.json, filter)) return null;
+        if (!projected) {
+            retain_row = true;
+            return row;
+        }
+        if (!storage_projection) {
+            const document = @import("antfly_local_sources").storage_db_document_query;
+            const selected = try document.lookupJsonWithOutput(alloc, alloc, row.json, opts);
+            alloc.free(row.json);
+            row.json = selected.json;
+            retain_row = true;
+            return row;
+        }
+        const authorized_digest = row.expected_content_digest orelse return null;
+        var projection = opts;
+        projection.include_primary_digest = true;
+        var result = (try self.lookupWithReadinessRetry(alloc, source, table, key, projection, consistency, context)) orelse return null;
+        if (result.version == row.version) {
+            if (result.expected_content_digest) |digest| {
+                if (std.mem.eql(u8, &authorized_digest, &digest)) return result;
+            }
+        }
+        result.deinit(alloc);
+        return null;
+    }
+
     pub fn lookupWithReadinessRetry(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
@@ -27588,17 +27641,11 @@ pub const ApiHttpServer = struct {
         defer if (proof) |token| self.alloc.free(token);
         lookup_options.opts.row_policy_principal_proof = proof orelse "";
         lookup_options.opts.row_policy_database = if (proof != null) database else "";
-        var result = (source.lookup(self.alloc, request.table_name, request.key, lookup_options.opts, .read_index) catch |err| switch (err) {
+        var result = (self.lookupVisibleDocument(self.alloc, source, request.table_name, request.key, lookup_options.opts, .read_index, .{}, authenticated_identity) catch |err| switch (err) {
             error.TableNotFound => return try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             else => return err,
         }) orelse return try contextual_operations.textAlloc(self.alloc, 404, "not found");
         defer result.deinit(self.alloc);
-        const row_filter_json = try resolveEffectiveRowFilterJson(self.alloc, authenticated_identity, request.table_name);
-        defer if (row_filter_json) |value| self.alloc.free(value);
-        if (row_filter_json) |value| {
-            if (!(try self.docJsonMatchesRowFilter(request.key, result.json, value)))
-                return try contextual_operations.textAlloc(self.alloc, 404, "not found");
-        }
         return contextual_operations.json(try self.alloc.dupe(u8, result.json), false);
     }
 
@@ -37476,6 +37523,7 @@ test "artifact operations apply source document row filter visibility" {
     };
 
     const FakeReads = struct {
+        changed: bool = false,
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
@@ -37488,16 +37536,19 @@ test "artifact operations apply source document row filter visibility" {
         }
 
         fn lookup(
-            _: *anyopaque,
+            ptr: *anyopaque,
             inner_alloc: std.mem.Allocator,
             table_name: []const u8,
             key: []const u8,
-            _: db_mod.types.LookupOptions,
+            opts: db_mod.types.LookupOptions,
             _: raft_mod.ReadConsistency,
         ) !?table_reads.LookupResponse {
             if (!std.mem.eql(u8, table_name, "docs")) return null;
-            const json = if (std.mem.eql(u8, key, "doc:public"))
-                "{\"tenant\":\"acme\"}"
+            const fake: *@This() = @ptrCast(@alignCast(ptr));
+            const json = if (opts.fields.len != 0)
+                "{\"_chunks\":[]}"
+            else if (std.mem.eql(u8, key, "doc:public"))
+                "{\"tenant\":\"acme\",\"title\":\"example\"}"
             else if (std.mem.eql(u8, key, "doc:private"))
                 "{\"tenant\":\"other\"}"
             else
@@ -37505,6 +37556,7 @@ test "artifact operations apply source document row filter visibility" {
             return .{
                 .json = try inner_alloc.dupe(u8, json),
                 .version = 1,
+                .expected_content_digest = if (opts.include_primary_digest) @as([32]u8, @splat(if (fake.changed and opts.fields.len != 0) 2 else 1)) else null,
             };
         }
 
@@ -37536,6 +37588,17 @@ test "artifact operations apply source document row filter visibility" {
     try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:private", identity));
     try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:missing", identity));
     try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:private", null));
+    const fields: db_mod.types.LookupOptions = .{ .fields = &.{"title"}, .include_all_fields = false };
+    var allowed = (try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", fields, .read_index, .{}, identity)).?;
+    defer allowed.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"title\":\"example\"}", allowed.json);
+    try std.testing.expect((try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:private", fields, .read_index, .{}, identity)) == null);
+    const chunks: db_mod.types.LookupOptions = .{ .fields = &.{"_chunks"}, .include_all_fields = false };
+    var selected = (try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", chunks, .read_index, .{}, identity)).?;
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"_chunks\":[]}", selected.json);
+    reads.changed = true;
+    try std.testing.expect((try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", chunks, .read_index, .{}, identity)) == null);
 }
 
 test "join auth applies read permission and row filters to joined tables" {

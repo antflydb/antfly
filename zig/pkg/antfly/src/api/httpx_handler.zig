@@ -12988,7 +12988,7 @@ pub const AntflyApiHandler = struct {
             return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
         }
 
-        var result = (self.api_server.lookupWithReadinessRetry(
+        var result = (self.api_server.lookupVisibleDocument(
             alloc,
             source,
             decoded_table_name,
@@ -12996,6 +12996,7 @@ pub const AntflyApiHandler = struct {
             lookup_opts.opts,
             consistency,
             operationContext(ctx, authenticated_identity),
+            authenticated_identity,
         ) catch |err| switch (err) {
             error.TableNotFound => {
                 binding.validateAbsence(self.api_server, alloc, operationContext(ctx, authenticated_identity)) catch |binding_err| {
@@ -13069,14 +13070,6 @@ pub const AntflyApiHandler = struct {
         };
         defer result.deinit(alloc);
 
-        const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
-        defer if (row_filter_json) |value| alloc.free(value);
-        if (row_filter_json) |value| {
-            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, result.json, value))) {
-                _ = ctx.status(404);
-                return ctx.text("not found");
-            }
-        }
         try ctx.setHeader("content-type", "application/json");
         const version = try std.fmt.allocPrint(alloc, "{d}", .{result.version});
         defer alloc.free(version);
