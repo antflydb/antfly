@@ -1922,7 +1922,7 @@ pub const IndexManager = struct {
     pub const TextIndex = struct {
         cut_mutex: std.atomic.Mutex = .unlocked,
         cut: ?*TextCut = null,
-        pending_cut: ?TextCut.Binding = null,
+        pending_cut: ?*PendingCut = null,
 
         /// Monotonic catalog identity. Admission planning may release the
         /// catalog lock while it waits, then reject a delete/recreate ABA
@@ -1998,18 +1998,76 @@ pub const IndexManager = struct {
                 (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null));
         }
 
-        // Demand is metadata only. A query during the first replay window
-        // can request publication before a matching primary pin exists.
-        pub fn requestCut(self: *TextIndex, binding: TextCut.Binding) void {
+        const PendingCut = struct {
+            refs: std.atomic.Value(usize) = .init(1),
+            alloc: Allocator,
+            binding: TextCut.Binding,
+            revision: u64,
+            identity: u64,
+            primary: docstore_mod.DocStore.Txn,
+
+            pub fn release(self: *PendingCut) void {
+                if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+                self.primary.abort();
+                self.alloc.destroy(self);
+            }
+        };
+
+        // Readers coalesce on the first outstanding primary pin. Replacing
+        // it on every read would move the goal faster than replay can run.
+        pub fn requestCut(self: *TextIndex, a: Allocator, store: *docstore_mod.DocStore, binding: TextCut.Binding, revision: u64, identity: u64, applied: u64) void {
+            if (self.pendingRevision()) |seq| if (seq > applied and revision -| seq <= max_text_cut_lag) return;
+            const pin = a.create(PendingCut) catch return;
+            pin.* = .{
+                .alloc = a,
+                .binding = binding,
+                .revision = revision,
+                .identity = identity,
+                .primary = store.beginReadTxn() catch {
+                    a.destroy(pin);
+                    return;
+                },
+            };
+            const pinned_revision = store.lastReplaySequenceFromTxn(&pin.primary, 0) catch {
+                pin.release();
+                return;
+            };
+            if (pinned_revision != revision) {
+                // Group commit may finish between sampling the target and
+                // taking the native read. Keep the last compatible pair.
+                pin.release();
+                return;
+            }
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
-            defer self.cut_mutex.unlock();
-            self.pending_cut = binding;
+            const old = self.pending_cut;
+            const install = old == null or old.?.revision <= applied or revision -| old.?.revision > max_text_cut_lag;
+            if (install) self.pending_cut = pin;
+            self.cut_mutex.unlock();
+            if (!install) pin.release() else if (old) |prev| prev.release();
         }
 
-        pub fn pendingCut(self: *TextIndex) ?TextCut.Binding {
+        fn retainPendingForReplay(self: *TextIndex, sequence: u64) ?*PendingCut {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
-            return self.pending_cut;
+            const pin = self.pending_cut orelse return null;
+            if (pin.revision < sequence) return null;
+            _ = pin.refs.fetchAdd(1, .monotonic);
+            return pin;
+        }
+
+        pub fn pendingRevision(self: *TextIndex) ?u64 {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            return if (self.pending_cut) |pin| pin.revision else null;
+        }
+
+        pub fn takePendingThrough(self: *TextIndex, revision: u64) ?*PendingCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const pin = self.pending_cut orelse return null;
+            if (pin.revision > revision) return null;
+            self.pending_cut = null;
+            return pin;
         }
 
         pub fn acquireCut(self: *TextIndex) ?*TextCut {
@@ -2025,7 +2083,10 @@ pub const IndexManager = struct {
         pub fn retireCutBefore(self: *TextIndex, revision: ?u64) void {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.cut;
-            if (revision == null) self.pending_cut = null;
+            const pending = self.pending_cut;
+            const discard = pending != null and (revision == null or pending.?.revision < revision.?);
+            if (discard) self.pending_cut = null;
+            defer if (discard) pending.?.release();
             if (old == null or (revision != null and old.?.revision >= revision.?)) {
                 self.cut_mutex.unlock();
                 return;
@@ -2051,10 +2112,8 @@ pub const IndexManager = struct {
             const old = self.cut;
             const install = old == null or old.?.revision < revision or !std.meta.eql(old.?.binding, binding);
             if (install) self.cut = candidate;
-            if (self.pending_cut) |pending| if (std.meta.eql(pending, binding)) {
-                self.pending_cut = null;
-            };
             self.cut_mutex.unlock();
+            if (self.takePendingThrough(revision)) |pending| pending.release();
             if (!install) candidate.release() else if (old) |cut| cut.release();
         }
 
@@ -6250,6 +6309,21 @@ pub const IndexManager = struct {
     // Bound inactive cuts as the journal advances, including indexes whose
     // replay has stopped. Existing readers own independent pins.
     pub const max_text_cut_lag: u64 = 1024;
+    pub fn beginTextReplayRead(self: *IndexManager, store: *docstore_mod.DocStore, name: []const u8, sequence: u64) !docstore_mod.DocStore.Txn {
+        // Take a stable fallback before checking for a pending publication.
+        // A request arriving after the check cannot be older than this read.
+        var current = try store.beginReadTxn();
+        const pin = blk: {
+            self.catalog_mutex.lockShared();
+            defer self.catalog_mutex.unlockShared();
+            const entry = self.textIndexEntry(name) orelse return current;
+            break :blk entry.retainPendingForReplay(sequence) orelse return current;
+        };
+        defer pin.release();
+        current.abort();
+        return pin.primary.forkStatementRead();
+    }
+
     pub fn textCutPressure(self: *IndexManager) bool {
         const rm = self.resource_manager orelse return false;
         inline for (.{ .full_text_segment_residency, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {

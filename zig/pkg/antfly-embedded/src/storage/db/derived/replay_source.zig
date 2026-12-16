@@ -161,6 +161,8 @@ pub const MatchingCursor = struct {
 };
 
 pub const Source = struct {
+    /// Optional primary read boundary to honor before replaying newer records.
+    publication_boundary: ?*const fn (*anyopaque, []const u8) ?u64 = null,
     ptr: *anyopaque,
     vtable: *const VTable,
 
