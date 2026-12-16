@@ -15904,7 +15904,7 @@ fn deriveNativeDenseConstraintsAlloc(
         if (doc_constraints.filter_doc_nums.len > 0) {
             const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
             mapped = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.filter_doc_nums, executor, index_name);
-            if (!member_backed and doc_constraints.filter_doc_nums_owned and doc_constraints.filter_doc_nums.len <= 65536) {
+            if (!member_backed and doc_constraints.filter_doc_nums_owned and mapped.len == doc_constraints.filter_doc_nums.len and doc_constraints.filter_doc_nums.len <= 65536) {
                 out.ordinal_hint.ordinals = doc_constraints.filter_doc_nums;
                 doc_constraints.filter_doc_nums_owned = false;
             }
