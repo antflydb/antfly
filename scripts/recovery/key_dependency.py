@@ -721,6 +721,14 @@ def native_archive_descriptors(copy, *, owners=None, required=False):
 def managed_descriptors(tables, *, required=False):
     """Bind each restored file and field record to the same physical generation."""
     rows = evidence_rows(tables)
+    # Older inventories may have physical identities without descriptors.
+    for row in rows:
+        for field in ("file_id", "policy_id"):
+            if field in row and (
+                not isinstance(row[field], str)
+                or not re.fullmatch("[0-9a-f]{32}", row[field])
+            ):
+                raise ValueError("invalid managed table identity")
     if not required and not any("key_dependencies" in row for row in rows):
         return {}
     if not rows:

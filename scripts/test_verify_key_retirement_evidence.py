@@ -2243,6 +2243,9 @@ def describe_managed_table(table, generation):
         "field",
         "missing-layer",
         "managed-generation",
+        "file_id",
+        "policy_id",
+        "invalid-policy",
         "size",
         "different-bytes",
         "stream",
@@ -2292,10 +2295,18 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         for i, table in enumerate(remote["managed_tables"], 1):
             describe_managed_table(table, i)
             describe_managed_table(local["tables"][-i], i)
+    elif change in ("file_id", "policy_id", "invalid-policy"):
+        for i, table in enumerate(remote["managed_tables"], 1):
+            table.update(file_id=f"{i:032x}", policy_id=f"{i + 10:032x}")
+            local["tables"][-i].update(table)
     # S3 storage encryption is independent of the archive's wrapping keys.
     assert reconcile()["status"] == evidence.CLEAR
     if change == "managed-generation":
         describe_managed_table(local["tables"][0], 3)
+    elif change in ("file_id", "policy_id"):
+        local["tables"][0][change] = "ab" * 16
+    elif change == "invalid-policy":
+        local["tables"][0]["policy_id"] = None
     elif change == "size":
         local["size_bytes"] += 1
     elif change == "stream":
@@ -2322,7 +2333,11 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
     assert result["status"] == evidence.UNVERIFIED
     # The fixed field codec makes AES invalid on its own. The bad row is
     # rejected before it can contribute conflicting evidence to the fleet.
-    expected = {"local"} if change == "field_value_cipher" else {"local", "s3"}
+    expected = (
+        {"local"}
+        if change in ("field_value_cipher", "invalid-policy")
+        else {"local", "s3"}
+    )
     assert set(result["fleet"]["unverified_scopes"]) == expected
     assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
     if change in ("field", "file"):

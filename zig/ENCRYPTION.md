@@ -7628,7 +7628,11 @@ table kind, the file revision against the page suite, and the field
 member against the same owner binding and file ID. A partial set of
 table descriptors fails even without a pin. Fleet reconciliation also
 checks that reports for identical archive bytes agree on each described
-table generation. Run the recovery worker with the matching Python SDK
+table generation. When a report includes a file or policy ID, the
+verifier validates its encoding and compares it with other observations
+of the same table in byte-identical archives, even if an older report
+omits the descriptors. An absent ID provides no evidence of agreement.
+Run the recovery worker with the matching Python SDK
 and native library before enabling the pin.
 
 An earlier macOS drill used the SDK library with
