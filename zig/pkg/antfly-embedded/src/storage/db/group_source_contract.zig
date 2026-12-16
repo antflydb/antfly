@@ -37,7 +37,16 @@ pub const Publish = struct {
     /// Stable partition input digest, including an empty member set.
     input_digest: groups.Digest,
 };
-pub const Finish = struct { held: Held, input_digest: groups.Digest, through_sequence: u64, publication: groups.Digest };
+pub const Finish = struct {
+    held: Held,
+    input_digest: groups.Digest,
+    through_sequence: u64,
+    publication: groups.Digest,
+
+    /// An ordered receiver verifies its own completion cut for the exact
+    /// logical snapshot. Replay sequence numbers belong to local storage.
+    pub const receiver_local_sequence: u64 = 0;
+};
 pub const Acknowledge = struct { document: []const u8, key_base64: []const u8, observed_base64: []const u8, delivery: ?bool = null };
 pub const Backfill = struct {
     /// Logical route of the source owner; never a group coordinator route.

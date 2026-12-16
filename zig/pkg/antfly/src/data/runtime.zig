@@ -7789,11 +7789,15 @@ pub const DataServer = struct {
             if (target != .raft) {
                 var fence = route.fence() orelse return error.TopologyChanged;
                 catalog.narrowRouteFenceBudget(&fence, job.budget);
+                var ordered_req = req;
+                if (ordered_req.group_source) |*control| if (control.finish) |*finish| {
+                    finish.through_sequence = @import("antfly_local_sources").storage_db_group_source_contract.Finish.receiver_local_sequence;
+                };
                 if (authority) |owner| {
                     if (target != .mounted or owner != .quepaxa) return error.NotLeader;
-                    return target.mounted.batchOwned(a, fence, job.table, req, cancellation, owner.quepaxa);
+                    return target.mounted.batchOwned(a, fence, job.table, ordered_req, cancellation, owner.quepaxa);
                 }
-                _ = (try writeRoutedParticipantBatch(server, a, .{ .catalog = fence }, selected.group_id, job.table, req, .{
+                _ = (try writeRoutedParticipantBatch(server, a, .{ .catalog = fence }, selected.group_id, job.table, ordered_req, .{
                     .remaining_ms = @intCast(remaining_ns / std.time.ns_per_ms),
                     .forwards_remaining = 2,
                     .campaign_allowed = false,
