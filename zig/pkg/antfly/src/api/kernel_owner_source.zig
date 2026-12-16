@@ -11207,7 +11207,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             var state: ?*GraphCaptureState = null;
             if (input.defer_validation) state = try self.retainGraphCapture();
             errdefer if (state) |retained_state| retained_state.release();
-            const native = try self.native.captureGraph(alloc, input);
+            const native = self.native.captureGraph(alloc, input) catch |err| switch (err) {
+                error.NativeBackupRepairStateNotQuiescent, error.NativeBackupProjectionNotQuiescent, error.WriterLocked => return error.CypherSnapshotNotReady,
+                else => return err,
+            };
             errdefer native.deinit();
             try validateLocal(self);
             var owner = self.owner.cloneRead();

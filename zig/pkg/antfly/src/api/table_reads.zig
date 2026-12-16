@@ -4555,7 +4555,7 @@ pub const ProvisionedTableReadSource = struct {
             return openCypherStatementAttempt(ptr, alloc, input) catch |err| {
                 const unavailable = switch (err) {
                     error.WriterLocked, error.StorageBusy => error.StorageReadTemporarilyUnavailable,
-                    error.NotLeader, error.ReadUnavailable, error.Backpressured, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable, error.TopologyChanged => err,
+                    error.NotLeader, error.ReadUnavailable, error.Backpressured, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable, error.CypherSnapshotNotReady, error.TopologyChanged => err,
                     else => return err,
                 };
                 if (attempt == 3) return unavailable;
