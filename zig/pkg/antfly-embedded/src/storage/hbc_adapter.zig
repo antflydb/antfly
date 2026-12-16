@@ -2691,6 +2691,9 @@ const ExperimentalPostingReadState = struct {
     obsolete_delta_scan_bytes: u64 = 0,
     compact_obsolete_scans: bool = false,
     row_debts: std.AutoHashMapUnmanaged(u64, NativePostingRowDebt) = .empty,
+    // Format hints for optional delta scan construction only. This set
+    // never proves query visibility, chunk integrity, or readiness.
+    row_manifests: std.AutoHashMapUnmanaged(u64, void) = .empty,
     row_layouts: std.AutoHashMapUnmanaged(u64, posting_rows.ManifestStats.Layout) = .empty,
     row_debt_deadline_ns: u64 = std.math.maxInt(u64),
     row_ingest_deadline_ns: u64 = std.math.maxInt(u64),
@@ -2727,6 +2730,7 @@ const ExperimentalPostingReadState = struct {
         self.deinitMaterialized();
         self.leaf_scan_bytes.deinit(self.alloc);
         self.row_debts.deinit(self.alloc);
+        self.row_manifests.deinit(self.alloc);
         self.row_layouts.deinit(self.alloc);
         var scan_blocks = self.delta_scan_blocks.valueIterator();
         while (scan_blocks.next()) |block| block.directory.deinit();
@@ -3244,8 +3248,9 @@ const ExperimentalPostingReadState = struct {
             defer resolved.deinit(self.alloc);
             if (posting_rows.isManifest(resolved.bytes)) {
                 const stats = (try posting_rows.ManifestStats.decode(resolved.bytes)).withLayoutDebt(resolved.bytes, self.row_layouts.get(id.*));
-                if (stats.first_debt_revision == 0) continue;
                 if (stats.identity.leaf != id.*) return error.Corrupted;
+                try self.row_manifests.put(self.alloc, id.*, {});
+                if (stats.first_debt_revision == 0) continue;
                 const debt = NativePostingRowDebt.observe(stats, null, nowNs());
                 try self.row_debts.put(self.alloc, id.*, debt);
                 self.row_debt_deadline_ns = @min(self.row_debt_deadline_ns, debt.deadline());
@@ -4203,6 +4208,15 @@ const ExperimentalPostingReadGeneration = struct {
         return if (self.row_budget) |*budget| budget.threadSafeAllocator() else self.alloc;
     }
 
+    // A retained row manifest is already the serving representation. Do
+    // not materialize its chunks to discover missing classic directories.
+    // Changed leaves, WAL overrides and suffix folds keep full validation.
+    fn retainedRowManifest(self: *@This(), id: u64, folding: bool) !bool {
+        if (folding) return false;
+        const root = experimentalPostingRootState(self) orelse return false;
+        return root.row_manifests.contains(id) and try self.leafScanEntryUnmodified(id);
+    }
+
     fn rowView(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?*NativePostingRows {
         // Unchanged leaves share the parent view. Any membership/state change
         // requires validation against this exact publication, even if the
@@ -5107,6 +5121,7 @@ const ExperimentalPostingScanBuildStats = struct {
     source_begin_ns: u64 = 0,
     rebuild_ns: u64 = 0,
     pending_checked: u64 = 0,
+    retained_manifests: u64 = 0,
     changed_leaves: u64 = 0,
     written_rows: u64 = 0,
     deferred_dirty: u64 = 0,
@@ -5428,11 +5443,11 @@ const ExperimentalPostingCheckpointBuild = struct {
         // Report completed scan work even when no rows can be published.
         // Keep logging outside the measured append and finish intervals.
         const scan = result.scan_build;
-        std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={}", .{
+        std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={} retained_manifests={}", .{
             self.segment_generation, self.covered_source_sequence, self.flattened_wal_bytes, result.source_value_count,
             scan.pending_checked,    scan.changed_leaves,          scan.written_rows,        scan.deferred_dirty,
             scan.deferred_quantized, scan.deferred_projection,     scan.discovery_ns,        scan.source_begin_ns,
-            scan.rebuild_ns,
+            scan.rebuild_ns,         scan.retained_manifests,
         });
         if (self.kind == .delta and self.flattened_wal_bytes == 0 and result.source_value_count == 0 and result.scan_build.written_rows == 0) {
             // Abort the temporary writer before fsync/rename. Neither a new
@@ -12660,6 +12675,7 @@ pub const HBCIndex = struct {
     ) !ExperimentalPostingScanBuildStats {
         const discovery_start = nowNs();
         var pending_checked: u64 = 0;
+        var retained_manifests: u64 = 0;
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
         defer changed.deinit(alloc);
         var scan: PostingCheckpointScan = .{ .manager = manager, .pacing = pacing };
@@ -12690,6 +12706,10 @@ pub const HBCIndex = struct {
                 pending_checked += 1;
                 const id = leaf.key_ptr.*;
                 if (changed.contains(id)) continue;
+                if (root.row_manifests.count() != 0 and try generation.retainedRowManifest(id, reuse_delta_rows)) {
+                    retained_manifests += 1;
+                    continue;
+                }
                 const required = projection_source != null and projection_source.?.required;
                 if (try generation.leafScanEntryUnmodified(id) and try root.hasCurrentScanDiagnosed(id, required, if (builtin.is_test) &payload_checks else null)) continue;
                 try changed.put(alloc, id, {});
@@ -12700,6 +12720,7 @@ pub const HBCIndex = struct {
         var scan_stats: ExperimentalPostingScanBuildStats = .{
             .changed_leaves = changed.count(),
             .pending_checked = pending_checked,
+            .retained_manifests = retained_manifests,
             .discovery_ns = elapsedSince(discovery_start),
         };
         if (changed.count() == 0) return scan_stats;
@@ -34118,6 +34139,18 @@ test "native posting row integration survives mutation checkpoint and reopen" {
 
             const pinned = idx.retainCurrentExperimentalPostingReadGeneration().?;
             defer pinned.release();
+            // A no-op delta should not populate the row cache merely to
+            // discover which leaves use native chunks.
+            {
+                const before = pinned.row_views.count();
+                try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .delta));
+                defer idx.discardExperimentalPostingCheckpointBuild();
+                const worker = idx.experimental_posting_checkpoint_build.?;
+                worker.awaitCompletion();
+                const result = worker.result orelse return error.TestUnexpectedResult;
+                try std.testing.expect(result.scan_build.retained_manifests > 0);
+                try std.testing.expectEqual(before, pinned.row_views.count());
+            }
             var selected: ?*NativePostingRows = null;
             for (1..idx.metadata.node_count + 1) |id| if (try pinned.rowView(id)) |rows| {
                 if (rows.members.len >= 4) {
@@ -34127,6 +34160,8 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             };
             const old_rows = selected orelse return error.MissingPostingChunk;
             const leaf = old_rows.snapshot.identity.leaf;
+            try std.testing.expect(try pinned.retainedRowManifest(leaf, false));
+            try std.testing.expect(!try pinned.retainedRowManifest(leaf, true));
             const old_count = old_rows.members.len;
             const old_serial = old_rows.snapshot.runs[0].chunk.serial;
             deleted[4] = old_rows.members[1];
@@ -34137,6 +34172,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 const manifest = try old_rows.snapshot.encode();
                 defer old_rows.snapshot.alloc.free(manifest);
                 try broken.set(leaf, .quantized_checkpoint, manifest);
+                try std.testing.expect(!try broken.retainedRowManifest(leaf, false));
                 try broken.set(old_serial, .row_chunk, null);
                 try std.testing.expectError(error.MissingPostingChunk, broken.rowView(leaf));
             }
