@@ -2680,7 +2680,9 @@ const ExperimentalPostingReadState = struct {
     row_debts: std.AutoHashMapUnmanaged(u64, NativePostingRowDebt) = .empty,
     // Format hints for optional delta scan construction only. This set
     // never proves query visibility, chunk integrity, or readiness.
-    row_manifests: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    row_manifests: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    row_space: RowSpace = .{},
+    row_observed_ns: u64 = 0,
     row_layouts: std.AutoHashMapUnmanaged(u64, posting_rows.ManifestStats.Layout) = .empty,
     row_debt_deadline_ns: u64 = std.math.maxInt(u64),
     row_ingest_deadline_ns: u64 = std.math.maxInt(u64),
@@ -3233,6 +3235,8 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn rebuildRowDebt(self: *ExperimentalPostingReadState) !void {
+        self.row_space = .{};
+        self.row_observed_ns = nowNs();
         if (!try self.hasValue(0, .row_chunk)) return;
         var ids = std.AutoHashMapUnmanaged(u64, void).empty;
         defer ids.deinit(self.alloc);
@@ -3243,12 +3247,15 @@ const ExperimentalPostingReadState = struct {
                 self.row_layouts = try previous.row_layouts.clone(self.alloc);
                 self.row_debts = try previous.row_debts.clone(self.alloc);
                 self.row_manifests = try previous.row_manifests.clone(self.alloc);
+                self.row_space = previous.row_space;
             }
         }
         for (self.segments[skip..]) |*segment| {
             var keys = segment.keys();
             while (try keys.next()) |key| {
                 try self.checkStage();
+                if (key.kind == .row_chunk and key.id != 0)
+                    self.row_space.stored +|= key.payload_len;
                 if (key.kind == .quantized_checkpoint_patch or key.kind == .quantized_checkpoint_tombstone)
                     try ids.put(self.alloc, key.id, {});
                 if (key.kind == .quantized_checkpoint) {
@@ -3268,13 +3275,31 @@ const ExperimentalPostingReadState = struct {
         while (iter.next()) |id| {
             try self.checkStage();
             _ = self.row_debts.remove(id.*);
-            _ = self.row_manifests.remove(id.*);
+            const prior = self.row_manifests.fetchRemove(id.*);
+            if (prior) |old| self.row_space.live -|= old.value;
+            // A native manifest replaces the old packed leaf. Only a
+            // change of representation can change this part of the estimate.
+            // Consult the authenticated directory, never the scoring payload.
+            defer if (self.patch_cache_manager) |manager| {
+                if (manager.dense_idle_row_gc and self.segments.len > 1) {
+                    const covered = self.row_manifests.contains(id.*);
+                    if (covered != (prior != null)) {
+                        if (self.quantized_directory) |*directory| {
+                            if (directory.entryLocation(id.*)) |location| {
+                                if (covered) self.row_space.shadowed_base +|= location.len else self.row_space.shadowed_base -|= location.len;
+                            }
+                        }
+                    }
+                }
+            };
             var resolved = (try self.resolveValueAlloc(self.alloc, id.*, .quantized_checkpoint)) orelse continue;
             defer resolved.deinit(self.alloc);
             if (posting_rows.isManifest(resolved.bytes)) {
                 const stats = (try posting_rows.ManifestStats.decode(resolved.bytes)).withLayoutDebt(resolved.bytes, self.row_layouts.get(id.*));
                 if (stats.identity.leaf != id.*) return error.Corrupted;
-                try self.row_manifests.put(self.alloc, id.*, {});
+                // ManifestStats.decode bounds a leaf to Policy.hard_bytes.
+                try self.row_manifests.put(self.alloc, id.*, @intCast(stats.physical_bytes));
+                self.row_space.live +|= stats.physical_bytes;
                 if (stats.first_debt_revision == 0) continue;
                 const debt = NativePostingRowDebt.observe(stats, null, nowNs());
                 try self.row_debts.put(self.alloc, id.*, debt);
@@ -3923,6 +3948,32 @@ const NativePostingRowDebt = struct {
         return if (self.stats.needsRepack(.{}, 0)) 0 else self.observed_ns +| (posting_rows.Policy{}).max_age_ns;
     }
 };
+// Advisory only. Retained row records include superseded chunks and
+// redirects. Manifest bytes can refer to pre-redirect layouts or WAL data.
+// Never use this estimate to retire records or change visibility. A full
+// builder still resolves every dependency under the captured generation.
+const RowSpace = struct {
+    stored: u64 = 0,
+    live: u64 = 0,
+    shadowed_base: u64 = 0,
+
+    fn excess(self: @This(), leaves: u64, dims: u64) u64 {
+        return (self.stored -| self.live -| (leaves *| posting_rows.Origin.encodedSize(dims))) +| self.shadowed_base;
+    }
+
+    fn allowed(manager: *const resource_manager_mod.ResourceManager) bool {
+        return manager.dense_idle_row_gc and
+            !manager.shouldDeferSoftCompactionForDerivedReplay() and
+            !manager.shouldDeferOptionalMaintenanceForForegroundTraffic();
+    }
+
+    fn warrantsRewrite(estimated: u64, total: u64) bool {
+        // Require a substantial saving and cap the predicted rewrite
+        // cost at three retained bytes for each byte recovered.
+        return estimated >= 64 * 1024 * 1024 and estimated <= total and estimated >= total / 4 + @as(u64, @intFromBool(total % 4 != 0));
+    }
+};
+
 // An idle maintenance turn can run in every gap between source commits.
 // Only allow it to use idle thresholds after actual source quiescence.
 // While busy, let ordinary WAL checkpoints absorb the oldest due leaves.
@@ -3933,6 +3984,11 @@ const RowCheckpointSchedule = struct {
     const Phase = enum { ingest, idle };
     last_commit: AtomicU64 = .init(0),
     last_checkpoint_activity: AtomicU64 = .init(0),
+
+    fn idleForRewrite(self: *const @This(), observed: u64, at: u64) bool {
+        const last = @max(observed, self.last_commit.load(.acquire), self.last_checkpoint_activity.load(.acquire));
+        return observed != 0 and at -| last >= (posting_rows.Policy{}).max_age_ns;
+    }
 
     // Under sustained replay, age-only work can consume every delta
     // slot just before the next WAL checkpoint. Let that checkpoint pay
@@ -4884,6 +4940,44 @@ const DeltaRowReferences = struct {
         return refs;
     }
 };
+
+test "native posting row debt is revision scoped for idle space reclamation" {
+    const mib = 1024 * 1024;
+    const space = RowSpace{ .stored = 160 * mib + 3152, .live = 96 * mib };
+    const estimate = space.excess(1, 768);
+    try std.testing.expectEqual(64 * mib, estimate);
+    try std.testing.expect(RowSpace.warrantsRewrite(estimate, 256 * mib));
+    try std.testing.expect(!RowSpace.warrantsRewrite(estimate, 256 * mib + 1));
+    try std.testing.expect(!RowSpace.warrantsRewrite(estimate - 1, 128 * mib));
+    try std.testing.expect(!RowSpace.warrantsRewrite(estimate, estimate - 1));
+    try std.testing.expectEqual(0, space.excess(std.math.maxInt(u64), 768));
+    const migrated = RowSpace{ .stored = 100 * mib, .live = 110 * mib, .shadowed_base = 65 * mib };
+    try std.testing.expectEqual(65 * mib, migrated.excess(1, 768));
+    var schedule: RowCheckpointSchedule = .{};
+    const age = (posting_rows.Policy{}).max_age_ns;
+    try std.testing.expect(!schedule.idleForRewrite(0, age));
+    try std.testing.expect(!schedule.idleForRewrite(1, age));
+    try std.testing.expect(schedule.idleForRewrite(1, age + 1));
+    schedule.last_commit.store(2, .release);
+    try std.testing.expect(!schedule.idleForRewrite(1, age + 1));
+    schedule.last_checkpoint_activity.store(3, .release);
+    try std.testing.expect(!schedule.idleForRewrite(1, age + 2));
+    try std.testing.expect(schedule.idleForRewrite(1, age + 3));
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.dense_idle_row_gc = false;
+    try std.testing.expect(!RowSpace.allowed(&manager));
+    manager.dense_idle_row_gc = true;
+    try std.testing.expect(RowSpace.allowed(&manager));
+    manager.beginLatencySensitiveDerivedReplay();
+    try std.testing.expect(!RowSpace.allowed(&manager));
+    manager.finishLatencySensitiveDerivedReplay();
+    manager.latency_sensitive_derived_replay_quiet_until_ns.store(0, .release);
+    try std.testing.expect(RowSpace.allowed(&manager));
+    manager.beginForegroundQuery();
+    defer manager.finishForegroundQuery();
+    try std.testing.expect(!RowSpace.allowed(&manager));
+}
 
 test "native posting row debt is revision scoped for newly allocated serials" {
     const alloc = std.testing.allocator;
@@ -10440,7 +10534,7 @@ pub const HBCIndex = struct {
         return self.startPostingCheckpointFor(posting_store, kind_override, .explicit);
     }
 
-    const CheckpointTrigger = enum { explicit, wal, row_ingest, row_idle, idle_wal, obsolete, acceleration, readiness, capacity };
+    const CheckpointTrigger = enum { explicit, wal, row_ingest, row_idle, row_space, idle_wal, obsolete, acceleration, readiness, capacity };
 
     fn startPostingCheckpointFor(
         self: *HBCIndex,
@@ -10971,6 +11065,17 @@ pub const HBCIndex = struct {
             _ = try self.startPostingCheckpointFor(posting_store, null, .obsolete);
     }
 
+    fn idleRowRewriteDue(self: *HBCIndex, root: *const ExperimentalPostingReadState) bool {
+        const manager = self.resource_manager orelse return false;
+        if (root.retained_segments.len < 2 or !RowSpace.allowed(manager) or
+            !self.row_checkpoint_schedule.idleForRewrite(root.row_observed_ns, nowNs())) return false;
+        const excess = root.row_space.excess(root.row_manifests.count(), self.config.dims);
+        if (excess == 0) return false;
+        var total: u64 = 0;
+        for (root.retained_segments) |segment| total +|= segment.bytes().len;
+        return RowSpace.warrantsRewrite(excess +| root.obsolete_delta_scan_bytes, total);
+    }
+
     /// Starts or publishes opportunistic posting compaction at an explicit
     /// database-idle boundary. Building remains off the caller: readiness is
     /// bounded by the durable WAL commit, while later maintenance/write/close
@@ -10992,10 +11097,16 @@ pub const HBCIndex = struct {
         const generation_before = posting_store.latestSegmentGeneration() orelse 0;
         const build_before = self.experimentalPostingCheckpointBuildPresent();
         try self.maintainExperimentalPostingCheckpoint(posting_store);
+        // Maintenance discarded the builder if structural repair is pending.
+        // Do not start a second build against the same failed generation.
+        if (self.generationRepairPending()) return false;
+        var reclaim_rows = false;
         const compact_obsolete_scans = blk: {
             const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse break :blk false;
             defer generation.release();
             const root = experimentalPostingRootState(generation) orelse break :blk false;
+            if (!postingCheckpointRunsInline(posting_store.storage) and !root.compact_obsolete_scans)
+                reclaim_rows = self.idleRowRewriteDue(root);
             break :blk root.compact_obsolete_scans;
         };
         // Readiness is commonly followed immediately by query traffic. An
@@ -11006,10 +11117,10 @@ pub const HBCIndex = struct {
         // WAL traffic arrives. That build still yields to foreground work.
         const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
+            (reclaim_rows or compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
         {
-            const trigger: CheckpointTrigger = if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
-            _ = try self.startPostingCheckpointFor(posting_store, null, trigger);
+            const trigger: CheckpointTrigger = if (reclaim_rows) .row_space else if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
+            _ = try self.startPostingCheckpointFor(posting_store, if (reclaim_rows) .full else null, trigger);
         }
         const generation_after = posting_store.latestSegmentGeneration() orelse 0;
         const progressed = generation_after != generation_before or
@@ -13834,6 +13945,16 @@ pub const HBCIndex = struct {
         const admission_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_admission");
         try state.rebuildRowDebt();
+        if (resource_manager) |manager| {
+            if (manager.dense_idle_row_gc and segments.len > 1 and state.row_space.stored > 0) {
+                var total: u64 = 0;
+                for (state.retained_segments) |segment| total +|= segment.bytes().len;
+                std.log.info("dense row space segments={} bytes={} stored={} live={} shadowed_base={} obsolete_scans={} estimated_excess={}", .{
+                    segments.len,                    total,                                                                                                        state.row_space.stored, state.row_space.live, state.row_space.shadowed_base,
+                    state.obsolete_delta_scan_bytes, state.row_space.excess(state.row_manifests.count(), metadata_config.dims) +| state.obsolete_delta_scan_bytes,
+                });
+            }
+        }
         if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={} delta_scans={}", .{
             segments.len, state.latest_leaf_delta.count(), wal_end -| activate_start, blocks_end -| wal_end, admission_end -| blocks_end, elapsedSince(admission_end), state.delta_scan_blocks.count(),
         });
@@ -33533,6 +33654,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(alloc);
     manager.dense_trim_row_delta = true;
+    manager.dense_idle_row_gc = true;
     manager.dense_posting_row_deltas = true;
     const Fixture = struct {
         changed_id: u64 = 0,
@@ -33566,6 +33688,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 }
                 var debts = staged.row_debts;
                 defer debts.deinit(staged.alloc);
+                const space = staged.row_space;
                 var manifests = staged.row_manifests;
                 defer manifests.deinit(staged.alloc);
                 var layouts = staged.row_layouts;
@@ -33573,7 +33696,14 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 staged.row_debts = .empty;
                 staged.row_manifests = .empty;
                 staged.row_layouts = .empty;
+                // Force the control to rescan every physical segment.
+                // Otherwise retainedPrefix reuses the very data under test.
+                const saved_build = staged.staging_build;
+                staged.staging_build = null;
+                defer staged.staging_build = saved_build;
                 try staged.rebuildRowDebt();
+                try std.testing.expect(space.stored > 0);
+                try std.testing.expectEqualDeep(space, staged.row_space);
                 try std.testing.expectEqual(manifests.count(), staged.row_manifests.count());
                 var keys = manifests.keyIterator();
                 while (keys.next()) |key| try std.testing.expect(staged.row_manifests.contains(key.*));

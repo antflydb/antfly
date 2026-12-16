@@ -28,7 +28,43 @@ from pathlib import Path
 import time
 import zlib
 
-from passage_posting_residency import ENTRY, posting_index
+from passage_posting_residency import ENTRY, FAMILIES, FOOTER, posting_index
+
+
+def segment_composition(file):
+    """Count encoded record bytes for one stopped AFPS file, including overhead."""
+    size = os.fstat(file.fileno()).st_size
+    if size < FOOTER.size:
+        raise ValueError("truncated posting segment")
+    start, index = posting_index(file, size)
+    sizes = Counter(index=len(index), footer=FOOTER.size)
+    frames = {
+        4: {b"AFRM": "manifest"},
+        22: {
+            b"AFRO": "origin",
+            b"AFRC": "chunk",
+            b"AFRR": "redirect",
+            b"AFRA": "cursor",
+        },
+    }
+    with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for _, kind, _, offset, length, crc in ENTRY.iter_unpack(index):
+            if offset + length > start:
+                raise ValueError("invalid posting extent")
+            name = FAMILIES.get(kind, str(kind))
+            if kind in frames:
+                if (
+                    length < 4
+                    or zlib.crc32(memoryview(data)[offset : offset + length]) != crc
+                ):
+                    raise ValueError("invalid posting frame")
+                name = frames[kind].get(data[offset : offset + 4], name)
+            sizes[name] += length
+    gap = size - sum(sizes.values())
+    if gap < 0:
+        raise ValueError("posting records exceed segment")
+    sizes["padding"] = gap
+    return dict(sizes)
 
 
 def inventory(file):
@@ -80,9 +116,18 @@ def counters(stat):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("segment", type=Path)
-    parser.add_argument("--evict-disposable", action="store_true", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--evict-disposable", action="store_true")
+    mode.add_argument(
+        "--composition",
+        action="store_true",
+        help="Report physical file composition on a stopped copy without eviction or timing",
+    )
     args = parser.parse_args()
     with args.segment.open("rb") as f:
+        if args.composition:
+            print(json.dumps(segment_composition(f), sort_keys=True))
+            return
         dev = os.fstat(f.fileno()).st_dev
         stat = Path(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}/stat")
         sizes, selected = inventory(f)

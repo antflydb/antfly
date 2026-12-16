@@ -333,6 +333,10 @@ pub const Origin = struct {
         return self;
     }
 
+    pub fn encodedSize(dims: u64) u64 {
+        return header_len +| dims *| @sizeOf(f32);
+    }
+
     pub fn build(alloc: Allocator, identity: Identity, set: *const proto.RaBitQuantizedVectorSet) !*Origin {
         if (@backingInt(set.metric) < 0 or @backingInt(set.metric) > 2) return error.InvalidPostingRows;
         const size = try std.math.add(usize, header_len, try std.math.mul(usize, set.centroid.len, 4));

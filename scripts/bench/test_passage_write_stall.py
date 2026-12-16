@@ -41,6 +41,7 @@ from passage_write_stall import (
     measure_warm,
     checkpoint_profile,
     stopped_storage,
+    observe_idle,
     posting_lifetimes,
     runtime_wire_failures,
     probe_restart,
@@ -51,6 +52,23 @@ from passage_write_stall import (
 
 
 class LifecycleCostTest(unittest.TestCase):
+    def test_idle_observation_uses_no_requests_and_rejects_early_exit(self):
+        import subprocess
+        from unittest.mock import Mock, patch
+
+        child = Mock()
+        child.wait.side_effect = [subprocess.TimeoutExpired("server", 5), 0]
+        server = Mock(process=child)
+        with patch(
+            "passage_write_stall.server_io",
+            side_effect=[{"write_bytes": 3}, {"write_bytes": 8}, None],
+        ):
+            self.assertEqual(observe_idle(server, 5)["process_io"], {"write_bytes": 5})
+            with self.assertRaisesRegex(RuntimeError, "server exited"):
+                observe_idle(server, 5)
+        server.request.assert_not_called()
+        child.wait.assert_called_with(timeout=5)
+
     def test_wire_failures_cannot_hide_behind_later_success(self):
         counts = runtime_wire_failures(
             [
