@@ -2176,10 +2176,11 @@ test "plan compute falls back to eager when a forward relies on a region" {
         ask_region: bool,
         saw_region: *bool,
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
-            // Model code that takes a fast path when the backend has a frame.
-            if (f.ask_region) if (cb.vtable.regions.commands.hasActiveFrame) |active| {
+            // Model code that takes a fast path when the backend has a
+            // prepared weight slot.
+            if (f.ask_region) if (cb.vtable.regions.decoder.linearSlotPrepared) |prepared| {
                 f.saw_region.* = true;
-                _ = active(cb.ptr);
+                _ = prepared(cb.ptr, 0, 2, 2);
             };
             return tinyForward(cb, std.testing.allocator, f.input, true);
         }
@@ -2187,6 +2188,12 @@ test "plan compute falls back to eager when a forward relies on a region" {
             std.testing.allocator.free(result);
         }
     };
+    const Slots = struct {
+        fn prepared(_: *anyopaque, _: usize, _: usize, _: usize) bool {
+            return true;
+        }
+    };
+    vtable.regions.decoder.linearSlotPrepared = Slots.prepared;
     var saw = false;
     // A forward that never touches a region runs through the plan.
     const planned = (try runOnce(a, capable, &guides, 11, .fallback, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
