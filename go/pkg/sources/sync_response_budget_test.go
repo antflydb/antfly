@@ -17,12 +17,15 @@ package sources
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPublicationProofRestoreAdaptsToResponseBudget(t *testing.T) {
@@ -94,4 +97,69 @@ func TestPublicationProofRestoreDoesNotSplitUnrelatedFailures(t *testing.T) {
 			require.Empty(t, writer.verified)
 		})
 	}
+}
+
+func TestSyncIDPagesSplitOnlyRecognizedCandidateLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		split         bool
+	}{
+		{"candidate", `{"error":"query_candidate_budget_exceeded"}`, true},
+		{"unsupported", `{"error":"unsupported_query_request","message":"query_candidate_budget_exceeded"}`, false},
+		{"malformed", `{"error":"query_candidate_budget_exceeded"}{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Limit int }
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit == 0 {
+					http.Error(w, "invalid query", 400)
+					return
+				}
+				if req.Limit > 2 {
+					w.WriteHeader(422)
+					fmt.Fprint(w, tc.payload)
+					return
+				}
+				fmt.Fprint(w, `{"responses":[{"status":200,"live_read":true,"hits":{"hits":[]}}]}`)
+			}))
+			defer server.Close()
+			client := &Publisher{Endpoint: server.URL}
+			page := idReadPages{ids: []string{"a", "b", "c", "d", "e"}, limit: 5}
+			var batches [][]string
+			for len(page.ids) > 0 {
+				keys, _, err := page.next(t.Context(), client.Query, "docs", []string{"_id"})
+				if !tc.split {
+					var status *PublishHTTPError
+					require.ErrorAs(t, err, &status)
+					require.Equal(t, 422, status.Status)
+					require.Len(t, page.ids, 5)
+					require.Equal(t, 5, page.limit)
+					return
+				}
+				require.NoError(t, err)
+				batches = append(batches, keys)
+			}
+			require.Equal(t, [][]string{{"a", "b"}, {"c", "d"}, {"e"}}, batches)
+		})
+	}
+}
+
+func TestSyncIDPagesRejectCrossPageResponseAndCancel(t *testing.T) {
+	page := idReadPages{ids: []string{"a", "b"}, limit: 2}
+	calls := 0
+	query := func(context.Context, string, []byte) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, &ResponseBudgetError{LimitBytes: 100}
+		}
+		return []byte(`{"responses":[{"status":200,"live_read":true,"hits":{"hits":[{"_id":"b"}]}}]}`), nil
+	}
+	_, _, err := page.next(t.Context(), query, "docs", []string{"_id"})
+	require.ErrorContains(t, err, "outside requested page")
+	require.Len(t, page.ids, 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = page.next(ctx, query, "docs", nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 2, calls)
 }

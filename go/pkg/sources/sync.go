@@ -248,39 +248,37 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 	for _, id := range ids {
 		delete(w.verified, id)
 	}
-	body, _ := json.Marshal(map[string]any{"query": documentIDsQuery(ids), "fields": sourceRowFields(), "limit": len(ids), "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
-	raw, err := w.client.Query(ctx, w.table, body)
-	if err != nil {
-		return MergeResult{}, fmt.Errorf("source merge preflight: %w", err)
-	}
-	hits, err := decodeSyncHits(raw)
-	if err != nil {
-		return MergeResult{}, err
-	}
 	seen := map[string]bool{}
 	unchanged := map[string]bool{}
-	for _, hit := range hits {
-		doc, ok := documents[hit.ID]
-		if !ok || seen[hit.ID] {
-			return MergeResult{}, fmt.Errorf("unexpected source metadata identity")
-		}
-		seen[hit.ID] = true
-		before, after := hit.Source.Document, doc
-		before.IndexedAt, after.IndexedAt = 0, 0
-		a, err := projectionDigest(before)
+	for page := (idReadPages{ids: ids, limit: len(ids)}); len(page.ids) > 0; {
+		_, hits, err := page.next(ctx, w.client.Query, w.table, sourceRowFields())
 		if err != nil {
-			return MergeResult{}, err
+			return MergeResult{}, fmt.Errorf("source merge preflight: %w", err)
 		}
-		b, err := projectionDigest(after)
-		if err != nil {
-			return MergeResult{}, err
-		}
-		if a == b && sourceRowMatches(hit, w.sourceID) {
-			doc.IndexedAt = hit.Source.Document.IndexedAt
-			documents[hit.ID] = doc
-			unchanged[hit.ID] = true
+		for _, hit := range hits {
+			doc, ok := documents[hit.ID]
+			if !ok || seen[hit.ID] {
+				return MergeResult{}, fmt.Errorf("unexpected source metadata identity")
+			}
+			seen[hit.ID] = true
+			before, after := hit.Source.Document, doc
+			before.IndexedAt, after.IndexedAt = 0, 0
+			a, err := projectionDigest(before)
+			if err != nil {
+				return MergeResult{}, err
+			}
+			b, err := projectionDigest(after)
+			if err != nil {
+				return MergeResult{}, err
+			}
+			if a == b && sourceRowMatches(hit, w.sourceID) {
+				doc.IndexedAt = hit.Source.Document.IndexedAt
+				documents[hit.ID] = doc
+				unchanged[hit.ID] = true
+			}
 		}
 	}
+	var err error
 	rows := make(map[string]any, len(documents)-len(unchanged))
 	changed := map[string]Document{}
 	changedIDs := []string{}
@@ -391,36 +389,18 @@ func (w *SyncWriter) matchPublicationProofsForMode(ctx context.Context, proofs m
 	}
 	sort.Strings(ids)
 	matched := make(map[string]string, len(proofs))
-	proofBatch := 64
-	for start := 0; start < len(ids); {
-		keys := ids[start:min(start+proofBatch, len(ids))]
-		body, _ := json.Marshal(map[string]any{
-			"query": documentIDsQuery(keys), "fields": sourceRowFields(), "limit": len(keys),
-			"order_by": []any{map[string]any{"field": "_id", "desc": false}},
-		})
-		raw, err := w.client.Query(ctx, w.table, body)
+	for page := (idReadPages{ids: ids, limit: 64}); len(page.ids) > 0; {
+		_, hits, err := page.next(ctx, w.client.Query, w.table, sourceRowFields())
 		if err != nil {
-			var budget interface{ AntflyResponseBudgetExceeded() bool }
-			if len(keys) > 1 && errors.As(err, &budget) && budget.AntflyResponseBudgetExceeded() {
-				// Keep the learned ceiling for the rest of this acquisition.
-				proofBatch = max(1, len(keys)/2)
-				continue
-			}
 			return nil, fmt.Errorf("source checkpoint verification: %w", err)
 		}
-		hits, err := decodeSyncHits(raw)
-		if err != nil {
-			return nil, err
-		}
-		start += len(keys)
 		seen := make(map[string]bool, len(hits))
 		for _, hit := range hits {
 			if seen[hit.ID] {
 				return nil, fmt.Errorf("duplicate source publication proof identity")
 			}
 			seen[hit.ID] = true
-			i := sort.SearchStrings(keys, hit.ID)
-			if i == len(keys) || keys[i] != hit.ID || !sourceRowMatches(hit, w.sourceID) {
+			if !sourceRowMatches(hit, w.sourceID) {
 				continue
 			}
 			digest, err := projectionDigest(hit.Source.Document)
@@ -526,6 +506,59 @@ func (w *SyncWriter) merge(ctx context.Context, page ScopedMergePage, expectedTo
 	return result, nil
 }
 
+// idReadPages is only for independent positive identity checks. A negative
+// cleanup predicate, a ranked page or a mutation cannot be partitioned this way.
+// Keep the learned ceiling and validate each response against its own page.
+type idReadPages struct {
+	ids   []string
+	limit int
+}
+
+func (p *idReadPages) next(ctx context.Context, query func(context.Context, string, []byte) ([]byte, error), table string, fields []string) ([]string, []syncHit, error) {
+	for len(p.ids) > 0 && p.limit > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		keys := p.ids[:min(p.limit, len(p.ids))]
+		body, err := json.Marshal(map[string]any{"query": documentIDsQuery(keys), "fields": fields, "limit": len(keys), "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
+		if err != nil {
+			return nil, nil, err
+		}
+		raw, err := query(ctx, table, body)
+		if err == nil && len(raw) > maxPublisherResponseBytes {
+			err = &ResponseBudgetError{LimitBytes: maxPublisherResponseBytes}
+		}
+		if err != nil {
+			var response interface{ AntflyResponseBudgetExceeded() bool }
+			var candidate interface{ AntflyCandidateBudgetExceeded() bool }
+			tooLarge := errors.As(err, &response) && response.AntflyResponseBudgetExceeded() ||
+				errors.As(err, &candidate) && candidate.AntflyCandidateBudgetExceeded()
+			if len(keys) > 1 && tooLarge {
+				p.limit = len(keys) / 2
+				continue
+			}
+			return nil, nil, err
+		}
+		hits, err := decodeSyncHits(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		allowed := make(map[string]struct{}, len(keys))
+		for _, id := range keys {
+			allowed[id] = struct{}{}
+		}
+		for _, hit := range hits {
+			if _, ok := allowed[hit.ID]; !ok {
+				return nil, nil, fmt.Errorf("unexpected canonical readiness identity outside requested page")
+			}
+		}
+		p.ids = p.ids[len(keys):]
+		return keys, hits, nil
+	}
+	return nil, nil, fmt.Errorf("empty source identity page")
+}
+
 type syncHit struct {
 	ID     string `json:"_id"`
 	Source struct {
@@ -578,16 +611,10 @@ func decodeSyncPage(raw []byte) ([]syncHit, queryFreshness, error) {
 // A no-op cleanup still needs the retained-ID existence guard ordinarily
 // supplied atomically by scoped merge. Recheck bounded batches before finishing.
 func (w *SyncWriter) verifyRetainedIDs(ctx context.Context, ids []string) error {
-	for start := 0; start < len(ids); start += 1000 {
-		keys := ids[start:min(start+1000, len(ids))]
-		body, _ := json.Marshal(map[string]any{"query": documentIDsQuery(keys), "fields": []string{"_id"}, "limit": len(keys), "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
-		raw, err := w.client.Query(ctx, w.table, body)
+	for page := (idReadPages{ids: ids, limit: 1000}); len(page.ids) > 0; {
+		keys, hits, err := page.next(ctx, w.client.Query, w.table, []string{"_id"})
 		if err != nil {
 			return fmt.Errorf("source retained ID verification: %w", err)
-		}
-		hits, err := decodeSyncHits(raw)
-		if err != nil {
-			return err
 		}
 		expected := make(map[string]bool, len(keys))
 		for _, id := range keys {
