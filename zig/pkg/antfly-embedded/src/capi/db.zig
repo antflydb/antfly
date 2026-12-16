@@ -6214,11 +6214,14 @@ pub fn searchPublicQueryJson(
     var result = runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err);
     defer result.deinit();
 
+    var meta: query_api.QueryResponseMeta = .{};
+    defer meta.deinit(handle.alloc);
+    _ = meta.takeStatementAggregations(&result);
     var response = query_api.encodeQueryResponses(
         handle.alloc,
         table_name,
         owned.req,
-        .{},
+        meta,
         result,
     ) catch |err| return capi.mapError(err);
     defer response.deinit(handle.alloc);

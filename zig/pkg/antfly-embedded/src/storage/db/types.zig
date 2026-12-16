@@ -3230,6 +3230,9 @@ pub const SearchResult = struct {
     read_revision: ?u64 = null,
     target_revision: ?u64 = null,
     read_projection: ?[]u8 = null,
+    /// Owned complete-domain buckets produced before the statement releases
+    /// its readers. Local response encoders take ownership once.
+    statement_aggregations: []@import("aggregations_contract.zig").SearchAggregationResult = &.{},
     value_search_profile_json: ?[]u8 = null,
     /// Only private hydration results may split body ownership from metadata.
     /// Move bodies into the destination before retiring worker scratch.
@@ -3280,6 +3283,7 @@ pub const SearchResult = struct {
     }
 
     pub fn deinit(self: *SearchResult) void {
+        @import("aggregations_contract.zig").deinitResults(self.alloc, self.statement_aggregations);
         if (self.read_projection) |projection| self.alloc.free(projection);
         if (self.value_search_profile_json) |json| self.alloc.free(json);
         if (self.sort_profile_storage) |storage| self.alloc.free(storage);
