@@ -25184,11 +25184,20 @@ static void antfly_metal_roofline_emit_submitted_frame(
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_MOE_REDUCE) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_PARALLEL_FFN_POST_RESIDUAL) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_LAYER_OUTPUT_SCALE);
+    // The fused Q/K/V head kernel norms all three heads and writes the cache
+    // in the one dispatch reported as the Q head op.
+    const uint32_t split_heads_mask =
+        ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_K_HEAD_NORM_ROPE) |
+        ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_V_NORM) |
+        ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_KV_WRITE);
+    const uint32_t required_unsplit_layer_op_mask = required_common_layer_op_mask & ~split_heads_mask;
     bool complete_layer_ops = true;
     for (int32_t layer = 0; layer < 30; ++layer) {
         const uint32_t emitted = emitted_layer_op_masks[layer];
         const uint32_t projections = emitted & (separate_qkv_mask | fused_qkv_mask);
-        if ((emitted & required_common_layer_op_mask) != required_common_layer_op_mask ||
+        const uint32_t heads = emitted & split_heads_mask;
+        if ((emitted & required_unsplit_layer_op_mask) != required_unsplit_layer_op_mask ||
+            (heads != split_heads_mask && heads != 0) ||
             (projections != separate_qkv_mask && projections != fused_qkv_mask)) {
             complete_layer_ops = false;
             break;
