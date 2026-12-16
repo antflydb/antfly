@@ -59,7 +59,14 @@ The mounted table write queue accepts an authenticated, incarnation-scoped
 windowed key and returns the durable result for the matching admitted batch.
 The internal `batch-windowed-v1` endpoint carries the group and incarnation
 to the destination and reports expired keys as a terminal retry error.
-Public HTTP routes currently issue opaque IDs.
+
+For a single-shard document batch, send `POST /tables/{table}/batch` with a
+JSON body and `Idempotency-Key: issue:{group}` to a data server that hosts
+that QuePaxa shard. The response contains a signed `idempotency_key` and the
+issuance request performs no mutation. Use the returned key in the
+`Idempotency-Key` header on the write and every retry. The public handler
+binds the token to the table and credential. An expired key returns HTTP
+410. Existing group-and-client-key headers keep their original semantics.
 
 The paired agent backup's command-history export preserves opaque,
 slot-bound, and windowed identities. The restore path recomputes the

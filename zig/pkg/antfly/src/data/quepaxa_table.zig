@@ -351,6 +351,7 @@ pub const TableHost = struct {
         reads: ReadSafetyBarrier,
         writes: writes.ReplicatedBatcher,
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey) anyerror!void,
+        issue_windowed_key: *const fn (*anyopaque, []const u8, operation.RequestContext) anyerror!WindowedKey,
         claim_graph_request: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!GraphRequestClaim,
         history_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, HistoryCommand, *?types.OrderedApplyReceipt) anyerror!void,
         work: Work,
@@ -487,6 +488,7 @@ pub const TableHost = struct {
             .reads = table.readSafetyBarrier(),
             .writes = table.batcher(),
             .identified_batch = @TypeOf(table.*).batchIdentified,
+            .issue_windowed_key = @TypeOf(table.*).issueWindowedKey,
             .claim_graph_request = @TypeOf(table.*).claimGraphRequest,
             .history_control = @TypeOf(table.*).submitHistoryControl,
             .work = table.workDispatch(),
@@ -675,6 +677,12 @@ pub const TableHost = struct {
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion, error.UnsupportedWriteGuarantee => error.IdentifiedBatchUnsupported,
             else => err,
         };
+    }
+
+    pub fn issueWindowedKey(self: *TableHost, group: u64, table: []const u8, context: operation.RequestContext) !WindowedKey {
+        const entry = (try self.acquire(group)) orelse return error.StorageReadTemporarilyUnavailable;
+        defer self.release(entry);
+        return entry.issue_windowed_key(entry.writes.ptr, table, context);
     }
 
     /// Reserve the ordinary row request ID for graph coordination, or replay
@@ -1925,6 +1933,26 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .command => |id| self.peer.committedRequest(a, id),
                 .windowed => |windowed| self.peer.committedWindowedRequest(a, windowed),
             };
+        }
+
+        fn issueWindowedKey(ptr: *anyopaque, table: []const u8, context: operation.RequestContext) anyerror!WindowedKey {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const config = self.peer.log.config;
+            if (!std.mem.eql(u8, self.binding.table, table)) return error.WrongRequestScope;
+            const incarnation = config.incarnation orelse return error.IdentifiedBatchUnsupported;
+            if (!self.sink.supportsCommandResults()) return error.IdentifiedBatchUnsupported;
+            const bounded = try context.platformDeadline();
+            const remaining = if (bounded.deadline_ns) |end| end -| @import("antfly_platform").time.monotonicNs() else 5 * std.time.ns_per_s;
+            if (remaining == 0) return error.DeadlineExceeded;
+            try waitReadSafeControlled(ptr, config.group, table, .{
+                .timeout_ms = @intCast(@min(5000, (remaining - 1) / std.time.ns_per_ms + 1)),
+                .cancellation = bounded.cancellation,
+            });
+            const proof = try captureFrozen(ptr, config.group);
+            try bounded.ensureActive();
+            var nonce: u64 = 0;
+            while (nonce == 0) try self.peer.io.randomSecure(std.mem.asBytes(&nonce));
+            return .{ .group = config.group, .incarnation = incarnation, .request = @TypeOf(self.peer.log.*).windowedRequest(proof.applied_index, nonce) };
         }
 
         fn claimGraphRequest(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!TableHost.GraphRequestClaim {

@@ -10214,6 +10214,7 @@ pub const DataServer = struct {
             api_server_cfg.shard_work_routing = .{ .ptr = self, .resolve = resolveQuePaxaShardWork };
             api_server_cfg.online_merge_write = self.onlineMergeWritePort();
             api_server_cfg.graph_request_claim = .{ .ptr = self, .claim_fn = claimQuePaxaGraphRequest };
+            api_server_cfg.windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueQuePaxaWindowedKey };
             api_server_cfg.split_cutover_receipt = .{ .ptr = self, .capture = captureQuePaxaSplitCutoverReceipt, .ready = quepaxaSplitCutoverReady };
         }
         api_server_cfg.restore_owner = .{ .ptr = self, .execute_fn = restoreOwnerControl };
@@ -10583,6 +10584,17 @@ pub const DataServer = struct {
             .unavailable => error.StorageReadTemporarilyUnavailable,
             .raft => error.IdentifiedBatchUnsupported,
         };
+    }
+
+    fn issueQuePaxaWindowedKey(ptr: *anyopaque, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !antfly.public_api.operation.ShardWriteIdentity {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const shards = self.quepaxa_shards orelse return error.IdentifiedBatchUnsupported;
+        const key = switch (shards.route(group)) {
+            .mounted => |host| try host.issueWindowedKey(group, table, context),
+            .unavailable => return error.StorageReadTemporarilyUnavailable,
+            .raft => return error.IdentifiedBatchUnsupported,
+        };
+        return .{ .group = key.group, .id = key.request, .windowed_incarnation = key.incarnation };
     }
 
     pub fn onlineMergeWritePort(self: *DataServer) @import("../replication/online_merge_write.zig").Port {

@@ -1738,6 +1738,15 @@ test "cold serving session maintenance activation follows current range leadersh
     try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
 }
 
+pub const WindowedBatchKeyIssuer = struct {
+    ptr: *anyopaque,
+    issue_fn: *const fn (*anyopaque, u64, []const u8, api_operation.RequestContext) anyerror!api_operation.ShardWriteIdentity,
+
+    pub fn issue(self: WindowedBatchKeyIssuer, group: u64, table: []const u8, request: api_operation.RequestContext) !api_operation.ShardWriteIdentity {
+        return self.issue_fn(self.ptr, group, table, request);
+    }
+};
+
 pub const ApiHttpServerConfig = struct {
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
@@ -1805,9 +1814,9 @@ pub const ApiHttpServerConfig = struct {
     /// both values before opening a listener; they must never share the public
     /// trusted-principal signing domain.
     internal_service_secret: ?[]const u8 = null,
-    /// Optional overlap key used only while rotating the node-to-node signing
-    /// credential. Outbound requests are always signed by
-    /// internal_service_secret; inbound requests accept either key.
+    /// Optional overlap key while rotating the node-to-node signing
+    /// credential. Inbound service requests and windowed batch tokens accept
+    /// either key. New signatures use internal_service_secret.
     internal_service_verification_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
     internal_service_auth_capability: ?[]const u8 = null,
@@ -1879,6 +1888,7 @@ pub const ApiHttpServerConfig = struct {
     owned_online_merge_io: ?@import("online_merge_io.zig").OwnedPort = null,
     online_merge_write: ?@import("../replication/online_merge_write.zig").Port = null,
     graph_request_claim: ?@import("graph_request_claim.zig").Port = null,
+    windowed_batch_key_issuer: ?WindowedBatchKeyIssuer = null,
     secret_store: ?*common_secrets.FileStore = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     inference_api_key: ?[]const u8 = null,
@@ -17654,6 +17664,9 @@ pub const ApiHttpServer = struct {
             error.ForeignKeyMatchFullViolation => return error.ForeignKeyMatchFullViolation,
             error.Forbidden => return error.Forbidden,
             error.RequestConflict => return error.RequestConflict,
+            error.RequestExpired => return error.RequestExpired,
+            error.WrongRequestScope => return error.WrongRequestScope,
+            error.RequestFromFuture => return error.RequestFromFuture,
             error.IdentifiedBatchUnsupported, error.IdentifiedGraphRequired, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
                 if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
                 public_table_http.setLastBatchFailureName(err);

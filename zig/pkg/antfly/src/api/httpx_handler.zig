@@ -12172,6 +12172,11 @@ pub const AntflyApiHandler = struct {
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
     }
 
+    fn batchPrincipal(identity: ?AuthenticatedIdentity) ?[]const u8 {
+        const user = identity orelse return null;
+        return if (user.credential_principal.len != 0) user.credential_principal else user.username;
+    }
+
     fn parseBatchIdentity(raw: []const u8, identity: ?AuthenticatedIdentity) !operation_contract.ShardWriteIdentity {
         const split = std.mem.indexOfScalar(u8, raw, ':') orelse return error.InvalidRequestIdentity;
         if (split == 0 or split > 20) return error.InvalidRequestIdentity;
@@ -12182,7 +12187,7 @@ pub const AntflyApiHandler = struct {
             if (byte < 0x21 or byte > 0x7e) return error.InvalidRequestIdentity;
         }
 
-        const principal = if (identity) |user| if (user.credential_principal.len != 0) user.credential_principal else user.username else "";
+        const principal = batchPrincipal(identity) orelse "";
         var stamp: [17]u8 = undefined;
         stamp[0] = @intFromBool(identity != null);
         std.mem.writeInt(u64, stamp[1..9], group, .little);
@@ -12196,6 +12201,45 @@ pub const AntflyApiHandler = struct {
         const id = std.mem.readInt(u128, digest[0..16], .little);
         if (id == 0) return error.InvalidRequestIdentity;
         return .{ .group = group, .id = id };
+    }
+
+    fn issuePublicBatchKey(self: *AntflyApiHandler, ctx: *httpx.Context, table: []const u8, group_text: []const u8, identity: ?AuthenticatedIdentity, request: operation_contract.RequestContext) !httpx.Response {
+        const token = @import("windowed_batch_token.zig");
+        if (identity) |user| {
+            if (!http_server_mod.permissionsAllow(user.permissions, .table, table, .write))
+                return jsonErrorResponse(ctx, 403, "write permission required");
+        }
+        const group = std.fmt.parseUnsigned(u64, group_text, 10) catch return jsonErrorResponse(ctx, 400, "invalid shard group");
+        if (group == 0) return jsonErrorResponse(ctx, 400, "invalid shard group");
+        const cfg = self.api_server.cfg;
+        const issuer = cfg.windowed_batch_key_issuer orelse return jsonErrorResponse(ctx, 400, "windowed batch keys unavailable");
+        const secret = cfg.internal_service_secret orelse return jsonErrorResponse(ctx, 400, "windowed batch keys unavailable");
+        const issued = issued: {
+            const io = http_server_mod.ApiHttpServer.configuredDurableIo(cfg) orelse
+                break :issued issuer.issue(group, table, request);
+            var future = io.concurrent(http_server_mod.WindowedBatchKeyIssuer.issue, .{ issuer, group, table, request }) catch
+                return jsonErrorResponse(ctx, 503, "shard quorum unavailable");
+            break :issued future.await(io);
+        } catch |err| return switch (err) {
+            error.IdentifiedBatchUnsupported => jsonErrorResponse(ctx, 400, "windowed batch keys unavailable for this shard"),
+            error.TopologyChanged, error.WrongRequestScope => jsonErrorResponse(ctx, 409, "shard routing changed"),
+            error.Timeout, error.DeadlineExceeded, error.Canceled => jsonErrorResponse(ctx, 504, "shard quorum timed out"),
+            error.ReadUnavailable,
+            error.QuorumUnavailable,
+            error.CatalogRoutingUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.ConcurrencyUnavailable,
+            => jsonErrorResponse(ctx, 503, "shard quorum unavailable"),
+            error.OutOfMemory => return err,
+            else => internalGroupErrorResponse(ctx, err),
+        };
+        const incarnation = issued.windowed_incarnation orelse return error.InvalidRequestIdentity;
+        if (issued.group != group or issued.id == 0) return error.InvalidRequestIdentity;
+        const claims: token.Claims = .{ .scope = .{ .group = issued.group, .incarnation = incarnation }, .id = issued.id };
+        const signed = claims.issue(secret, .{ .table = table, .principal = batchPrincipal(identity) });
+        _ = ctx.status(200);
+        try ctx.setHeader("Cache-Control", "no-store");
+        return ctx.json(.{ .idempotency_key = @as([]const u8, &signed) });
     }
 
     pub fn batchWrite(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
@@ -12212,8 +12256,21 @@ pub const AntflyApiHandler = struct {
         defer self.releasePublicOperation("batchWrite");
         var request = tableMutationContext(ctx, &authenticated_identity);
         if (ctx.header("Idempotency-Key")) |raw| {
-            request.batch_identity = parseBatchIdentity(raw, authenticated_identity) catch
-                return jsonErrorResponse(ctx, 400, "Idempotency-Key must contain a shard group and a client key, separated by a colon");
+            const token = @import("windowed_batch_token.zig");
+            if (std.mem.startsWith(u8, raw, "issue:"))
+                return self.issuePublicBatchKey(ctx, decoded_table_name, raw["issue:".len..], authenticated_identity, request);
+            if (std.mem.startsWith(u8, raw, token.prefix)) {
+                const cfg = self.api_server.cfg;
+                const secret = cfg.internal_service_secret orelse return jsonErrorResponse(ctx, 400, "windowed batch keys unavailable");
+                const claims = token.Claims.open(raw, secret, cfg.internal_service_verification_secret, .{
+                    .table = decoded_table_name,
+                    .principal = batchPrincipal(authenticated_identity),
+                }) catch return jsonErrorResponse(ctx, 400, "invalid windowed Idempotency-Key");
+                request.batch_identity = .{ .group = claims.scope.group, .id = claims.id, .windowed_incarnation = claims.scope.incarnation };
+            } else {
+                request.batch_identity = parseBatchIdentity(raw, authenticated_identity) catch
+                    return jsonErrorResponse(ctx, 400, "Idempotency-Key must contain a shard group and a client key, separated by a colon");
+            }
         }
         var object_request = operationContext(ctx, authenticated_identity);
         object_request.batch_identity = request.batch_identity;

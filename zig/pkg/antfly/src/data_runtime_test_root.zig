@@ -1192,11 +1192,19 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 return shard_host.claimGraphRequest(alloc, fence, table_name, req, cancellation, id);
             }
         };
+        const IssuePort = struct {
+            fn issue(ptr: *anyopaque, group: u64, table: []const u8, request: app.public_api.operation.RequestContext) !app.public_api.operation.ShardWriteIdentity {
+                const shard_host: *mounted.TableHost = @ptrCast(@alignCast(ptr));
+                const key = try shard_host.issueWindowedKey(group, table, request);
+                return .{ .group = key.group, .id = key.request, .windowed_incarnation = key.incarnation };
+            }
+        };
         var api = http.ApiHttpServer.init(a, .{
             .routed_raft_batch_writer = table_host.forwardedWriter(),
             .internal_service_secret = service_key,
             .internal_service_issuer = "quepaxa-table-test",
             .graph_request_claim = .{ .ptr = &table_host, .claim_fn = ClaimPort.claim },
+            .windowed_batch_key_issuer = .{ .ptr = &table_host, .issue_fn = IssuePort.issue },
         }, .{
             .ptr = &fixture,
             .routing = try catalog.routingSource(),
@@ -1562,7 +1570,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqualStrings("{\"count\":25}", published.body);
 
             const Windowed = struct {
-                fn verify(host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica, client: *app.public_api.ApiHttpClient, address: []const u8) !void {
+                fn verify(host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica, client: *app.public_api.ApiHttpClient, address: []const u8, server: *http.ApiHttpServer) !void {
                     const before = try replica.appliedIndex();
                     const request: qp.WindowedKey = .{
                         .group = replica.log.config.group,
@@ -1606,9 +1614,25 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         .windowed_scope = .{ .group = request.group, .incarnation = request.incarnation },
                     }));
                     try std.testing.expectEqual(before + 1, try replica.appliedIndex());
+                    const issue = try std.fmt.allocPrint(alloc, "issue:{d}", .{request.group});
+                    defer alloc.free(issue);
+                    const uri = "/tables/docs/batch";
+                    const public_body = "{\"deletes\":[\"z-windowed-public-absent\"],\"sync_level\":\"write\"}";
+                    var issued = try execute(alloc, server, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = public_body, .headers = &.{.{ .name = "Idempotency-Key", .value = issue }} });
+                    defer issued.deinit(alloc);
+                    try std.testing.expectEqual(@as(u16, 200), issued.status);
+                    try std.testing.expectEqual(before + 1, try replica.appliedIndex());
+                    const key = try std.json.parseFromSlice(struct { idempotency_key: []const u8 }, alloc, issued.body, .{});
+                    defer key.deinit();
+                    for (0..2) |_| {
+                        var mutation = try execute(alloc, server, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = public_body, .headers = &.{.{ .name = "Idempotency-Key", .value = key.value.idempotency_key }} });
+                        defer mutation.deinit(alloc);
+                        try std.testing.expectEqual(@as(u16, 201), mutation.status);
+                    }
+                    try std.testing.expectEqual(before + 2, try replica.appliedIndex());
                     try replica.peer.mutex.lock(replica.peer.io);
                     defer replica.peer.mutex.unlock(replica.peer.io);
-                    try std.testing.expectEqual(before + 1, replica.log.committed);
+                    try std.testing.expectEqual(before + 2, replica.log.committed);
                 }
             };
             {
@@ -1620,7 +1644,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 defer transport.deinit();
                 var client = app.public_api.ApiHttpClient.init(a, transport.executor());
                 _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
-                var windowed_check = try worker_io.concurrent(Windowed.verify, .{ &table_host, a, right_fence, second_replica, &client, address });
+                var windowed_check = try worker_io.concurrent(Windowed.verify, .{ &table_host, a, right_fence, second_replica, &client, address, &api });
                 try windowed_check.await(worker_io);
             }
 

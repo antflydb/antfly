@@ -112,6 +112,9 @@ pub const TableApi = struct {
         IdentifiedBatchUnsupported,
         IdentifiedGraphIndexRemoved,
         RequestConflict,
+        RequestExpired,
+        RequestFromFuture,
+        WrongRequestScope,
         Forbidden,
         UnsupportedSyncLevel,
         UnsupportedCommitRequirement,
@@ -1876,6 +1879,8 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
         error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
         error.RequestConflict => return .{ .status = 409, .body = try alloc.dupe(u8, "Idempotency-Key was already used for a different batch") },
+        error.RequestExpired => return .{ .status = 410, .body = try alloc.dupe(u8, "windowed Idempotency-Key expired") },
+        error.WrongRequestScope, error.RequestFromFuture => return .{ .status = 409, .body = try alloc.dupe(u8, "windowed Idempotency-Key does not match the current shard history") },
         error.IdentifiedGraphIndexRemoved => return .{
             .status = 409,
             .json = true,
