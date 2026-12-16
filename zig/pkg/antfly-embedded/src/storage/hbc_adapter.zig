@@ -6077,6 +6077,7 @@ pub const HBCIndex = struct {
     experimental_posting_delta_base_state: ?*ExperimentalPostingReadState = null,
     experimental_posting_write_store: ?posting_segment_store_mod.Store = null,
     experimental_posting_checkpoint_build: ?*ExperimentalPostingCheckpointBuild = null,
+    overlay_reader_probe: if (builtin.is_test) ?*?*ExperimentalPostingReadGeneration else void = if (builtin.is_test) null else {},
     after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
     idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
@@ -9926,93 +9927,11 @@ pub const HBCIndex = struct {
         };
     }
 
+    /// Even with no readers at entry, keep the admission lock available
+    /// during allocation and map traversal. Pin the tip, retain immutable
+    /// payloads, then fence installation against the original generation.
+    /// New readers can take the old view until the short publication swap.
     fn collapseExperimentalPostingReadOverlays(self: *HBCIndex) !u64 {
-        // The common no-reader case transfers map/blob ownership in place.
-        // When a reader pins an older view, publish a compact replacement that
-        // shares immutable blobs; payload bytes are never cloned merely to
-        // keep lookup depth bounded.
-        return (try self.collapseExperimentalPostingReadOverlaysExclusive()) orelse
-            try self.collapseExperimentalPostingReadOverlaysShared();
-    }
-
-    /// When no query or checkpoint builder leases any generation, merge maps
-    /// by transferring their owned values into the newest overlay. The read
-    /// generation mutex prevents a new lease during the transfer. Concurrent
-    /// readers leave the immutable chain intact and defer consolidation.
-    fn collapseExperimentalPostingReadOverlaysExclusive(self: *HBCIndex) !?u64 {
-        lockAtomic(&self.experimental_posting_read_generation_mu);
-        var locked = true;
-        defer if (locked) self.experimental_posting_read_generation_mu.unlock();
-        const newest = self.experimental_posting_read_generation orelse return 0;
-        if (!self.experimental_posting_reads_enabled.load(.acquire) or newest.root != null) return 0;
-
-        var total_values: usize = 0;
-        var total_leaf_scan_costs: usize = 0;
-        var root: ?*ExperimentalPostingReadGeneration = null;
-        var current: ?*ExperimentalPostingReadGeneration = newest;
-        while (current) |generation| : (current = generation.parent) {
-            if (generation.refs.load(.acquire) != 1) return null;
-            total_values = std.math.add(usize, total_values, generation.values.count()) catch return error.OutOfMemory;
-            total_leaf_scan_costs = std.math.add(usize, total_leaf_scan_costs, generation.leaf_scan_bytes.count()) catch
-                return error.OutOfMemory;
-            if (generation.root != null) {
-                root = generation;
-                break;
-            }
-        }
-        const immutable_root = root orelse return error.Corrupted;
-        if (newest.parent == immutable_root) return @intCast(newest.values.count());
-
-        var merged_row_debts = try newest.copyRowDebtsUntil(self.alloc, immutable_root);
-        errdefer merged_row_debts.deinit(self.alloc);
-
-        var merged: ExperimentalPostingGenerationValues = .empty;
-        errdefer merged.deinit(self.alloc);
-        try merged.ensureTotalCapacity(self.alloc, @intCast(total_values));
-        var merged_leaf_scan_bytes: std.AutoHashMapUnmanaged(u64, vectorindex_quantized_directory.ScanBytes) = .empty;
-        errdefer merged_leaf_scan_bytes.deinit(self.alloc);
-        try merged_leaf_scan_bytes.ensureTotalCapacity(self.alloc, @intCast(total_leaf_scan_costs));
-        current = newest;
-        while (current) |generation| : (current = generation.parent) {
-            if (generation == immutable_root) break;
-            var values = generation.values.iterator();
-            while (values.next()) |entry| {
-                const result = merged.getOrPutAssumeCapacity(entry.key_ptr.*);
-                if (!result.found_existing) {
-                    result.value_ptr.* = entry.value_ptr.*;
-                    // Ownership moved to `merged`; null prevents the old
-                    // generation destructor from releasing the same blob.
-                    if (entry.value_ptr.* != null) entry.value_ptr.* = null;
-                }
-            }
-            var leaf_scan_bytes = generation.leaf_scan_bytes.iterator();
-            while (leaf_scan_bytes.next()) |entry| {
-                const result = merged_leaf_scan_bytes.getOrPutAssumeCapacity(entry.key_ptr.*);
-                if (!result.found_existing) result.value_ptr.* = entry.value_ptr.*;
-            }
-        }
-
-        const old_parent = newest.parent.?;
-        immutable_root.retain();
-        newest.values.deinit(self.alloc);
-        newest.values = merged;
-        newest.leaf_scan_bytes.deinit(self.alloc);
-        newest.leaf_scan_bytes = merged_leaf_scan_bytes;
-        newest.row_debts.deinit(self.alloc);
-        newest.row_debts = merged_row_debts;
-        newest.parent = immutable_root;
-        newest.overlay_depth = 1;
-        const value_count: u64 = @intCast(newest.values.count());
-        self.experimental_posting_read_generation_mu.unlock();
-        locked = false;
-        old_parent.release();
-        return value_count;
-    }
-
-    /// Reader-safe consolidation copies only hash entries and retains their
-    /// immutable blobs. The replacement has one delta hop to the mmap root;
-    /// old generations and their exact routing views drain independently.
-    fn collapseExperimentalPostingReadOverlaysShared(self: *HBCIndex) !u64 {
         const newest = self.retainCurrentExperimentalPostingReadGeneration() orelse return 0;
         defer newest.release();
         if (newest.root != null) return 0;
@@ -10031,7 +9950,7 @@ pub const HBCIndex = struct {
         defer if (preparation_boundary) |boundary| boundary.release();
         var current: ?*ExperimentalPostingReadGeneration = newest;
         while (current) |generation| : (current = generation.parent) {
-            if (generation == preparation_boundary) {
+            if (generation == preparation_boundary or generation.root != null) {
                 immutable_root = generation;
                 break;
             }
@@ -10039,14 +9958,17 @@ pub const HBCIndex = struct {
                 return error.OutOfMemory;
             total_leaf_scan_costs = std.math.add(usize, total_leaf_scan_costs, generation.leaf_scan_bytes.count()) catch
                 return error.OutOfMemory;
-            if (generation.root != null) {
-                immutable_root = generation;
-                break;
-            }
         }
         const root = immutable_root orelse return error.Corrupted;
         if (newest == root) return 0;
         if (newest.parent == root) return @intCast(newest.values.count());
+
+        if (builtin.is_test) if (self.overlay_reader_probe) |probe| {
+            // Fail deterministically instead of deadlocking a regression.
+            if (!self.experimental_posting_read_generation_mu.tryLock()) return error.ReaderAdmissionBlocked;
+            self.experimental_posting_read_generation_mu.unlock();
+            probe.* = self.acquireExperimentalPostingReadGeneration() orelse return error.ReaderAdmissionBlocked;
+        };
 
         var merged_row_debts = try newest.copyRowDebtsUntil(self.alloc, root);
         var merged_row_debts_owned = true;
@@ -10089,6 +10011,9 @@ pub const HBCIndex = struct {
             newest.wal_generation.load(.acquire),
             newest.wal_committed_bytes.load(.acquire),
         );
+        // This is the same logical generation. Preserve the diagnostic
+        // sync receipt without advancing the searchable or WAL boundary.
+        replacement.synced_tail.store(newest.synced_tail.load(.acquire), .release);
         var replacement_owned = true;
         errdefer if (replacement_owned) replacement.release();
         replacement.values = merged;
@@ -29025,7 +28950,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             // The staged root must not acquire the newer logical coverage.
             // Consolidation preserves the pinned preparation boundary rather
             // than flattening it back into a corpus-wide mutable map.
-            _ = try idx.collapseExperimentalPostingReadOverlaysShared();
+            _ = try idx.collapseExperimentalPostingReadOverlays();
             try std.testing.expect(idx.experimental_posting_read_generation.? == build.rebase_source.?);
             try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
         }
@@ -29323,7 +29248,18 @@ test "background posting checkpoint preserves concurrent same-sequence WAL tail"
         try std.testing.expect(latest_delta != aggregate_delta);
         try std.testing.expectEqual(aggregate_delta, latest_delta.parent.?);
         try std.testing.expectEqualStrings("doc:3", (try latest_delta.value(3, .vector_metadata)).?);
-        try std.testing.expect((try idx.collapseExperimentalPostingReadOverlays()) > 0);
+        {
+            // No reader is present when consolidation starts. A reader
+            // arriving during preparation pins the old tip through the swap.
+            var arriving: ?*ExperimentalPostingReadGeneration = null;
+            defer if (arriving) |reader| reader.release();
+            idx.overlay_reader_probe = &arriving;
+            defer idx.overlay_reader_probe = null;
+            try std.testing.expect((try idx.collapseExperimentalPostingReadOverlays()) > 0);
+            try std.testing.expectEqual(latest_delta, arriving orelse return error.ReaderAdmissionBlocked);
+            try std.testing.expect(latest_delta != idx.experimental_posting_read_generation.?);
+            try std.testing.expectEqualStrings("doc:3", (try arriving.?.value(3, .vector_metadata)).?);
+        }
         var collapsed_generation = idx.experimental_posting_read_generation.?;
         try std.testing.expect(collapsed_generation.root == null);
         try std.testing.expect(collapsed_generation.parent.?.root != null);
@@ -29332,7 +29268,7 @@ test "background posting checkpoint preserves concurrent same-sequence WAL tail"
         try idx.beginExperimentalPostingMutationCapture();
         try idx.insertWithMetadata(4, &[_]f32{ 0.2, 0.8 }, "doc:4");
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
-        // A pinned transaction triggers shared-blob consolidation instead of
+        // A pinned transaction also permits shared-blob consolidation without
         // cloning posting payloads. The old view remains complete while the
         // replacement bounds current lookup depth to one delta hop.
         const pre_collapse_generation = idx.experimental_posting_read_generation.?;
@@ -29398,7 +29334,7 @@ test "background posting checkpoint preserves concurrent same-sequence WAL tail"
         const vector_five_blob = concurrent.overlayValue(vector_five_key).?.*.?;
         // The checkpoint's captured generation is pinned, but is no longer
         // necessarily an ancestor after a shared overlay collapse.
-        _ = try idx.collapseExperimentalPostingReadOverlaysShared();
+        _ = try idx.collapseExperimentalPostingReadOverlays();
 
         if (idx.experimental_posting_checkpoint_build) |build| build.awaitCompletion();
         if (idx.experimental_posting_checkpoint_build != null) {
