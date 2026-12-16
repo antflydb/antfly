@@ -181,6 +181,18 @@ pub const Owner = struct {
         return encoded;
     }
 
+    pub fn rankedTemporal(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        const encoded = try read.temporalReduce(a, shards);
+        errdefer a.free(encoded);
+        try lease.validate(time.monotonicNs());
+        try read.validate();
+        return encoded;
+    }
+
     pub fn rankedSearch(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, lists: []const Native.RankedRead.Stats) ![]u8 {
         var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
         defer lease.deinit();

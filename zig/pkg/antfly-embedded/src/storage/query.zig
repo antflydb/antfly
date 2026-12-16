@@ -537,10 +537,7 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
     if (schema) |view| if (!contract.temporalRangeVisibleThroughDeadline(req, constraints, view.tableSchema().ttl_field, view.visibilityTtlDurationNs(), time.realtimeNs(), time.monotonicNs())) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_ttl_visibility, .{});
     // Pin primary rows and the exact physical namespace together. Only
     // the small immutable planner metadata survives catalog replacement.
-    const name = try a.dupe(u8, entry.index.name);
-    const namespace = try a.dupe(u8, entry.index.storage_namespace);
-    const config = try std.json.Stringify.valueAlloc(a, entry.index.config(), .{});
-    const ready = entry.index.projection_config_ready;
+    const projection = try TemporalProjection.capture(a, entry.index);
     var policy = try lease.retainPolicy();
     defer policy.release();
     const store = db.core.store;
@@ -557,54 +554,82 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
 
     try execution.check();
     try policy.checkCurrent();
-    var index = try db_mod.algebraic.index.Index.openWithStorageNamespace(alloc, name, namespace, config);
-    defer index.close();
-    index.projection_config_ready = ready;
-    const signature = try std.json.Stringify.valueAlloc(a, .{ .name = name, .config = index.config() }, .{});
-    var budget = @import("db/aggregations_contract.zig").HistogramOutputBudget{};
-    var scan_budget = db_mod.algebraic.index.TemporalScanBudget{ .control = execution };
-    const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = &txn };
-    if (wire.shards_json) |json| {
-        if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-        const shards = try std.json.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
-        for (shards) |shard| if (!std.mem.eql(u8, shard.signature, signature) or shard.partials.len != requests.len) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_schema_changed, .{});
-        const results = try a.alloc(db_mod.aggregations.SearchAggregationResult, requests.len);
-        var total_cells: usize = 0;
-        for (requests, 0..) |request, i| {
-            var partials = std.ArrayList(db_mod.algebraic.distributed.Partial).empty;
-            for (shards) |shard| {
-                const cells = shard.partials[i];
-                total_cells += cells.len;
-                if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-                try partials.appendSlice(a, cells);
-            }
-            try execution.check();
-            var merged = try db_mod.algebraic.distributed.mergePartialsWithControlAlloc(a, partials.items, execution);
-            defer merged.deinit(a);
-            results[i] = (try db_mod.aggregations.temporalAggregationFromDistributedPartialsAlloc(a, &index, request, constraints, merged, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
-        }
-        try execution.check();
-        const output = try std.json.Stringify.valueAlloc(alloc, results, .{});
-        errdefer alloc.free(output);
-        try execution.check();
-        try policy.checkCurrent();
-        return output;
-    }
-    const partials = try a.alloc([]const db_mod.algebraic.distributed.Partial, requests.len);
-    var total_cells: usize = 0;
-    for (requests, 0..) |request, i| {
-        partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
-        total_cells += partials[i].len;
-        if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-    }
-    try execution.check();
-    const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{ .signature = signature, .partials = partials }, .{});
-    if (response.len > contract.temporal_max_bytes) {
-        alloc.free(response);
-        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-    }
-    errdefer alloc.free(response);
+    const result = try projection.execute(alloc, store, &txn, requests, constraints, execution, wire.shards_json);
+    errdefer alloc.free(result);
     try execution.check();
     try policy.checkCurrent();
-    return response;
+    return result;
 }
+
+/// Immutable interpretation of materialized rows. Owned by the statement
+/// arena. Always use the same primary transaction for the physical cells.
+pub const TemporalProjection = struct {
+    name: []const u8,
+    namespace: []const u8,
+    config: []const u8,
+    ready: bool,
+
+    pub fn capture(a: std.mem.Allocator, index: anytype) !TemporalProjection {
+        return .{
+            .name = try a.dupe(u8, index.name),
+            .namespace = try a.dupe(u8, index.storage_namespace),
+            .config = try std.json.Stringify.valueAlloc(a, index.config(), .{}),
+            .ready = index.projection_config_ready,
+        };
+    }
+
+    pub fn execute(projection: TemporalProjection, alloc: std.mem.Allocator, store: anytype, txn: anytype, requests: []const db_mod.aggregations.SearchAggregationRequest, constraints: []const db_mod.aggregations.FixedConstraint, execution: @import("../search/query.zig").ExecutionControl, shards_json: ?[]const u8) ![]u8 {
+        try execution.check();
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var index = try db_mod.algebraic.index.Index.openWithStorageNamespace(alloc, projection.name, projection.namespace, projection.config);
+        defer index.close();
+        index.projection_config_ready = projection.ready;
+        const signature = try std.json.Stringify.valueAlloc(a, .{ .name = projection.name, .config = index.config() }, .{});
+        var budget = @import("db/aggregations_contract.zig").HistogramOutputBudget{};
+        var scan_budget = db_mod.algebraic.index.TemporalScanBudget{ .control = execution };
+        const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = txn };
+        if (shards_json) |json| {
+            if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+            const shards = try std.json.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
+            for (shards) |shard| if (!std.mem.eql(u8, shard.signature, signature) or shard.partials.len != requests.len) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_schema_changed, .{});
+            const results = try a.alloc(db_mod.aggregations.SearchAggregationResult, requests.len);
+            var total_cells: usize = 0;
+            for (requests, 0..) |request, i| {
+                var partials = std.ArrayList(db_mod.algebraic.distributed.Partial).empty;
+                for (shards) |shard| {
+                    const cells = shard.partials[i];
+                    total_cells += cells.len;
+                    if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+                    try partials.appendSlice(a, cells);
+                }
+                try execution.check();
+                var merged = try db_mod.algebraic.distributed.mergePartialsWithControlAlloc(a, partials.items, execution);
+                defer merged.deinit(a);
+                results[i] = (try db_mod.aggregations.temporalAggregationFromDistributedPartialsAlloc(a, &index, request, constraints, merged, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            }
+            try execution.check();
+            const output = try std.json.Stringify.valueAlloc(alloc, results, .{});
+            errdefer alloc.free(output);
+            try execution.check();
+            return output;
+        }
+        const partials = try a.alloc([]const db_mod.algebraic.distributed.Partial, requests.len);
+        var total_cells: usize = 0;
+        for (requests, 0..) |request, i| {
+            partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            total_cells += partials[i].len;
+            if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+        }
+        try execution.check();
+        const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{ .signature = signature, .partials = partials }, .{});
+        if (response.len > contract.temporal_max_bytes) {
+            alloc.free(response);
+            return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+        }
+        errdefer alloc.free(response);
+        try execution.check();
+        return response;
+    }
+};

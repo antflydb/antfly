@@ -57,6 +57,36 @@ The Python negative control catches a half-applied rotation at full mass.
 The distributed concurrency gate remains open until all six HTTP cases
 pass. A passing single-owner export cannot establish cross-shard atomicity.
 
+### Distributed aggregate admission
+
+An aggregation-only statement has zero scoring lists. It acquires the
+same routed owner vector as a ranked query. Omitted and explicit match-all
+predicates have the same meaning for a plain primary reduction. Grouped
+hierarchy projections require their own coverage proof. Key scopes are
+resolved in each pinned identity namespace before contributing rows.
+
+For an aligned date range, owners retain the physical algebraic namespace
+and immutable configuration beside the primary transaction. Each partial
+export and the final fold use the existing statement handle. The fold
+checks signatures, cell counts and transfer limits. The coordinator can
+derive exact totals from complete, unclipped date histograms only. Multiple
+histograms must agree on mass. A missing or stale materialization is never
+interpreted as an empty result. Delivery revalidates all owners.
+
+The mixed local and remote test captures before a delete and replacement.
+The scoped scan must return four rows with a sum of 188 and hourly counts
+of two and two. The unscoped materialization must return five rows with
+hourly counts of two, two and one, including when the remote owner folds.
+
+On both branches, `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`
+passed two contract tests and four coordinator tests with no skipped
+cases or reported leaks. The two-owner case covers mutable and reopened
+read-only roots, admission and delivery revocation. Admission releases
+all pins before waiting for a busy or rebuilding owner, bounded by the
+request deadline or five seconds. Execution is never retried. The Python
+negative control checks all 4,094 proper nonempty prefix subsets for
+each of the two alternating write sizes on both branches.
+
 ### Fenced primary history
 
 The routing generation now witnesses primary vectors independently of

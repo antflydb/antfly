@@ -157,6 +157,14 @@ pub const Client = struct {
             return std.json.parseFromSlice(Component, a, response.body, .{ .allocate = .alloc_always });
         }
 
+        pub fn temporalReduce(self: *@This(), a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
+            if (!self.pinned) return error.RetainedReadSequenceMismatch;
+            const c = self.client;
+            var response = try self.invoke(a, .{ .operation = .ranked_temporal, .schema_version = c.schema_version, .token = c.token, .temporal_shards = shards });
+            defer response.deinit(a);
+            if (self.cancelled) |token| try token.check();
+            return a.dupe(u8, response.body);
+        }
         pub fn search(self: *@This(), a: std.mem.Allocator, lists: []const Stats) !types.SearchResult {
             if (!self.pinned) return error.RetainedReadSequenceMismatch;
             const c = self.client;

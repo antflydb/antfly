@@ -50538,7 +50538,7 @@ pub const DB = struct {
         db: *DB,
         txn: docstore_mod.DocStore.Txn,
         schema: ?schema_registry_mod.SchemaView,
-        source: db_query_search.PinnedTextSource,
+        source: ?db_query_search.PinnedTextSource = null,
         peers: []TextStatement = &.{},
         parent_source: ?db_query_search.PinnedTextSource = null,
         asset: ?[]const u8 = null,
@@ -50551,7 +50551,7 @@ pub const DB = struct {
         fn release(self: *@This()) void {
             for (self.peers) |*peer| peer.release();
             if (self.parent_source) |*scope| scope.deinit();
-            self.source.deinit();
+            if (self.source) |*source| source.deinit();
             self.txn.abort();
             if (self.schema) |*schema| schema.release();
             self.* = undefined;
@@ -50561,9 +50561,9 @@ pub const DB = struct {
             return @ptrCast(@alignCast(ctx.?));
         }
         fn acquire(ctx: ?*anyopaque, name: ?[]const u8) anyerror!?db_query_search.PinnedTextSource {
-            const source = from(ctx).source;
+            const source = from(ctx).source.?;
             if (name) |n| if (!std.mem.eql(u8, n, source.name)) {
-                for (from(ctx).peers) |peer| if (std.mem.eql(u8, n, peer.source.name)) return try peer.source.clone();
+                for (from(ctx).peers) |peer| if (std.mem.eql(u8, n, peer.source.?.name)) return try peer.source.?.clone();
                 return error.IndexNotFound;
             };
             return try source.clone();
@@ -50742,12 +50742,12 @@ pub const DB = struct {
         }
         fn predicate(ctx: ?*anyopaque, alloc: Allocator, view: *const index_mod.IndexSnapshot, json: []const u8) anyerror!?db_query_search.IndexedTextPredicate {
             const statement = from(ctx);
-            if (view != statement.source.snapshot) {
-                for (statement.peers) |*peer| if (view == peer.source.snapshot) return try db_query_search.pinnedTextPredicate(alloc, statement.request, &peer.source, json);
+            if (view != statement.source.?.snapshot) {
+                for (statement.peers) |*peer| if (view == peer.source.?.snapshot) return try db_query_search.pinnedTextPredicate(alloc, statement.request, &peer.source.?, json);
                 return error.UnsupportedQueryRequest;
             }
             if (statement.parent_source != null) return error.UnsupportedQueryRequest;
-            return try db_query_search.pinnedTextPredicate(alloc, statement.request, &statement.source, json);
+            return try db_query_search.pinnedTextPredicate(alloc, statement.request, &statement.source.?, json);
         }
         fn all(ctx: ?*anyopaque, gen: ?u64) anyerror!bool {
             return from(ctx).generation == gen;
@@ -50940,7 +50940,7 @@ pub const DB = struct {
         fn backgroundReader(self: *TextStatement, scoped: types.SearchRequest) aggregations_mod.StatementText {
             // Derived hits reduce once per parent. Count background
             // documents and terms on that same ordinal domain.
-            const primary = if (self.parent_source) |*scope| scope else &self.primaryReader().source;
+            const primary = if (self.parent_source) |*scope| scope else &self.primaryReader().source.?;
             return .{
                 .snapshot = primary.snapshot,
                 .analysis = &primary.text_analysis,
@@ -50982,9 +50982,9 @@ pub const DB = struct {
         fn highlightBinding(self: *const TextStatement, term: types.TextQuery) db_query_search.HighlightQuery {
             return .{
                 .query = term,
-                .text_analysis = self.source.text_analysis,
-                .runtime_schema = self.source.runtime_schema,
-                .selected_field = self.source.selected_field,
+                .text_analysis = self.source.?.text_analysis,
+                .runtime_schema = self.source.?.runtime_schema,
+                .selected_field = self.source.?.selected_field,
             };
         }
 
@@ -51151,7 +51151,22 @@ pub const DB = struct {
         direct: bool,
         policy: ?row_policy_gate_mod.Gate.Lease = null,
         aggregates: []const aggregations_mod.SearchAggregationRequest,
+        temporal: ?@import("../query.zig").TemporalProjection = null,
+        constraints: []const aggregations_mod.FixedConstraint = &.{},
+
         scope: ?doc_set.ResolvedDocFilter = null,
+
+        pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
+            try statement.validateCurrent();
+            const projection = statement.temporal orelse return error.UnsupportedQueryRequest;
+            const reader = &statement.reader;
+            try reader.db.enforcePortableRuntimeGate();
+            const req = reader.request;
+            const result = try projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
+            errdefer a.free(result);
+            try statement.validateCurrent();
+            return result;
+        }
 
         fn releaseVector(statement: *@This()) void {
             if (statement.vectors.len == 0) return;
@@ -51214,7 +51229,7 @@ pub const DB = struct {
 
         fn predicateSource(reader: ?*TextStatement) !*db_query_search.PinnedTextSource {
             const primary = reader orelse return error.UnsupportedQueryRequest;
-            if (primary.asset == null) return &primary.source;
+            if (primary.asset == null) return &primary.source.?;
             if (primary.parent_source) |*parent| return parent;
             return error.UnsupportedQueryRequest;
         }
@@ -51264,10 +51279,10 @@ pub const DB = struct {
                 const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
                 if (statement.owner_range.start.len == 0 and statement.owner_range.end.len == 0 and !reader.needs_visibility and ((reader.asset == null and !background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
                     (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
-                if (request.resolved_doc_filter != null or !try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+                if (request.resolved_doc_filter != null or !try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 for (reader.peers) |*peer| {
                     try db_query_search.checkSearchRequestDeadline(request);
-                    if (!try peer.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+                    if (!try peer.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 }
                 statement.scope = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, reader.primaryReader(), statement.owner_range);
             }
@@ -51333,8 +51348,9 @@ pub const DB = struct {
 
         fn checkBackground(statement: *@This()) !void {
             const reader = &statement.reader;
+            if (reader.source == null) return error.UnsupportedQueryRequest;
             if (reader.asset != null and reader.parent_source == null) return error.UnsupportedQueryRequest;
-            if (reader.peers.len != 0 and (!hasBackgroundAnchor(reader.request) or reader.primaryReader().source.selected_field != null))
+            if (reader.peers.len != 0 and (!hasBackgroundAnchor(reader.request) or reader.primaryReader().source.?.selected_field != null))
                 return error.UnsupportedQueryRequest;
         }
 
@@ -51351,8 +51367,61 @@ pub const DB = struct {
             return statement.componentStats(a, 0);
         }
 
+        /// Reduce only primary rows. Physical artifact tails are skipped,
+        /// and the same transaction resolves identity, scope and afterimages.
+        fn primaryRows(statement: *@This(), a: Allocator) !SearchWithCapturedRequestResult {
+            try statement.validateCurrent();
+            const reader = &statement.reader;
+            try reader.db.enforcePortableRuntimeGate();
+            const req = reader.request;
+            const arena = statement.arena.allocator();
+            const scope = try resolveFilter(arena, reader.db, &reader.txn, req, reader.generation, reader.needs_visibility, null, statement.owner_range);
+            const Scan = struct {
+                pin: *RankedStatement,
+                filter: doc_set.ResolvedDocFilter,
+                hits: std.ArrayListUnmanaged(types.SearchHit) = .empty,
+                alloc: Allocator,
+                scratch: std.heap.ArenaAllocator,
+
+                fn check(raw: ?*anyopaque, _: []const u8) !docstore_mod.DocStore.ScanAction {
+                    const collector: *@This() = @ptrCast(@alignCast(raw.?));
+                    try collector.pin.validateCurrent();
+                    return .@"continue";
+                }
+                fn visit(raw: ?*anyopaque, key: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
+                    const collector: *@This() = @ptrCast(@alignCast(raw.?));
+                    const view = &collector.pin.reader;
+                    const temp = collector.scratch.allocator();
+                    defer _ = collector.scratch.reset(.retain_capacity);
+                    const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(temp, key)) orelse return .@"continue";
+                    const ordinal = try doc_identity.lookupLiveOrdinalTxn(temp, &view.txn, id) orelse return error.IdentityReadGenerationChanged;
+                    if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) return .@"continue";
+                    if (collector.hits.items.len >= view.request.limit) return error.QueryCandidateBudgetExceeded;
+                    const docs = try loadStoredSearchDocumentsManyAt(view.db, temp, &.{id}, null, .{ .txn = &view.txn, .schema = view.schema });
+                    const doc = docs[0] orelse return error.CatalogGenerationChanged;
+                    try collector.hits.ensureUnusedCapacity(collector.alloc, 1);
+                    const owned = try collector.alloc.dupe(u8, id);
+                    errdefer collector.alloc.free(owned);
+                    collector.hits.appendAssumeCapacity(.{ .id = owned, .doc_ordinal = ordinal, .score = 1, .stored_data = try collector.alloc.dupe(u8, doc) });
+                    return .@"continue";
+                }
+            };
+            var collector = Scan{ .pin = statement, .filter = scope, .alloc = a, .scratch = .init(a) };
+            defer collector.scratch.deinit();
+            errdefer {
+                for (collector.hits.items) |*hit| hit.deinit(a);
+                collector.hits.deinit(a);
+            }
+            const lower = try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.start);
+            const upper = if (statement.owner_range.end.len > 0) try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.end) else "";
+            try reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(&reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit);
+            try statement.validateCurrent();
+            const count = collector.hits.items.len;
+            return .{ .request = req, .result = .{ .alloc = a, .hits = try collector.hits.toOwnedSlice(a), .total_hits = @intCast(count), .read_revision = reader.revision, .target_revision = reader.target, .identity_read_generation = reader.generation } };
+        }
+
         fn componentReader(statement: *@This(), i: usize) !*TextStatement {
-            if (i > statement.reader.peers.len) return error.CatalogGenerationChanged;
+            if (statement.reader.source == null or i > statement.reader.peers.len) return error.CatalogGenerationChanged;
             return if (i == 0) &statement.reader else &statement.reader.peers[i - 1];
         }
 
@@ -51419,7 +51488,7 @@ pub const DB = struct {
 
         pub fn componentField(statement: *@This(), i: usize) !?[]const u8 {
             try statement.validateCurrent();
-            return (try statement.componentReader(i)).source.selected_field;
+            return (try statement.componentReader(i)).source.?.selected_field;
         }
 
         pub fn componentStats(statement: *@This(), a: Allocator, i: usize) !@FieldType(types.SearchRequest, "distributed_text_stats") {
@@ -51428,9 +51497,9 @@ pub const DB = struct {
             var req = try statement.scopedRequest(false);
             if (statement.reader.peers.len != 0) {
                 req.full_text_queries = req.full_text_queries[i..][0..1];
-                req.index_name = reader.source.name;
+                req.index_name = reader.source.?.name;
             }
-            const values = try db_query_search.collectPinnedSearchRequestTextStats(a, req, &reader.source);
+            const values = try db_query_search.collectPinnedSearchRequestTextStats(a, req, &reader.source.?);
             errdefer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, values);
             try statement.validateCurrent();
             return values;
@@ -51440,6 +51509,7 @@ pub const DB = struct {
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             const db = statement.reader.db;
             try db.enforcePortableRuntimeGate();
+            if (statement.reader.source == null) return error.UnsupportedQueryRequest;
             if (statement.reader.peers.len != 0 and term_stats.len != 0) return error.UnsupportedQueryRequest;
             return db.executeRankedStatement(a, statement, term_stats, &.{}, false);
         }
@@ -51449,6 +51519,11 @@ pub const DB = struct {
         /// the reader that selected its ordinal.
         pub fn searchShard(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
             const reader = &statement.reader;
+            if (statement.temporal != null) return error.UnsupportedQueryRequest;
+            if (reader.source == null) {
+                if (per_list.len != 0) return error.InvalidQueryRequest;
+                return statement.primaryRows(a);
+            }
             if (!reader.request.hierarchy_grouped_matches and reader.request.hierarchy_group_level != .unit) return statement.searchComponents(a, per_list);
             if (per_list.len != 1 or reader.peers.len != 0) return error.UnsupportedQueryRequest;
             try db_query_search.checkSearchRequestDeadline(reader.request);
@@ -51535,7 +51610,7 @@ pub const DB = struct {
             try db_query_search.checkSearchRequestDeadline(reader.request);
             if (reader.passages) {
                 var scoped = try statement.scopedRequest(false);
-                scoped.index_name = reader.source.name;
+                scoped.index_name = reader.source.?.name;
                 scoped.full_text_queries = &.{};
                 if (!statement.direct) scoped.full_text = statement.term;
                 scoped.distributed_text_stats = per_list[0];
@@ -51642,7 +51717,7 @@ pub const DB = struct {
                         var pair = value;
                         defer pair.release(entry);
                         if (pair.ann == .lite and pair.text.revision == frontier.target and
-                            (reader == null or pair.text.snapshot == reader.?.source.snapshot) and pair.text.identity == frontier.generation)
+                            (reader == null or pair.text.snapshot == reader.?.source.?.snapshot) and pair.text.identity == frontier.generation)
                             pin = try pair.forkDense(entry);
                     }
                     if (pin == null) pin = try manager.captureLiteDense(entry, frontier.target);
@@ -51657,7 +51732,7 @@ pub const DB = struct {
                         if (n > 1) manager.refreshVectorCohort(entries[0]);
                     } else if (text.?.acquireCut()) |cut| {
                         defer cut.release();
-                        if (cut.snapshot == reader.?.source.snapshot and cut.identity == frontier.generation) {
+                        if (cut.snapshot == reader.?.source.?.snapshot and cut.identity == frontier.generation) {
                             for (pins) |*pin| pin.entry.publishHybrid(cut, pin);
                             if (reader.?.peers.len != 0) manager.refreshTextCohort(cut.revision, text.?.text_group.load(.acquire)) else if (n > 1) manager.refreshHybridCohort(cut, entries[0].vector_group.load(.acquire));
                         }
@@ -51850,14 +51925,18 @@ pub const DB = struct {
             }
         }
         if (req.return_mode == .member) shape.return_mode = .parent;
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const temporal_contract = @import("../../api/query_execution_contract.zig");
+        const constraints = if (fence != null) try temporal_contract.temporalStatementConstraints(arena.allocator(), req) else null;
+        if (constraints != null) shape.filter_text = null;
         if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
         const named = if (req.full_text_queries.len > 0) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
         if (req.index_name) |explicit| if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) return error.UnsupportedQueryRequest;
-        const term = if (named) |list| list.query else direct orelse req.full_text orelse return error.UnsupportedQueryRequest;
-        if (term != .term and term != .phrase and term != .match) return error.UnsupportedQueryRequest;
-        var arena = std.heap.ArenaAllocator.init(a);
-        errdefer arena.deinit();
+        const primary = named == null and direct == null and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and fence != null;
+        const term: types.TextQuery = if (primary) .{ .match_all = {} } else if (named) |list| list.query else direct orelse req.full_text orelse return error.UnsupportedQueryRequest;
+        if (!primary and term != .term and term != .phrase and term != .match) return error.UnsupportedQueryRequest;
         // Identify all required readers before acquiring the apply boundary.
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
         if (grouped_unit and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;
@@ -51873,7 +51952,50 @@ pub const DB = struct {
         defer if (held) self.core.unlockApplyShared();
         if (hybrid and !self.beginPublishedDenseSearch()) return error.IndexRebuilding;
         errdefer if (hybrid) self.endPublishedDenseSearch();
-        var reader = if (multi_text) blk: {
+        var projection: ?@import("../query.zig").TemporalProjection = null;
+        var reader = if (primary) blk: {
+            // Zero scoring components. Use the same native primary, schema,
+            // identity and policy ownership as a ranked statement.
+            if ((constraints == null and (!req.include_stored or !req.include_all_fields or req.filter_query_json.len != 0 or req.limit == 0 or req.index_name != null)) or
+                req.fields.len != 0 or req.exclusion_query_json.len != 0 or
+                req.highlight != null or req.primary_text_index_name != null or
+                (req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
+                req.index_alias_fences.len != 0 or req.offset != 0 or
+                ttlDurationNs(self) != 0 or try @import("privacy_read.zig").capture(self, arena.allocator()) != null)
+                return error.UnsupportedQueryRequest;
+            var schema = self.core.acquireSchemaView();
+            errdefer if (schema) |*view| view.release();
+            if (schema) |view| if (view.storageMode() != .document or view.tableSchema().external_base_source != null)
+                return error.UnsupportedQueryRequest;
+            const request = try self.searchRequestAtCurrentIdentityGeneration(req);
+            const summary = self.core.identity_visibility.summary orelse return error.UnsupportedQueryRequest;
+            const seq = try self.statementFenceSequence(fence.?);
+            const entry = if (constraints != null)
+                aggregations_mod.resolveTemporalAlgebraicIndex(self.core.index_manager, req.index_name) orelse return error.UnsupportedQueryRequest
+            else
+                null;
+            if (entry) |idx| if (!idx.apply_mutex.tryLock()) return error.IndexRebuilding;
+            defer if (entry) |idx| idx.apply_mutex.unlock();
+            if (entry) |idx| {
+                if (idx.index.hasErrors() or !idx.index.plannerLifecycleReady() or self.core.nextDerivedSequence() != seq or
+                    !try @import("../query.zig").algebraicIndexFreshEnoughForName(arena.allocator(), idx.config.name, self))
+                    return error.IndexRebuilding;
+                projection = try @import("../query.zig").TemporalProjection.capture(arena.allocator(), idx.index);
+            }
+            var txn = try self.core.store.beginReadTxn();
+            errdefer txn.abort();
+            if (try self.core.store.lastReplaySequenceFromTxn(&txn, 0) != seq) return error.CatalogGenerationChanged;
+            break :blk TextStatement{
+                .db = self,
+                .txn = txn,
+                .schema = schema,
+                .generation = request.identity_read_generation.?,
+                .needs_visibility = !doc_identity.allVisibleFromSummary(summary, request.identity_read_generation),
+                .revision = seq,
+                .target = seq,
+                .request = request,
+            };
+        } else if (multi_text) blk: {
             if (ttlDurationNs(self) != 0 or try @import("privacy_read.zig").capture(self, arena.allocator()) != null) return error.UnsupportedQueryRequest;
             break :blk try self.captureTextLists(a, &arena, req, false);
         } else try self.beginTextStatementLocked(a, &arena, req, selected, term, background);
@@ -51904,7 +52026,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null };
+        return .{ .temporal = projection, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null };
     }
 
     fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {
@@ -51938,7 +52060,7 @@ pub const DB = struct {
         scoped.offset = 0;
         var combined = scoped;
         if (aggregates.len != 0) combined.count_only = false;
-        scoped.index_name = reader.source.name;
+        scoped.index_name = reader.source.?.name;
         scoped.full_text_queries = &.{};
         if (!statement.direct) scoped.full_text = term;
         db_query_search.resetLastSortRejectionDiagnostic();
@@ -51977,7 +52099,7 @@ pub const DB = struct {
             // Composed domains need the union, not one component's count.
             const budget = plan.aggregationFullResultBudget();
             const limit = if (!hybrid and !multi_text and reader.asset == null)
-                @min(budget, reader.source.snapshot.liveDocCount() +| 1)
+                @min(budget, reader.source.?.snapshot.liveDocCount() +| 1)
             else
                 budget;
             selection = plan.aggregationCollectionRequest(selection, limit, reader.generation);
@@ -52083,11 +52205,11 @@ pub const DB = struct {
                 .sources = .{.{ .artifact = name, .field = "text" }},
                 .enrichments = .{.{ .name = name, .kind = "asset", .content_type = "text/plain" }},
             }, .{});
-        } else if (reader.source.selected_field) |field| {
+        } else if (reader.source.?.selected_field) |field| {
             // A single field proof describes a union only when every
             // participating reader actually selects the same field.
             for (reader.peers) |*peer| {
-                const other = peer.source.selected_field orelse break;
+                const other = peer.source.?.selected_field orelse break;
                 if (!std.mem.eql(u8, field, other)) break;
             } else result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
         }
@@ -52150,7 +52272,7 @@ pub const DB = struct {
             var scope = try self.captureTextReaderLocked(a, arena, req, parent_entry.config.name, .match_all, .{ .parent = statement.revision });
             defer scope.release();
             if (scope.revision != statement.revision or scope.generation != statement.generation) return error.IndexRebuilding;
-            statement.parent_source = try scope.source.clone();
+            statement.parent_source = try scope.source.?.clone();
         }
         return statement;
     }
@@ -52519,7 +52641,7 @@ pub const DB = struct {
         const txn = try pins[0].documentReadTxn();
         var scoped = stamped;
         const pinned_summary = (try doc_identity.readVisibilitySummaryTxn(txn)) orelse return error.IndexRebuilding;
-        if (predicate) |*reader| if (!try reader.source.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
+        if (predicate) |*reader| if (!try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
         const filter = try RankedStatement.resolveFilter(scratch, self, txn, stamped, generation, !doc_identity.allVisibleFromSummary(pinned_summary, generation), frontier.reader, owner_range);
         scoped.filter_doc_ids_positive = false;
         scoped.filter_doc_ids = &.{};
@@ -52758,9 +52880,9 @@ pub const DB = struct {
         var filter: doc_set.ResolvedDocFilter = .{};
         defer filter.deinit(alloc);
         if (predicate_reader) |*reader| {
-            if (!try reader.source.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
-            if (req.filter_query_json.len != 0) filter.include = try db_query_search.pinnedParentOrdinals(alloc, snapshot_req, &reader.source, req.filter_query_json);
-            if (req.exclusion_query_json.len != 0) filter.exclude = try db_query_search.pinnedParentOrdinals(alloc, snapshot_req, &reader.source, req.exclusion_query_json);
+            if (!try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
+            if (req.filter_query_json.len != 0) filter.include = try db_query_search.pinnedParentOrdinals(alloc, snapshot_req, &reader.source.?, req.filter_query_json);
+            if (req.exclusion_query_json.len != 0) filter.exclude = try db_query_search.pinnedParentOrdinals(alloc, snapshot_req, &reader.source.?, req.exclusion_query_json);
             scope.req.filter_query_json = "";
             scope.req.exclusion_query_json = "";
             scope.req.resolved_doc_filter = &filter;
