@@ -33223,11 +33223,12 @@ fn implementationTests() type {
                 \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
             );
             try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+            try database.addIndex(.{ .name = "alternate", .kind = .full_text, .config_json = "{}" });
             try database.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
             try database.batch(.{ .writes = &.{
                 .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2,\"_embeddings\":{\"vec\":[1,0]}}" },
                 .{ .key = "b", .value = "{\"body\":\"archive\",\"n\":3,\"_embeddings\":{\"vec\":[1,0]}}" },
-                .{ .key = "c", .value = "{\"body\":\"other\",\"n\":100,\"_embeddings\":{\"vec\":[0,1]}}" },
+                .{ .key = "c", .value = "{\"body\":\"handbook\",\"n\":100,\"_embeddings\":{\"vec\":[0,1]}}" },
             }, .sync_level = .full_index });
             var source = BoundTableReadSource.init("docs", 77, &database, raft_mod.read_gate.alreadyReadSafeBarrier());
             const base = db_mod.types.SearchRequest{
@@ -33254,6 +33255,7 @@ fn implementationTests() type {
             const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0, repeated: bool = false };
             for ([_]Case{
                 .{ .text = true, .vector = false, .total = 5 },
+                .{ .text = true, .vector = false, .repeated = true, .total = 105 },
                 .{ .text = true, .vector = false, .total = 5, .count_only = true },
                 .{ .text = true, .vector = false, .offset = 1, .total = 5 },
                 .{ .text = true, .vector = true, .offset = 1, .total = 105 },
@@ -33274,6 +33276,13 @@ fn implementationTests() type {
                     req.merge_config = null;
                     req.include_stored = false;
                     req.include_all_fields = false;
+                }
+                if (case.repeated and !case.vector) {
+                    req.full_text = null;
+                    req.full_text_queries = &.{
+                        .{ .name = "first", .index_name = "text", .query = base.full_text.? },
+                        .{ .name = "second", .index_name = "alternate", .query = .{ .match = .{ .field = "body", .text = "handbook" } } },
+                    };
                 }
                 if (case.vector) {
                     req.dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }};
