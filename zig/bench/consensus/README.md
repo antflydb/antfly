@@ -346,6 +346,19 @@ cycles per client and the lifecycle flag omitted. All 12 update/read
 trials passed. QuePaxa's paired throughput gains were 12% and 29%.
 At 32 clients its median update p99 was 414 ms versus 360 ms for Raft.
 
+One matched pair on stripped ReleaseFast macOS arm64 servers built at
+`e038941a8e` used 16 clients and 24 full-text document lifecycle cycles
+while other compilation jobs ran on the same machine.
+
+| Stack | Mixed ops/s | Update p99 | First verified cold read |
+| --- | ---: | ---: | ---: |
+| Raft | 392.06 | 168.80 ms | 3.66 s |
+| QuePaxa | 425.41 | 91.85 ms | 1.33 s |
+
+Both cold majorities verified all 16 counters and 16 deleted documents on
+both reopened voters. The single pair shows this workload's observed
+throughput and recovery behavior. More samples are needed to estimate variation.
+
 For a user-created full-text index, run the same workload with
 `--mixed-named-full-text`. The catalog installs both the system index and
 `mixed_text`. The harness checks current postings and absence of stale or
