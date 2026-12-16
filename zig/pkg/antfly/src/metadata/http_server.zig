@@ -5516,6 +5516,9 @@ pub fn prepareReseededTable(
     ordinal: u32,
     authorizer: ?@import("antfly_local_sources").api_stored_destination_authorization.Authorizer,
 ) !ReseededTable {
+    // The Iceberg WAL binds a table to one source epoch. Rotating the
+    // provider first would strand its replacement snapshot behind that cut.
+    if (table.storage.engine == .object) return error.UnsupportedOperation;
     const updated = try cloneTableWithReseededExactCutoverSource(a, table, ordinal);
     const unsealed = updated.table.replication_sources_json;
     defer a.free(unsealed);

@@ -1805,6 +1805,39 @@ def test_hosted_iceberg_cdc_recovers_after_cold_metadata_majority(
         assert final["antfly.cdc.bootstrap-cut"] == checkpoint
         assert final["antfly.cdc.checkpoint"] != recovered["antfly.cdc.checkpoint"]
 
+        before_reseed = call("GET", managed_url)
+        admin_index = 0
+        if cluster.backend == "raft":
+            leader = cluster.metadata_stable_leader_id(timeout_s=20)
+            assert leader is not None, cluster.debug_logs()
+            admin_index = leader - 1
+        snapshot = cluster.metadata_snapshot(admin_index, request_timeout_s=5)
+        physical = next(
+            row["name"]
+            for row in snapshot["tables"]
+            if int(row["table_id"]) == int(managed["table_id"])
+        )
+        reseed = session.post(
+            f"{cluster.metadata_admin_urls[admin_index]}/internal/v1/tables/"
+            f"{quote(physical, safe='')}/replication-sources/0/reseed-exact-cutover",
+            headers=backups.internal_service_headers(),
+            timeout=15,
+        )
+        assert reseed.status_code == 405, (reseed.text, cluster.debug_logs())
+        after_reseed = call("GET", managed_url)
+        assert after_reseed["sources_hash"] == before_reseed["sources_hash"]
+        assert (
+            after_reseed["progress"][0]["cutover_authority_id"]
+            == before_reseed["progress"][0]["cutover_authority_id"]
+        )
+        cdc._run_psql(
+            f"insert into {provider} (id, name, tier) values ('user-3', 'Carol', 'gold');"
+        )
+        assert wait_until(
+            lambda: committed_rows([["user-2", "Robert"], ["user-3", "Carol"]]),
+            timeout_s=90,
+        ), cluster.debug_logs()
+
 
 @backups.both_replication_backends
 def test_native_cdc_reseed_rotates_hosted_provider(
