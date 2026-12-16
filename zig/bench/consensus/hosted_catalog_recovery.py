@@ -10044,7 +10044,12 @@ class SqlCatalogFixture:
         )
 
     def observe(self, voter, command):
-        return self.read_sql_catalog(voter, self.observation(command))
+        # A restarted process can be ready before a quorum read is available.
+        return self.read_sql_catalog(
+            voter,
+            self.observation(command),
+            retry_errors=(b"MetadataSnapshotUnavailable",),
+        )
 
     @staticmethod
     def observation(command):
@@ -10316,9 +10321,17 @@ def exercise_catalog_disk_full(
         prepare, observe, submit = catalog.prepare, catalog.observe, catalog.submit
 
         def tables(voter):
-            status, body = request(cluster, voter, "POST", snapshot_path, {})
-            assert status == 200, (voter, status, body[:300])
-            return {row["name"]: row for row in json.loads(body)["tables"]}
+            deadline = time.monotonic() + 15
+            while True:
+                status, body = request(cluster, voter, "POST", snapshot_path, {})
+                if status == 200:
+                    return {row["name"]: row for row in json.loads(body)["tables"]}
+                assert (
+                    status == 503
+                    and body == b"metadata authority unavailable"
+                    and time.monotonic() < deadline
+                ), (voter, status, body[:300])
+                time.sleep(0.1)
 
         def check_table(voter, command, description):
             target = command["mutation"]
