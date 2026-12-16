@@ -1475,6 +1475,12 @@ As a control, both cold voters built at `739c32ab75` returned the original
 outcome and passed the archive-cut check. The gate rejected their QRA3
 archive as expected. The servers used stripped ReleaseFast binaries.
 
+The stripped archive fixture also measured a snapshot scan over two
+fixed-block windows containing three rejection-bearing blocks. The reader
+now uses four positioned reads for the two proof and code ranges, down
+from five for the same archive, and reconstructs the identical outcome
+stream.
+
 The packed identified-record build published fingerprint-bearing records
 in the automatically compacted WAL and preserved exact outcomes through two
 compactions. The same build drained a compacted voter and recovered its
