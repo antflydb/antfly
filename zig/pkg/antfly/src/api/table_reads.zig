@@ -1964,7 +1964,7 @@ const LocalQueryExecution = struct {
 // legacy cross-request lease. Only unsupported implicit shapes may fall back.
 fn tryStatementAggregations(db: *db_mod.DB, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?LocalQueryExecution {
     if (req.aggregations_json.len == 0 or (req.full_text == null and req.full_text_queries.len == 0 and req.dense_queries.len == 0 and req.dense == null) or
-        req.dense_queries.len > 1 or (req.dense != null and (req.full_text != null or req.full_text_queries.len != 0 or req.dense_queries.len != 0)) or req.profile or
+        (req.dense_queries.len > 1 and req.full_text == null and req.full_text_queries.len == 0) or (req.dense != null and (req.full_text != null or req.full_text_queries.len != 0 or req.dense_queries.len != 0)) or req.profile or
         (req.limit == 0 and (req.dense_queries.len != 0 or req.dense != null))) return null;
     if (req.read_mode != null and req.read_mode != .published and req.read_mode != .at_least) return null;
     var captured = (try db.tryStatementAggregation(alloc, req)) orelse {
@@ -31815,12 +31815,13 @@ fn implementationTests() type {
                 try std.testing.expectError(error.UnsupportedQueryRequest, tryStatementAggregations(&database, a, base));
                 try std.testing.expect(db_mod.DB.test_statement_reduction_error == null);
             }
-            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0 };
+            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0, repeated: bool = false };
             for ([_]Case{
                 .{ .text = true, .vector = false, .total = 5 },
                 .{ .text = true, .vector = false, .total = 5, .count_only = true },
                 .{ .text = true, .vector = false, .offset = 1, .total = 5 },
                 .{ .text = true, .vector = true, .offset = 1, .total = 105 },
+                .{ .text = true, .vector = true, .repeated = true, .total = 105 },
                 .{ .text = true, .vector = true, .total = 105 },
                 .{ .text = false, .vector = true, .total = 100 },
             }) |case| {
@@ -31839,6 +31840,10 @@ fn implementationTests() type {
                 }
                 if (case.vector) {
                     req.dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }};
+                    if (case.repeated) req.dense_queries = &.{
+                        .{ .name = "first", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } },
+                        .{ .name = "second", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 1 } },
+                    };
                     if (case.text) req.merge_config = .{ .strategy = .rrf, .rank_constant = 60 };
                 }
                 for ([_]bool{ false, true }) |explicit| {

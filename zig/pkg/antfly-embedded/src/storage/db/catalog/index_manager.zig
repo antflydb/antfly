@@ -1568,6 +1568,7 @@ pub const IndexManager = struct {
     test_resolver_query_proof_builds: usize = 0,
     test_resolver_reservation_visits: usize = 0,
     catalog_mutex: apply_rw_lock_mod.ApplyRwLock = .{},
+    cohort_mutex: std.atomic.Mutex = .unlocked,
     text_cut_sweep: @import("antfly_platform").atomic.Value(u64) = .init(0),
     artifact_semantic_cache: @import("../artifact_inventory.zig").SemanticDigestCache = .{},
     /// Serialize local receipt counter preparation through its physical commit.
@@ -1927,6 +1928,9 @@ pub const IndexManager = struct {
         cut_mutex: std.atomic.Mutex = .unlocked,
         cut: ?*TextCut = null,
         pending_cut: ?*PendingCut = null,
+        // Protected by cut_mutex. A replay reader can select a newer
+        // primary while a candidate transaction is being opened.
+        replay_read_epoch: u64 = 0,
 
         /// Monotonic catalog identity. Admission planning may release the
         /// catalog lock while it waits, then reject a delete/recreate ABA
@@ -2017,10 +2021,16 @@ pub const IndexManager = struct {
             }
         };
 
+        pub threadlocal var test_before_enqueue: ?struct { ptr: *anyopaque, run: *const fn (*anyopaque) anyerror!void } = null;
         // Readers coalesce on the first outstanding primary pin. Replacing
         // it on every read would move the goal faster than replay can run.
         pub fn requestCut(self: *TextIndex, a: Allocator, store: *docstore_mod.DocStore, binding: TextCut.Binding, revision: u64, identity: u64, applied: u64) void {
-            if (self.pendingRevision()) |seq| if (seq > applied and revision -| seq <= max_text_cut_lag) return;
+            const epoch = blk: {
+                while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+                defer self.cut_mutex.unlock();
+                if (self.pending_cut) |existing| if (existing.revision > applied and revision -| existing.revision <= max_text_cut_lag) return;
+                break :blk self.replay_read_epoch;
+            };
             const pin = a.create(PendingCut) catch return;
             pin.* = .{
                 .alloc = a,
@@ -2042,9 +2052,11 @@ pub const IndexManager = struct {
                 pin.release();
                 return;
             }
+            if (builtin.is_test) if (test_before_enqueue) |hook| hook.run(hook.ptr) catch @panic("could not advance replay fixture");
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.pending_cut;
-            const install = old == null or old.?.revision <= applied or revision -| old.?.revision > max_text_cut_lag;
+            const install = self.replay_read_epoch == epoch and
+                (old == null or old.?.revision <= applied or revision -| old.?.revision > max_text_cut_lag);
             if (install) self.pending_cut = pin;
             self.cut_mutex.unlock();
             if (!install) pin.release() else if (old) |prev| prev.release();
@@ -2053,6 +2065,7 @@ pub const IndexManager = struct {
         fn retainPendingForReplay(self: *TextIndex, sequence: u64) ?*PendingCut {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
+            self.replay_read_epoch +%= 1;
             const pin = self.pending_cut orelse return null;
             if (pin.revision < sequence) return null;
             _ = pin.refs.fetchAdd(1, .monotonic);
@@ -2716,6 +2729,10 @@ pub const IndexManager = struct {
         statement_requested: std.atomic.Value(u64) = .init(0),
         test_miss_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
         hybrid_cut: ?HybridCut = null,
+        // Share the last common generation while independent replay moves
+        // the current cuts forward. These references own no new snapshots.
+        cohort_cut: ?HybridCut = null,
+        cohort_until: std.atomic.Value(u64) = .init(0),
 
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -2798,9 +2815,13 @@ pub const IndexManager = struct {
             return self.acquireStatement(instance);
         }
         pub fn acquireStatement(self: *DenseIndex, instance: ?u64) ?HybridCut {
+            return self.acquirePair(instance, false);
+        }
+
+        pub fn acquirePair(self: *DenseIndex, instance: ?u64, common: bool) ?HybridCut {
             while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.hybrid_mutex.unlock();
-            const pair = self.hybrid_cut orelse return null;
+            const pair = (if (common) self.cohort_cut else self.hybrid_cut) orelse return null;
             if (instance) |id| if (pair.text.snapshot == null or pair.text.binding.instance != id) return null;
             if (pair.incarnation != self.capture_incarnation or pair.ann.owner() != self.index) return null;
             return HybridCut.retain(self, pair.text, pair.blocks, pair.ann);
@@ -2872,8 +2893,13 @@ pub const IndexManager = struct {
             const discard = old != null and (before == null or old.?.text.revision < before.?) and
                 (instance == null or old.?.text.binding.instance == instance.?);
             if (discard) self.hybrid_cut = null;
+            var common = self.cohort_cut;
+            const drop_common = common != null and (before == null or common.?.text.revision < before.?) and
+                (instance == null or common.?.text.binding.instance == instance.?);
+            if (drop_common) self.cohort_cut = null;
             self.hybrid_mutex.unlock();
             if (discard) old.?.release(self);
+            if (drop_common) common.?.release(self);
         }
 
         pub fn memberBacked(self: *const DenseIndex) bool {
@@ -6530,7 +6556,9 @@ pub const IndexManager = struct {
     pub const max_text_cut_lag: u64 = 1024;
     pub fn beginTextReplayRead(self: *IndexManager, store: *docstore_mod.DocStore, name: []const u8, sequence: u64) !docstore_mod.DocStore.Txn {
         // Take a stable fallback before checking for a pending publication.
-        // A request arriving after the check cannot be older than this read.
+        // Selecting the input fences overlapping pin requests. Otherwise
+        // a group commit can advance this fallback beyond a candidate
+        // opened earlier but still waiting to enter the pending slot.
         var current = try store.beginReadTxn();
         const pin = blk: {
             self.catalog_mutex.lockShared();
@@ -6541,6 +6569,44 @@ pub const IndexManager = struct {
         defer pin.release();
         current.abort();
         return pin.primary.forkStatementRead();
+    }
+
+    // Callers hold catalog admission. Only active multi-index readers
+    // request a common cut. Exchange references under a short lock and
+    // release displaced readers after unlocking.
+    pub fn refreshHybridCohort(self: *IndexManager, text: *const TextCut) void {
+        if (self.dense_indexes.items.len < 2 or self.textCutPressure()) return;
+        const Slot = struct { entry: *DenseIndex, pair: ?HybridCut };
+        var slots: std.ArrayListUnmanaged(Slot) = .empty;
+        defer {
+            for (slots.items) |*slot| if (slot.pair) |*pair| pair.release(slot.entry);
+            slots.deinit(self.alloc);
+        }
+        for (self.dense_indexes.items) |*entry| {
+            const until = entry.cohort_until.load(.acquire);
+            if (until == 0 or until < text.revision) continue;
+            slots.ensureUnusedCapacity(self.alloc, 1) catch return;
+            const pair = entry.acquireHybrid(text.binding.instance) orelse return;
+            slots.appendAssumeCapacity(.{ .entry = entry, .pair = pair });
+            if (pair.text.snapshot != text.snapshot or pair.text.revision != text.revision or
+                pair.text.identity != text.identity or !std.meta.eql(pair.text.binding, text.binding)) return;
+        }
+        if (slots.items.len < 2) return;
+        while (!self.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.cohort_mutex.unlock();
+        if (self.textCutPressure()) return;
+        for (slots.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            if (entry.cohort_cut) |old| if (old.text.revision > text.revision) return;
+        }
+        for (slots.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            std.mem.swap(?HybridCut, &slot.pair, &entry.cohort_cut);
+        }
     }
 
     pub fn textCutPressure(self: *IndexManager) bool {
