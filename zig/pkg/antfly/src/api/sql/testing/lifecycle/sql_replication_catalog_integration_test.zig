@@ -505,7 +505,7 @@ const ConnectedCampaign = struct {
         return error.SubscriptionLifecycleTimedOut;
     }
 
-    fn rowsMatch(ctx: *fixture.Context, table: []const u8, expected: []const u8) !bool {
+    fn rowsMatch(ctx: *fixture.Context, table: []const u8, expected: []const u8, mode: RowCheck) !bool {
         const statement = try std.fmt.allocPrint(ctx.alloc, "SELECT id,payload FROM {s} ORDER BY id", .{table});
         defer ctx.alloc.free(statement);
         var response = try client.execute(ctx, statement, .never);
@@ -517,15 +517,25 @@ const ConnectedCampaign = struct {
         defer parsed.deinit();
         const actual = try std.json.Stringify.valueAlloc(ctx.alloc, parsed.value.rows, .{});
         defer ctx.alloc.free(actual);
+        if (mode == .disabled) try std.testing.expectEqualStrings(expected, actual);
         return std.mem.eql(u8, actual, expected);
     }
 
+    const RowCheck = enum { catching_up, disabled };
+
     fn awaitRows(ctx: *fixture.Context, table: []const u8, expected: []const u8) !void {
+        return checkRows(ctx, table, expected, .catching_up);
+    }
+
+    // Cold restart can leave the catalog ready before Raft accepts reads.
+    // While disabled, only unavailability may retry. The first successful
+    // query must already contain exactly the rows observed before the pause.
+    fn checkRows(ctx: *fixture.Context, table: []const u8, expected: []const u8, mode: RowCheck) !void {
         const time = @import("antfly_platform").time;
         const deadline = time.monotonicNs() +| 30 * std.time.ns_per_s;
         while (time.monotonicNs() < deadline) {
             try upkeep(ctx);
-            if (try rowsMatch(ctx, table, expected)) return;
+            if (try rowsMatch(ctx, table, expected, mode)) return;
             try ctx.io.sleep(.fromMilliseconds(40), .awake);
         }
         std.debug.print("subscription rows timeout table={s} expected={s}\n", .{ table, expected });
@@ -558,14 +568,14 @@ const ConnectedCampaign = struct {
         try executeStatement(ctx, self.originals[2], "ALTER SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .disabled);
         try self.mutatePublisher(ctx, "INSERT INTO usage_records VALUES(3,'paused')");
-        try std.testing.expect(try rowsMatch(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]"));
+        try checkRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]", .disabled);
     }
 
     pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
         ctx.headers = &.{};
         try expectBootstrapDecoder(ctx);
         try awaitPhase(ctx, "usage_sub", .disabled);
-        try std.testing.expect(try rowsMatch(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]"));
+        try checkRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]", .disabled);
         try executeStatement(ctx, self.originals[3], "ALTER SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .enabled);
         try awaitRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"],[\"3\",\"paused\"]]");

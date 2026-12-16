@@ -854,6 +854,15 @@ pub const Record = struct {
         return mask_value;
     }
 
+    /// Use the same participant encoding for initial delivery, receipt
+    /// publication and replay. Both the slice and IDs belong to the arena.
+    pub fn replicationParticipantIds(self: Record, arena: A) ![]const []const u8 {
+        if (self.identity.kind != .replication or self.participants.len > max_participants) return error.InvalidCatalogRecord;
+        const ids = try arena.alloc([]const u8, self.participants.len);
+        for (ids, 0..) |*id, member| id.* = try replicationParticipantId(arena, self, member);
+        return ids;
+    }
+
     pub fn mask(self: Record) u64 {
         return if (self.participants.len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(self.participants.len))) - 1;
     }
@@ -963,6 +972,7 @@ pub const Record = struct {
     }
 
     pub fn validate(self: Record, a: A) !void {
+        if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
         try self.identity.validate();
         try self.identity.validateHistoryCohort(self.participants);
         for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
@@ -971,7 +981,6 @@ pub const Record = struct {
                 return error.InvalidCatalogRecord;
         };
         if (self.identity.kind == .graph_commit) {
-            if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
             const Roles = struct { source: bool = false, authority: bool = false };
             var tables: std.AutoHashMapUnmanaged(u64, Roles) = .empty;
             defer tables.deinit(a);
@@ -1010,6 +1019,13 @@ pub const Record = struct {
                 if (self.participants.len == 0 or (self.phase != .resolved and self.phase != .retired) or
                     std.mem.allEqual(u8, &grant.participant_ids_digest, 0) or std.mem.allEqual(u8, &grant.terminal_receipts_digest, 0))
                     return error.InvalidCatalogRecord;
+                // Rejoin the grant with the ordered roster before any recovery
+                // worker can reuse it, including a member that missed BEGIN.
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const ids = try self.replicationParticipantIds(scratch.allocator());
+                const expected = local.api_replication_source_apply.participantIdsDigest(ids) catch return error.InvalidCatalogRecord;
+                if (!std.mem.eql(u8, &expected, &grant.participant_ids_digest)) return error.InvalidCatalogRecord;
             }
         } else if (self.replication_event != null or self.replication_intents != null or self.replication_permits.len != 0 or self.replication_ack != null) return error.InvalidCatalogRecord;
         for (self.participants) |part| if (part.sql_locks) |admission| {
@@ -2239,8 +2255,7 @@ pub fn planReplicationAcknowledgements(a: A, group: u64, revision: u64, referenc
     if (record.publication_capacities.len != record.publication_terminals.len + record.publication_abort_fences.len)
         return error.CatalogPublicationProofPending;
 
-    const ids = try a.alloc([]const u8, record.participants.len);
-    for (ids, 0..) |*id, member| id.* = try replicationParticipantId(a, record, member);
+    const ids = try record.replicationParticipantIds(a);
     const completions = try @import("../api/replication_source_apply_attestation.zig").terminalCompletions(
         a,
         receipts,
@@ -3230,6 +3245,16 @@ test "subscription native transaction admission rejoins exact participant permit
     txn = try store.beginWriteTxn();
     const recovered = (try readReplicationRecovery(a, &txn, 1, source.owner, source.birth, source.source_digest)).?;
     try std.testing.expectEqualDeep(source, recovered.progress.pending.?);
+    const observed_grant = recovered.transaction.?;
+    const retry = try planReplicationAcknowledgements(a, 1, 1, source, owner, observed_grant.revision, observed_grant, &.{receipt}, verifier);
+    try std.testing.expectEqual(@as(usize, 0), retry.plan.writes.len);
+    try std.testing.expectEqualDeep(completion, retry.completions[0]);
+    var stale = observed_grant;
+    stale.replication_ack.?.participant_ids_digest[0] ^= 1;
+    const grant_key = try operationKey(a, 1, identity.operation_id);
+    try txn.put(grant_key, try std.json.Stringify.valueAlloc(a, stale, .{}));
+    try std.testing.expectError(error.InvalidCatalogRecord, readReplicationRecovery(a, &txn, 1, source.owner, source.birth, source.source_digest));
+    try txn.put(grant_key, try std.json.Stringify.valueAlloc(a, observed_grant, .{}));
     try std.testing.expectEqualDeep(completion, (try replicationAckForMember(a, recovered.transaction.?, 0)).?);
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, readReplicationRecovery(a, &txn, 1, source.owner, source.birth + 1, source.source_digest));
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, readReplicationRecovery(a, &txn, 1, source.owner, source.birth, @splat(99)));

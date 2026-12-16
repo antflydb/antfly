@@ -2671,6 +2671,14 @@ and page paths, and observed decoder 289 before and after a cold restart.
 It also resumed logical streaming and copied a second subscription after
 recovery. [Connected subscription test](pkg/antfly/src/api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig)
 
+For source transactions, the [prepared transaction catalog](pkg/antfly/src/system_catalog/prepared_transactions.zig)
+recomputes the ordered participant ID digest on recovery before reusing an
+acknowledgment grant. Delivery and recovery derive IDs from the same table
+and group identities. The custody test checks that an exact retry produces
+the original completion with no catalog write. Changing the retained roster
+digest stops recovery. Source-apply and physical acknowledgment signatures
+still use Ed25519 separately from hybrid bootstrap.
+
 Include off-site backups and key-recovery copies in the same inventory.
 For each retained backup, identify its data-encryption algorithm, wrapping
 provider and key version, and the channel used to send the backup and its
