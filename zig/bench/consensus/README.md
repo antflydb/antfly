@@ -1471,6 +1471,9 @@ runs the same compactions and confirms that both cold voters return the
 original windowed result, reject a changed command, and preserve a later
 increment. The selected archive must use QRA4 and occupy fewer bytes
 than the equivalent QRA3 archive for this workload.
+Stripped ReleaseFast data and metadata servers from `f22a34c6e4` passed this
+gate. Both cold voters returned the original result and rejected the changed
+command. The selected local archive was 17,154 bytes.
 As a control, both cold voters built at `739c32ab75` returned the original
 outcome and passed the archive-cut check. The gate rejected their QRA3
 archive as expected. The servers used stripped ReleaseFast binaries.
