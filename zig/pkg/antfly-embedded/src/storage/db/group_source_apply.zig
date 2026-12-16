@@ -52,15 +52,19 @@ pub fn stage(a: A, overlay: *mutations.Overlay, command: contract.Command, next_
             try state.finish(a, overlay, value.held.group, value.held.partition, value.held.lease, value.held.now_ms, value.publication);
             for (observed.retired) |document| try @import("artifact_completion_progress.zig").clearGroupReady(overlay, overlay.completion_root, document);
         },
-        .acknowledge => {
+        .acknowledge, .acknowledge_at_local_cut => {
             const value = command.acknowledge.?;
             const selected = try decode(a, value.key_base64);
             const raw = try decode(a, value.observed_base64);
             const event = try index.readInvalidation(a, selected, raw);
             if (!std.meta.eql(event.definition, command.definition) or !std.mem.eql(u8, event.document, value.document)) return error.InvalidGroupedSourceCommand;
+            const observed = if (command.action == .acknowledge_at_local_cut) local: {
+                if (overlay.source_revision == null) return error.InvalidGroupedSourceCommand;
+                break :local (try index.observationAtLocalCut(a, overlay, selected, raw, event)) orelse return empty;
+            } else raw;
             if (value.delivery) |delivered| {
-                _ = try index.setDelivery(a, overlay, selected, raw, delivered);
-            } else _ = try index.acknowledge(a, overlay, selected, raw);
+                _ = try index.setDelivery(a, overlay, selected, observed, delivered);
+            } else _ = try index.acknowledge(a, overlay, selected, observed);
         },
         .backfill, .retire, .activate, .activate_catalog => return error.GroupedSourceBaselinePending,
     }

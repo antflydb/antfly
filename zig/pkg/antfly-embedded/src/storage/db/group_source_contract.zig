@@ -23,7 +23,7 @@ const groups = @import("group_sources.zig");
 const identity = @import("group_source_identity.zig");
 pub const max_page_items = 128;
 pub const max_partition_bytes = 4 * 1024 * 1024;
-pub const Action = enum { invalidate, claim, heartbeat, publish, finish, acknowledge, backfill, retire, activate, activate_catalog };
+pub const Action = enum { invalidate, claim, heartbeat, publish, finish, acknowledge, backfill, retire, activate, activate_catalog, acknowledge_at_local_cut };
 pub const Invalidate = struct { owner: state.Owner, event: index.Invalidation };
 pub const Claim = struct { group: state.Group, pending: state.Pending, owner: groups.Digest, now_ms: u64, ttl_ms: u32 };
 pub const Held = struct { group: state.Group, partition: index.Partition, lease: state.Lease, now_ms: u64, ttl_ms: u32 = 30000 };
@@ -114,7 +114,7 @@ pub const Command = struct {
                 try self.validateHeld(value.held);
                 if (std.mem.allEqual(u8, &value.publication, 0) or std.mem.allEqual(u8, &value.input_digest, 0)) return error.InvalidGroupedSourceCommand;
             },
-            .acknowledge => {
+            .acknowledge, .acknowledge_at_local_cut => {
                 const value = self.acknowledge orelse return error.InvalidGroupedSourceCommand;
                 if (value.document.len == 0 or value.document.len > 4096 or value.key_base64.len == 0 or value.key_base64.len > 32768 or value.observed_base64.len == 0 or value.observed_base64.len > index.max_record_bytes + 36) return error.InvalidGroupedSourceCommand;
             },
@@ -144,7 +144,7 @@ pub const Command = struct {
             .heartbeat => self.held.?.group.anchor(a),
             .publish => self.publish.?.held.group.anchor(a),
             .finish => self.finish.?.held.group.anchor(a),
-            .acknowledge => a.dupe(u8, self.acknowledge.?.document),
+            .acknowledge, .acknowledge_at_local_cut => a.dupe(u8, self.acknowledge.?.document),
             .backfill, .retire, .activate, .activate_catalog => a.dupe(u8, self.backfill.?.route.value),
         };
     }

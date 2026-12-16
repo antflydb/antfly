@@ -7790,8 +7790,10 @@ pub const DataServer = struct {
                 var fence = route.fence() orelse return error.TopologyChanged;
                 catalog.narrowRouteFenceBudget(&fence, job.budget);
                 var ordered_req = req;
-                if (ordered_req.group_source) |*control| if (control.finish) |*finish| {
-                    finish.through_sequence = @import("antfly_local_sources").storage_db_group_source_contract.Finish.receiver_local_sequence;
+                if (ordered_req.group_source) |*control| switch (control.action) {
+                    .finish => control.finish.?.through_sequence = @import("antfly_local_sources").storage_db_group_source_contract.Finish.receiver_local_sequence,
+                    .acknowledge => control.action = .acknowledge_at_local_cut,
+                    else => {},
                 };
                 if (authority) |owner| {
                     if (target != .mounted or owner != .quepaxa) return error.NotLeader;

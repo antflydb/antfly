@@ -271,6 +271,20 @@ pub fn logicalEventDigest(a: A, event: Invalidation) !Digest {
     logical.through_sequence = 0;
     return eventDigest(a, logical);
 }
+/// The ordered acknowledgement binds the logical event and its delivery
+/// revision. Rebase only the physical sequence fields to compare the records,
+/// then use the receiver's exact bytes for its ordinary compare-and-set.
+pub fn observationAtLocalCut(a: A, txn: anytype, key: []const u8, observed: []const u8, event: Invalidation) !?[]const u8 {
+    const current = (try optional(txn, key)) orelse return null;
+    if (std.mem.eql(u8, current, observed)) return current;
+    var normalized = try readInvalidation(a, key, current);
+    normalized.since_sequence = event.since_sequence;
+    normalized.through_sequence = event.through_sequence;
+    const rebased = try encode(a, key, normalized);
+    defer a.free(rebased);
+    return if (std.mem.eql(u8, rebased, observed)) current else null;
+}
+
 pub fn setDelivery(a: A, txn: anytype, key: []const u8, observed: []const u8, delivered: bool) !bool {
     const current = (try optional(txn, key)) orelse return false;
     if (!std.mem.eql(u8, current, observed)) return false;
