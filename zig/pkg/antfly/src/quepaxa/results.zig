@@ -799,7 +799,16 @@ pub const Results = struct {
             const tail = actual - expected;
             if (if (layout == .sparse_prefix) tail % 4 != 0 or tail / 4 > index - base else tail != 0)
                 return error.InvalidApplicationResultsLength;
-            return .{ .file = file, .index = index, .layout = layout, .scope = checksum, .sparse_tail_bytes = tail };
+            const archive: Archive = .{ .file = file, .index = index, .layout = layout, .scope = checksum, .sparse_tail_bytes = tail };
+            if (layout == .sparse_prefix) {
+                // The last block certifies the exact end of the code stream.
+                // Reject a partial or extra code even when recovery has a
+                // newer journal entry and will read that entry first.
+                const last = index - 1 - (index - base - 1) % Block.capacity;
+                var block: [Block.max_bytes]u8 = undefined;
+                _ = try archive.readBlock(io, base, last, &block);
+            }
+            return archive;
         }
 
         pub fn reuse(io: std.Io, source: std.Io.Dir, target: std.Io.Dir) !void {
@@ -1500,6 +1509,14 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const block_count = archived_slots / 16 + 1;
     const code_start = 100 + archived_slots * 32 + block_count * (54 + 32);
     try std.testing.expectEqual(code_start + 8, try blocks.file.length(io));
+    var last_code: [4]u8 = undefined;
+    try std.testing.expectEqual(4, try multi_file.readPositionalAll(io, &last_code, code_start + 4));
+    try multi_file.setLength(io, code_start + 4);
+    try std.testing.expectError(error.InvalidApplicationResultsLength, Results.Archive.open(io, multi_dir, log));
+    try multi_file.writePositionalAll(io, &last_code, code_start + 4);
+    try multi_file.writePositionalAll(io, &last_code, code_start + 8);
+    try std.testing.expectError(error.InvalidApplicationResultsLength, Results.Archive.open(io, multi_dir, log));
+    try multi_file.setLength(io, code_start + 8);
     var scanned = rotated;
     scanned.archive = blocks;
     const exact_success = try scanned.outcome(20, 40, try log.prefixHash(20));
