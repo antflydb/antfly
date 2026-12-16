@@ -729,6 +729,58 @@ Check `fleet.voter_recovery.rolling` for cluster and group counts. The
 verifier checks operator evidence. The operator performs the restarts
 and health checks. Verification never changes or destroys keys.
 
+#### Resuming rolling recovery checks
+
+After rewrapping and auditing **all** planned voter stores, use
+`--rotation-progress` to verify the recovery sequence one restart at a time.
+The verifier reads evidence offline. The operator owns live membership
+and readiness checks, restart scheduling, durable checkpoints and cancellation.
+
+Start the version 2 voter report with `{"version":2,"voters":[],"final":{}}`.
+Pin its digest under `voter_recovery.sha256` in the trusted plan. All other
+evidence required by that plan version must already be present. On each
+update append completed voter receipts, then add each final cluster record
+after verifying all of its local reads. Refresh only the voter report digest
+in the plan through the trusted approval process.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress "$PLAN" > first.json
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress --resume-from first.json "$PLAN" > next.json
+```
+
+**Exit 3** with status `rotation_progress` means the submitted evidence is
+consistent so far. Store each successful JSON result in trusted operator
+storage and pass the latest one to the next invocation. Use distinct files
+for input and output. Exit 2 means stop and investigate. Keep the previous
+checkpoint on failure. A progress report never authorizes key removal.
+
+Each cluster advances independently in its pinned order.
+
+| `next_check` | Operator action |
+|---|---|
+| `before_restart` | Reconcile any interrupted work on the indicated voter. Confirm current membership, readiness, successor keys and per-group quorum before starting or resuming the restart. |
+| `final_local_reads` | Verify readiness and direct reads on all voters, then pin the final record. |
+| `verify_retirement` | When every cluster reaches this stage, run full verification with the completed checkpoint. |
+
+The verifier checks the entire voter roster, including pending stores.
+It rejects gaps, lost quorums, overlapping restarts, changed receipts
+and rollback of a final record. The `rotation_sha256` binds the stable
+plan and scope audit digests. A changed plan or audit requires a new
+review. The checkpoint hashes cannot authenticate an untrusted checkpoint
+or establish which checkpoint is latest.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --resume-from "$COMPLETED_CHECKPOINT" --dependency-manifest "$PLAN"
+```
+
+Without `--rotation-progress`, the verifier checks every required recovery
+and demands an exact match to the supplied completed checkpoint.
+A retained dependency can persist throughout the restart sequence.
+Only the full check can return `verified_clear` (exit 0). A remaining
+dependency returns exit 1, and unverified evidence returns exit 2.
+
+#### Verifying retained backup recovery
+
 Use **version 5** when retiring keys for a fleet with live directory
 stores and retained local, S3 or GCS archives. Keep all version 4
 fields and add this top-level field to the trusted plan.

@@ -25,6 +25,13 @@ and test the bytes on disk, including abandoned staging files. For durable
 formats, reopen after restart, reject a wrong key and a modified file, and
 verify recovery from a retained copy after rotation.
 
+For a rolling recovery, use the [operator checkpoint procedure](../docs/reference/s3-storage.md#resuming-rolling-recovery-checks)
+after every planned voter store has been rewrapped and audited. The
+[shared rolling verifier](../scripts/recovery/rolling.py) checks restart
+order, per-group quorum and successor key availability. Progress output
+always withholds retirement clearance. Use the completed checkpoint
+with the full fleet verifier before retiring a key.
+
 For a machine-readable inventory, pass `--dependency-manifest` to the
 [fleet verifier](../scripts/verify_key_retirement_evidence.py) with a
 version 3 or newer plan. The [manifest contract](../docs/reference/s3-storage.md#fleet-dependency-manifest)

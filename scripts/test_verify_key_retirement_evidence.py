@@ -4735,6 +4735,10 @@ def test_rolling_rotation_rejects_incomplete_or_inconsistent_evidence(
         final["ready"].append("2")
     else:
         del document["final"]["cluster-1"]
+    if fault != "missing_final":
+        progress = reconcile(rotation_progress=True)
+        assert progress["status"] == evidence.UNVERIFIED
+        assert "clusters" not in progress
     result = reconcile()
     assert (
         result["status"]
@@ -5537,3 +5541,181 @@ def test_fleet_manifest_attributes_each_shared_key_use_once_per_resource(invento
         assert component["matched_retiring_keys"] == expected
     target = next(row for row in result["fleet"]["keys"] if row["key"] == "previous")
     assert target["dependencies"] == [dict(scope_id="s3", **obj["resource"])]
+
+
+def test_rotation_progress_requires_a_contiguous_recovered_prefix(
+    rolling_plan, tmp_path
+):
+    plan, reports, document, reconcile = rolling_plan
+    receipts = document["voters"].copy()
+    final = document["final"].pop("cluster-1")
+    checkpoint = tmp_path / "checkpoint.json"
+    previous = None
+    for count in range(4):
+        document["voters"] = receipts[:count][::-1]
+        progress = reconcile(rotation_progress=True, resume_from=previous)
+        assert progress["status"] == evidence.PROGRESS
+        assert "fleet" not in progress and "scopes" not in progress
+        assert progress["report_sha256"] == plan["voter_recovery"]["sha256"]
+        step = progress["clusters"]["cluster-1"]
+        assert step["completed"] == ["1", "2", "3"][:count]
+        assert len(step["receipt_sha256"]) == count
+        assert step["final_sha256"] is None
+        assert step["required_ready"] == ["1", "2", "3"]
+        if count < 3:
+            assert step["next_check"] == "before_restart"
+            assert step["voter"] == str(count + 1)
+            assert step["required_keys"] == ["new"]
+            assert step["group_quorums"] == {"group-1": 2}
+        else:
+            assert step["next_check"] == "final_local_reads"
+        checkpoint.write_text(json.dumps(progress))
+        previous = checkpoint
+        assert reconcile(rotation_progress=True, resume_from=previous) == progress
+        assert reconcile()["status"] == evidence.UNVERIFIED
+    document["final"]["cluster-1"] = final
+    finished = reconcile(rotation_progress=True, resume_from=previous)
+    assert finished["status"] == evidence.PROGRESS
+    assert finished["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
+    assert finished["rotation_sha256"] == progress["rotation_sha256"]
+    assert finished["plan_sha256"] == reconcile()["plan_sha256"]
+    assert reconcile()["status"] == evidence.CLEAR
+    with pytest.raises(ValueError, match="completed checkpoint"):
+        reconcile(resume_from=checkpoint)
+    checkpoint.write_text(json.dumps(finished))
+    assert reconcile(resume_from=checkpoint) == reconcile()
+    assert (
+        reconcile(resume_from=checkpoint, dependency_manifest=True)["status"]
+        == evidence.CLEAR
+    )
+    document["final"].clear()
+    with pytest.raises(ValueError, match="history changed"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)
+
+
+@pytest.mark.parametrize(
+    "fault", ["gap", "early_final", "pending_store", "unknown", "audit"]
+)
+def test_rotation_progress_withholds_next_check_on_bad_evidence(rolling_plan, fault):
+    plan, reports, document, reconcile = rolling_plan
+    document["voters"] = document["voters"][:2]
+    if fault != "early_final":
+        document["final"].clear()
+    if fault == "gap":
+        document["voters"].pop(0)
+    elif fault == "pending_store":
+        plan["voter_recovery"]["roster"][-1]["stores"] = {"omitted": "new"}
+    elif fault == "unknown":
+        document["voters"][0]["voter"] = "unplanned"
+    elif fault == "audit":
+        reports["gcs"]["incomplete_reasons"].append("listing_failed")
+    result = reconcile(rotation_progress=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["failures"] and "clusters" not in result
+
+
+@pytest.mark.parametrize("change", ["rollback", "receipt", "plan", "audit"])
+def test_rotation_resume_rejects_rewritten_history(rolling_plan, tmp_path, change):
+    plan, reports, document, reconcile = rolling_plan
+    document["final"].clear()
+    document["voters"].pop()
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps(reconcile(rotation_progress=True)))
+    if change == "rollback":
+        document["voters"].pop()
+    elif change == "receipt":
+        document["voters"][0]["restart"]["available_keys"].append("another")
+    elif change == "plan":
+        plan["voter_recovery"]["rolling"]["cluster-1"]["groups"]["group-2"] = {
+            "voters": ["1", "2", "3"],
+            "quorum": 2,
+        }
+    else:
+        reports["local"]["copies"].reverse()
+    assert reconcile(rotation_progress=True)["status"] == evidence.PROGRESS
+    with pytest.raises(ValueError, match="changed"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)
+
+
+def test_rotation_progress_cli_never_clears_a_retained_dependency(
+    voter_plan, tmp_path, capsys
+):
+    plan, reports, document, _ = make_rolling_plan(voter_plan, "gcs")
+    publish = voter_plan[4]
+    reports["local"]["copies"][0]["wrapping_key_id"] = (
+        reports["gcs"]["retiring_keys"][0] + "/cryptoKeyVersions/3"
+    )
+    path = publish(document)
+    assert evidence.main(["--rotation-progress", str(path)]) == 3
+    progress = json.loads(capsys.readouterr().out)
+    assert progress["retained_dependency"] is True
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps(progress))
+    assert (
+        evidence.main(
+            ["--rotation-progress", "--resume-from", str(checkpoint), str(path)]
+        )
+        == 3
+    )
+    assert json.loads(capsys.readouterr().out) == progress
+    assert evidence.main([str(path)]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.DEPENDENCY
+    assert evidence.main(["--resume-from", str(checkpoint), str(path)]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.DEPENDENCY
+    assert (
+        evidence.main(["--rotation-progress", "--dependency-manifest", str(path)]) == 2
+    )
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
+    progress["clusters"]["cluster-1"]["receipt_sha256"][0] = "00" * 32
+    checkpoint.write_text(json.dumps(progress))
+    assert evidence.main(["--resume-from", str(checkpoint), str(path)]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
+
+
+def test_rotation_progress_tracks_each_cluster_independently(rolling_plan):
+    plan, reports, document, _ = rolling_plan
+    recovery = plan["voter_recovery"]
+    pins = recovery["rolling"]
+    pins["cluster-2"] = dict(deepcopy(pins["cluster-1"]), membership_sha256="de" * 32)
+    pins["cluster-2"]["order"].reverse()
+    planned = {
+        (cluster, row["voter"]): dict(row, cluster=cluster, rollout=cluster)
+        for cluster in pins
+        for row in recovery["roster"]
+    }
+    first = document["voters"][0]
+    result = evidence.check_rolling_recovery(
+        pins,
+        {},
+        planned,
+        {("cluster-1", "1"): first},
+        {"local": (None, reports["local"])},
+        set(plan["fleet_retiring_keys"]),
+        evidence.timestamp(document["final"]["cluster-1"]["verified_at"]),
+        progress=True,
+    )
+    assert result["cluster_count"] == result["group_count"] == 2
+    assert result["steps"]["cluster-1"]["completed"] == ["1"]
+    assert result["steps"]["cluster-1"]["voter"] == "2"
+    assert result["steps"]["cluster-2"]["completed"] == []
+    assert result["steps"]["cluster-2"]["voter"] == "3"
+
+
+def test_resume_rechecks_checkpoint_file_at_completion(
+    rolling_plan, tmp_path, monkeypatch
+):
+    _, _, document, reconcile = rolling_plan
+    document["voters"].clear()
+    document["final"].clear()
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps(reconcile(rotation_progress=True)))
+    original = evidence.match_voter_recovery
+
+    def replace(*args):
+        result = original(*args)
+        checkpoint.write_text("{}")
+        return result
+
+    monkeypatch.setattr(evidence, "match_voter_recovery", replace)
+    with pytest.raises(ValueError, match="evidence changed"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)

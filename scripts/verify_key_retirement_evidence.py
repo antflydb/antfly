@@ -46,6 +46,14 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
+from recovery.evidence import string_set, timestamp
+from recovery.rolling import (
+    check_rolling_recovery,
+    digest as checkpoint_digest,
+    require_continuation,
+    rotation_digest,
+    voter_rows,
+)
 from recovery.key_dependency import (
     EnvelopeDependency,
     KeyDependency,
@@ -142,26 +150,8 @@ SCOPE_FIELDS = {
 CLEAR = "verified_clear"
 DEPENDENCY = "retirement_dependency"
 UNVERIFIED = "unverified"
+PROGRESS = "rotation_progress"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
-
-
-def timestamp(value):
-    if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value
-    ):
-        raise ValueError("expected a UTC audit timestamp")
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-
-
-def string_set(values):
-    if not isinstance(values, list) or any(
-        not isinstance(v, str) or not v.strip() for v in values
-    ):
-        raise ValueError("expected a list of nonempty strings")
-    result = set(values)
-    if len(result) != len(values):
-        raise ValueError("duplicate list entry")
-    return result
 
 
 def read_archive_pins(entry, base):
@@ -1641,44 +1631,6 @@ def match_destruction_records(entry, report, sources, result):
     result["verified_destructions"] = len(destroyed)
 
 
-def voter_rows(rows, *, observed, rolling=False):
-    """Index a trusted plan roster or the operator's cold recovery results."""
-    fields = {"cluster", "voter", "rollout", "scope_id", "stores"}
-    if observed:
-        if rolling:
-            fields.add("restart")
-        fields |= {
-            "inventory_sha256",
-            "recovered_at",
-            "cold_reopen",
-            "local_read",
-            "quorum_healthy",
-        }
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("expected a nonempty voter roster")
-    members = {}
-    rollouts = {}
-    for row in rows:
-        if (
-            not isinstance(row, dict)
-            or row.keys() != fields
-            or any(
-                not isinstance(row[k], str) or not row[k].strip()
-                for k in ("cluster", "voter", "rollout", "scope_id")
-            )
-            or not isinstance(row["stores"], dict)
-            or not row["stores"]
-        ):
-            raise ValueError("invalid voter recovery member")
-        if rollouts.setdefault(row["cluster"], row["rollout"]) != row["rollout"]:
-            raise ValueError("mixed rollout IDs in one cluster")
-        identity = (row["cluster"], row["voter"])
-        if identity in members:
-            raise ValueError("duplicate voter recovery member")
-        members[identity] = row
-    return members
-
-
 def audited_directory_stores(entry, report, scan):
     """Only envelopes under audited roots can stand for live voter storage."""
     roots = {
@@ -1706,119 +1658,9 @@ def audited_directory_stores(entry, report, scan):
     return by_ref
 
 
-def check_rolling_recovery(pins, final, planned, observed, reports, targets, now):
-    """Verify serial restarts against every pinned consensus group in each cluster."""
-    clusters = {}
-    for cluster, voter in planned:
-        clusters.setdefault(cluster, set()).add(voter)
-    if any(
-        not isinstance(rows, dict) or rows.keys() != clusters.keys()
-        for rows in (pins, final)
-    ):
-        raise ValueError("incomplete rolling recovery coverage")
-
-    retiring = RetirementTargets(targets)
-    group_count = 0
-    for cluster, voters in clusters.items():
-        pin = pins[cluster]
-        if (
-            not isinstance(pin, dict)
-            or pin.keys() != {"membership_sha256", "order", "groups"}
-            or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
-            or string_set(pin["order"]) != voters
-            or not isinstance(pin["groups"], dict)
-            or not pin["groups"]
-        ):
-            raise ValueError("invalid rolling cluster plan")
-        groups = []
-        covered = set()
-        for name, group in pin["groups"].items():
-            if (
-                not name.strip()
-                or not isinstance(group, dict)
-                or group.keys() != {"voters", "quorum"}
-            ):
-                raise ValueError("invalid consensus group")
-            members = string_set(group["voters"])
-            quorum = group["quorum"]
-            if type(quorum) is not int or not len(members) // 2 < quorum < len(members):
-                raise ValueError("invalid quorum for one-at-a-time rotation")
-            groups.append((members, quorum))
-            covered.update(members)
-        if covered != voters:
-            raise ValueError("consensus membership differs from voter roster")
-        group_count += len(groups)
-
-        previous = None
-        for voter in pin["order"]:
-            row = observed[cluster, voter]
-            restart = row["restart"]
-            if (
-                not isinstance(restart, dict)
-                or restart.keys()
-                != {
-                    "membership_sha256",
-                    "started_at",
-                    "ready_before",
-                    "ready_during",
-                    "ready_after",
-                    "available_keys",
-                }
-                or restart["membership_sha256"] != pin["membership_sha256"]
-            ):
-                raise ValueError("missing restart evidence or changed membership")
-            started = timestamp(restart["started_at"])
-            recovered = timestamp(row["recovered_at"])
-            completed = timestamp(reports[row["scope_id"]][1]["completed_at"])
-            if not completed <= started < recovered or (
-                previous is not None and started <= previous
-            ):
-                raise ValueError("stale, overlapping or out-of-order voter restart")
-            previous = recovered
-            available = string_set(restart["available_keys"])
-            used, unknown = retiring.application(available)
-            if (
-                used
-                or unknown
-                or not set(planned[cluster, voter]["stores"].values()) <= available
-            ):
-                raise ValueError("incomplete successor-only recovery key set")
-            before, during, after = (
-                string_set(restart[field])
-                for field in ("ready_before", "ready_during", "ready_after")
-            )
-            # A global majority can hide an unavailable shard. Use the voters
-            # continuously ready during the whole outage for each group.
-            if (
-                before != voters
-                or after != voters
-                or not during <= voters - {voter}
-                or any(len(during & members) < quorum for members, quorum in groups)
-            ):
-                raise ValueError("incomplete readiness or lost group quorum")
-
-        result = final[cluster]
-        if (
-            not isinstance(result, dict)
-            or result.keys()
-            != {
-                "membership_sha256",
-                "rollout",
-                "verified_at",
-                "ready",
-                "local_reads",
-            }
-            or result["membership_sha256"] != pin["membership_sha256"]
-            or result["rollout"] != planned[cluster, pin["order"][0]]["rollout"]
-            or not previous < timestamp(result["verified_at"]) <= now
-            or string_set(result["ready"]) != voters
-            or string_set(result["local_reads"]) != voters
-        ):
-            raise ValueError("incomplete or stale final cluster verification")
-    return {"cluster_count": len(clusters), "group_count": group_count}
-
-
-def match_voter_recovery(recovery, raw, reports, targets, now):
+def match_voter_recovery(
+    recovery, raw, reports, targets, now, progress=False, record_steps=False
+):
     """Join each operator observation to an independently audited live envelope."""
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
         raise ValueError("voter recovery digest differs from plan")
@@ -1833,8 +1675,16 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
     ):
         raise ValueError("invalid voter recovery report")
     planned = voter_rows(recovery["roster"], observed=False)
-    observed = voter_rows(document["voters"], observed=True, rolling=rolling)
-    if planned.keys() != observed.keys():
+    if progress and not rolling:
+        raise ValueError("rotation progress requires a rolling plan")
+    observed = (
+        {}
+        if progress and document["voters"] == []
+        else voter_rows(document["voters"], observed=True, rolling=rolling)
+    )
+    if not observed.keys() <= planned.keys() or (
+        not progress and planned.keys() != observed.keys()
+    ):
         raise ValueError("voter recovery roster differs from plan")
 
     # Account for every directory envelope in the independent inventories.
@@ -1858,13 +1708,14 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
         retained_count += len(selected)
 
     store_ids = set()
+    retiring = RetirementTargets(targets)
     for identity, member in planned.items():
-        row = observed[identity]
+        row = observed.get(identity)
         scope = member["scope_id"]
         if scope not in reports or reports[scope][0]["audit"] != LOCAL:
             raise ValueError("missing audited local scope for voter")
         entry, report, scan = reports[scope]
-        if (
+        if row is not None and (
             row["scope_id"] != scope
             or row["rollout"] != member["rollout"]
             or row["inventory_sha256"] != entry["inventory_sha256"]
@@ -1878,6 +1729,10 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
             or row["stores"].keys() != member["stores"].keys()
         ):
             raise ValueError("incomplete or stale voter recovery")
+        # Even a pending voter must have an audited, successor-only store.
+        used, unknown = retiring.application(member["stores"].values())
+        if used or unknown:
+            raise ValueError("missing, reused or mismatched voter store")
         for ref, key in member["stores"].items():
             copy = indexes[scope].get(ref)
             if (
@@ -1886,13 +1741,15 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
                 or ref not in remaining[scope]
                 or copy["object_id"] in store_ids
                 or key != copy["wrapping_key_id"]
-                or key in targets
-                or row["stores"][ref]
-                != {
-                    "store_id": copy["object_id"],
-                    "envelope_sha256": copy["expected_sha256"],
-                    "wrapping_key_id": key,
-                }
+                or (
+                    row is not None
+                    and row["stores"][ref]
+                    != {
+                        "store_id": copy["object_id"],
+                        "envelope_sha256": copy["expected_sha256"],
+                        "wrapping_key_id": key,
+                    }
+                )
             ):
                 raise ValueError("missing, reused or mismatched voter store")
             remaining[scope].remove(ref)
@@ -1902,7 +1759,7 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
             "directory envelope missing from voter roster or retained directories"
         )
     result = {
-        "status": "verified",
+        "status": PROGRESS if progress else "verified",
         "voter_count": len(planned),
         "retained_directory_count": retained_count,
         "store_count": len(store_ids),
@@ -1916,6 +1773,8 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
             reports,
             targets,
             now,
+            progress=progress,
+            record_steps=record_steps,
         )
     return result
 
@@ -2492,10 +2351,27 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
     return {"status": "verified", "copy_count": len(copies)}
 
 
-def reconcile(plan_path, clock, *, dependency_manifest=False):
+def reconcile(
+    plan_path,
+    clock,
+    *,
+    dependency_manifest=False,
+    rotation_progress=False,
+    resume_from=None,
+):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
     entries, start, end, targets, recoveries = read_plan(raw, plan_path.parent)
+    if resume_from is not None and "rolling" not in recoveries.get(
+        "voter_recovery", {}
+    ):
+        raise ValueError("resume-from requires a rolling plan")
+    if rotation_progress and (
+        dependency_manifest or "rolling" not in recoveries.get("voter_recovery", {})
+    ):
+        raise ValueError(
+            "rotation progress requires a rolling plan without manifest export"
+        )
     if dependency_manifest and (
         not targets or any("inventory" not in entry for entry in entries)
     ):
@@ -2599,6 +2475,12 @@ def reconcile(plan_path, clock, *, dependency_manifest=False):
             )
     fleet_result = fleet_status(targets, reports, results) if targets else None
     recovery_sources = []
+    if resume_from is not None:
+        checkpoint = recovery_generation(resume_from.absolute())
+        recovery_sources.append(checkpoint)
+        previous = json.loads(
+            checkpoint[0].read_bytes(), object_pairs_hook=unique_fields
+        )
     for name, recovery in recoveries.items():
         try:
             source = recovery_generation(recovery["path"])
@@ -2619,7 +2501,13 @@ def reconcile(plan_path, clock, *, dependency_manifest=False):
                     )
                 else:
                     outcome = match_voter_recovery(
-                        recovery, evidence, reports, targets, clock()
+                        recovery,
+                        evidence,
+                        reports,
+                        targets,
+                        clock(),
+                        rotation_progress,
+                        resume_from is not None,
                     )
             elif name == "snapshot_recovery":
                 if any(
@@ -2702,6 +2590,43 @@ def reconcile(plan_path, clock, *, dependency_manifest=False):
         raise ValueError("retirement evidence changed during fleet reconciliation")
     if not current_generations([plan_source]) or clock() > end:
         raise ValueError("retirement plan changed or its evidence window expired")
+    if rotation_progress or resume_from is not None:
+        # Never expose a clearance (even per key) from partial restart evidence.
+        # A retained dependency may persist until after the live rollout.
+        if status == UNVERIFIED:
+            failures = [
+                {"check": name, "reason": row.get("reason", UNVERIFIED)}
+                for name, row in [
+                    *results.items(),
+                    *((name, fleet_result[name]) for name in recoveries),
+                ]
+                if row["status"] == UNVERIFIED
+            ]
+            return {
+                "status": UNVERIFIED,
+                "plan_sha256": plan_digest,
+                "failures": failures,
+            }
+        voters = fleet_result["voter_recovery"]
+        progress = {
+            "status": PROGRESS,
+            "version": 1,
+            "rotation_sha256": rotation_digest(json.loads(raw), results),
+            "plan_sha256": plan_digest,
+            "report_sha256": voters["sha256"],
+            "clusters": voters["rolling"].pop("steps"),
+            "retained_dependency": status == DEPENDENCY,
+        }
+        if rotation_progress:
+            if resume_from is not None:
+                require_continuation(previous, progress)
+            return progress
+        # The ordinary verifier already required the entire roster and final
+        # reads. Demand the exact completed checkpoint for this approval.
+        if checkpoint_digest(previous) != checkpoint_digest(progress):
+            raise ValueError(
+                "final verification requires the matching completed checkpoint"
+            )
     return {
         "status": status,
         "plan_sha256": plan_digest,
@@ -2719,18 +2644,30 @@ def main(argv=None):
         action="store_true",
         help="include observed component keys for reconciled v3+ inventories",
     )
+    parser.add_argument(
+        "--rotation-progress",
+        action="store_true",
+        help="verify the completed rolling restart prefix and report the next checks (exit 3, never clearance)",
+    )
+    parser.add_argument(
+        "--resume-from",
+        type=Path,
+        help="extend a trusted checkpoint in progress mode or require the exact completed checkpoint at retirement",
+    )
     args = parser.parse_args(argv)
     try:
         report = reconcile(
             args.plan,
             lambda: datetime.now(UTC),
             dependency_manifest=args.dependency_manifest,
+            rotation_progress=args.rotation_progress,
+            resume_from=args.resume_from,
         )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}
     json.dump(report, sys.stdout, sort_keys=True)
     print()
-    return {CLEAR: 0, DEPENDENCY: 1, UNVERIFIED: 2}[report["status"]]
+    return {CLEAR: 0, DEPENDENCY: 1, UNVERIFIED: 2, PROGRESS: 3}[report["status"]]
 
 
 if __name__ == "__main__":
