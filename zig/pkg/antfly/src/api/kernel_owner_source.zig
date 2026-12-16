@@ -2740,10 +2740,24 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     pub fn retireAll(self: *ProvisionedKernelOwnerSource) usize {
+        return self.retireOwners(true);
+    }
+
+    /// Absence of replica placement can retire replicated roots. Native
+    /// TEMP and UNLOGGED roots are governed by their signed Boot and lifetime.
+    pub fn retireReplicatedOwners(self: *ProvisionedKernelOwnerSource) usize {
+        return self.retireOwners(false);
+    }
+
+    fn retireOwners(self: *ProvisionedKernelOwnerSource, include_native: bool) usize {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const count = self.entries.items.len;
-        for (self.entries.items) |entry| entry.retired = true;
+        var count: usize = 0;
+        for (self.entries.items) |entry| {
+            if (!include_native and entry.sql_persistence != null) continue;
+            entry.retired = true;
+            count += 1;
+        }
         self.drainRetiredLocked(null, null);
         return count;
     }

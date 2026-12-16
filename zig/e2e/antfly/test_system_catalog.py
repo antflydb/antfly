@@ -3488,6 +3488,36 @@ def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
         api.delete(f"/databases/{database}")
 
 
+def _native_relation_boot(cluster, session, node, *, previous_generation=0):
+    body = json.dumps({"sql_relation_boot_read": {"node": node}}).encode()
+    for origin in cluster.metadata_admin_urls:
+        response = session.post(
+            origin + "/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=5,
+        )
+        if response.status_code in (409, 503, 504):
+            continue
+        assert response.ok, (response.status_code, response.text)
+        observed = response.json()
+        boot = observed.get("record") or {}
+        if (
+            observed["registration_current"]
+            and boot.get("phase") == "ready"
+            and boot["generation"] > previous_generation
+        ):
+            return boot
+    return None
+
+
 @_replication_backends(auth_enabled=True)
 def test_distributed_unlogged_relation_reinitializes_after_owner_crash(
     three_by_three_backup_cluster,
@@ -3506,33 +3536,9 @@ def test_distributed_unlogged_relation_reinitializes_after_owner_crash(
             )
 
         def native_boot(node, *, previous_generation=0):
-            body = json.dumps({"sql_relation_boot_read": {"node": node}}).encode()
-            for origin in cluster.metadata_admin_urls:
-                response = session.post(
-                    origin + "/internal/v1/system-catalog",
-                    data=body,
-                    headers={
-                        **internal_service_headers(),
-                        **setting_authority_header(body, "admin"),
-                        "Content-Type": "application/json",
-                        "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
-                        "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
-                        "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-                    },
-                    timeout=5,
-                )
-                if response.status_code in (409, 503, 504):
-                    continue
-                assert response.ok, (response.status_code, response.text)
-                observed = response.json()
-                boot = observed.get("record") or {}
-                if (
-                    observed["registration_current"]
-                    and boot.get("phase") == "ready"
-                    and boot["generation"] > previous_generation
-                ):
-                    return boot
-            return None
+            return _native_relation_boot(
+                cluster, session, node, previous_generation=previous_generation
+            )
 
         initial = wait_until(
             lambda: native_boot(cluster.data_node_ids[0]), timeout_s=40
@@ -3594,3 +3600,100 @@ def test_distributed_unlogged_relation_reinitializes_after_owner_crash(
         ) == [["0"]]
         assert sql(f"INSERT INTO {table} VALUES (23)")["rows_affected"] == 1
         assert sql(f"SELECT n FROM {table}")["rows"] == [["23"]]
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    node = cluster.data_node_ids[0]
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        initial = wait_until(
+            lambda: _native_relation_boot(cluster, session, node), timeout_s=40
+        )
+        assert initial, cluster.debug_logs()
+
+        def connect():
+            response = session.post(writer + "/sql/connections", json={}, timeout=10)
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()["connection_id"]
+
+        completed = []
+
+        def execute(connection, statement, *, expected_errors=()):
+            response = session.post(
+                writer + "/sql",
+                json={"statement": statement, "connection_id": connection},
+                timeout=20,
+            )
+            result = response.json()
+            if not expected_errors:
+                assert response.ok, (
+                    f"{statement}: {response.status_code} {response.text}\n"
+                    f"Prior responses: {completed[-3:]}\n"
+                    f"{cluster.debug_logs()}"
+                )
+            else:
+                assert (
+                    response.status_code >= 400
+                    and result.get("code") in expected_errors
+                ), (
+                    statement,
+                    result,
+                    cluster.debug_logs(),
+                )
+            completed.append(
+                (
+                    statement,
+                    response.status_code,
+                    result.get("mutation_outcome"),
+                    result.get("transaction_id"),
+                )
+            )
+            return result
+
+        def close(connection):
+            response = session.delete(
+                writer + "/sql/connections/" + connection, timeout=10
+            )
+            assert response.status_code in (200, 204), response.text
+
+        owner, other = connect(), connect()
+        table = "private_native_session"
+        select = f"SELECT n FROM {table}"
+        created = execute(owner, f"CREATE TEMP TABLE {table} (n INTEGER)")
+        inserted = execute(owner, f"INSERT INTO {table} VALUES (17)")
+        assert inserted["rows_affected"] == 1, (created, inserted)
+        assert execute(owner, select)["rows"] == [["17"]]
+        execute(other, select, expected_errors=("42P01",))
+        close(other)
+
+        process = cluster.data_procs[0]
+        process.kill()
+        process.wait(timeout=15)
+        cluster.restart_crashed_node(metadata=False, index=0)
+        assert wait_until(
+            lambda: _native_relation_boot(
+                cluster, session, node, previous_generation=initial["generation"]
+            ),
+            timeout_s=45,
+        ), cluster.debug_logs()
+
+        successor = connect()
+        stale = execute(owner, select, expected_errors=("08003", "40001"))
+        if stale["code"] == "40001":
+            assert stale["message"].startswith(
+                "The SQL connection scope or setting overlay changed during this request."
+            )
+            assert stale.get("transaction_id") is None
+        execute(successor, select, expected_errors=("42P01",))
+        execute(successor, f"CREATE TEMP TABLE {table} (n INTEGER)")
+        execute(successor, f"INSERT INTO {table} VALUES (23)")
+        assert execute(successor, select)["rows"] == [["23"]]
+        close(successor)

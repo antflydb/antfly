@@ -37488,7 +37488,7 @@ pub const DataServer = struct {
         if (local_group_ids.len == 0) {
             if (comptime @import("builtin").is_test) _ = self.provisioned_root_probe_no_local_groups.fetchAdd(1, .monotonic);
             if (comptime linked_storage) {
-                if (self.kernel_owner_source) |owner_source| _ = owner_source.retireAll();
+                if (self.kernel_owner_source) |owner_source| _ = owner_source.retireReplicatedOwners();
             } else self.provisioned_storage.read_cache.clear();
             try refresh_write_source.clearWriteCache();
             if (refresh_write_source != &self.write_source and
