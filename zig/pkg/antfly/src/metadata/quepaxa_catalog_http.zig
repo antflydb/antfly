@@ -321,6 +321,11 @@ fn AdapterFor(comptime Group: type) type {
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
                 if (ready <= Catalog.table_topology_version) return;
+                if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == ProofPolicy.fk_generation.version()) {
+                    const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
+                    if (!active.satisfies(self.group.topologyActivation(@max(ready, ProofPolicy.native_initial_child.version())))) return error.TableTopologyProtocolUpgradeRequired;
+                    return;
+                }
                 // Hybrid root enrollment requires the full SQL proof decoder.
                 // Neither a restore nor a lower intermediate floor enables it.
                 const proof = ready == topology_protocol.pq_store_root_version or ready == ProofPolicy.sql_binding.version() or
@@ -456,7 +461,8 @@ fn AdapterFor(comptime Group: type) type {
                 try self.request.ensureActive();
                 // Graph and hybrid enrollment may activate their own decoder.
                 // The voter checks every live member before publication.
-                if (required_version != Catalog.graph_topology_version and required_version != ProofPolicy.sql_binding.version())
+                if (required_version != Catalog.graph_topology_version and required_version != ProofPolicy.sql_binding.version() and
+                    required_version != ProofPolicy.native_initial_child.version() and required_version != topology_protocol.lost_initial_child_version)
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
@@ -494,6 +500,9 @@ fn AdapterFor(comptime Group: type) type {
                     // Capture, voting and terminal delivery share the publisher
                     // floor. Check the current membership again at submission.
                     activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_publication_slot_version))
+                else if (command == .apply_fk_initial_create and
+                    (required == ProofPolicy.native_initial_child.version() or required == topology_protocol.lost_initial_child_version or required == ProofPolicy.fk_generation.version()))
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(@max(required, ProofPolicy.native_initial_child.version())))
                 else if (command == .apply_sql_relation_boot and required == ProofPolicy.sql_binding.version())
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
                 else if (self.restore_control and command == .apply_restore_staging and required == ProofPolicy.native_restore.version())
@@ -751,7 +760,13 @@ fn AdapterFor(comptime Group: type) type {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
             if (command.plan) |plan| {
-                if (plan.retirement_scope != .hosted_store or plan.child.sql_persistence != null or
+                // Native unlogged children use the same boot-pinned private
+                // publication as Raft. The common preflight verifies the
+                // registered owner and descriptor before reserving the name.
+                if (plan.child.sql_persistence) |descriptor| {
+                    if (descriptor.kind != .unlogged or plan.child_ranges.len != 1) return error.UnsupportedOperation;
+                }
+                if (plan.retirement_scope != .hosted_store or
                     plan.partition_parent or plan.partition_birth != null or plan.creation_copy != null or
                     plan.counter_effects != null or plan.support_pending or plan.historical_reference_coverage)
                     return error.UnsupportedOperation;
@@ -1501,7 +1516,10 @@ fn AdapterFor(comptime Group: type) type {
             var source = snapshotSource(self, index);
             // Do not trigger repeated registration probes before enrollment.
             if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
-                const version = ProofPolicy.sql_binding.version();
+                const version = if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
+                    ProofPolicy.native_initial_child.version()
+                else
+                    ProofPolicy.sql_binding.version();
                 if (active.satisfies(self.topologyActivation(version)))
                     source.snapshot_status.store_registration_protocol_version = version;
             }

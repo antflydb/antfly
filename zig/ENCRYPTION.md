@@ -10568,9 +10568,28 @@ The control-write tests inject flush and sync failures. The local crash
 cases cover parent staging, activation, acknowledgment and the intervals
 immediately before and after private child release. They check the old
 group directory before and after recovery, reuse the table name and
-exercise the new constraint. Crashes before the private image is stamped
-or during journal replay remain unqualified, as do mixed-owner recovery
-and QuePaxa execution.
+exercise the new constraint. A second Raft crash test blocks the rename
+to trash and checks that the committed journal records the old child ID,
+plan ID and digest. The owner crashes again after the name is reused.
+On restart the worker removes the journal and the old group. The new
+child remains accessible with its constraint enforced.
+
+The [QuePaxa catalog](pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
+admits a single unlogged child after membership activation of decoder
+346. It advertises the matching store registration capability separately
+from the general DDL version. Loss cancellation requires decoder 347.
+Neither version raises the restore command ceiling. Upgrade the catalog
+voters and re-register the data owner before creating these tables.
+
+The encrypted Raft and QuePaxa tests each use three metadata voters and
+three data nodes. They stop the owner before publication, verify the
+private primary directory key offline and interrupt cleanup with a second
+crash. Both tests match the journal address, committed batch and SHA-256
+checksum against the exact group, table and sealed plan. They check that
+the enrolled verifier and terminal cancellation survive replay and that
+the old physical group and journal disappear before reusing the name.
+Crashes before the private stamp, mixed-owner recovery and rolling upgrades
+remain unqualified.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

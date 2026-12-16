@@ -16,6 +16,7 @@
 """Exercise SQL boot controls across a real ML-DSA enrollment."""
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -272,6 +273,38 @@ def _catalog_read(metadata_url, request, *, grant="read"):
     return response.json()
 
 
+def _block_retirement_rename(root):
+    # The owner is stopped. A regular file prevents rename-to-trash even
+    # when running as a privileged CI user. Never remove a nonempty queue.
+    trash = root / ".antfly-drop-trash"
+    if trash.exists():
+        trash.rmdir()
+    trash.touch(exist_ok=False)
+    return trash
+
+
+def _committed_private_retirement(root, job):
+    # A single-entry batch has a stable address across phase changes.
+    plan = job["plan"]
+    name = plan["child"]["name"].encode()
+    entry = (
+        (1).to_bytes(4, "little")
+        + plan["child_ranges"][0]["group_id"].to_bytes(8, "little")
+        + len(name).to_bytes(4, "little")
+        + name
+        + bytes([1])
+        + plan["child"]["table_id"].to_bytes(8, "little")
+        + bytes(plan["id"])
+        + bytes(job["plan_digest"])
+    )
+    magic = b"AFRTBT2\x00"
+    digest = hashlib.sha256(magic + entry).hexdigest()
+    path = root / ".antfly-replica-retirement" / f"batch-{digest}.bin"
+    committed = magic + bytes([2]) + entry
+    assert path.read_bytes() == committed + hashlib.sha256(committed).digest()
+    return path
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     "creation",
@@ -287,6 +320,7 @@ def _catalog_read(metadata_url, request, *, grant="read"):
         "inline_hidden_activated_crash",
         "inline_hidden_acknowledged_crash",
         "inline_hidden_released_crash",
+        "inline_hidden_replay_crash",
     ],
 )
 def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
@@ -408,6 +442,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
 
             stop_phase = {
                 "inline_hidden_crash": "staging_parents",
+                "inline_hidden_replay_crash": "staging_parents",
                 "inline_hidden_staged_crash": "activating_parents",
                 "inline_hidden_activated_crash": "acknowledging_parents",
                 "inline_hidden_acknowledged_crash": "published_hidden",
@@ -480,6 +515,9 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             group = job["plan"]["child_ranges"][0]["group_id"]
             old_group = server.replica_root / f"group-{group}"
             assert (old_group / "table-db").is_dir(), old_group
+        replay = creation == "inline_hidden_replay_crash"
+        if replay:
+            trash = _block_retirement_rename(server.replica_root)
         server.pause()
         server.resume()
 
@@ -574,6 +612,22 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 )
             assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["17"]]
             assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == [["17"]]
+            if replay:
+                pending = _committed_private_retirement(server.replica_root, prior_job)
+                assert (old_group / "table-db").is_dir()
+                server.data_proc.kill()
+                assert server.data_proc.wait(timeout=30) == -signal.SIGKILL
+                server.pause()
+                trash.unlink()
+                server.resume()
+                third = wait_until(ready, timeout_s=45, interval_s=0.2)
+                assert third and third["unclean_restart"], server.debug_logs()
+                assert third["generation"] == second["generation"] + 1
+                assert wait_until(lambda: not pending.exists(), timeout_s=25), (
+                    server.debug_logs()
+                )
+                assert _sql(server, "SELECT id FROM raft_child")["rows"] == []
+                assert wait_until(fully_enforced, timeout_s=30), server.debug_logs()
             if hidden:
                 assert wait_until(lambda: not old_group.exists(), timeout_s=25), (
                     old_group,
@@ -879,6 +933,148 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
         assert _sql(cluster, f"SELECT id FROM {name}", api_url=writer)["rows"] == [
             [value]
         ]
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        _quepaxa_backend(auth_enabled=True, protect_quepaxa_replica=True),
+        pytest.param(
+            dict(
+                backend="raft",
+                auth_enabled=True,
+                protect_primary=True,
+                protect_raft_transfer=True,
+            ),
+            id="raft",
+        ),
+    ],
+    indirect=True,
+)
+def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
+    from test_backup_restore import _table_directory_stores, _verify_directory_key
+
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    cluster._enroll_store_roots(prepare_pq=True)
+    if cluster.backend == "quepaxa":
+        owner = cluster.data_procs[0]
+        owner.send_signal(signal.SIGTERM)
+        assert owner.wait(timeout=30) == 0, cluster.debug_logs()
+        cluster.restart_crashed_node(metadata=False, index=0)
+    voter = (
+        1
+        if cluster.backend == "quepaxa"
+        else cluster.metadata_stable_leader_id(timeout_s=30)
+    )
+    assert voter
+    metadata = cluster.metadata_admin_urls[voter - 1]
+    node = cluster.data_node_ids[0]
+    writer = cluster.data_api_urls[0]
+
+    def ready(after=0):
+        observed = _boot_observation(metadata, node=node)
+        if (
+            observed
+            and observed["registration_current"]
+            and observed.get("sql_binding_pq_key_id")
+        ):
+            boot = observed["record"]
+            if boot and boot["phase"] == "ready" and boot["generation"] > after:
+                return observed
+        return None
+
+    before = wait_until(ready, timeout_s=60)
+    assert before, cluster.debug_logs()
+    _sql(
+        cluster,
+        "CREATE UNLOGGED TABLE lost_parent (id BIGINT PRIMARY KEY)",
+        api_url=writer,
+    )
+    _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=writer)
+    statement = (
+        "CREATE UNLOGGED TABLE lost_child (id BIGINT PRIMARY KEY, "
+        "parent_id BIGINT, CONSTRAINT lost_fk FOREIGN KEY (parent_id) REFERENCES lost_parent(id))"
+    )
+    _sql(cluster, statement, api_url=writer)
+
+    def private_child():
+        work = _catalog_read(metadata, {"fk_initial_create_work": 0})
+        if work and work["phase"] in {
+            "staging_parents",
+            "activating_parents",
+            "acknowledging_parents",
+        }:
+            return work["child_table_id"]
+        return None
+
+    child = wait_until(private_child, timeout_s=30, interval_s=0.03)
+    assert child, cluster.debug_logs()
+    owner = cluster.data_procs[0]
+    owner.kill()
+    assert owner.wait(timeout=15) == -signal.SIGKILL
+    query = {"fk_initial_create_status": child}
+    job = _catalog_read(metadata, query)
+    image = job["native_initialized"]
+    assert image["version"] == 2 and image["identity"]["node_id"] == node
+    group = job["plan"]["child_ranges"][0]["group_id"]
+    root = cluster.data_volumes[0] / f"data-{node}-replicas"
+    identity = (root / "root_identity.checkpoint").read_bytes()
+    keyring = cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    directory, binding = _table_directory_stores(
+        root, group, identity, cluster.backend
+    )[0]
+    _verify_directory_key(
+        cluster.cli_binary,
+        directory,
+        binding,
+        keyring,
+        json.loads(Path(keyring).read_text())["active"],
+    )
+    trash = _block_retirement_rename(root)
+    cluster.restart_crashed_node(metadata=False, index=0)
+    after = wait_until(lambda: ready(before["record"]["generation"]), timeout_s=120)
+    assert after, cluster.debug_logs()
+    assert after["record"]["unclean_restart"]
+    assert before["sql_binding_pq_key_id"] == after["sql_binding_pq_key_id"]
+    terminal = _catalog_read(metadata, query)
+    assert terminal["phase"] == "canceled"
+    assert (
+        terminal["lost_native_boot"]["physical_root_incarnation"]
+        == image["binding"]["physical_root_incarnation"]
+    )
+    owner = cluster.data_procs[0]
+    owner.kill()
+    assert owner.wait(timeout=15) == -signal.SIGKILL
+    pending = _committed_private_retirement(root, job)
+    assert directory.is_dir()
+    trash.unlink()
+    cluster.restart_crashed_node(metadata=False, index=0)
+    replayed = wait_until(lambda: ready(after["record"]["generation"]), timeout_s=120)
+    assert replayed and replayed["record"]["unclean_restart"], cluster.debug_logs()
+    assert replayed["sql_binding_pq_key_id"] == before["sql_binding_pq_key_id"]
+    assert _catalog_read(metadata, query) == terminal
+    assert wait_until(lambda: not pending.exists(), timeout_s=30), cluster.debug_logs()
+    assert wait_until(lambda: not directory.parent.exists(), timeout_s=30), (
+        cluster.debug_logs()
+    )
+    assert _sql(cluster, "SELECT id FROM lost_parent", api_url=writer)["rows"] == []
+    _sql(cluster, statement, api_url=writer)
+
+    def published():
+        response = requests.get(
+            writer + "/tables/lost_child",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=5,
+        )
+        return (
+            response.ok
+            and int(response.json()["table_id"]) != child
+            and "lost_fk" in response.text
+        )
+
+    assert wait_until(published, timeout_s=45), cluster.debug_logs()
 
 
 def _rewrap_replacement_primaries(cluster, node, groups):
