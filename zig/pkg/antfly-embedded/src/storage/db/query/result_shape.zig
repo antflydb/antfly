@@ -2271,7 +2271,7 @@ fn reconcileArtifactRef(alloc: Allocator, slot: *?types.ArtifactRef, resolved: t
     } else slot.* = try resolved.clone(alloc);
 }
 
-fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
+pub fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
     var resolved = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, hit.id);
     defer resolved.deinit(alloc);
 

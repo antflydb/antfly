@@ -34,6 +34,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify cancellation while waiting to acquire the joint publication lock.
 - [x] Qualify per-list statistics, field projection and highlighting with two named indexes on fenced resident shards.
 - [x] Cover nonresident local text owners with stable storage for statement readers.
+- [x] Rank source groups across locally routed shards. Expand scalar assets and passages for global winners on the captured reader. Verify scoped population counts and numeric sums after concurrent deletes and updates.
 - [ ] Cover distributed unit grouping, joins and remote readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
@@ -1136,3 +1137,23 @@ contributes one document to the term count. An update during paused
 replay must leave the old label and its background count together.
 Both branches passed all 47 storage cases and twelve additional runs
 of the four grouped cases with zero leaks.
+
+### Source groups on local shards
+
+The coordinator requests the top parent prefix on each owner. A reduction
+requires the entire scoped parent set, so only the internal selection step
+widens its window. The response still uses the caller's group and passage
+limits. Significant terms read the primary population captured with the
+artifact index. Numeric metrics collect parent keys and read up to 32 rows
+per batch from the same transaction. Only page winners keep stored data.
+
+The merge checks that exactly one shard owns each winning key and restores
+the corresponding local ordinal. That reader expands the passages or loads
+the scalar asset before the coordinator releases the cohort. An error
+during projection, expansion or cancellation discards pending metadata.
+
+The two-owner regression in `antfly-api-ranked-cohort-test` deletes one
+parent and replaces another after capture. It checks old labels, excerpts,
+and child identities. With one visible row and three matching parents it
+checks both complete population counts and the sum. A two-candidate limit
+must fail without returning shard observations or metrics.
