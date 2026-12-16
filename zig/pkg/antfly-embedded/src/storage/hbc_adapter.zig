@@ -20153,6 +20153,7 @@ pub const HBCIndex = struct {
         selected_scan_bytes: u64 = 0,
         scan_credit_bytes: u64 = 0,
         scan_slice_leaves: u8 = 0,
+        largest_scan_leaf: u64 = 0,
         scan_bandwidth_queue_ns: u64 = 0,
         peak_reserved_scan_bytes: u64 = 0,
         scan_reservations: u64 = 0,
@@ -20470,10 +20471,28 @@ pub const HBCIndex = struct {
         return self.rotatePinnedScanPermit(lease, req);
     }
 
+    const scan_window_leaves = 16;
+
+    // The persistent scratch budget is separate from bandwidth admission.
+    // Charge enough for any complete slice, regardless of probe permutation.
+    // Tree routing updates the bound before touching each newly selected leaf.
+    // Never discount exhaustive scans, compatibility readers or unknown costs.
+    fn scanWindowCharge(self: *HBCIndex, lease: *const SearchAdmissionLease, req: SearchRequest, requested: u64) u64 {
+        const manager = self.resource_manager orelse return requested;
+        if (!manager.dense_scan_windows or lease.generation_identity == null or
+            lease.largest_scan_leaf == 0 or lease.fallback_scan_leaves != 0 or
+            vectorindex_search_types.requiresExhaustiveCoverage(req)) return requested;
+        // Keep at most four full-budget broad scans active at once. Small
+        // selections still pay only their actual cost.
+        const capacity = manager.dense_search_bandwidth_capacity_bytes;
+        const floor = capacity / 4 + @as(u64, @intFromBool(capacity % 4 != 0));
+        return @min(requested, @max(floor, lease.largest_scan_leaf *| scan_window_leaves));
+    }
+
     fn rotatePinnedScanPermit(self: *HBCIndex, lease: *SearchAdmissionLease, req: SearchRequest) !bool {
         const manager = lease.bandwidth.manager orelse return false;
-        if (!manager.dense_scan_rotation) return false;
-        if (lease.scan_slice_leaves < 16) {
+        if (!manager.dense_scan_rotation and !manager.dense_scan_windows) return false;
+        if (lease.scan_slice_leaves < scan_window_leaves) {
             lease.scan_slice_leaves += 1;
             return false;
         }
@@ -20505,7 +20524,9 @@ pub const HBCIndex = struct {
             }
             return;
         }
-        lease.selected_scan_bytes +|= try selectedLeafScanBytes(generation, probe, requestNeedsProjectionScan(req), lease);
+        const leaf_bytes = try selectedLeafScanBytes(generation, probe, requestNeedsProjectionScan(req), lease);
+        lease.selected_scan_bytes +|= leaf_bytes;
+        lease.largest_scan_leaf = @max(lease.largest_scan_leaf, leaf_bytes);
         if (lease.selected_scan_bytes <= lease.scan_credit_bytes) return;
         var target = @max(lease.selected_scan_bytes, lease.scan_credit_bytes *| 2);
         if (lease.scan_credit_bytes == 0) if (self.resource_manager) |manager| {
@@ -20514,6 +20535,8 @@ pub const HBCIndex = struct {
                 target = @max(target, @min(predicted, lease.estimated_scan_bytes));
             }
         };
+        target = self.scanWindowCharge(lease, req, target);
+        if (target <= lease.scan_credit_bytes) return;
         // An oversized request already owns the entire bandwidth capacity.
         // More work cannot require stronger isolation or another queue turn.
         if (lease.bandwidth.manager) |manager| {
@@ -20694,7 +20717,9 @@ pub const HBCIndex = struct {
         const filtered = requestNeedsProjectionScan(req);
         var selected_bytes: u64 = 0;
         for (probes) |*probe| {
-            selected_bytes +|= try selectedLeafScanBytes(generation, probe, filtered, lease);
+            const leaf_bytes = try selectedLeafScanBytes(generation, probe, filtered, lease);
+            selected_bytes +|= leaf_bytes;
+            lease.largest_scan_leaf = @max(lease.largest_scan_leaf, leaf_bytes);
         }
         // A missing flat frontier falls through to the tree path. Preserve
         // the established conservative estimate for that exceptional case.
@@ -20712,7 +20737,7 @@ pub const HBCIndex = struct {
         if (vectorindex_search_types.requiresExhaustiveCoverage(req)) selected_bytes = @max(selected_bytes, lease.estimated_scan_bytes);
         self.planAdjacentLeafReads(lease, generation, probes);
         lease.selected_scan_bytes = selected_bytes;
-        try self.reserveSelectedScanBandwidth(lease, selected_bytes, req);
+        try self.reserveSelectedScanBandwidth(lease, self.scanWindowCharge(lease, req, selected_bytes), req);
         if (builtin.os.tag == .linux) {
             if (experimentalPostingRootState(generation)) |root| {
                 if (root.quantized_directory) |*dir| lease.ordered_flat_reads = dir.pending.len != 0;
@@ -25882,6 +25907,23 @@ test "native flat admission sums authenticated selected leaf costs" {
         var tree_admission = try idx.acquireSearchAdmission(9, 3, .{ .query = &.{ 0, 0 }, .k = 1 });
         defer idx.releaseSearchAdmission(&tree_admission);
         try std.testing.expect(tree_admission.progressive_tree_bandwidth);
+        {
+            const request = SearchRequest{ .query = &.{ 0, 0 }, .k = 1 };
+            var window = HBCIndex.SearchAdmissionLease{ .generation_identity = generation, .largest_scan_leaf = 2 };
+            try std.testing.expectEqual(100, idx.scanWindowCharge(&window, request, 100));
+            resource_manager.dense_scan_windows = true;
+            defer resource_manager.dense_scan_windows = false;
+            try std.testing.expectEqual(32, idx.scanWindowCharge(&window, request, 100));
+            try std.testing.expectEqual(10, idx.scanWindowCharge(&window, request, 10));
+            window.largest_scan_leaf = std.math.maxInt(u64);
+            try std.testing.expectEqual(100, idx.scanWindowCharge(&window, request, 100));
+            window.largest_scan_leaf = 1;
+            window.fallback_scan_leaves = 1;
+            try std.testing.expectEqual(100, idx.scanWindowCharge(&window, request, 100));
+            window.fallback_scan_leaves = 0;
+            window.generation_identity = null;
+            try std.testing.expectEqual(100, idx.scanWindowCharge(&window, request, 100));
+        }
         try std.testing.expectEqual(@as(u64, 0), tree_admission.bandwidth.bytes);
         var tree_txn = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&tree_admission, false);
         defer tree_txn.abort();
@@ -25919,6 +25961,37 @@ test "native flat admission sums authenticated selected leaf costs" {
         defer predicted_txn.abort();
         try idx.admitTreeLeafScan(&predicted, &predicted_txn, &probes[0], .{ .query = &.{ 0, 0 }, .k = 1 });
         try std.testing.expectEqual(@as(u64, 64), predicted.bandwidth.bytes);
+    }
+
+    // Repeated probes emulate broad scans using two real authenticated
+    // leaf sizes. Preserve the cumulative estimate, and grow the grant
+    // before scoring a larger leaf even after reaching the slice limit.
+    {
+        resource_manager.dense_scan_windows = true;
+        defer resource_manager.dense_scan_windows = false;
+        const request = SearchRequest{ .query = &.{ 0, 0 }, .k = 1 };
+        var broad: [64]vectorindex_search_types.FlatCentroidProbe = @splat(probes[0]);
+        var flat = try idx.acquireSearchAdmission(9, 3, request);
+        defer idx.releaseSearchAdmission(&flat);
+        var flat_txn = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&flat, false);
+        defer flat_txn.abort();
+        try idx.finalizeFlatSearchAdmission(&flat, &flat_txn, &broad, request);
+        try std.testing.expectEqual(1024, flat.selected_scan_bytes);
+        try std.testing.expectEqual(256, flat.bandwidth.bytes);
+        flat.bandwidth.release();
+
+        idx.config.centroid_directory_mode = .hbc;
+        defer idx.config.centroid_directory_mode = .flat_exact;
+        var tree = try idx.acquireSearchAdmission(9, 3, request);
+        defer idx.releaseSearchAdmission(&tree);
+        var tree_txn = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&tree, false);
+        defer tree_txn.abort();
+        for (&broad) |*probe| try idx.admitTreeLeafScan(&tree, &tree_txn, probe, request);
+        try std.testing.expectEqual(1024, tree.selected_scan_bytes);
+        try std.testing.expectEqual(256, tree.bandwidth.bytes);
+        try idx.admitTreeLeafScan(&tree, &tree_txn, &probes[1], request);
+        try std.testing.expectEqual(1080, tree.selected_scan_bytes);
+        try std.testing.expectEqual(896, tree.bandwidth.bytes);
     }
 
     // A dirty online leaf publishes its own physical scan cost with the MVCC
