@@ -198,10 +198,21 @@ class RecoveryReceiptIndex:
             receipt["completed_at"],
         )
 
-    def backup(self, source, digest, method, report_sha256, recovered_at):
+    def backup(
+        self,
+        source,
+        digest,
+        method,
+        report_sha256,
+        recovered_at,
+        *,
+        native_restore=None,
+    ):
         row = self._take("backup_recovery", source, digest)
         row["backup_recovery"] = {
             "method": method,
             "report_sha256": report_sha256,
             "recovered_at": recovered_at,
         }
+        if native_restore is not None:
+            row["backup_recovery"]["native_restore"] = native_restore

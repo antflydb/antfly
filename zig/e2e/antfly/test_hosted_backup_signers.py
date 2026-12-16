@@ -1251,6 +1251,9 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 {
                     "recovery_identity": "disposable",
                     "sha256": hashlib.sha256(receipt.stdout).hexdigest(),
+                    "native_probes": {
+                        "local": {backup_id: {**probe, "report": str(report)}}
+                    },
                 },
                 receipt.stdout,
                 {"local": ({"audit": LOCAL, "inventory_sha256": pin}, audited, None)},

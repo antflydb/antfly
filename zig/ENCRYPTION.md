@@ -1820,6 +1820,9 @@ binds the original inventory and staged generation to the restore job's
 admitted manifest digest, verifier generation and destination policy.
 The local fleet verifier checks the document digest and version across
 a complete voter restart and retains the controller's observation time.
+Fleet reconciliation replays the pinned native observations against
+each independent audit, including the backup ID, verifier generation,
+object count and time bounds on the server job.
 Both coordinator tests reconciled a single selected generation against
 an independent retention audit. Neither test establishes full repository
 coverage. The controller must attest isolation and protect the plan and

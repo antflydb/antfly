@@ -558,8 +558,10 @@ report and inventory, checks durable publication and requires the same
 document digest and version across disjoint process incarnations. The
 controller remains responsible for isolation, identity, key detachment
 and authentic observation collection. A file digest only binds those
-observations to the trusted plan. Fleet reconciliation rejects receipts
-that predate the inventory audit.
+observations to the trusted plan. Add the same probe to the
+[fleet plan](s3-storage.md#verifying-retained-backup-recovery). Fleet
+reconciliation checks the original job ran after the audit and finished
+by the recorded cold read, even when the summary is assembled later.
 
 ### Check full repository coverage
 

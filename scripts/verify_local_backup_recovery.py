@@ -37,7 +37,7 @@ from recovery.drills import (
     remaining_seconds,
 )
 from recovery.key_dependency import BACKUP_FORMATS
-from recovery.native import verify_native
+from recovery.native import read_observations, verify_native
 from verify_retained_backup_keys import (
     audit_timestamp,
     current_generations,
@@ -179,13 +179,8 @@ def verify(options):
         for ref, copy in copies.items():
             probe = scope["probes"][ref]
             if copy["format"] == "native_repository":
-                raw_report = read_pinned(
-                    options.plan.absolute().parent / probe["report"], observed
-                )
-                if hashlib.sha256(raw_report).hexdigest() != probe["report_sha256"]:
-                    raise VerificationError("native recovery report differs from plan")
                 recovered_at = verify_native(
-                    json.loads(raw_report, object_pairs_hook=unique_fields),
+                    read_observations(options.plan.absolute().parent, probe, observed),
                     probe,
                     identity=identity,
                     scope_id=scope_id,
@@ -202,6 +197,11 @@ def verify(options):
                     "source": {"ref": ref},
                     "sha256": copy["sha256"],
                     "recovered_at": recovered_at,
+                    **(
+                        {"native_report_sha256": probe["report_sha256"]}
+                        if copy["format"] == "native_repository"
+                        else {}
+                    ),
                     "restored": True,
                     "cold_reopen": True,
                     "data_verified": True,

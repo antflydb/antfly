@@ -60,6 +60,7 @@ from recovery.evidence import (
     timestamp,
     voter_key_index,
 )
+from recovery.native import native_probes, replay_native
 from recovery.snapshots import (
     EBS,
     VAULTS,
@@ -450,6 +451,16 @@ def read_plan(raw, base):
             if recovery["verify_mounted_files"] is not True:
                 raise ValueError("mounted file verification must be explicitly enabled")
             fields.add("verify_mounted_files")
+        if (
+            name == "backup_recovery"
+            and isinstance(recovery, dict)
+            and "native_probes" in recovery
+        ):
+            fields.add("native_probes")
+            # Preserve relative path semantics even when the summary is in
+            # a different directory from the trusted fleet plan.
+            for probe in native_probes(recovery).values():
+                probe["report"] = str((base / probe["report"]).absolute())
         if name == "voter_recovery" and isinstance(recovery, dict):
             fields.update({"retained_directories", "rolling"} & recovery.keys())
         if (
@@ -2150,9 +2161,13 @@ def cloud_archive_counts(entries, reports, results, *, rolling):
     return counts
 
 
-def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
+def match_backup_recovery(
+    recovery, raw, reports, now, *, allow_empty=False, sources=None
+):
     """Require a restore for every audited backup, even byte-identical copies."""
     copies = recovery_rows(recovery, raw)
+    native = native_probes(recovery)
+    observed = sources if sources is not None else []
     # Derive the required set from the independently reconciled inventories.
     # A manifest represents the complete repository restore, not one blob.
     required = {}
@@ -2180,8 +2195,11 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
                 entry["inventory_sha256"],
                 digest,
                 completed,
+                copy
+                if entry["audit"] == LOCAL and copy["format"] == "native_repository"
+                else None,
             )
-    if not required and not copies and allow_empty:
+    if not required and not copies and not native and allow_empty:
         return {"status": "not_applicable", "copy_count": 0}
     if not required or len(copies) != len(required):
         raise ValueError("backup recovery coverage differs from audited inventory")
@@ -2194,13 +2212,25 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
         "recovered_at",
     }
     for row in copies:
-        if row.keys() != fields or not isinstance(row["source"], dict):
+        if not isinstance(row["source"], dict):
             raise ValueError("invalid backup recovery observation")
         identity = row["scope_id"], tuple(sorted(row["source"].items()))
         expected = required.pop(identity, None)
         if expected is None:
             raise ValueError("unexpected or duplicate recovered backup")
-        inventory_digest, digest, completed = expected
+        inventory_digest, digest, completed, manifest = expected
+        if row.keys() != (fields | {"native_report_sha256"} if manifest else fields):
+            raise ValueError("invalid backup recovery observation")
+        native_restore = None
+        if manifest:
+            native_restore = replay_native(
+                native.pop((row["scope_id"], manifest["ref"]), None),
+                row,
+                manifest,
+                completed,
+                recovery["recovery_identity"],
+                observed,
+            )
         if (
             row["inventory_sha256"] != inventory_digest
             or row["sha256"] != digest
@@ -2216,7 +2246,12 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
                 "backup_recovery",
                 recovery["sha256"],
                 row["recovered_at"],
+                native_restore=native_restore,
             )
+    if native:
+        raise ValueError("unexpected native recovery pins")
+    if sources is None and not current_generations(observed):
+        raise ValueError("native recovery evidence changed")
     return {"status": "verified", "copy_count": len(copies)}
 
 
@@ -2418,6 +2453,7 @@ def reconcile(
                     reports,
                     clock(),
                     allow_empty="snapshot_recovery" in recoveries or bool(cloud),
+                    sources=recovery_sources,
                 )
                 if cloud:
                     outcome.update(cloud, status="verified")

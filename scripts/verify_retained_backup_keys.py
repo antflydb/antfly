@@ -1383,6 +1383,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
         {
             "scope": "archive_wrapping_keys",
             "manifest_sha256": expected,
+            "backup_id": verified["backup_id"],
             "manifest_policy_generation": policy_generation,
             "verified_object_count": len(wrappers),
             "wrappers": wrappers,

@@ -836,7 +836,7 @@ to the plan. A report for one local backup looks like this.
     {
       "scope_id": "data-local",
       "inventory_sha256": "<SHA-256 of the local inventory>",
-      "source": {"ref": "retained-native:1"},
+      "source": {"ref": "retained-portable:1"},
       "sha256": "<SHA-256 of the retained archive>",
       "recovered_at": "2026-12-14T13:40:00Z",
       "restored": true,
@@ -859,6 +859,41 @@ copies. Exclude confirmed destructions. The verifier derives the required
 set from the audited inventories and rejects an empty set, duplicates,
 omissions, extra receipts and times outside the interval from audit
 completion through verification within the plan window.
+
+For every live signed `native_repository` in a version 5–7 plan, add
+`backup_recovery.native_probes` keyed by scope ID and then inventory
+reference. Use the same independently approved [native probe](backup-preflight.md#record-native-recovery-evidence)
+as the local controller. Resolve its report path relative to the fleet
+plan. The following example shows the additional field inside
+`backup_recovery`.
+
+```json
+{
+  "native_probes": {
+    "data-local": {
+      "signed:1": {
+        "report": "observations/signed-1.json",
+        "report_sha256": "<SHA-256 of the exact controller report bytes>",
+        "table_name": "recovered",
+        "idempotency_key": "restore-20261216-01",
+        "destination_primary_key_policy_id": "<32 lowercase hex digits>",
+        "manifest_policy_generation": 1,
+        "voters": ["metadata-1", "metadata-2", "metadata-3", "data-1", "data-2", "data-3"],
+        "document_key": "row",
+        "document_sha256": "<SHA-256 of the expected document>"
+      }
+    }
+  }
+}
+```
+
+The local receipt includes `native_report_sha256` for each such reference.
+Fleet reconciliation replays the controller report, compares the signed
+backup ID, policy generation and object count with the retention audit,
+and checks the server job timestamps against the audit and cold read.
+Synchronize the controller and server clocks. Re-run older audits that
+omit the backup ID and regenerate any summary-only native receipts.
+Omit `native_probes` when there are no live native repository copies.
 
 Inspect `fleet.backup_recovery` alongside `fleet.voter_recovery`. A missing
 or inconsistent recovery result makes all key decisions unverified.
@@ -1186,6 +1221,11 @@ blocks retirement even when its inventory is complete.
   object. Match its `report_sha256` to the pinned report. For method
   `backup_recovery`, find the observation by scope ID and local reference
   or S3 object key and version. Its `recovered_at` is the observation time.
+  Signed native receipts include a nested `native_restore` link with the
+  controller report digest, restore job ID, verifier policy generation
+  and destination primary key policy ID. The nested digest identifies
+  the cold restart observations. The outer digest identifies the
+  aggregate fleet recovery report.
   For `gcs-restore`, `s3-restore` and `s3-managed-restore`, match the
   generation or version in the scope's archive recovery pins. The time is
   the drill's completion time. On GCS the link is on the application

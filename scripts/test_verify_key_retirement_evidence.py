@@ -3501,7 +3501,12 @@ def test_backup_receipt_required_for_each_local_payload_format(fmt):
             pin, raw, {"local": (entry, report, None)}, now
         )
 
-    assert check() == {"status": "verified", "copy_count": 1}
+    if fmt == "native_repository":
+        # A generic success receipt cannot substitute for the native drill.
+        with pytest.raises(ValueError, match="invalid backup recovery observation"):
+            check()
+    else:
+        assert check() == {"status": "verified", "copy_count": 1}
     receipt["source"]["ref"] = "expired"
     with pytest.raises(ValueError, match="unexpected or duplicate"):
         check()
@@ -6870,3 +6875,206 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     assert local.main(args) == 2
     assert not capsys.readouterr().out
     assert not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "extra",
+        "scope",
+        "generation",
+        "object_count",
+        "backup_id",
+        "cold_read",
+        "roster",
+        "before_audit",
+        "after_recovery",
+        "stale",
+        "destination",
+        "substitution",
+        "changed",
+    ],
+)
+def test_fleet_replays_signed_native_recovery(
+    backup_plan, tmp_path, monkeypatch, fault
+):
+    from recovery.drills import document_digest
+    from recovery.native import drill
+
+    plan, reports, voters, summary, _, publish, now = backup_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    contents = json.loads(inventory.read_bytes())
+    manifest = "ad" * 32
+    identity = dict(ref="saved", format="native_repository")
+    contents["copies"].append(
+        dict(
+            **identity,
+            path="repo",
+            sha256=manifest,
+            policy="policy",
+            signature_set="sig",
+        )
+    )
+    inventory.write_text(json.dumps(contents))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    local = reports["local"]
+    scope["inventory_sha256"] = local["inventory_sha256"] = digest
+    for voter in voters:
+        voter["inventory_sha256"] = digest
+    for item in summary["copies"]:
+        if item["scope_id"] == "local":
+            item["inventory_sha256"] = digest
+    audit = dict(
+        **identity,
+        backup_id="signed",
+        expected_sha256=manifest,
+        manifest_sha256=manifest,
+        verified_object_count=2,
+        manifest_policy_generation=3,
+        status="verified_other_key",
+        wrappers=[
+            dict(
+                path="catalog.afe",
+                role="catalog",
+                content_sha256="f2" * 32,
+                stream_id="ac" * 16,
+                wrapping_key_id="new",
+            ),
+            dict(
+                path="shard-1.afe",
+                role="encrypted_shard",
+                content_sha256="f1" * 32,
+                stream_id="ab" * 16,
+                wrapping_key_id="new",
+            ),
+        ],
+    )
+    local["copies"].append(audit)
+    destination = dict(
+        table_name="docs",
+        destination_primary_key_policy_id="ab" * 16,
+        idempotency_key="restore-signed",
+        manifest_policy_generation=3,
+    )
+    processes = {"metadata": "p1", "data": "p2"}
+    start_ms = int(evidence.timestamp(local["completed_at"]).timestamp()) * 1000
+    report = drill(
+        identity="operator",
+        scope_id="local",
+        document_key="row",
+        staged=dict(
+            version=1,
+            status="staged",
+            ref="saved",
+            inventory_sha256=digest,
+            manifest_sha256=manifest,
+            backup_id="signed",
+            manifest_policy_generation=3,
+            verified_object_count=2,
+        ),
+        restore=lambda: dict(
+            **destination,
+            job_id="123",
+            created_at_ms=start_ms - int(fault == "before_audit"),
+            updated_at_ms=start_ms + (1000 if fault == "after_recovery" else 999),
+            backup_id="signed",
+            native_manifest_sha256=manifest,
+            scope="table",
+            phase="succeeded",
+            cancel_requested=False,
+            total_table_count=1,
+            published_table_count=1,
+            completed_table_count=1,
+            durability_pending_table_count=0,
+            result=dict(restore="committed", durability="durable"),
+        ),
+        voters=lambda: dict(processes),
+        read=lambda key: ({"value": 7}, 5),
+        detach_and_restart=lambda: processes.update(metadata="p3", data="p4"),
+    )
+    report["recovered_at"] = local["completed_at"]
+    path = tmp_path / "native-observations.json"
+    if fault == "cold_read":
+        report["after"]["document_version"] += 1
+    if fault == "roster":
+        report["after"]["processes"]["data"] = "p2"
+    path.write_text(json.dumps(report))
+    pin = dict(
+        **destination,
+        report=path.name,
+        report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        voters=list(processes),
+        document_key="row",
+        document_sha256=document_digest({"value": 7}),
+    )
+    pins = plan["backup_recovery"]["native_probes"] = {"local": {"saved": pin}}
+    row = dict(
+        scope_id="local",
+        inventory_sha256=digest,
+        source={"ref": "saved"},
+        sha256=manifest,
+        native_report_sha256=pin["report_sha256"],
+        recovered_at=report["recovered_at"],
+        restored=True,
+        cold_reopen=True,
+        data_verified=True,
+    )
+    summary["copies"].append(row)
+    if fault == "missing":
+        del plan["backup_recovery"]["native_probes"]
+    elif fault == "extra":
+        pins["local"]["duplicate"] = pin
+    elif fault == "scope":
+        pins["other"] = pins.pop("local")
+    elif fault == "generation":
+        audit["manifest_policy_generation"] += 1
+    elif fault == "object_count":
+        report["staged"]["verified_object_count"] += 1
+        path.write_text(json.dumps(report))
+        row["native_report_sha256"] = pin["report_sha256"] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+    elif fault == "backup_id":
+        audit["backup_id"] = "other"
+    elif fault == "stale":
+        row["recovered_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif fault == "destination":
+        pin["destination_primary_key_policy_id"] = "cc" * 16
+    elif fault == "substitution":
+        row["native_report_sha256"] = "ff" * 32
+    elif fault == "changed":
+        original = evidence.match_backup_recovery
+
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            path.write_text("{}")
+            return result
+
+        monkeypatch.setattr(evidence, "match_backup_recovery", change)
+        with pytest.raises(ValueError, match="evidence changed"):
+            evidence.reconcile(publish(), lambda: now)
+        return
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault:
+        assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+        assert all(
+            key["status"] == evidence.UNVERIFIED for key in result["fleet"]["keys"]
+        )
+    else:
+        assert result["status"] == evidence.CLEAR, json.dumps(result)
+        assert result["fleet"]["backup_recovery"]["copy_count"] == 4
+        local_resources = manifest_scopes(result)["local"]["resources"]
+        (link,) = [
+            resource["backup_recovery"]["native_restore"]
+            for resource in local_resources
+            if "native_restore" in resource.get("backup_recovery", {})
+        ]
+        assert link == {
+            "report_sha256": pin["report_sha256"],
+            "job_id": "123",
+            "manifest_policy_generation": 3,
+            "destination_primary_key_policy_id": "ab" * 16,
+        }
