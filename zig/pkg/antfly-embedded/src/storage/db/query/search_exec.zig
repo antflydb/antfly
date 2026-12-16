@@ -16254,6 +16254,31 @@ fn returnModeRequiresUnitGrouping(return_mode: types.ReturnMode) bool {
     return return_mode == .unit or return_mode == .unit_with_chunks;
 }
 
+/// Shared conversion for the locked dispatcher and the statement reader.
+pub fn simpleTextQuery(query: types.Query) ?types.TextQuery {
+    return switch (query) {
+        .phrase => |phrase| .{ .phrase = .{
+            .field = phrase.field,
+            .terms = phrase.terms,
+            .max_edits = phrase.max_edits,
+            .auto_fuzzy = phrase.auto_fuzzy,
+            .boost = phrase.boost,
+        } },
+        .term => |term| .{ .term = .{
+            .field = term.field,
+            .term = term.term,
+            .boost = term.boost,
+        } },
+        .match => |match| .{ .match = .{
+            .field = match.field,
+            .text = match.text,
+            .analyzer = match.analyzer,
+            .boost = match.boost,
+        } },
+        else => null,
+    };
+}
+
 pub fn searchText(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -16263,24 +16288,13 @@ pub fn searchText(
     return switch (req.query) {
         .match_none => try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_none = {} }),
         .match_all => try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_all = {} }),
-        .phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .phrase = .{
-            .field = phrase.field,
-            .terms = phrase.terms,
-            .max_edits = phrase.max_edits,
-            .auto_fuzzy = phrase.auto_fuzzy,
-            .boost = phrase.boost,
-        } }),
+        .phrase, .term, .match => try dispatcher.func(dispatcher.ctx, alloc, req, simpleTextQuery(req.query).?),
         .multi_phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .multi_phrase = .{
             .field = phrase.field,
             .terms = phrase.terms,
             .max_edits = phrase.max_edits,
             .auto_fuzzy = phrase.auto_fuzzy,
             .boost = phrase.boost,
-        } }),
-        .term => |term| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .term = .{
-            .field = term.field,
-            .term = term.term,
-            .boost = term.boost,
         } }),
         .fuzzy => |fuzzy| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .fuzzy = .{
             .field = fuzzy.field,
@@ -16348,12 +16362,6 @@ pub fn searchText(
             .relation = geo_shape.relation,
             .polygons = geo_shape.polygons,
             .boost = geo_shape.boost,
-        } }),
-        .match => |match| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match = .{
-            .field = match.field,
-            .text = match.text,
-            .analyzer = match.analyzer,
-            .boost = match.boost,
         } }),
         .match_phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_phrase = .{
             .field = phrase.field,

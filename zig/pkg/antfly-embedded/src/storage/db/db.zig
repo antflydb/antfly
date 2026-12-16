@@ -55080,7 +55080,18 @@ pub const DB = struct {
             return .{ .request = snapshot_req, .result = result };
         }
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
-            if ((req.read_mode == .published or req.read_mode == .at_least) and (req.full_text != null or req.full_text_queries.len != 0)) {
+            const text_read = req.full_text != null or req.full_text_queries.len != 0 or db_query_search.simpleTextQuery(req.query) != null;
+            if (req.read_mode == null and req.minimum_revision == null and text_read) {
+                // Prefer statement execution for ordinary reads. Unsupported
+                // shapes and owners without a matching cut retain the existing
+                // execution path. Never downgrade an explicit requirement.
+                const captured: ?SearchWithCapturedRequestResult = self.searchPublishedPrimaryText(alloc, req) catch |err| switch (err) {
+                    error.UnsupportedQueryRequest, error.IndexRebuilding => null,
+                    else => return err,
+                };
+                if (captured) |result| return result;
+            }
+            if ((req.read_mode == .published or req.read_mode == .at_least) and text_read) {
                 if ((req.read_mode == .at_least) != (req.minimum_revision != null)) return error.InvalidQueryRequest;
                 const deadline = req.execution_deadline_ns orelse platform_time.monotonicNs() +| std.time.ns_per_s;
                 while (true) {
@@ -60589,31 +60600,38 @@ pub const DB = struct {
     // Admit only primary text with a complete visibility proof. No callback
     // may consult mutable index state after releasing the acquisition fence.
     fn searchPublishedPrimaryText(self: *DB, a: Allocator, req: types.SearchRequest) !SearchWithCapturedRequestResult {
+        const direct = db_query_search.simpleTextQuery(req.query);
         if (req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
-            req.dense != null or req.query != .match_all or req.doc_filter_bindings.len != 0 or
+            (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
+            req.dense != null or (direct == null and req.query != .match_all) or req.doc_filter_bindings.len != 0 or
             req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.document_authority_mode != .none or
             req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
             req.primary_text_index_name != null or req.defer_stored_projection or req.offset != 0) return error.UnsupportedQueryRequest;
         var shape = req;
         shape.read_mode = .published;
         shape.minimum_revision = null;
+        // The text gate above has validated the primary query. Check only
+        // the remaining options against the shared snapshot allowlist.
+        if (direct != null) shape.query = .{ .match_all = {} };
         shape.full_text = null;
         shape.full_text_queries = &.{};
         if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
-        const name = if (req.full_text_queries.len == 1) req.full_text_queries[0].index_name else req.index_name orelse return error.UnsupportedQueryRequest;
-        if (req.index_name) |explicit| if (!std.mem.eql(u8, explicit, name)) return error.UnsupportedQueryRequest;
-        const term = if (req.full_text_queries.len == 1) req.full_text_queries[0].query else req.full_text.?;
+        const named = if (req.full_text_queries.len == 1) req.full_text_queries[0] else null;
+        const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
+        if (req.index_name) |explicit| if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) return error.UnsupportedQueryRequest;
+        const term = if (named) |list| list.query else direct orelse req.full_text orelse return error.UnsupportedQueryRequest;
         if (term != .term and term != .phrase and term != .match) return error.UnsupportedQueryRequest;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        var reader = try self.beginTextStatement(a, &arena, req, name);
+        var reader = try self.beginTextStatement(a, &arena, req, selected, term);
         defer reader.release();
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         const request = reader.request;
         var scoped = request;
-        scoped.index_name = name;
+        scoped.index_name = reader.source.name;
         scoped.full_text_queries = &.{};
-        scoped.full_text = term;
+        if (direct == null) scoped.full_text = term;
+        db_query_search.resetLastSortRejectionDiagnostic();
         var result = try db_query_search.searchTextQuery(a, scoped, term, .{
             .ctx = &reader,
             .acquire_text_source = TextStatement.acquire,
@@ -60628,14 +60646,14 @@ pub const DB = struct {
         });
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(request);
+        try externalizeSearchResultArtifactIds(a, &result);
         result.read_revision = reader.revision;
         result.target_revision = reader.revision;
         if (reader.source.selected_field) |field| result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
         return .{ .request = request, .result = result };
     }
 
-    fn beginTextStatement(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, name: []const u8) !TextStatement {
-        const term = if (req.full_text_queries.len == 1) req.full_text_queries[0].query else req.full_text.?;
+    fn beginTextStatement(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery) !TextStatement {
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         if (ttlDurationNs(self) != 0) return error.UnsupportedQueryRequest;
@@ -60643,8 +60661,9 @@ pub const DB = struct {
         const request = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return error.UnsupportedQueryRequest;
         if (!doc_identity.allVisibleFromSummary(summary, request.identity_read_generation)) return error.UnsupportedQueryRequest;
+        const entry = self.core.textIndexEntry(selected) orelse return error.UnsupportedQueryRequest;
+        const name = try arena.allocator().dupe(u8, entry.config.name);
         try self.failIfIndexQuarantined(name);
-        const entry = self.core.textIndexEntry(name) orelse return error.IndexNotFound;
         if (entry.source_artifact_names.len != 0 or entry.chunk_name != null or try self.core.textIndexIsChunkBacked(a, name)) return error.UnsupportedQueryRequest;
         try self.proveTextQueryAccessPaths(a, name, term);
         const seq = self.core.nextDerivedSequence();
@@ -60905,7 +60924,7 @@ pub const DB = struct {
             result.profile.request_prepare_ns = started -| admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
             result.profile.search_route = if (captured.source.snapshot_native_only) "hbc_snapshot_native" else "hbc_snapshot";
-            if (req.read_mode == .published) {
+            if (req.read_mode == null or req.read_mode == .published) {
                 result.result.read_revision = captured.ann.sourceSequence();
                 result.result.target_revision = captured.ann.sourceSequence();
             }
@@ -60927,7 +60946,7 @@ pub const DB = struct {
                 },
                 else => return err,
             };
-        if (req.read_mode == .published) {
+        if (req.read_mode == null or req.read_mode == .published) {
             result.read_revision = captured.ann.sourceSequence();
             result.target_revision = captured.ann.sourceSequence();
         }
@@ -136417,7 +136436,7 @@ test "published text query pins primary while a writer replaces it" {
             self.outcome = verify(self.db, "before");
         }
         fn verify(database: *DB, expected: []const u8) !void {
-            var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1, .read_mode = .published };
+            var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1 };
             if (std.mem.eql(u8, expected, "after")) {
                 request.read_mode = .at_least;
                 request.minimum_revision = database.core.nextDerivedSequence();
@@ -136428,6 +136447,7 @@ test "published text query pins primary while a writer replaces it" {
             const projection = try std.json.parseFromSlice(std.json.Value, a, result.hits[0].stored_data orelse return error.MissingPageProjection, .{});
             defer projection.deinit();
             try std.testing.expectEqualStrings(expected, projection.value.object.get("page").?.string);
+            try std.testing.expect(result.read_revision != null);
             if (request.minimum_revision) |minimum| try std.testing.expect(result.read_revision.? >= minimum);
         }
     };
@@ -136436,6 +136456,28 @@ test "published text query pins primary while a writer replaces it" {
         .{ .key = "foreign", .value = "{\"page\":\"unrelated\",\"tenant\":\"other\"}" },
     }, .sync_level = .full_index });
     scoped.verify(&db, "before") catch return error.InvalidInitialProjection;
+    {
+        const term: types.TextQuery = .{ .match = .{ .field = "tenant", .text = "archive" } };
+        const requests = [_]types.SearchRequest{
+            .{ .query = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = false, .limit = 1 },
+            .{ .full_text_queries = &.{.{ .name = "$full_text_results", .index_name = "text", .query = term }}, .include_stored = false, .limit = 1 },
+        };
+        for (requests) |request| {
+            var baseline = blk: {
+                try db.lockApplySharedForPortableRuntime();
+                defer db.core.unlockApplyShared();
+                break :blk try db.searchLockedWithExecutionContext(a, try db.searchRequestAtCurrentIdentityGeneration(request), .{});
+            };
+            defer baseline.deinit();
+            var statement = try db.search(a, request);
+            defer statement.deinit();
+            try std.testing.expectEqual(@as(?u64, db.core.nextDerivedSequence()), statement.read_revision);
+            try std.testing.expectEqual(@as(usize, 1), baseline.hits.len);
+            try std.testing.expectEqual(baseline.hits.len, statement.hits.len);
+            try std.testing.expectEqualStrings(baseline.hits[0].id, statement.hits[0].id);
+            try std.testing.expectEqual(baseline.hits[0].score, statement.hits[0].score);
+        }
+    }
     var reader = scoped{ .db = &db };
     const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
     {
@@ -136540,7 +136582,11 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
     try scoped.broad(&db, "ready", true);
     {
         var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"tenant"}, .limit = 1 };
-        var baseline = try db.search(a, request);
+        var baseline = blk: {
+            try db.lockApplySharedForPortableRuntime();
+            defer db.core.unlockApplyShared();
+            break :blk try db.searchLockedWithExecutionContext(a, try db.searchRequestAtCurrentIdentityGeneration(request), .{});
+        };
         defer baseline.deinit();
         try std.testing.expectEqual(@as(usize, 1), baseline.hits.len);
         request.read_mode = .published;
