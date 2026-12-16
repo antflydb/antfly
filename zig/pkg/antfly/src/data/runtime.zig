@@ -7345,14 +7345,22 @@ pub const DataServer = struct {
         }
     }
 
-    fn acquireInitialFkRetirement(ptr: *anyopaque, _: @import("fk_retirement_worker.zig").Ticket) !void {
+    fn acquireReplicaRetirementPlacement(ptr: *anyopaque) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (!self.data_raft_reconcile_mutex.tryLock()) return error.ReplicaRetirementRecoveryInProgress;
     }
 
-    fn releaseInitialFkRetirement(ptr: *anyopaque, _: @import("fk_retirement_worker.zig").Ticket) void {
+    fn releaseReplicaRetirementPlacement(ptr: *anyopaque) void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         self.data_raft_reconcile_mutex.unlock();
+    }
+
+    fn acquireInitialFkRetirement(ptr: *anyopaque, _: @import("fk_retirement_worker.zig").Ticket) !void {
+        try acquireReplicaRetirementPlacement(ptr);
+    }
+
+    fn releaseInitialFkRetirement(ptr: *anyopaque, _: @import("fk_retirement_worker.zig").Ticket) void {
+        releaseReplicaRetirementPlacement(ptr);
     }
 
     fn initialFkReplicaMatches(record: antfly.raft.ReplicaRecord, ticket: @import("fk_retirement_worker.zig").Ticket) bool {
@@ -34771,6 +34779,10 @@ pub const DataServer = struct {
         return .{
             .ptr = self,
             .classify = classifyLocalDataRaftReplicaRetirement,
+            .placement_guard = if (self.data_raft != null) .{
+                .acquire = acquireReplicaRetirementPlacement,
+                .release = releaseReplicaRetirementPlacement,
+            } else null,
         };
     }
 

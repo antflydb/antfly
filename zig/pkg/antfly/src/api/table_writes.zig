@@ -6549,6 +6549,10 @@ pub const ProvisionedTableWriteSource = struct {
         ptr: *anyopaque,
         classify: *const fn (ptr: *anyopaque, group_id: u64) anyerror!State,
         classify_initial_fk: ?*const fn (ptr: *anyopaque, group_id: u64, proof: InitialFkRetirementProof) anyerror!State = null,
+        placement_guard: ?struct {
+            acquire: *const fn (ptr: *anyopaque) anyerror!void,
+            release: *const fn (ptr: *anyopaque) void,
+        } = null,
 
         fn state(self: @This(), group_id: u64, proof: ?InitialFkRetirementProof) !State {
             if (proof) |value| {
@@ -8902,8 +8906,9 @@ pub const ProvisionedTableWriteSource = struct {
         group_id: u64,
         table_name: ?[]const u8,
         initial_fk_proof: ?InitialFkRetirementProof,
+        ownership: ReplicaRetirementOwnership,
     ) !void {
-        return self.executeReplicaRetirementCleanupWithAction(alloc, group_id, table_name, initial_fk_proof, null);
+        return self.executeReplicaRetirementCleanupWithAction(alloc, group_id, table_name, initial_fk_proof, null, ownership);
     }
 
     pub const QuiescedReplicaAction = struct {
@@ -8926,7 +8931,7 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         authorize: QuiescedReplicaAction,
     ) !void {
-        try self.executeReplicaRetirementCleanupWithAction(alloc, group_id, table_name, null, .{ .authorize_native_rename = authorize });
+        try self.executeReplicaRetirementCleanupWithAction(alloc, group_id, table_name, null, .{ .authorize_native_rename = authorize }, null);
     }
 
     /// The caller holds the exact replica placement/Raft lease. This seam
@@ -8941,7 +8946,7 @@ pub const ProvisionedTableWriteSource = struct {
         action: QuiescedReplicaAction,
     ) !void {
         try proof.validate();
-        return self.executeReplicaRetirementCleanupWithAction(alloc, group_id, null, proof, .{ .rename = action });
+        return self.executeReplicaRetirementCleanupWithAction(alloc, group_id, null, proof, .{ .rename = action }, null);
     }
 
     fn executeReplicaRetirementCleanupWithAction(
@@ -8951,8 +8956,24 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: ?[]const u8,
         initial_fk_proof: ?InitialFkRetirementProof,
         continuation: ?ReplicaRetirementContinuation,
+        ownership: ?ReplicaRetirementOwnership,
     ) !void {
         if (group_id == 0) return error.InvalidArgument;
+        // The durable journal is only a record of an earlier retirement.
+        // Hold the placement guard across current ownership, owner drain and
+        // rename so a new admission cannot start on the retired directory.
+        const placement_guard = if (ownership) |retirement| retirement.placement_guard else null;
+        var placement_guard_held = false;
+        defer if (placement_guard_held) placement_guard.?.release(ownership.?.ptr);
+        if (placement_guard) |guard| {
+            try guard.acquire(ownership.?.ptr);
+            placement_guard_held = true;
+            switch (try ownership.?.state(group_id, initial_fk_proof)) {
+                .retained => return,
+                .retiring => return error.ReplicaRetirementRecoveryInProgress,
+                .retired => {},
+            }
+        }
         // A custom ticket-bound continuation performs its own cold exact
         // proof, may durably cancel hidden AICH, and rechecks canceled state
         // before unlink. Generic retirement still requires prior cancellation.
@@ -9034,6 +9055,10 @@ pub const ProvisionedTableWriteSource = struct {
         read_cache_exclusive_active = false;
         self.endReplicaRetirementActivity(group_id);
         retirement_active = false;
+        if (placement_guard_held) {
+            placement_guard.?.release(ownership.?.ptr);
+            placement_guard_held = false;
+        }
         if (trash_path) |owned_path| {
             try self.deleteDroppedGroupPath(alloc, owned_path);
         } else if (continuation != null and continuation.? == .authorize_native_rename and self.backend_runtime != null) {
@@ -9118,7 +9143,7 @@ pub const ProvisionedTableWriteSource = struct {
         for (loaded_batch.intents, states) |intent, state| switch (state) {
             .retained => {},
             .retiring => retry_required = true,
-            .retired => self.executeReplicaRetirementCleanup(alloc, intent.group_id, intent.table_name, intent.initial_fk_proof) catch |err| {
+            .retired => self.executeReplicaRetirementCleanup(alloc, intent.group_id, intent.table_name, intent.initial_fk_proof, ownership) catch |err| {
                 std.log.warn("replica retirement batch cleanup deferred group_id={d} path={s} err={s}", .{
                     intent.group_id,
                     path,
@@ -9246,7 +9271,7 @@ pub const ProvisionedTableWriteSource = struct {
                 retry_required = true;
                 continue;
             }
-            self.executeReplicaRetirementCleanup(alloc, group_id, intent.table_name, null) catch |err| {
+            self.executeReplicaRetirementCleanup(alloc, group_id, intent.table_name, null, ownership) catch |err| {
                 std.log.warn("replica retirement deferred group_id={d} path={s} err={s}", .{ group_id, path, @errorName(err) });
                 retry_required = true;
                 continue;
@@ -41500,6 +41525,7 @@ fn consumerTests() type {
                 state: ProvisionedTableWriteSource.ReplicaRetirementOwnership.State = .retained,
                 source: ?*ProvisionedTableWriteSource = null,
                 drained: bool = false,
+                placement_locked: bool = false,
 
                 fn readInitialChild(_: *anyopaque, _: std.mem.Allocator, group_id: u64) !InitialChildRetirementObservation {
                     try std.testing.expectEqual(@as(u64, 7001), group_id);
@@ -41520,6 +41546,20 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("docs", table_name);
                     self.drained = true;
                     return {};
+                }
+
+                fn readmitBeforeAcquire(ptr: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(.retired, self.state);
+                    try std.testing.expect(!self.placement_locked);
+                    self.state = .retained;
+                    self.placement_locked = true;
+                }
+
+                fn releasePlacement(ptr: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    std.debug.assert(self.placement_locked);
+                    self.placement_locked = false;
                 }
 
                 fn classify(ptr: *anyopaque, group_id: u64) !ProvisionedTableWriteSource.ReplicaRetirementOwnership.State {
@@ -41578,6 +41618,26 @@ fn consumerTests() type {
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io_impl.io(), db_path, .{}));
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io_impl.io(), raft_path, .{}));
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io_impl.io(), prepared.batch_path.?, .{}));
+
+            // A fresh admission between the journal observation and the
+            // placement lease must retain both parts of the new replica.
+            try std.Io.Dir.cwd().createDirPath(io_impl.io(), db_path);
+            try std.Io.Dir.cwd().createDirPath(io_impl.io(), raft_path);
+            ownership.drained = false;
+            ownership.state = .retiring;
+            var readmitted = try source.prepareReplicaRetirements(alloc, &.{.{ .group_id = 7001, .table_name = "docs" }});
+            defer readmitted.deinit();
+            try source.completePreparedReplicaRetirements(&readmitted);
+            ownership.state = .retired;
+            _ = source.withReplicaRetirementOwnership(.{
+                .ptr = &ownership,
+                .classify = Ownership.classify,
+                .placement_guard = .{ .acquire = Ownership.readmitBeforeAcquire, .release = Ownership.releasePlacement },
+            });
+            try std.testing.expect(!ownership.placement_locked and !ownership.drained);
+            try std.Io.Dir.cwd().access(io_impl.io(), db_path, .{});
+            try std.Io.Dir.cwd().access(io_impl.io(), raft_path, .{});
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io_impl.io(), readmitted.batch_path.?, .{}));
         }
 
         test "replica retirement journal batches preserve every group phase" {

@@ -911,7 +911,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             try std.testing.expectError(error.ReadSafetyBarrierUnavailable, control.attest(scope, root_key));
         }
         control.releaseForApply();
-        try std.testing.expectEqual(@as(usize, 1), source.retireTable("items"));
+        try std.testing.expect((try source.writeSource().retireTableGroupLocal(7501, "items")) != null);
         const retained_path = try std.fs.path.join(alloc, &.{ schema_root, "retained-original" });
         defer alloc.free(retained_path);
         const replacement_path = try std.fs.path.join(alloc, &.{ schema_root, "retained-replacement" });
@@ -933,9 +933,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             var committed = try applyCommittedSnapshotFixtureEntry(&provisioned, "items", row, 1, 1);
             committed.deinit();
         }
-        // Directory renames bypass the normal snapshot publication callback.
-        // Apply its cache invalidation before opening the replaced physical root.
-        try source.context.invalidateCaches();
+        // The retirement callback must have cleared blocks from the old disk.
         checkpoint = "observe committed replacement disk";
         const replacement = try source.raftSchemaOwnerObservationAtRoot(7501, "items", actual_binding, .{});
         try std.testing.expectEqual(applied.root_generation, replacement.root_generation);

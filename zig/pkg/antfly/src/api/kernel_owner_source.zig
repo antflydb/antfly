@@ -2948,6 +2948,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !?void {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         try self.retireGroupAndWait(group_id, table_name);
+        // A readmitted replica can reuse the path and storage run numbers.
+        // Drop the compiled owner's cached blocks before that path is reused.
+        try self.ensureContextConfigured();
+        try self.context.invalidateCaches();
         return {};
     }
 
