@@ -10569,7 +10569,7 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
-        (req.hierarchy_group_level == .unit and (req.aggregations_json.len != 0 or req.full_text_queries.len > 1 or req.highlight != null or
+        (req.hierarchy_group_level == .unit and (req.limit == 0 or req.full_text_queries.len > 1 or req.highlight != null or
             (if (req.hierarchy_grouped_matches) req.return_mode != .unit_with_chunks else req.return_mode != .unit))) or
         (req.hierarchy_group_level == .source and req.hierarchy_grouped_matches and
             (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
@@ -10596,14 +10596,16 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
         // Keep the original group budget through admission. Only the
         // parent collection inside the pinned reader may widen it. The
         // aggregate plan identifies any required primary background.
-        if (!req.hierarchy_grouped_matches) shard.limit = aggregationFullResultBudget();
-        const numeric = !req.hierarchy_grouped_matches and db_mod.aggregations.NumericMetric.supports(requests);
+        const grouped = req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
+        if (req.hierarchy_group_level == .unit and !db_mod.aggregations.supportsStatementRows(requests)) return null;
+        if (!grouped) shard.limit = aggregationFullResultBudget();
+        const numeric = !grouped and db_mod.aggregations.NumericMetric.supports(requests);
         shard.include_stored = !numeric;
         shard.include_all_fields = !numeric;
         if (numeric) shard.highlight = null;
         shard.fields = &.{};
         shard.count_only = false;
-        if (!req.hierarchy_grouped_matches) shard.aggregations_json = "";
+        if (!grouped) shard.aggregations_json = "";
     }
     return shard;
 }
@@ -10621,7 +10623,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     // reduction. Publish the owned metadata only with a complete page.
     var meta = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
     errdefer meta.deinit(alloc);
-    const candidate_limit = @min(requested_limit, aggregationFullResultBudget());
+    const candidate_limit = @min(requested_limit, aggregationFullResultBudget(), if (req.hierarchy_group_level == .unit) db_mod.types.max_canonical_hierarchy_total_matches else std.math.maxInt(u32));
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
@@ -10687,7 +10689,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     var merged = if (numeric and (req.count_only or req.limit == 0))
         db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
     else
-        try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(total) else req.limit, null);
+        try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
     errdefer merged.deinit();
     if (numeric) {
         if (merged.total_hits_relation != .exact or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
@@ -10700,6 +10702,9 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         try checkQueryDeadline(req);
         meta.aggregation_results = try page.finish(requests);
         if (req.include_stored or req.highlight != null) try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
+    } else if (aggregate and req.hierarchy_group_level == .unit) {
+        meta.aggregation_results = try db_mod.DB.RankedStatement.reduceUnitRows(alloc, req, requests, &merged, readers);
+        try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
     } else if (aggregate) {
         if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
         if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null)

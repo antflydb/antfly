@@ -61659,6 +61659,33 @@ pub const DB = struct {
             try statement.expandShardWinner(a, hit, per_list);
         }
 
+        /// Reduce one payload per distinct unit. Keep the original
+        /// envelopes for validating the selected page's evidence.
+        pub fn reduceUnitRows(a: Allocator, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *const types.SearchResult, owners: anytype) ![]aggregations_mod.SearchAggregationResult {
+            if (result.total_hits_relation != .exact or result.hits.len != result.total_hits or
+                result.hits.len > types.max_canonical_hierarchy_total_matches) return error.QueryCandidateBudgetExceeded;
+            var full = req;
+            full.hierarchy_grouped_matches = false;
+            full.include_stored = true;
+            full.include_all_fields = true;
+            full.fields = &.{};
+            const rows = try a.alloc(types.SearchHit, result.hits.len);
+            defer a.free(rows);
+            var used: usize = 0;
+            defer for (rows[0..used]) |*row| row.deinit(a);
+            for (rows, result.hits) |*row, hit| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                row.* = try hit.clone(a);
+                used += 1;
+                for (owners) |*owner| {
+                    if (try owner.value.hydrateShardUnit(a, row, full)) break;
+                } else return error.IndexRebuilding;
+            }
+            return aggregations_mod.reduceStatementRows(a, requests, .{ .alloc = a, .hits = rows, .total_hits = result.total_hits }, .{
+                .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+            });
+        }
+
         pub fn hydrateShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, req: types.SearchRequest) !bool {
             return statement.reader.hydrateUnit(a, hit, req);
         }
@@ -61938,7 +61965,9 @@ pub const DB = struct {
         if (req.aggregations_json.len != 0) {
             // The reduction domain is one row per selected parent. Member
             // expansion stays on the response page only.
-            if (req.hierarchy_grouped_matches) {
+            if (req.hierarchy_group_level == .unit) {
+                if (req.dense_queries.len != 0 or req.limit == 0) return error.UnsupportedQueryRequest;
+            } else if (req.hierarchy_grouped_matches) {
                 if (req.return_mode != .parent_with_chunks or req.hierarchy_group_level != .source or req.dense_queries.len != 0)
                     return error.UnsupportedQueryRequest;
             } else if (req.return_mode != .parent and req.return_mode != .member) return error.UnsupportedQueryRequest;
@@ -61972,7 +62001,7 @@ pub const DB = struct {
         // separately from the same statement transaction after group selection.
         const grouped_unit = req.hierarchy_group_level == .unit and
             (if (req.hierarchy_grouped_matches) req.return_mode == .unit_with_chunks else req.return_mode == .unit) and
-            req.aggregations_json.len == 0 and !req.hierarchy_omit_implicit_source_ancestor_document and RankedStatement.supportsReductionPage(req);
+            !req.hierarchy_omit_implicit_source_ancestor_document and RankedStatement.supportsReductionPage(req);
         const grouped_source = req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and
             req.return_mode == .parent_with_chunks and req.hierarchy_grouped_matches;
         // The parser only sets the match projection when "matches" is
@@ -61994,6 +62023,7 @@ pub const DB = struct {
         errdefer arena.deinit();
         // Identify all required readers before acquiring the apply boundary.
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
+        if (grouped_unit and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;
         const background = !aggregations_mod.supportsStatementRows(aggregates);
         if (fence != null) {
             // Never park behind an apply owner while holding other shards.
@@ -62089,7 +62119,14 @@ pub const DB = struct {
             selection.defer_hierarchy_child_hydration = true;
             selection.include_stored = true;
         }
-        if (collect_parents or metrics_only) {
+        const reduce_units = selection.return_mode == .unit and statement.aggregates.len != 0;
+        if (reduce_units) {
+            // Select complete distinct groups with their revision envelopes.
+            // Only the public page will expand into matching passages.
+            selection.limit = @min(types.max_canonical_hierarchy_total_matches, @import("../../api/aggregation_plan.zig").aggregationFullResultBudget());
+            selection.count_only = false;
+            if (defer_matches) request.include_stored = true;
+        } else if (collect_parents or metrics_only) {
             const plan = @import("../../api/aggregation_plan.zig");
             selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
             selection.dense_queries = &.{};
@@ -62121,7 +62158,11 @@ pub const DB = struct {
         if (aggregates.len != 0) {
             if (builtin.is_test) try checkStatementReductionFailure();
             if (builtin.is_test) if (test_before_aggregation) |hook| hook.pause(hook.ctx);
-            if (multi_text and !hybrid) {
+            if (reduce_units) {
+                const owners = [_]struct { value: *RankedStatement }{.{ .value = statement }};
+                result.statement_aggregations = try RankedStatement.reduceUnitRows(a, request, aggregates, &result, &owners);
+                try db_query_search.pageCapturedWindow(&result, 0, if (request.count_only) 0 else @min(result.hits.len, scoped.limit));
+            } else if (multi_text and !hybrid) {
                 const plan = @import("../../api/aggregation_plan.zig");
                 var full = try plan.aggregationFullResultRequestAtGeneration(combined, result, "named text", reader.generation);
                 full.include_stored = true;
