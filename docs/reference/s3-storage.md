@@ -936,6 +936,12 @@ blocks retirement even when its inventory is complete.
   members. A single S3 object version can require the provider key, an
   archive key and separate file and field keys for each managed table.
   An empty component list indicates no named key was observed.
+- Use each component's `matched_retiring_keys` to identify which roles
+  require action. For example, two table field keys in one archive can
+  both match the same target. The fleet verdict counts the archive once
+  for that target. A versioned Cloud KMS reference can match both its
+  exact version and its parent key. An empty match list says only that
+  this use did not match a target in the approved plan.
 - Cloud KMS components separate the key family and version. Application
   key references retain their exact spelling. An object generation, Raft
   index or envelope revision never supplies a missing key version.

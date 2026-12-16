@@ -400,6 +400,7 @@ def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
         assert resource["sha256"] == row["expected_sha256"]
         (component,) = resource["components"]
         assert component["key_reference"] == "test"
+        assert component["matched_retiring_keys"] == ["test"]
         assert component["envelope"] == row["key_dependency"]
 
 

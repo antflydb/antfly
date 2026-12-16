@@ -26,8 +26,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from recovery.retirement_targets import (
+    KMS_KEY,
+    NUMBER,
+    RetirementTargets,
+    kms_dependency as kms_dependency,
+)
 from verify_retained_backup_keys import (
-    KeyDependency,
     audit_timestamp,
     current_generations,
     recovery_generation,
@@ -36,51 +41,11 @@ from verify_retained_backup_keys import (
 
 AUDIT = "gcs-retirement"
 SCOPE = ("project_number", "bucket", "prefix")
-KMS_KEY = re.compile(
-    r"projects/[^/\s]+/locations/[^/\s]+/keyRings/[^/\s]+/cryptoKeys/[^/\s]+"
-    r"(?:/cryptoKeyVersions/[1-9][0-9]*)?"
-)
-NUMBER = re.compile(r"[1-9][0-9]*")
 COPY_FIELDS = "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"
 
 
-def kms_dependency(key, *, bucket_default=False):
-    if not isinstance(key, str) or not KMS_KEY.fullmatch(key):
-        raise ValueError("invalid Cloud KMS resource name")
-    family, _, version = key.partition("/cryptoKeyVersions/")
-    return KeyDependency(
-        "gcs",
-        "bucket_default" if bucket_default else "object",
-        family,
-        key_version=version or None,
-    )
-
-
 def key_dependencies(key, retiring, *, bucket_default=False):
-    if key is None:
-        return [], []
-    dependency = kms_dependency(key, bucket_default=bucket_default)
-    family, version = dependency.key_reference, dependency.key_version
-    _, project, key_path = family.split("/", 2)
-    matched = retiring.intersection((key, family))
-    unresolved = []
-    for target in retiring - matched:
-        target_family, _, target_version = target.partition("/cryptoKeyVersions/")
-        _, target_project, target_path = target_family.split("/", 2)
-        if bucket_default and target_version:
-            continue
-        if target_family == family and not version:
-            unresolved.append(target)
-        elif (
-            target_path == key_path
-            and bool(NUMBER.fullmatch(project))
-            != bool(NUMBER.fullmatch(target_project))
-            and (not version or not target_version or version == target_version)
-        ):
-            # Cloud KMS projects can be named by ID or number. With no
-            # independently verified alias mapping, keep the possible match.
-            unresolved.append(target)
-    return sorted(matched), sorted(unresolved)
+    return RetirementTargets(retiring).cloud(key, bucket_default=bucket_default)
 
 
 def identity(row):
@@ -153,7 +118,7 @@ def pages(get, path, **params):
         params["pageToken"] = token
 
 
-def scan_objects(get, path, inventory, retiring, copies, soft_deleted):
+def scan_objects(get, path, inventory, targets, copies, soft_deleted):
     mode = {"softDeleted": "true"} if soft_deleted else {"versions": "true"}
     for item in pages(
         get, path, prefix=inventory["prefix"], fields=COPY_FIELDS, **mode
@@ -191,12 +156,13 @@ def scan_objects(get, path, inventory, retiring, copies, soft_deleted):
         copy = identity(row)
         if copy in copies or not copy[0].startswith(inventory["prefix"]):
             raise ValueError("duplicate or out-of-scope GCS generation")
-        matched, unresolved = key_dependencies(row["kms_key_name"], retiring)
+        matched, unresolved = targets.cloud(row["kms_key_name"])
         row.update(required_retiring_keys=matched, unresolved_retiring_keys=unresolved)
         copies[copy] = row
 
 
 def audit(get, inventory, retiring, report):
+    targets = RetirementTargets(retiring)
     expected = inventory_copies(inventory)
     path = "/storage/v1/b/" + quote(inventory["bucket"], safe="")
     bucket_params = {
@@ -236,15 +202,13 @@ def audit(get, inventory, retiring, report):
     default_key = before.get("encryption", {}).get("defaultKmsKeyName")
     # The current default names a key resource for future writes. Exact
     # historical object versions have to come from the objects themselves.
-    matched, unresolved_default = key_dependencies(
-        default_key, retiring, bucket_default=True
-    )
+    matched, unresolved_default = targets.cloud(default_key, bucket_default=True)
     report["bucket_default_kms_key_name"] = default_key
     report["bucket_default_required_retiring_keys"] = matched
     report["bucket_default_unresolved_retiring_keys"] = unresolved_default
     for soft_deleted in (False, True):
         try:
-            scan_objects(get, path + "/o", inventory, retiring, copies, soft_deleted)
+            scan_objects(get, path + "/o", inventory, targets, copies, soft_deleted)
         except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
             problems.append(
                 "soft_deleted_listing_failed"

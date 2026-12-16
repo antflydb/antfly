@@ -25,7 +25,8 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlencode
 
-from verify_gcs_retirement import KMS_KEY, NUMBER, gcs_access_token, key_dependencies
+from recovery.retirement_targets import KMS_KEY, NUMBER, RetirementTargets
+from verify_gcs_retirement import gcs_access_token
 from verify_retained_backup_keys import (
     audit_timestamp,
     current_generations,
@@ -175,6 +176,7 @@ def kms_name(item, field):
 def audit(
     get, inventory, retiring, report, *, require_cmek=False, require_key_versions=False
 ):
+    targets = RetirementTargets(retiring)
     expected = inventory_copies(inventory)
     base = "/compute/v1/projects/" + inventory["project"]
     problems = report["incomplete_reasons"]
@@ -220,7 +222,7 @@ def audit(
                         )
                     ):
                         raise ValueError("unstable Compute Engine resource")
-                    matched, unknown = key_dependencies(key, retiring)
+                    matched, unknown = targets.cloud(key)
                     row.update(
                         kms_key_name=key,
                         required_retiring_keys=matched,

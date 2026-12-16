@@ -53,6 +53,12 @@ from recovery.key_dependency import (
     require_descriptors,
     native_archive_descriptors,
 )
+from recovery.retirement_targets import (
+    RetirementTargets,
+    KMS_KEY as GCS_KMS_KEY,
+    NUMBER as GCS_NUMBER,
+    kms_dependency,
+)
 from verify_aws_storage_encryption import (
     VerificationError,
     backup_vault_inventory,
@@ -67,13 +73,9 @@ from verify_gcp_disk_retirement import (
 )
 from verify_gcs_retirement import (
     AUDIT as GCS,
-    KMS_KEY as GCS_KMS_KEY,
     SCOPE as GCS_SCOPE,
-    NUMBER as GCS_NUMBER,
     identity as gcs_identity,
     inventory_copies as gcs_inventory,
-    key_dependencies as gcs_key_dependencies,
-    kms_dependency,
 )
 from verify_retained_backup_keys import (
     MANAGED_CIPHERS,
@@ -450,84 +452,69 @@ def read_plan(raw, base):
     return plan["scopes"], start, end, fleet, recoveries
 
 
-def application_dependencies(references, targets, kms_targets):
-    """Local IDs are opaque unless they identify a Cloud KMS resource."""
-    matched, unresolved = targets.intersection(references), set()
-    if kms_targets:
-        for key in references:
-            if key is not None and GCS_KMS_KEY.fullmatch(key):
-                used, unknown = gcs_key_dependencies(key, kms_targets)
-                matched.update(used)
-                unresolved.update(unknown)
-    return matched, unresolved - matched
-
-
 class FleetEvidence:
     """Collect matches while independently validating one report's components."""
 
     def __init__(self, targets, *, manifest=False):
         self.resources = [] if manifest else None
-        self.targets = targets
-        self.gcs_targets = {key for key in targets if GCS_KMS_KEY.fullmatch(key)}
+        self.targets = (
+            targets
+            if isinstance(targets, RetirementTargets)
+            else RetirementTargets(targets)
+        )
         self.matches = []
         self.unresolved = []
         self.envelope_bindings = []
         self.directory_paths = {}
 
     def components(self, dependencies, *, digest, **resource):
-        if self.resources is not None:
-            self.resources.append(
-                {
-                    "resource": resource,
-                    "sha256": digest,
-                    "components": [
-                        c.manifest_record() for c in dependencies.components
-                    ],
-                    "directory_ciphers": sorted(dependencies.directory_ciphers),
-                    "cipher_scope_complete": dependencies.cipher_scope_complete,
-                }
-            )
-        self.record(dependencies.keys, **resource)
+        self._observe(
+            dependencies.components,
+            resource,
+            sha256=digest,
+            directory_ciphers=sorted(dependencies.directory_ciphers),
+            cipher_scope_complete=dependencies.cipher_scope_complete,
+        )
 
     def provider(self, mode, references, **resource):
-        if self.resources is not None:
-            components = []
-            for index, key in enumerate(references):
-                if key is None:
-                    continue
-                role = "associated" if index else "kms"
-                if "default" in resource:
-                    role = "default"
-                version = None
-                if mode in (GCP_DISK, GCS):
-                    provider = kms_dependency(key, bucket_default=role == "default")
-                    key, version = provider.key_reference, provider.key_version
-                dep = KeyDependency(mode, role, key, key_version=version)
-                components.append(dep.manifest_record())
-            self.resources.append({"resource": resource, "components": components})
-        if mode == GCS:
-            self.gcs(references[0], bucket_default="default" in resource, **resource)
-        else:
-            self.record(references, **resource)
+        components = []
+        for index, key in enumerate(references):
+            if key is None:
+                continue
+            role = "associated" if index else "kms"
+            if "default" in resource:
+                role = "default"
+            version = None
+            if mode in (GCP_DISK, GCS):
+                provider = kms_dependency(key, bucket_default=role == "default")
+                key, version = provider.key_reference, provider.key_version
+            components.append(KeyDependency(mode, role, key, key_version=version))
+        self._observe(components, resource)
 
-    def record(self, references, **resource):
-        if any(
-            key is not None and (not isinstance(key, str) or not key.strip())
-            for key in references
-        ):
-            raise ValueError("invalid fleet key evidence")
-        matched, unresolved = application_dependencies(
-            references, self.targets, self.gcs_targets
-        )
-        self.matches.extend((key, resource) for key in sorted(matched))
-        self.unresolved.extend((key, resource) for key in sorted(unresolved))
-
-    def gcs(self, reference, *, bucket_default=False, **resource):
-        matches, unresolved = gcs_key_dependencies(
-            reference, self.gcs_targets, bucket_default=bucket_default
-        )
-        self.matches.extend((key, resource) for key in matches)
-        self.unresolved.extend((key, resource) for key in unresolved)
+    def _observe(self, components, resource, **metadata):
+        # Derive the verdict and the optional inventory from the same uses.
+        # Preserve per-role attribution but count each resource once per target.
+        matches, unresolved = set(), set()
+        rows = [] if self.resources is not None else None
+        for component in components:
+            if component.scope in (GCS, GCP_DISK):
+                used, unknown = self.targets.provider(
+                    component, bucket_default=component.role == "default"
+                )
+            else:
+                used, unknown = self.targets.application((component.key_reference,))
+            matches.update(used)
+            unresolved.update(unknown)
+            if rows is not None:
+                rows.append(
+                    dict(
+                        component.manifest_record(), matched_retiring_keys=sorted(used)
+                    )
+                )
+        if rows is not None:
+            self.resources.append(dict(resource=resource, components=rows, **metadata))
+        self.matches.extend((key, resource) for key in sorted(matches))
+        self.unresolved.extend((key, resource) for key in sorted(unresolved - matches))
 
 
 def raft_binding(copy):
@@ -1017,6 +1004,8 @@ def local_status(report, scope, keys, ciphers, fleet):
 
 
 def cloud_status(mode, report, keys, ciphers, fleet):
+    targets = RetirementTargets(keys)
+
     def selected(row, references, *, dependencies=None, **resource):
         if fleet:
             if dependencies is None:
@@ -1102,7 +1091,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                 )
             ):
                 raise ValueError("unverified Compute Engine resource or key version")
-            matched, unresolved = gcs_key_dependencies(key, keys)
+            matched, unresolved = targets.cloud(key)
             if (
                 unresolved
                 or copy["unresolved_retiring_keys"] != []
@@ -1129,8 +1118,8 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             not identity[0].startswith(report["prefix"]) for identity in identities
         ):
             raise ValueError("duplicate or out-of-scope GCS generation evidence")
-        matched, unresolved = gcs_key_dependencies(
-            report["bucket_default_kms_key_name"], keys, bucket_default=True
+        matched, unresolved = targets.cloud(
+            report["bucket_default_kms_key_name"], bucket_default=True
         )
         if (
             unresolved
@@ -1163,7 +1152,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                     generation=copy["generation"],
                     state=copy["state"],
                 )
-            matched, unresolved = gcs_key_dependencies(copy["kms_key_name"], keys)
+            matched, unresolved = targets.cloud(copy["kms_key_name"])
             if (
                 unresolved
                 or copy["unresolved_retiring_keys"] != []
@@ -1728,7 +1717,7 @@ def check_rolling_recovery(pins, final, planned, observed, reports, targets, now
     ):
         raise ValueError("incomplete rolling recovery coverage")
 
-    kms_targets = {key for key in targets if GCS_KMS_KEY.fullmatch(key)}
+    retiring = RetirementTargets(targets)
     group_count = 0
     for cluster, voters in clusters.items():
         pin = pins[cluster]
@@ -1787,7 +1776,7 @@ def check_rolling_recovery(pins, final, planned, observed, reports, targets, now
                 raise ValueError("stale, overlapping or out-of-order voter restart")
             previous = recovered
             available = string_set(restart["available_keys"])
-            used, unknown = application_dependencies(available, targets, kms_targets)
+            used, unknown = retiring.application(available)
             if (
                 used
                 or unknown
@@ -2517,6 +2506,7 @@ def reconcile(plan_path, clock, *, dependency_manifest=False):
     if not start <= now <= end:
         raise ValueError("retirement plan is outside its evidence window")
     results, reports, observed = {}, {}, {}
+    retiring = RetirementTargets(targets) if targets else None
     for entry in entries:
         identity = entry["id"]
         result = {"id": identity, "audit": entry["audit"], "status": UNVERIFIED}
@@ -2532,7 +2522,7 @@ def reconcile(plan_path, clock, *, dependency_manifest=False):
                 raise ValueError("audit digest differs from plan")
             report = json.loads(evidence, object_pairs_hook=unique_fields)
             fleet = (
-                FleetEvidence(targets, manifest=dependency_manifest)
+                FleetEvidence(retiring, manifest=dependency_manifest)
                 if targets
                 else None
             )

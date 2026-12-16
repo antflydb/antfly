@@ -5493,6 +5493,7 @@ def test_manifest_tracks_compute_key_versions_separately(compute_plan):
     assert resource["resource"]["id"] == snapshot["id"]
     (key,) = resource["components"]
     assert key["key_reference"] == family and key["key_version"] == "17"
+    assert key["matched_retiring_keys"] == [family]
 
 
 def test_manifest_preserves_distinct_root_dependencies(artifact_plan):
@@ -5516,3 +5517,23 @@ def test_manifest_separates_disposable_cache_from_retained_archives(lake_cache_p
     assert key["recovery"] == "disposable"
     assert key["recovery_checks"] == []
     assert key["ciphers"] == ["aes256-gcm", "xchacha20-poly1305"]
+
+
+def test_fleet_manifest_attributes_each_shared_key_use_once_per_resource(inventories):
+    _, reports, write, now = inventories
+    archive = reports["s3"]["copies"][0]
+    for table in archive["managed_tables"]:
+        table["field_wrapping_key_id"] = "previous"
+    archive["required_retiring_keys"] = ["previous"]
+    reports["s3"]["status"] = evidence.DEPENDENCY
+    plan = write()
+    plain = evidence.reconcile(plan, lambda: now)
+    result = evidence.reconcile(plan, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"] == plain["fleet"]
+    _, obj = manifest_scopes(result)["s3"]["resources"]
+    for component in obj["components"]:
+        expected = ["previous"] if component["role"] == "field" else []
+        assert component["matched_retiring_keys"] == expected
+    target = next(row for row in result["fleet"]["keys"] if row["key"] == "previous")
+    assert target["dependencies"] == [dict(scope_id="s3", **obj["resource"])]

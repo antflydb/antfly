@@ -631,3 +631,26 @@ def test_cloud_kms_versions_are_explicit_in_dependency_evidence():
     assert gcs.key_dependencies(OLD, {VERSION}) == ([], [VERSION])
     assert gcs.key_dependencies(VERSION, {VERSION, OLD}) == (sorted([OLD, VERSION]), [])
     assert gcs.kms_dependency(OLD, bucket_default=True).role == "bucket_default"
+
+
+def test_retirement_index_resolves_versions_defaults_and_possible_aliases():
+    number = OLD.replace("backup", "123")
+    alias = VERSION.replace("backup", "123")
+    other = alias.removesuffix("4") + "5"
+    targets = gcs.RetirementTargets({OLD, VERSION, number, alias, other, NEXT, "local"})
+    assert targets.cloud(VERSION) == (sorted([OLD, VERSION]), sorted([number, alias]))
+    assert targets.cloud(OLD) == ([OLD], sorted([VERSION, number, alias, other]))
+    assert targets.cloud(OLD, bucket_default=True) == ([OLD], [number])
+    assert targets.cloud(number) == ([number], sorted([OLD, VERSION, alias, other]))
+    assert targets.application([None, "local", VERSION, alias]) == (
+        {OLD, VERSION, number, alias, "local"},
+        set(),
+    )
+
+
+def test_resource_names_do_not_supply_a_key_version():
+    family = OLD.replace("/keys/", "/cryptoKeyVersions/")
+    version = family + "/cryptoKeyVersions/4"
+    assert gcs.kms_dependency(family).key_version is None
+    assert gcs.kms_dependency(version).key_reference == family
+    assert gcs.key_dependencies(family, {version}) == ([], [version])
