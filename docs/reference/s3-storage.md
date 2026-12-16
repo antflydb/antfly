@@ -972,10 +972,19 @@ provider key dependency inventory.
 
 Audit each restored directory before rewrapping keys. When the same
 snapshot appears in multiple inventories, including both EBS and AWS
-Backup, versions 6 and 7 compare the SHA-256 digests of all restored envelopes.
-Each digest must appear the same number of times. Mount paths and local
-reference names can differ. A mismatch blocks fleet clearance and
-preserves any known key dependencies.
+Backup, versions 6 and 7 compare every surviving inventory entry by format,
+payload SHA-256 and separate envelope SHA-256 when present. Each combination
+must appear the same number of times. Local references and inventory order
+can differ. Matching directory keys alone cannot establish that a WAL segment,
+index, checkpoint or artifact tree was restored. A mismatch blocks fleet
+clearance and preserves known key dependencies.
+
+Use disjoint paths for each restore, including repository roots, individually
+listed payloads and their envelopes. Resolve relative paths against the
+inventory directory and avoid parent traversal. A restored path cannot
+equal, contain or sit beneath a path in another local scope. These checks
+compare the supplied paths offline. The operator must verify physical mount
+identity and rule out aliases such as bind mounts and hard links.
 
 Versions 6 and 7 require at least one snapshot or recovery point. If there are
 no local backup payloads or S3 versions, pin an empty `copies` array in

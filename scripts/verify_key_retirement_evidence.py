@@ -43,7 +43,6 @@ import hashlib
 import json
 import re
 import sys
-from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -52,6 +51,8 @@ from recovery.snapshots import (
     EBS,
     VAULTS,
     GCP_DISK,
+    check_mounts,
+    check_shared_contents,
     snapshot_identities,
     snapshot_inventory,
     snapshot_observation,
@@ -463,6 +464,7 @@ class FleetEvidence:
         self.envelope_bindings = []
         self.directory_paths = {}
         self.restored_from = None
+        self.snapshot_paths = set()
 
     def components(self, dependencies, *, digest, **resource):
         self._observe(
@@ -1331,7 +1333,9 @@ def match_repository_coverage(inventory_dir, expected, copies, coverage):
             raise ValueError("native repository coverage differs from inventory")
 
 
-def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=None):
+def match_local_inventory(
+    raw, report, directory_paths=None, *, inventory_dir=None, snapshot_paths=None
+):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
     if copies.keys() != {item["ref"] for item in expected}:
@@ -1362,6 +1366,10 @@ def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=No
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if snapshot_paths is not None:
+            snapshot_paths.add(inventory_dir / item["path"])
+            if item["format"].startswith("directory_") and "envelope" in item:
+                snapshot_paths.add(inventory_dir / item["envelope"])
         if "quepaxa_history" in item:
             # All voters sealed one ready cut for this catalog group and
             # epoch. Each manifest fixes the node and snapshot presence,
@@ -1488,7 +1496,7 @@ def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=No
     return bindings
 
 
-def match_inventory(entry, report, raw, directory_paths=None):
+def match_inventory(entry, report, raw, directory_paths=None, *, snapshot_paths=None):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
         raise ValueError("independent inventory digest differs from plan")
@@ -1506,7 +1514,11 @@ def match_inventory(entry, report, raw, directory_paths=None):
             if observed != set(entry["raft_snapshot_transfer_scopes"]):
                 raise ValueError("Raft transfer coverage differs from retirement plan")
         return match_local_inventory(
-            raw, report, directory_paths, inventory_dir=entry["inventory"].parent
+            raw,
+            report,
+            directory_paths,
+            inventory_dir=entry["inventory"].parent,
+            snapshot_paths=snapshot_paths,
         )
     if mode in (EBS, S3):
         # The default is a dependency even if no resource has been created yet.
@@ -2091,7 +2103,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         "local_inventory_sha256",
     }
     used = set()
-    restored_envelopes = {}
+    restored_copies = {}
     envelope_count = 0
     for row in rows:
         entry, audit, _ = reports[row["scope_id"]]
@@ -2126,20 +2138,8 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
             or stores.keys() != string_set(retained.get(local, []))
         ):
             raise ValueError("incomplete retained snapshot envelope coverage")
-        # Audit each mounted copy before any rewrap. Two restores of one
-        # immutable snapshot must agree on every envelope, including repeated
-        # copies. Mount paths and local reference names can differ. Fleet
-        # reconciliation already binds each digest to owner, store and key.
-        envelopes = Counter(store["expected_sha256"] for store in stores.values())
-        envelopes.update(
-            copy["expected_sha256"]
-            for copy in local_audit["copies"]
-            if copy["format"] == "raft_snapshot"
-            and copy["status"] != "destruction_confirmed"
-        )
         for provider_id in snapshot_identities(audit, row["source"]):
-            if restored_envelopes.setdefault(provider_id, envelopes) != envelopes:
-                raise ValueError("conflicting envelope coverage for one snapshot")
+            restored_copies.setdefault(provider_id, []).append(local_audit["copies"])
         if scan.resources is not None:
             # The provider manifest resource and the local audit share this
             # identity. Publish the link only after all recovery checks pass.
@@ -2151,26 +2151,16 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         used.add(local)
         envelope_count += len(stores)
 
-    # Exclude overlaps with other restores and the live voter roots. A parent
-    # directory cannot serve as independent coverage for its own subtree.
-    roots = {}
-    for scope, (entry, _, _) in reports.items():
-        if entry["audit"] != LOCAL:
-            continue
-        for root in entry["scope"]["directory_envelope_roots"]:
-            path = Path(root)
-            if ".." in path.parts:
-                raise ValueError("ambiguous directory audit root")
-            roots.setdefault(path, []).append(scope)
-    for path, owners in roots.items():
-        restored = any(owner in used for owner in owners)
-        if restored and len(owners) > 1:
-            raise ValueError("reused restored directory root")
-        for parent in path.parents:
-            if parent in roots and (
-                restored or any(owner in used for owner in roots[parent])
-            ):
-                raise ValueError("overlapping restored directory roots")
+    for mounts in restored_copies.values():
+        check_shared_contents(mounts)
+    check_mounts(
+        (
+            (scope, entry["scope"], scan.snapshot_paths)
+            for scope, (entry, _, scan) in reports.items()
+            if entry["audit"] == LOCAL
+        ),
+        used,
+    )
     return {
         "status": "verified",
         "copy_count": len(rows),
@@ -2378,6 +2368,9 @@ def reconcile(
                     report,
                     inventory[0].read_bytes(),
                     fleet.directory_paths if "voter_recovery" in recoveries else None,
+                    snapshot_paths=fleet.snapshot_paths
+                    if "snapshot_recovery" in recoveries
+                    else None,
                 )
                 if bindings:
                     fleet.envelope_bindings = bindings

@@ -16,6 +16,10 @@
 
 """Provider-specific identities for fleet snapshot recovery."""
 
+from collections import Counter
+from itertools import chain
+from pathlib import Path
+
 from recovery.evidence import string_set
 
 GCP_DISK = "gcp-disk-retirement"
@@ -101,3 +105,49 @@ def snapshot_observation(mode, row, fields):
         row["kms_key_arn"],
         sorted(string_set(row["associated_kms_key_arns"])),
     )
+
+
+def restored_contents(copies):
+    """An immutable restore preserves each payload and its envelope together."""
+    return Counter(
+        (copy["format"], copy["expected_sha256"], copy.get("envelope_sha256"))
+        for copy in copies
+        if copy["status"] != "destruction_confirmed"
+    )
+
+
+def check_shared_contents(mounts):
+    """Only materialize a comparison index for a shared recovery point."""
+    if len(mounts) < 2:
+        return
+    expected = restored_contents(mounts[0])
+    if any(restored_contents(copies) != expected for copies in mounts[1:]):
+        raise ValueError("conflicting envelope or payload coverage for one snapshot")
+
+
+def check_mounts(local_scopes, restored):
+    """Check lexical path ownership offline without touching the operator's mounts."""
+    owners = {}
+    directory_roots = set()
+    for scope, policy, paths in local_scopes:
+        roots = tuple(map(Path, policy["directory_envelope_roots"]))
+        directory_roots.update(roots)
+        for path in chain(paths, roots, map(Path, policy["repository_roots"])):
+            if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
+                raise ValueError("ambiguous snapshot audit path")
+            owner = owners.setdefault(path, scope)
+            # Non-restored scopes can overlap. One representative suffices.
+            if owner != scope and (owner in restored or scope in restored):
+                raise ValueError("reused restored audit path")
+
+    # A scope may contain many files under one coverage root. Compare paths
+    # across scopes, including individual files outside any directory root.
+    for path, scope in owners.items():
+        for parent in path.parents:
+            owner = owners.get(parent)
+            if owner is None or (scope not in restored and owner not in restored):
+                continue
+            if scope != owner or (
+                path in directory_roots and parent in directory_roots
+            ):
+                raise ValueError("overlapping restored audit paths")

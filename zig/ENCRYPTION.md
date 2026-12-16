@@ -10616,9 +10616,11 @@ Compute Engine receipts pin the project, resource path, immutable ID and
 audited Cloud KMS name. Each
 restore must occur after the provider audit. The local audit precedes
 cold reopen and data verification. Independent restores of the same
-snapshot must report identical envelope digests and copy counts across
-EBS and AWS Backup. Local paths can differ. A missing, reused or overlapping
-restore scope blocks clearance for all keys. Simulated fleet tests found
+snapshot must agree across EBS and AWS Backup on every retained format,
+payload digest, separate envelope digest and copy count. Each restore
+requires independent paths for its directories, repositories, individual
+payloads and envelopes. A missing, reused or overlapping restore scope
+blocks clearance for all keys. Simulated fleet tests found
 an old wrapping key inside a restored directory despite current provider
 keys and successful reads from all three live voters. Real IAM, KMS and
 snapshot recovery drills remain deployment gates.

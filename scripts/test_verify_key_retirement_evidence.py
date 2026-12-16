@@ -5892,3 +5892,156 @@ def test_artifact_plan_cannot_omit_compute_snapshots(mixed_snapshots, artifact_p
     assert result["fleet"]["snapshot_recovery"]["copy_count"] == 4
     rows.pop()
     assert reconcile()["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "duplicate",
+        "digest",
+        "shared_path",
+        "live_envelope",
+        "nested_path",
+    ],
+)
+@pytest.mark.parametrize("fmt", ["directory_wal_segment", "directory_index_artifact"])
+def test_shared_snapshot_checks_each_retained_payload(
+    snapshot_plan, tmp_path, fmt, fault
+):
+    plan, reports, recovery, publish, now = snapshot_plan
+    entries = {s["id"]: s for s in plan["scopes"]}
+    first, second = recovery["copies"]
+
+    def inventory(scope):
+        return json.loads((tmp_path / entries[scope]["inventory"]).read_bytes())
+
+    def repin(scope, doc):
+        raw = json.dumps(doc).encode()
+        (tmp_path / entries[scope]["inventory"]).write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        entries[scope]["inventory_sha256"] = reports[scope]["inventory_sha256"] = digest
+        return digest
+
+    # EBS and the vault refer to the same immutable snapshot. Both mounts
+    # contain the same directory.key, even when the payload audit differs.
+    vault = inventory("vaults")
+    arn = "arn:aws:ec2:us-west-2::snapshot/snap-abcd1234"
+    for doc in vault, reports["vaults"]:
+        doc["vaults"][0]["recovery_points"][0]["recovery_point_arn"] = arn
+    second["source"]["recovery_point_arn"] = arn
+    second["inventory_sha256"] = repin("vaults", vault)
+    original = reports[first["local_scope_id"]]["copies"][0]
+    for receipt in first, second:
+        local = receipt["local_scope_id"]
+        audit = reports[local]
+        doc = inventory(local)
+        audit["copies"][0].update(original)
+        doc["copies"][0]["sha256"] = original["expected_sha256"]
+        if fmt == "directory_wal_segment":
+            fields = dict(lane="main", segment=9)
+            details = dict(wal_cipher_counts={"aes256-gcm": 1, "xchacha20-poly1305": 0})
+        else:
+            fields = dict(kind="text_segment", artifact_id=2, index_name="body")
+            details = dict(index_cipher="aes256-gcm")
+        item = dict(
+            format=fmt,
+            ref="payload-" + local,
+            **fields,
+            envelope_sha256=original["expected_sha256"],
+        )
+        source = local + "/payload"
+        envelope = local + "/directory.key"
+        digest = hashlib.sha256(b"payload").hexdigest()
+        count = 1
+        if receipt is second:
+            if fault == "digest":
+                digest = hashlib.sha256(b"changed").hexdigest()
+            elif fault == "missing":
+                count = 0
+            elif fault == "duplicate":
+                count = 2
+            elif fault == "shared_path":
+                source = first["local_scope_id"] + "/payload"
+            elif fault == "nested_path":
+                source = first["local_scope_id"] + "/other/payload"
+            elif fault == "live_envelope":
+                envelope = "replica/1/directory.key"
+        for n in range(count):
+            item["ref"] += str(n)
+            doc["copies"].append(
+                dict(
+                    **item,
+                    path=source + str(n),
+                    envelope=envelope,
+                    owner="voter",
+                    sha256=digest,
+                )
+            )
+            audit["copies"].append(
+                dict(
+                    **item,
+                    **details,
+                    expected_sha256=digest,
+                    object_id=original["object_id"],
+                    wrapping_key_id="new",
+                    status="verified_other_key",
+                )
+            )
+        receipt["local_inventory_sha256"] = repin(local, doc)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["fleet"]["unverified_scopes"] == []
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, result
+        assert result["fleet"]["snapshot_recovery"]["status"] == "verified"
+
+
+@pytest.mark.parametrize("ref", ["lake", "cdc"])
+def test_compute_restored_artifact_requires_its_own_mount(
+    mixed_snapshots, artifact_plan, tmp_path, ref
+):
+    plan, reports, rows, reconcile = mixed_snapshots
+    _, artifact_report, write, _ = artifact_plan
+    entries = {s["id"]: s for s in plan["scopes"]}
+    local = rows[-1]["local_scope_id"]
+    inventory = tmp_path / entries[local]["inventory"]
+    doc = json.loads(inventory.read_bytes())
+    roots = json.loads((tmp_path / entries["roots"]["inventory"]).read_bytes())
+    item = next(row for row in roots["copies"] if row["ref"] == ref)
+    doc["copies"].append(item)
+    audit = reports[local]
+    audit["copies"].append(
+        next(r for r in reports["roots"]["copies"] if r["ref"] == ref)
+    )
+    proof = next(r for r in artifact_report["copies"] if r["ref"] == ref)
+    receipt = dict(proof, scope_id=local)
+    artifact_report["copies"].append(receipt)
+
+    def check(path):
+        item["path"] = path
+        raw = json.dumps(doc).encode()
+        inventory.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        entries[local]["inventory_sha256"] = audit["inventory_sha256"] = digest
+        receipt["inventory_sha256"] = rows[-1]["local_inventory_sha256"] = digest
+        write()
+        return reconcile()
+
+    # Independently verified copies with equal bytes must use disjoint mounts.
+    result = check(ref)
+    assert result["fleet"]["artifact_recovery"]["status"] == "verified"
+    assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    result = check(local + "/" + ref)
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"]["snapshot_recovery"]["status"] == "verified"
+    mounted = manifest_scopes(result)[local]
+    assert mounted["restored_from"]["scope_id"] == "compute"
+    resource = next(r for r in mounted["resources"] if r["resource"]["ref"] == ref)
+    assert resource["components"][0]["matched_retiring_keys"] == ["previous"]
