@@ -665,7 +665,9 @@ fn loadNativeLeafScanReadView(
 ) !?hbc_runtime.NativeLeafScanView {
     const Index = comptime childType(@TypeOf(self));
     var reason: search_types.NativeLeafMiss = .ineligible;
-    const view = (if (comptime @hasDecl(Index, "loadNativeLeafScanViewDiagnosed"))
+    const view = (if (comptime @hasDecl(Index, "loadNativeSearchLeaf"))
+        self.loadNativeSearchLeaf(txn, node_id, &reason)
+    else if (comptime @hasDecl(Index, "loadNativeLeafScanViewDiagnosed"))
         self.loadNativeLeafScanViewDiagnosed(txn, node_id, &reason)
     else if (comptime @hasDecl(Index, "loadNativeLeafScanView"))
         self.loadNativeLeafScanView(txn, node_id)
@@ -4316,6 +4318,8 @@ fn scoreNativeLeafScan(
     elapsed: fn (u64) u64,
 ) !void {
     if (scan.row_snapshot) |rows| {
+        profile.native_row_scans += 1;
+        profile.native_row_resident_hits += @intFromBool(scan.lease.ctx != null);
         // Dirty/native row manifests have no subgroup permutation or duplicate
         // float16 plane. Preserve the global planner's fallback/order contract.
         if (scratch.global_subgroups.active) try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now, elapsed);

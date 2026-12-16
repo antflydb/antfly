@@ -1445,6 +1445,7 @@ def run(args):
         k: os.getenv("ANTFLY_EXPERIMENT_" + k)
         for k in (
             "HOT_POSTING_MIB",
+            "HOT_ROW_CHUNKS",
             "SMALL_POSTING_WRITEBACK",
             "PHASE_ADMISSION",
             "SCAN_ROTATION",

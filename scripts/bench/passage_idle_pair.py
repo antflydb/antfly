@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 
@@ -77,6 +78,19 @@ def pressure_change(before, after):
     )
 
 
+def row_cache(lines):
+    leaves = hits = 0
+    for line in lines:
+        m = re.search(r"antfly_bench_row_scoring leaves=(\d+) resident=(\d+)", line)
+        if m:
+            total, resident = map(int, m.groups())
+            if resident > total:
+                raise ValueError("invalid resident row counters")
+            leaves += total
+            hits += resident
+    return dict(leaves=leaves, resident=hits)
+
+
 def compare(args):
     source = args.source
     original = json.loads((source / "summary.json").read_text())
@@ -129,6 +143,16 @@ def compare(args):
         # Reverse reclamation order in the second pair. The persisted
         # source, benchmark requests and frozen ordered hits span both.
         plans.extend([("window_reclaim", "1", "1"), ("window_control", "0", "1")])
+    if args.hot_row_chunks:
+        if int(settings.get("ANTFLY_EXPERIMENT_HOT_POSTING_MIB", "0")) < 1:
+            raise ValueError("row comparison needs a positive posting budget")
+        settings["ANTFLY_BENCH_METRICS"] = "1"
+        plans = [
+            ("control", "0", "1"),
+            ("reclaim", "1", "1"),
+            ("resident_reclaim", "1", "1"),
+            ("resident_control", "0", "1"),
+        ]
     if args.reverse:
         plans.reverse()
     result["execution_order"] = [name for name, _, _ in plans]
@@ -144,6 +168,11 @@ def compare(args):
             raise ValueError("stopped database mismatch")
         settings["ANTFLY_EXPERIMENT_IDLE_ROW_GC"] = flag
         settings["ANTFLY_EXPERIMENT_SCAN_WINDOWS"] = windows
+        if args.hot_row_chunks:
+            arm["hot_row_chunks"] = name.startswith("resident_")
+            settings["ANTFLY_EXPERIMENT_HOT_ROW_CHUNKS"] = str(
+                int(arm["hot_row_chunks"])
+            )
         arm.update(reclamation=bool(int(flag)), scan_windows=bool(int(windows)))
         server = bench.Server(
             argparse.Namespace(**dict(vars(args), output=target)), env=settings.copy()
@@ -185,12 +214,23 @@ def compare(args):
         finally:
             server.stop()
             arm["shutdown"] = server.shutdown_events
+            if args.hot_row_chunks and (target / "server.log").exists():
+                with (target / "server.log").open() as log:
+                    arm["row_cache"] = row_cache(log)
             (root / "comparison.json").write_text(json.dumps(result, indent=2))
         with (target / "server.log").open() as log:
             if any(bench.runtime_wire_failures(log).values()):
                 raise ValueError("runtime status failures")
         for stage in ("posting", "idle_posting"):
             check_rewrite(arm[stage], int(flag))
+    if args.hot_row_chunks:
+        for arm in result["arms"].values():
+            counts = arm["row_cache"]
+            if (
+                not counts["leaves"]
+                or bool(counts["resident"]) != arm["hot_row_chunks"]
+            ):
+                raise ValueError("row scoring did not exercise requested path")
     result["verified"] = True
     (root / "comparison.json").write_text(json.dumps(result, indent=2))
 
@@ -216,7 +256,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--profile", action="store_true", help="Include per-stage latency distributions"
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--hot-row-chunks",
+        action="store_true",
+        help="Compare row residency with scan windows fixed on",
+    )
+    modes.add_argument(
         "--scan-windows",
         action="store_true",
         help="Repeat both arms with scan windows on the same stopped database",
@@ -227,4 +273,6 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if min(options.seconds, options.rounds, options.timeout) < 1:
         parser.error("timings and rounds must be positive")
+    if options.hot_row_chunks and not options.profile:
+        parser.error("--hot-row-chunks requires --profile")
     compare(options)

@@ -403,6 +403,10 @@ pub const Chunk = struct {
     /// contains IDs and scoring columns only; AFRO must be durable in the same
     /// transaction/reference closure before this chunk can be published.
     pub fn open(alloc: Allocator, bytes: []const u8, backing: Backing, origin: *Origin) !*Chunk {
+        return openImpl(alloc, bytes, backing, origin, true);
+    }
+
+    fn openImpl(alloc: Allocator, bytes: []const u8, backing: Backing, origin: *Origin, comptime check_ids: bool) !*Chunk {
         const identity = try originIdentity(bytes);
         if (!std.meta.eql(identity, origin.identity) or get(u32, bytes, 72) != origin.checksum)
             return error.PostingScoringOriginMismatch;
@@ -446,9 +450,11 @@ pub const Chunk = struct {
             .ex_codes = ex_codes,
             .ex_factors = takeColumn(f32, bytes, &cursor, if (ex_bits != 0) count * 2 else 0),
         };
-        var ids = std.AutoHashMapUnmanaged(u64, void).empty;
-        defer ids.deinit(alloc);
-        for (view.member_ids) |id| if ((try ids.getOrPut(alloc, id)).found_existing) return error.DuplicatePostingVector;
+        if (check_ids) {
+            var ids = std.AutoHashMapUnmanaged(u64, void).empty;
+            defer ids.deinit(alloc);
+            for (view.member_ids) |id| if ((try ids.getOrPut(alloc, id)).found_existing) return error.DuplicatePostingVector;
+        }
         const self = try alloc.create(Chunk);
         origin.retain();
         self.* = .{
@@ -595,6 +601,73 @@ fn copyExRows(alloc: Allocator, set: *proto.RaBitQuantizedVectorSet, runs: []con
         offset = end;
     }
 }
+
+/// One bounded arena owned by the search cache. Keep the original run
+/// boundaries, including gaps and repeated references, so promotion cannot
+/// affect scoring or tie order. No generation or mapping leases escape into
+/// the eviction list. Readers borrow the image only through a scoring lease.
+pub const ResidentImage = struct {
+    buffer: []align(8) u8,
+    snapshot: *const Snapshot,
+    members: []const u64,
+
+    pub fn size(source: *const Snapshot) ?usize {
+        // Avoid quadratic work on exceptionally fragmented leaves.
+        if (source.runs.len == 0 or source.runs.len > 64) return null;
+        const origin = source.runs[0].chunk.origin;
+        // Round up the individual allocations that can end on a u32 column.
+        const total = @sizeOf(std.heap.FixedBufferAllocator) + @sizeOf(Snapshot) + @sizeOf(Origin) + 32 +|
+            origin.bytes.len +| source.physical_bytes +|
+            source.chunk_count *| (@sizeOf(Chunk) + 8) +| source.runs.len *| @sizeOf(Run) +|
+            source.row_count *| @sizeOf(u64);
+        if (total > 1024 * 1024) return null;
+        return @intCast(total);
+    }
+
+    pub fn init(source: *const Snapshot, len: usize) !ResidentImage {
+        if (len != (size(source) orelse return error.InvalidPostingRows)) return error.InvalidPostingRows;
+        const bytes = try std.heap.page_allocator.alignedAlloc(u8, .@"8", len);
+        errdefer std.heap.page_allocator.free(bytes);
+        const arena: *std.heap.FixedBufferAllocator = @ptrCast(bytes.ptr);
+        arena.* = .init(bytes[@sizeOf(std.heap.FixedBufferAllocator)..]);
+        const alloc = arena.allocator();
+        const out = try alloc.create(Snapshot);
+        out.* = source.*;
+        out.alloc = alloc;
+        out.runs = try alloc.dupe(Run, source.runs);
+        const members = try alloc.alloc(u64, source.row_count);
+        const origin = try Origin.decode(alloc, source.runs[0].chunk.origin.bytes);
+        defer origin.release();
+        var offset: usize = 0;
+        for (out.runs, 0..) |*run, i| {
+            const original = run.chunk;
+            // A tombstone can split one chunk into many runs. Reuse its
+            // verified copy once per image without a separately charged map.
+            run.chunk = for (source.runs[0..i], 0..) |prior, j| {
+                if (prior.chunk == original) {
+                    out.runs[j].chunk.retain();
+                    break out.runs[j].chunk;
+                }
+            } else blk: {
+                const frame = try alloc.alignedAlloc(u8, .@"8", original.bytes.len);
+                @memcpy(frame, original.bytes);
+                // The pinned source already validated ID uniqueness. Only
+                // bypass that scratch hash table for the identical frame.
+                const copy = try Chunk.openImpl(alloc, frame, .{ .owned = .@"8" }, origin, false);
+                if (copy.checksum != original.checksum) return error.PostingRowChecksumMismatch;
+                break :blk copy;
+            };
+            @memcpy(members[offset..][0..run.len], run.scan().member_ids);
+            offset += run.len;
+        }
+        return .{ .buffer = bytes, .snapshot = out, .members = members };
+    }
+
+    pub fn deinit(self: *ResidentImage) void {
+        std.heap.page_allocator.free(self.buffer);
+        self.* = undefined;
+    }
+};
 
 /// This is a bounded leaf view, not a chain of full predecessor snapshots.
 /// Retaining old queries/durable manifests retains only referenced chunks.
@@ -1967,4 +2040,41 @@ test "incremental row policy bounds tail runs and tombstones" {
     try std.testing.expect(!stats.needsRepack(policy, 0));
     stats.rows = 100;
     try std.testing.expect(stats.needsRepack(policy, 0));
+}
+
+test "resident posting rows retain repeated runs and charge a scoring lease" {
+    const a = std.testing.allocator;
+    const chunk = try testChunk(a, 12, 12, &.{ 1, 2, 3, 4 }, .cosine);
+    defer chunk.release();
+    var base = try Snapshot.init(a, test_identity, 12, 10, &.{.{ .chunk = chunk, .start = 0, .len = 4 }});
+    defer base.deinit();
+    var changed = try base.mutate(12, 13, 11, &.{.{ .chunk = 12, .row = 1 }}, null);
+    defer changed.deinit();
+    var cache = directory.HotRows.init(1024 * 1024);
+    defer cache.deinit();
+    try std.testing.expect(try cache.borrow(&changed) == null);
+    const hot = (try cache.borrow(&changed)).?;
+    defer hot.lease.release();
+    try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, hot.member_ids);
+    const rows = hot.row_snapshot.?;
+    try expectIds(rows, &.{ 1, 3, 4 });
+    try std.testing.expectEqual(2, rows.runs.len);
+    try std.testing.expectEqual(rows.runs[0].chunk, rows.runs[1].chunk);
+    try std.testing.expect(chunk.bytes.ptr != rows.runs[0].chunk.bytes.ptr);
+    try std.testing.expectEqualSlices(u8, chunk.bytes, rows.runs[0].chunk.bytes);
+    try std.testing.expect(chunk.origin != rows.runs[0].chunk.origin);
+    const another = (try cache.borrow(&changed)).?;
+    defer another.lease.release();
+    try std.testing.expectEqual(rows, another.row_snapshot.?);
+    var tiny = directory.HotRows.init(1);
+    defer tiny.deinit();
+    for (0..3) |_| try std.testing.expect(try tiny.borrow(&changed) == null);
+    var corrupt = directory.HotRows.init(1024 * 1024);
+    defer corrupt.deinit();
+    try std.testing.expect(try corrupt.borrow(&changed) == null);
+    const data = @constCast(chunk.bytes);
+    data[data.len - 1] ^= 1;
+    defer data[data.len - 1] ^= 1;
+    try std.testing.expectError(error.PostingRowChecksumMismatch, corrupt.borrow(&changed));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, hot.member_ids);
 }
