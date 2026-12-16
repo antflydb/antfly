@@ -58,6 +58,7 @@ from recovery.evidence import (
     key_reference_index,
     string_set,
     timestamp,
+    voter_key_index,
 )
 from recovery.snapshots import (
     EBS,
@@ -1727,6 +1728,10 @@ def match_voter_recovery(
             progress=progress,
             record_steps=record_steps,
         )
+        if progress or record_steps:
+            result["rolling"]["voter_key_index"] = voter_key_index(
+                recovery["rolling"], planned, indexes
+            )
     # Attach only after the complete roster and any rolling quorum checks
     # have passed. Historical directories are never live restart evidence.
     if not progress:
@@ -2486,7 +2491,8 @@ def reconcile(
         voters = fleet_result["voter_recovery"]
         progress = {
             "status": PROGRESS,
-            "version": 1,
+            "version": 2,
+            "voter_key_index": voters["rolling"].pop("voter_key_index"),
             "rotation_sha256": rotation_digest(json.loads(raw), results),
             "plan_sha256": plan_digest,
             "report_sha256": voters["sha256"],
@@ -2523,7 +2529,7 @@ def main(argv=None):
     parser.add_argument(
         "--rotation-progress",
         action="store_true",
-        help="verify the completed rolling restart prefix and report the next checks (exit 3, never clearance)",
+        help="verify the completed rolling restart prefix and report voter key dependencies and next checks (exit 3, never clearance)",
     )
     parser.add_argument(
         "--resume-from",

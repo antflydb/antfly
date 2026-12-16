@@ -5776,6 +5776,56 @@ def test_fleet_manifest_attributes_each_shared_key_use_once_per_resource(invento
     assert target["dependencies"] == [dict(scope_id="s3", **obj["resource"])]
 
 
+@pytest.mark.parametrize("change", ["version", "missing", "key", "index", "envelope"])
+def test_rotation_resume_binds_pending_store_dependencies(
+    rolling_plan, tmp_path, change
+):
+    _, _, document, reconcile = rolling_plan
+    complete = deepcopy(document)
+    document["voters"] = document["voters"][:1]
+    document["final"].clear()
+    previous = reconcile(rotation_progress=True)
+    uses = previous["voter_key_index"]
+    if change == "version":
+        previous["version"] = 1
+    elif change == "missing":
+        uses["new"].pop()
+    elif change == "key":
+        uses["other"] = uses.pop("new")
+    elif change == "index":
+        uses["new"][2]["restart_index"] = 2.0
+    else:
+        uses["new"][2]["envelope_sha256"] = uses["new"][0]["envelope_sha256"]
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps(previous))
+    document.update(complete)
+    with pytest.raises(ValueError, match="checkpoint"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)
+
+
+def test_rotation_index_uses_cluster_order_and_every_store():
+    pins = {"b": {"order": ["1"]}, "a": {"order": ["2", "1"]}}
+    planned = {
+        ("a", "1"): {"scope_id": "x", "stores": {"one": "k", "two": "other"}},
+        ("a", "2"): {"scope_id": "x", "stores": {"three": "k"}},
+        ("b", "1"): {"scope_id": "y", "stores": {"one": "k"}},
+    }
+    audited = {member["scope_id"]: {} for member in planned.values()}
+    for member in planned.values():
+        for ref, key in member["stores"].items():
+            audited[member["scope_id"]][ref] = {
+                "object_id": ref,
+                "expected_sha256": "a" * 64,
+                "wrapping_key_id": key,
+            }
+    uses = evidence.voter_key_index(pins, planned, audited)
+    assert [
+        (row["cluster"], row["voter"], row["restart_index"], row["ref"])
+        for row in uses["k"]
+    ] == [("a", "2", 0, "three"), ("a", "1", 1, "one"), ("b", "1", 0, "one")]
+    assert [row["ref"] for row in uses["other"]] == ["two"]
+
+
 def test_rotation_progress_requires_a_contiguous_recovered_prefix(
     rolling_plan, tmp_path
 ):
@@ -5790,6 +5840,21 @@ def test_rotation_progress_requires_a_contiguous_recovered_prefix(
         assert progress["status"] == evidence.PROGRESS
         assert "fleet" not in progress and "scopes" not in progress
         assert progress["report_sha256"] == plan["voter_recovery"]["sha256"]
+        assert progress["version"] == 2
+        assert progress["voter_key_index"] == {
+            "new": [
+                {
+                    "cluster": "cluster-1",
+                    "voter": str(n),
+                    "restart_index": n - 1,
+                    "scope_id": "local",
+                    "ref": f"live-{n}",
+                    "store_id": f"{n:02x}" * 16,
+                    "envelope_sha256": f"{n:02x}" * 32,
+                }
+                for n in (1, 2, 3)
+            ]
+        }
         step = progress["clusters"]["cluster-1"]
         assert step["completed"] == ["1", "2", "3"][:count]
         assert len(step["receipt_sha256"]) == count

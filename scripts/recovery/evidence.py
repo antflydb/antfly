@@ -76,6 +76,35 @@ def key_reference_index(scopes):
     ]
 
 
+def voter_key_index(pins, planned, audited):
+    """Link live wrapping keys to every verified or pending restart.
+
+    Only call after reconciling all voter stores with audited envelopes and
+    validating the restart order. The index stays fixed across progress cuts.
+    A restart_index inside the cluster's completed prefix points to the same
+    position in receipt_sha256. Later positions still require recovery.
+    """
+    uses = {}
+    for cluster in sorted(pins):
+        for position, voter in enumerate(pins[cluster]["order"]):
+            member = planned[cluster, voter]
+            scope = member["scope_id"]
+            for ref in sorted(member["stores"]):
+                copy = audited[scope][ref]
+                uses.setdefault(copy["wrapping_key_id"], []).append(
+                    {
+                        "cluster": cluster,
+                        "voter": voter,
+                        "restart_index": position,
+                        "scope_id": scope,
+                        "ref": ref,
+                        "store_id": copy["object_id"],
+                        "envelope_sha256": copy["expected_sha256"],
+                    }
+                )
+    return uses
+
+
 class RecoveryReceiptIndex:
     """Link verified recovery to the exact retained copy within one scope."""
 

@@ -770,6 +770,16 @@ a fresh output name. Only accept a checkpoint after exit 3. Operators
 using a separate durable store can omit the flag and persist stdout
 after checking the exit status.
 
+Version 2 progress checkpoints include `voter_key_index`. Look up a
+successor wrapping key ID to see every live voter store that needs it.
+Each entry identifies the cluster, voter, inventory scope, copy reference,
+store ID and envelope digest. Resolve its zero-based `restart_index` in
+`clusters[cluster]`. If the index is below the length of `completed`, the
+matching `receipt_sha256` entry identifies the verified restart. Otherwise
+that voter is pending. The verifier rechecks the entire index on resume.
+Regenerate checkpoints from earlier PR builds using the approved plan and
+receipt history. Retained copies are covered by the full dependency manifest.
+
 Each cluster advances independently in its pinned order.
 
 | `next_check` | Operator action |

@@ -116,6 +116,7 @@ def require_continuation(previous, current, recovery):
         or previous["version"] != current["version"]
         or previous["status"] != current["status"]
         or previous["rotation_sha256"] != current["rotation_sha256"]
+        or digest(previous["voter_key_index"]) != digest(current["voter_key_index"])
         or previous["retained_dependency"] is not current["retained_dependency"]
         or any(
             not isinstance(previous[key], str)
