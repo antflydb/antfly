@@ -211,20 +211,23 @@ def fresh_search_requests(source):
                 yield name
 
 
-def classical_proof_operations(source):
+def primitive_proof_operations(source):
     """Track primitive verifier references, including imports renamed in the file."""
-    if "storage_db_root_signing_identity" not in source and "Ed25519" not in source:
-        return
     if "verify" not in source and "Signature" not in source:
+        return
+    aliases = {
+        "storage_db_root_signing_identity": "root",
+        "Ed25519": "ed25519",
+        "MLDSA44": "mldsa44",
+        "MLDSA65": "mldsa65",
+        "MLDSA87": "mldsa87",
+    }
+    if not any(name in source for name in aliases):
         return
     ts = tokens(source)
     pairs = delimiter_pairs(ts)
     skip = -1
     owner = None
-    aliases = {
-        "storage_db_root_signing_identity": "root",
-        "Ed25519": "ed25519",
-    }
     references = []
     assignments = []
     for i, token in enumerate(ts):
@@ -240,6 +243,14 @@ def classical_proof_operations(source):
         if token.value == "fn":
             owner = ts[i + 1].value
         if token.value in {"verify", "Signature"} and i >= 2 and ts[i - 1].value == ".":
+            # Size declarations in wire formats do not construct a verifier.
+            if (
+                token.value == "Signature"
+                and i + 2 < len(ts)
+                and ts[i + 1].value == "."
+                and ts[i + 2].value == "encoded_length"
+            ):
+                continue
             references.append((owner, ts[i - 2].value, token.value))
         if token.value == "const" and ts[i + 2].value == "=":
             # Include simple namespace aliases and qualified imports. Declarations
@@ -260,7 +271,7 @@ def classical_proof_operations(source):
             break
     for owner, name, operation in references:
         kind = aliases.get(name)
-        if (kind, operation) in {("root", "verify"), ("ed25519", "Signature")}:
+        if kind and operation == ("verify" if kind == "root" else "Signature"):
             yield owner, kind
 
 
@@ -346,14 +357,14 @@ def dependency_report_operations(source):
 
 
 class HybridProofPolicy(unittest.TestCase):
-    def test_classical_verifier_inventory(self):
+    def test_primitive_verifier_inventory(self):
         # A new proof should use a registered family. Reviewing raw verifiers
         # independently of PQ calls also catches new classical-only paths.
         root = ROOT / "antfly/src"
         observed = [
             (path.relative_to(root).as_posix(), owner, kind)
             for path in root.rglob("*.zig")
-            for owner, kind in classical_proof_operations(path.read_text())
+            for owner, kind in primitive_proof_operations(path.read_text())
         ]
         self.assertCountEqual(
             observed,
@@ -405,6 +416,11 @@ class HybridProofPolicy(unittest.TestCase):
                 ],
                 ("raft/transport/managed_snapshot_peer.zig", "verify", "ed25519"),
                 ("replication/return_readiness.zig", "verify", "root"),
+                (
+                    "storage/backup_manifest_attestation.zig",
+                    "verifyStatement",
+                    "mldsa87",
+                ),
             ],
         )
 
@@ -422,8 +438,49 @@ class HybridProofPolicy(unittest.TestCase):
             }
         """
         self.assertEqual(
-            list(classical_proof_operations(source)),
+            list(primitive_proof_operations(source)),
             [("accept", "root"), ("accept", "ed25519"), ("accept", "root")],
+        )
+
+    def test_context_free_pq_verifiers_require_review(self):
+        source = """
+            const pq = keys;
+            const keys = @import("std").crypto.sign.mldsa.MLDSA87;
+            const size = pq.Signature.encoded_length;
+            test "fixture" { _ = pq.Signature.fromBytes(sig); }
+            fn accept() !void {
+                const Sig = pq.Signature;
+                try Sig.fromBytes(sig).verify(message, key);
+                const other = std.crypto.sign.mldsa.MLDSA65;
+                try other.Signature.fromBytes(sig).verify(message, key);
+                const decode = std.crypto.sign.mldsa.MLDSA44.Signature.fromBytes;
+            }
+        """
+        self.assertEqual(
+            list(primitive_proof_operations(source)),
+            [("accept", "mldsa87"), ("accept", "mldsa65"), ("accept", "mldsa44")],
+        )
+
+    def test_embedded_pq_primitives_stay_in_root_signing_identity(self):
+        root = ROOT / "antfly-embedded/src"
+        direct = []
+        for path in root.rglob("*.zig"):
+            name = path.relative_to(root).as_posix()
+            source = path.read_text()
+            direct.extend((name, op) for op in raw_proof_operations(source))
+            if "MLDSA" in source:
+                direct.extend(
+                    (name, kind)
+                    for _, kind in primitive_proof_operations(source)
+                    if kind.startswith("mldsa")
+                )
+        self.assertCountEqual(
+            direct,
+            [
+                ("storage/db/root_signing_identity.zig", "signWithContext"),
+                ("storage/db/root_signing_identity.zig", "verifyWithContext"),
+                ("storage/db/root_signing_identity.zig", "mldsa87"),
+            ],
         )
 
     def test_new_server_proofs_use_shared_codecs(self):
