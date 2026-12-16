@@ -3680,8 +3680,12 @@ pub const DB = struct {
     pub const prepareLocalIntegrityDecision = local_mutation.prepareLocalIntegrityDecision;
 
     fn lockApplySharedForPortableRuntime(self: *DB) !void {
+        return self.lockApplySharedControlled(null, null);
+    }
+
+    fn lockApplySharedControlled(self: *DB, cancellation: ?types.CancellationToken, deadline_ns: ?u64) !void {
         try self.enforcePortableRuntimeGate();
-        lockApplyShared(self);
+        try self.core.apply_mutex.lockSharedControlled(cancellation, deadline_ns);
         errdefer self.core.unlockApplyShared();
         try self.enforcePortableRuntimeGate();
         // A failed split may have withdrawn only some graph owners. Keep the
@@ -55130,9 +55134,11 @@ pub const DB = struct {
             if ((req.read_mode == .published or req.read_mode == .at_least) and text_read) {
                 if ((req.read_mode == .at_least) != (req.minimum_revision != null)) return error.InvalidQueryRequest;
                 const deadline = req.execution_deadline_ns orelse platform_time.monotonicNs() +| std.time.ns_per_s;
+                var bounded = req;
+                if (req.read_mode == .at_least) bounded.execution_deadline_ns = deadline;
                 while (true) {
-                    try db_query_search.checkSearchRequestDeadline(req);
-                    return self.searchPublishedPrimaryText(alloc, req) catch |err| switch (err) {
+                    try db_query_search.checkSearchRequestDeadline(bounded);
+                    return self.searchPublishedPrimaryText(alloc, bounded) catch |err| switch (err) {
                         error.IndexRebuilding => {
                             if (req.read_mode != .at_least) return err;
                             const remaining = deadline -| platform_time.monotonicNs();
@@ -60697,7 +60703,7 @@ pub const DB = struct {
     }
 
     fn beginTextStatement(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery) !TextStatement {
-        try self.lockApplySharedForPortableRuntime();
+        try self.lockApplySharedControlled(req.cancellation, req.execution_deadline_ns);
         defer self.core.unlockApplyShared();
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.admitted = platform_time.monotonicNs();
@@ -60940,7 +60946,7 @@ pub const DB = struct {
             return declineDenseSnapshot("request");
         }
         const admission_started = if (include_profile) platform_time.monotonicNs() else 0;
-        lockApplyShared(self);
+        try self.core.apply_mutex.lockSharedControlled(req.cancellation, req.execution_deadline_ns);
         var apply_held = true;
         defer if (apply_held) self.core.unlockApplyShared();
         if (!self.beginPublishedDenseSearch()) return declineDenseSnapshot("catalog");
@@ -136681,6 +136687,60 @@ test "published text query pins one document generation under continuous replay"
                 if (!locked) try std.testing.expectEqual(@as(usize, 0), mismatches);
             }
         }
+    }
+}
+
+test "published text query pins no readers after admission timeout or cancellation" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("statement-admission");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const Waiter = struct {
+        database: *DB,
+        cancel: bool,
+        done: std.Io.Event = .unset,
+        outcome: ?anyerror = null,
+
+        fn queued(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.database.core.apply_mutex.shared_waiters.load(.acquire) > 0;
+        }
+
+        fn run(self: *@This()) void {
+            defer self.done.set(std.testing.io);
+            var result = self.database.search(a, .{
+                .index_name = "text",
+                .full_text = .{ .match = .{ .field = "state", .text = "selected" } },
+                .include_stored = false,
+                .limit = 1,
+                .read_mode = .at_least,
+                .minimum_revision = 1,
+                .execution_deadline_ns = platform_time.monotonicNs() +| (if (self.cancel) @as(u64, 5 * std.time.ns_per_s) else 10 * std.time.ns_per_ms),
+                .cancellation = if (self.cancel) .{ .ptr = self, .is_cancelled_fn = queued } else null,
+            }) catch |err| {
+                self.outcome = err;
+                return;
+            };
+            result.deinit();
+        }
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        var waiter = Waiter{ .database = &db, .cancel = cancel };
+        {
+            db.core.lockApply();
+            const reader = std.Thread.spawn(.{}, Waiter.run, .{&waiter}) catch |err| {
+                db.core.unlockApply();
+                return err;
+            };
+            defer reader.join();
+            defer db.core.unlockApply();
+            // Completion must not depend on the writer releasing its lock.
+            waiter.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch return error.ReaderWaitedForWriter;
+            try std.testing.expectEqual(@as(u32, 0), db.core.apply_mutex.shared_waiters.load(.acquire));
+        }
+        const expected: anyerror = if (cancel) error.Cancelled else error.Timeout;
+        try std.testing.expectEqual(expected, waiter.outcome orelse return error.ReaderUnexpectedSuccess);
     }
 }
 

@@ -169,7 +169,7 @@ pub const ApplyRwLock = struct {
 
     pub fn lockShared(self: *@This()) void {
         if (self.io) |io| {
-            self.lockSharedWithIo(io, null, true) catch unreachable;
+            self.lockSharedWithIo(io, null, null, true) catch unreachable;
             return;
         }
         const started_ns = monotonicNs();
@@ -212,10 +212,28 @@ pub const ApplyRwLock = struct {
     /// unbound locks. Callback-only cancellation retains bounded checks;
     /// backend task cancellation wakes the futex itself.
     pub fn lockSharedIo(self: *@This(), io: std.Io, cancellation: anytype) (std.Io.Cancelable || error{Cancelled})!void {
-        return self.lockSharedWithIo(self.io orelse io, cancellation, false);
+        return self.lockSharedWithIo(self.io orelse io, cancellation, null, false);
     }
 
-    fn lockSharedWithIo(self: *@This(), io: std.Io, cancellation: anytype, comptime uncancelable: bool) !void {
+    /// Search deadlines use platform monotonic time. Convert the remaining
+    /// duration to the owner's clock only if the reader actually has to park.
+    pub fn lockSharedControlled(self: *@This(), cancellation: anytype, deadline_ns: ?u64) !void {
+        if (cancellation == null and deadline_ns == null) return self.lockShared();
+        if (comptime builtin.os.tag == .freestanding or builtin.single_threaded) {
+            const priority = self.registerReader();
+            defer self.unregisterReader(priority);
+            while (true) {
+                if (cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+                if (deadline_ns) |end| if (monotonicNs() >= end) return error.Timeout;
+                if (self.tryLockSharedQueued(priority)) return;
+                std.atomic.spinLoopHint();
+            }
+        }
+        const io = self.io orelse std.Io.Threaded.global_single_threaded.io();
+        return self.lockSharedWithIo(io, cancellation, deadline_ns, false);
+    }
+
+    fn lockSharedWithIo(self: *@This(), io: std.Io, cancellation: anytype, deadline_ns: anytype, comptime uncancelable: bool) !void {
         const started_ns = ioMonotonicNs(io);
         const priority = self.registerReader();
         defer self.unregisterReader(priority);
@@ -226,9 +244,19 @@ pub const ApplyRwLock = struct {
             // changes the expected value and prevents parking on a lost wake.
             const epoch = self.wake_epoch.load(.acquire);
             if (cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+            const remaining: ?u64 = if (deadline_ns) |end| end -| monotonicNs() else null;
+            if (comptime @TypeOf(deadline_ns) != @TypeOf(null)) {
+                if (remaining) |ns| if (ns == 0) return error.Timeout;
+            }
             if (self.tryLockSharedQueued(priority)) break;
             contended = true;
-            try self.waitForLock(io, epoch, cancellation != null, null, uncancelable);
+            // A callback has no wake registration. Continue polling even if
+            // the caller supplied a much later deadline.
+            const until: ?std.Io.Clock.Timestamp = if (remaining) |ns| .fromNow(io, .{
+                .raw = .fromNanoseconds(if (cancellation != null) @min(ns, std.time.ns_per_ms) else ns),
+                .clock = .awake,
+            }) else null;
+            try self.waitForLock(io, epoch, cancellation != null, until, uncancelable);
         }
         if (contended) {
             _ = self.shared_contended_calls.fetchAdd(1, .monotonic);
