@@ -879,6 +879,71 @@ pub fn extractReaderToStagingDirectory(alloc: std.mem.Allocator, io: std.Io, sou
     try fs_paths.syncDirPortable(io, staging_root);
 }
 
+/// A clear bundle has no AFE frame tags. Pin the wire pages consumed by
+/// the sequential inventory scan, then expose only those verified bytes to
+/// positional blob readers. The digest table costs 128 KiB per GiB regardless
+/// of how many tiny chunks the input uses. This pins a generation in memory,
+/// and does not establish the origin of an unsigned archive.
+const ClearPages = struct {
+    const Digest = [Sha256.digest_length]u8;
+    source: backup_codec.FileReader,
+    start: u64,
+    end: u64,
+    digests: []Digest,
+    admitted: usize = 0,
+    cached: ?usize = null,
+    buffer: [io_buffer_bytes]u8 = undefined,
+
+    fn create(a: std.mem.Allocator, source: backup_codec.FileReader, start: u64, end: u64) !*ClearPages {
+        if (start >= end) return error.IncompleteBackupInventory;
+        const count = std.math.cast(usize, try std.math.divCeil(u64, end - start, io_buffer_bytes)) orelse return error.BackupArtifactTooLarge;
+        const self = try a.create(ClearPages);
+        errdefer a.destroy(self);
+        self.* = .{ .source = source, .start = start, .end = end, .digests = try a.alloc(Digest, count) };
+        return self;
+    }
+
+    fn destroy(self: *ClearPages, a: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, &self.buffer);
+        a.free(self.digests);
+        a.destroy(self);
+    }
+
+    fn load(self: *ClearPages, page: usize) !void {
+        if (self.cached == page) return;
+        self.cached = null;
+        const offset = self.start + @as(u64, page) * io_buffer_bytes;
+        const length: usize = @intCast(@min(self.end - offset, io_buffer_bytes));
+        const bytes = self.buffer[0..length];
+        if (try self.source.readAt(bytes, offset) != length) return error.SourceFileChanged;
+        var digest: Digest = undefined;
+        Sha256.hash(bytes, &digest, .{});
+        if (page == self.admitted) {
+            self.digests[page] = digest;
+            self.admitted += 1;
+        } else if (page > self.admitted or !std.mem.eql(u8, &digest, &self.digests[page])) {
+            return error.SourceFileChanged;
+        }
+        self.cached = page;
+    }
+
+    fn read(ctx: *anyopaque, out: []u8, offset: u64) !usize {
+        const self: *ClearPages = @ptrCast(@alignCast(ctx));
+        if (offset < self.start or offset > self.end or out.len > self.end - offset)
+            return error.SourceFileChanged;
+        var copied: usize = 0;
+        while (copied < out.len) {
+            const pos = offset - self.start + copied;
+            const inside: usize = @intCast(pos % io_buffer_bytes);
+            try self.load(@intCast(pos / io_buffer_bytes));
+            const n = @min(io_buffer_bytes - inside, out.len - copied);
+            @memcpy(out[copied..][0..n], self.buffer[inside..][0..n]);
+            copied += n;
+        }
+        return copied;
+    }
+};
+
 /// Logical files in a full native or portable-shard bundle. The outer
 /// descriptor and archive key stay mounted for the lifetime of the index.
 pub const FileBundleIndex = struct {
@@ -889,6 +954,7 @@ pub const FileBundleIndex = struct {
     source: backup_codec.FileReader,
     manifest: bundle.ParsedManifest,
     spans: []Span,
+    clear_pages: ?*ClearPages = null,
     anchors: std.ArrayList(Anchor) = .empty,
     cancellation: @import("antfly_cancellation").CancellationToken,
 
@@ -922,12 +988,23 @@ pub const FileBundleIndex = struct {
         @memset(spans, .{});
         var self: FileBundleIndex = .{ .alloc = alloc, .source = source, .manifest = manifest, .spans = spans, .cancellation = cancellation };
         errdefer self.anchors.deinit(alloc);
+        if (source.encrypted == null) self.clear_pages = try ClearPages.create(alloc, source, reader.pos, reader.size);
+        errdefer if (self.clear_pages) |pages| pages.destroy(alloc);
+        if (self.clear_pages) |pages| {
+            reader.view = .{ .context = pages, .read = ClearPages.read };
+            self.source.view = reader.view;
+        }
         try scanIncludedBlobs(alloc, source.io, &reader, trailer, manifest.value, cancellation, .{ .index = &self });
+        if (self.clear_pages) |pages| {
+            if (pages.admitted != pages.digests.len) return error.IncompleteBackupInventory;
+            pages.cached = null;
+        }
         if (source.encrypted) |encrypted| try encrypted.checkUnchanged();
         return self;
     }
 
     pub fn deinit(self: *FileBundleIndex) void {
+        if (self.clear_pages) |pages| pages.destroy(self.alloc);
         self.manifest.deinit();
         self.alloc.free(self.spans);
         self.anchors.deinit(self.alloc);
@@ -990,8 +1067,8 @@ pub const FileBundleIndex = struct {
                 const pos = offset + copied;
                 const anchor = self.anchorAt(pos);
                 // The admission pass verified the frame CRC and the whole blob
-                // digest. The mounted AFE authenticates these exact bytes on
-                // demand, so ordinary uncompressed chunks need no decode buffer.
+                // digest. AFE tags or pinned wire pages verify these bytes on
+                // demand, so uncompressed chunks need no decode buffer.
                 const inside = pos - anchor.logical;
                 if (inside < anchor.plain_bytes) {
                     try self.index.cancellation.check();
@@ -1119,7 +1196,7 @@ fn scanIncludedBlobs(alloc: std.mem.Allocator, io: std.Io, reader: *backup_codec
                     return error.InvalidNativeFileChunk;
                 switch (output) {
                     .directory => try active.file.?.writePositionalAll(io, chunk.bytes, active.written),
-                    .index => |index| try index.noteChunk(chunk.ordinal, chunk.offset, block_offset, if (index.source.encrypted != null) reader.plain_payload_offset else null, chunk.bytes.len),
+                    .index => |index| try index.noteChunk(chunk.ordinal, chunk.offset, block_offset, reader.plain_payload_offset, chunk.bytes.len),
                 }
                 active.hasher.update(chunk.bytes);
                 active.written += chunk.bytes.len;
@@ -1318,6 +1395,39 @@ test "AFB2 portable shard export verifies every deduplicated source and seals th
         }
         try tmp.dir.writeFile(io, .{ .sub_path = entry.path, .data = contents });
     }
+}
+
+test "AFB2 positional native reads reject substituted bytes after inventory verification" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const payload = try a.alloc(u8, 2 * io_buffer_bytes + 123);
+    defer a.free(payload);
+    io.random(payload);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = payload });
+    const file = try tmp.dir.createFile(io, "bundle", .{ .read = true });
+    defer file.close(io);
+    var buffer: [8192]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    try packNativePathsToWriter(a, io, root, &.{"data"}, &writer.interface, .{});
+    try writer.end();
+    var index = try FileBundleIndex.init(a, backup_codec.FileReader.init(io, file, try file.length(io)), 8 << 20, .none);
+    defer index.deinit();
+    const object = index.manifest.value.objects[0];
+    var blob = try index.openBlob(object.sha256, object.size_bytes);
+    defer blob.deinit();
+    var slice: [41]u8 = undefined;
+    const offset = io_buffer_bytes - 9;
+    try std.testing.expectEqual(slice.len, try blob.reader().readAt(&slice, offset));
+    try std.testing.expectEqualSlices(u8, payload[offset..][0..slice.len], &slice);
+    const anchor = blob.anchors[0];
+    try std.testing.expect(anchor.plain_bytes > 0);
+    try file.writePositionalAll(io, &.{payload[0] ^ 1}, anchor.data_offset);
+    try std.testing.expectError(error.SourceFileChanged, blob.reader().readAt(&slice, 0));
+    try std.testing.expectError(error.SourceFileChanged, blob.reader().readAt(&slice, 0));
 }
 
 test "AFB2 native directory round trips through staged extraction" {

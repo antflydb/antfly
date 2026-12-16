@@ -762,6 +762,14 @@ def test_lite_server_backup_roundtrip_under_connection_root(
                 assert failure.returncode != 0
                 sidecar.write_bytes(captured)
             elif schema_version:
+                # A regular file cannot host an extracted native tree.
+                report = json.loads(
+                    cli(
+                        "backup", "inspect", "--input", output, "--staging-dir", output
+                    ).stdout
+                )
+                assert report["completeness"]["scan_complete"], report
+                assert report["inventory"]["documents"] == 2, report
                 manifest = json.loads(
                     (root / f"export-{format}-metadata.json").read_bytes()
                 )
@@ -785,7 +793,7 @@ def test_lite_server_backup_roundtrip_under_connection_root(
                 assert not rejected.exists()
                 extra.unlink()
             restore_source = output
-            credentials = []
+            credentials = ["--staging-dir", output] if format == "native" else []
             if schema_version:
                 restore_source = tmp_path / f"{format}.afe"
                 credentials = ["--keyring", recovery, "--staging-dir", tmp_path]

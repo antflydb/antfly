@@ -613,6 +613,30 @@ class ScratchPolicy(unittest.TestCase):
             ],
         )
 
+    def test_native_bundle_inspection_and_restore_share_indexed_reads(self):
+        storage = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"
+        methods = {
+            "FileBundleIndex",
+            "extractReaderToStagingDirectory",
+            "extractNativeFileToStagingDirectory",
+            "extractNativeFileToStagingDirectoryWithBase",
+            "extractNativeFileToStagingDirectoryCancellable",
+            "extractNativeFileToStagingDirectoryCancellableLimited",
+            "uploadDirectoryRecursive",
+        }
+        self.assertCountEqual(
+            [
+                (owner, method)
+                for owner, method in operations(storage.read_text(), methods)
+                if owner in {"stageFileBundleRestore", "inspectAfb"}
+                or method != "FileBundleIndex"
+            ],
+            [
+                ("inspectAfb", "FileBundleIndex"),
+                ("stageFileBundleRestore", "FileBundleIndex"),
+            ],
+        )
+
     def test_new_operator_writes_require_review(self):
         paths = {
             path

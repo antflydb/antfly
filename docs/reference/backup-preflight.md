@@ -97,17 +97,18 @@ Use `--staging-dir` to choose a private directory with enough free space
 for the export plus a 16-byte tag per full 64 KiB page. The published AFB
 and table manifest still require encryption at the destination.
 
-For full native AFE bundles, inspection validates shard trees and reads
+For full native AFB2 bundles, with or without AFE, inspection validates shard trees and reads
 ordinary and managed physical checkpoints and table definitions directly from
 the authenticated archive. It also reads legacy logical shard images directly from AFE and
 decodes one shard at a time into a temporary database. A fresh in-memory key
 protects that database's journal, manifest, and runs. Choose a private
 `--staging-dir` for those temporary databases.
 
-Inspection of plaintext native bundles extracts component files. Put their
-scratch directory on an encrypted volume. The inspector removes temporary files
-on normal completion or handled errors. After a crash, check the directory for
-leftovers.
+Inspection and server input restore read full native AFB2 bundles without
+extracting a temporary file tree. For plaintext input the verifier keeps
+page digests in memory to detect changes when it rereads a range. Use a
+trusted archive source. These digests cannot authenticate the sender.
+Protect the source and destination with storage encryption.
 
 The archive keyring authenticates the enclosing AFE stream. The inspector
 reports the authenticated inner source and companion identities. A missing

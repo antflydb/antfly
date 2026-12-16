@@ -187,7 +187,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         report.source_bytes = opened.size;
         const digest = std.fmt.bytesToHex(opened.sha256.?, .lower);
         stores.options.staging_dir = options.staging_dir orelse ".";
-        try inspectAfb(allocator, io, input_path, backup_codec.FileReader.initEncrypted(&opened), digest, stores.options, &stores, report);
+        try inspectAfb(allocator, input_path, backup_codec.FileReader.initEncrypted(&opened), digest, stores.options, &stores, report);
         try opened.checkUnchanged();
         const evidence = opened.key_evidence orelse return error.InvalidEncryptedBackup;
         report.archive_protection = .{
@@ -250,7 +250,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         if (!backups_api.localArtifactStatsEqual(initial, try reopened.stat(io))) return error.SourceFileChanged;
         try lite_inspector(allocator, io, &lite, &stores);
     } else if (backup_codec.isAfbFormat(&magic)) {
-        try inspectAfb(allocator, io, input_path, backup_codec.FileReader.init(io, source, initial.size), digest, options, &stores, report);
+        try inspectAfb(allocator, input_path, backup_codec.FileReader.init(io, source, initial.size), digest, options, &stores, report);
     } else return error.InvalidMagic;
     if (!backups_api.localArtifactStatsEqual(initial, try source.stat(io))) return error.SourceFileChanged;
     const final_digest = try preflightFileDigest(io, source, initial.size, options, "");
@@ -307,7 +307,7 @@ const NativePrimaryOwners = struct {
     }
 };
 
-fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive: backup_codec.FileReader, digest: preflight.Digest, options: preflight.Options, stores: *StoreInspection, report: *preflight.Report) !void {
+fn inspectAfb(allocator: Allocator, input_path: []const u8, archive: backup_codec.FileReader, digest: preflight.Digest, options: preflight.Options, stores: *StoreInspection, report: *preflight.Report) !void {
     var framing = archive;
     const header = try framing.readHeader();
     if (header.table_count != 1) return error.InvalidBackupRequest;
@@ -321,7 +321,6 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
         defer root.deinit();
         if (root.value.mode != .full) return error.BackupBaseRequired;
         try backup_bundle.validateReadablePayloadFeatures(root.value);
-        // File bundles materialize logical objects alongside included blobs.
         file_bundle = root.value.representation != .portable;
         try backup_bundle.validatePreparationSizeLimit(root.value, options.max_expanded_bytes);
         if (options.native_primary_keys) |keys| {
@@ -330,36 +329,13 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
         }
         if (file_bundle) {
             report.format = if (root.value.representation == .native) "native" else "portable";
-            if (root.value.representation == .native and archive.encrypted != null) {
-                return inspectIndexedNativeBundle(allocator, archive, root.value, max_block_bytes, stores, if (native_owners) |*owners| owners else null);
-            }
-            const positional = root.value.representation == .portable_shards;
-            if (!positional) {
-                // Extraction may keep both included blobs and materialized files.
-                for (root.value.objects) |object| try stores.reserveExpansion(object.size_bytes);
-                for (root.value.blobs) |blob| if (blob.included) try stores.reserveExpansion(blob.logical_size_bytes);
-            }
-            var indexed: ?backup_bundle_io.FileBundleIndex = if (positional)
-                try backup_bundle_io.FileBundleIndex.init(allocator, archive, max_block_bytes, options.cancellation)
-            else
-                null;
-            defer if (indexed) |*index| index.deinit();
-            const scratch = if (indexed == null) try temporaryPreparationPathIn(allocator, io, "antfly-inspect-", "", options.staging_dir) else null;
-            defer if (scratch) |path| {
-                std.Io.Dir.cwd().deleteTree(io, path) catch {};
-                allocator.free(path);
-            };
-            var manifest = if (indexed) |*index|
-                try readIndexedTableManifest(allocator, index)
-            else blk: {
-                try backup_bundle_io.extractReaderToStagingDirectory(allocator, io, archive, scratch.?, null, options.cancellation, true, max_block_bytes);
-                break :blk try backups_api.readManifest(allocator, scratch.?, root.value.backup_id);
-            };
+            var index = try backup_bundle_io.FileBundleIndex.init(allocator, archive, max_block_bytes, options.cancellation);
+            defer index.deinit();
+            var manifest = try readIndexedTableManifest(allocator, &index);
             defer manifest.deinit(allocator);
-            try validateBundledTable(allocator, root.value, &manifest);
-            if (native_owners != null) {
-                // The table manifest just decoded accounts for one object.
-                report.native_cipher_unclassified_artifacts = root.value.objects.len - 1;
+            try validateBundledTable(allocator, index.manifest.value, &manifest);
+            if (root.value.representation == .native) {
+                return inspectIndexedNativeBundle(allocator, &index, &manifest, stores, if (native_owners) |*owners| owners else null);
             }
             if (hasActiveMigration(&manifest)) report.restore_blocker = "unsupported_schema_migration";
             // The table manifest is executable metadata as well as the
@@ -373,28 +349,9 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
                 if (manifest.content_policy == .schema_only) continue;
                 // Backup IDs and immutable artifact generation IDs differ.
                 try backups_api.validateArtifactRelativePath(shard.snapshot_path);
-                if (indexed) |*index| {
-                    var blob = try index.openBlob(shard.artifact_sha256, shard.artifact_size_bytes);
-                    defer blob.deinit();
-                    try stores.inspectArchive(blob.reader(), .{ .indexes_json = manifest.indexes_json });
-                    continue;
-                }
-                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ scratch.?, shard.snapshot_path }, 0);
-                defer allocator.free(path);
-                try backups_api.verifyShardArtifactIntegrityWithCancellation(allocator, io, .native, path, &shard, options.cancellation);
-                const expected_owner = if (native_owners) |*owners|
-                    if (owners.remaining.fetchRemove(shard.group_id)) |pair| pair.value else null
-                else
-                    null;
-                try stores.inspectNativeShard(path, .{
-                    .indexes_json = manifest.indexes_json,
-                    .native_primary_owner = expected_owner,
-                    .native_group_id = shard.group_id,
-                    .native_verified_tree_bytes = shard.artifact_size_bytes,
-                });
-            }
-            if (native_owners) |*owners| {
-                if (owners.remaining.count() != 0) return error.UnexpectedNativePrimaryKeys;
+                var blob = try index.openBlob(shard.artifact_sha256, shard.artifact_size_bytes);
+                defer blob.deinit();
+                try stores.inspectArchive(blob.reader(), .{ .indexes_json = manifest.indexes_json });
             }
         }
     }
@@ -424,26 +381,18 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
     }
 }
 
-fn inspectIndexedNativeBundle(a: Allocator, archive: backup_codec.FileReader, root: backup_bundle.Manifest, max_block_bytes: usize, stores: *StoreInspection, owners: ?*NativePrimaryOwners) !void {
-    const metadata_path = try std.fmt.allocPrint(a, "{s}-metadata.json", .{root.backup_id});
-    defer a.free(metadata_path);
-    const metadata = try backup_bundle_io.readNativeObjectFromReader(a, archive, root, metadata_path, backups_api.max_backup_manifest_bytes);
-    defer a.free(metadata);
-    var manifest = try backups_api.parseTableBackupManifest(a, metadata, root.backup_id);
-    defer manifest.deinit(a);
-    try validateBundledTable(a, root, &manifest);
-    var index = try backup_bundle_io.FileBundleIndex.init(a, archive, max_block_bytes, stores.options.cancellation);
-    defer index.deinit();
+fn inspectIndexedNativeBundle(a: Allocator, index: *const backup_bundle_io.FileBundleIndex, manifest: *const backups_api.TableBackupManifest, stores: *StoreInspection, owners: ?*NativePrimaryOwners) !void {
+    const root = index.manifest.value;
     if (owners != null) stores.report.native_cipher_unclassified_artifacts = root.objects.len - 1;
-    if (hasActiveMigration(&manifest)) stores.report.restore_blocker = "unsupported_schema_migration";
+    if (hasActiveMigration(manifest)) stores.report.restore_blocker = "unsupported_schema_migration";
     var inspector: preflight.Inspector = .{ .allocator = a, .report = stores.report, .options = stores.options };
     defer inspector.deinit();
     try inspector.indexCatalogJson(manifest.indexes_json);
     try inspector.replicationSourcesJson(manifest.replication_sources_json);
     if (manifest.content_policy == .complete) for (manifest.shards) |shard| {
-        const objects = try nativeBundleTree(a, &index, shard);
-        try verifyIndexedNativeShard(a, &index, shard);
-        var view: @import("../native_bundle_storage.zig").View = .{ .index = &index, .objects = objects };
+        const objects = try nativeBundleTree(a, index, shard);
+        try verifyIndexedNativeShard(a, index, shard);
+        var view: @import("../native_bundle_storage.zig").View = .{ .index = index, .objects = objects };
         const storage = view.storage();
         const owner = if (owners) |bindings|
             if (bindings.remaining.fetchRemove(shard.group_id)) |pair| pair.value else null
@@ -1108,7 +1057,6 @@ fn stageAfbRestoreBackupWithOptions(
             requested_backup_id,
             location_uri,
             root_manifest.value,
-            if (archive.encrypted != null) options.staging_dir orelse "." else options.staging_dir,
             options.max_prepared_bytes,
         );
     }
@@ -1306,28 +1254,6 @@ fn publishDirectPortableShard(a: Allocator, io: std.Io, location: *backups_api.B
             };
         },
         .remote => |*store| try store.uploadSource(a, snapshot_path, adapter.source(), "application/vnd.antfly.backup", .none),
-    }
-}
-
-fn publishNativeShard(a: Allocator, io: std.Io, location: *backups_api.BackupLocation, backup_id: []const u8, source: []const u8, shard: *const backups_api.ShardSnapshot) ![]u8 {
-    switch (location.*) {
-        .file => |root| {
-            const relative = try backups_api.shardSnapshotRelPath(a, backup_id, shard.group_id);
-            errdefer a.free(relative);
-            const dest = try std.fs.path.join(a, &.{ root, relative });
-            defer a.free(dest);
-            try publishLocalNativeShard(a, io, source, dest, shard);
-            return relative;
-        },
-        .remote => |*store| {
-            // Object stores publish the manifest conditionally and have no
-            // directory rename. Concurrent attempts with different trees must
-            // write disjoint keys until one of their manifests is accepted.
-            const relative = try std.fmt.allocPrint(a, "{s}/groups/{d}-{s}", .{ backup_id, shard.group_id, shard.artifact_sha256 });
-            errdefer a.free(relative);
-            try store.uploadDirectoryRecursive(a, io, source, relative, .none);
-            return relative;
-        },
     }
 }
 
@@ -1598,7 +1524,6 @@ fn stageFileBundleRestore(
     requested_backup_id: []const u8,
     location_uri: []const u8,
     root_manifest: backup_bundle.Manifest,
-    scratch_dir: ?[]const u8,
     max_prepared_bytes: u64,
 ) !StagedRestore {
     if (root_manifest.mode != .full or root_manifest.backup_id.len == 0 or root_manifest.table_name.len == 0)
@@ -1609,7 +1534,6 @@ fn stageFileBundleRestore(
     // The caller holds the shared lock and supplies the stat from before its
     // header/manifest reads. Also reject writers that ignore advisory locks.
     if (!backups_api.localArtifactStatsEqual(try archive.file.stat(io), initial_stat)) return error.SourceFileChanged;
-    const positional = root_manifest.representation == .portable_shards or archive.encrypted != null;
     if (root_manifest.representation == .native) {
         const metadata_path = try std.fmt.allocPrint(allocator, "{s}-metadata.json", .{root_manifest.backup_id});
         defer allocator.free(metadata_path);
@@ -1622,23 +1546,16 @@ fn stageFileBundleRestore(
         if (hasActiveMigration(&embedded)) return error.UnsupportedBackupMigrationState;
     }
     const max_block = std.math.cast(usize, max_prepared_bytes) orelse std.math.maxInt(usize);
-    var indexed: ?backup_bundle_io.FileBundleIndex = if (positional) try backup_bundle_io.FileBundleIndex.init(allocator, archive, max_block, .none) else null;
-    defer if (indexed) |*index| index.deinit();
-    const staging_root = if (!positional) try temporaryPreparationPathIn(allocator, io, "antfly-afb2-", "", scratch_dir) else null;
-    defer if (staging_root) |path| {
-        std.Io.Dir.cwd().deleteTree(io, path) catch {};
-        allocator.free(path);
-    };
-    var source_manifest = if (indexed) |*index| try readIndexedTableManifest(allocator, index) else manifest: {
-        try backup_bundle_io.extractReaderToStagingDirectory(allocator, io, archive, staging_root.?, null, .none, true, max_block);
-        break :manifest try backups_api.readManifest(allocator, staging_root.?, root_manifest.backup_id);
-    };
+    var mounted = try backup_bundle_io.FileBundleIndex.init(allocator, archive, max_block, .none);
+    defer mounted.deinit();
+    const index = &mounted;
+    var source_manifest = try readIndexedTableManifest(allocator, index);
     defer source_manifest.deinit(allocator);
     try validateBundledTable(allocator, root_manifest, &source_manifest);
 
     if (!backups_api.localArtifactStatsEqual(try archive.file.stat(io), initial_stat)) return error.SourceFileChanged;
     if (hasActiveMigration(&source_manifest)) return error.UnsupportedBackupMigrationState;
-    if (indexed) |*index| if (source_manifest.format == .portable) {
+    if (source_manifest.format == .portable) {
         var remaining = max_prepared_bytes;
         for (source_manifest.shards) |shard| {
             const limits: portable_backup.FileInspectionOptions = .{ .max_input_bytes = shard.artifact_size_bytes, .max_logical_bytes = remaining };
@@ -1647,24 +1564,15 @@ fn stageFileBundleRestore(
             var view = blob.reader();
             remaining -= (try portable_backup.inspectPortableReader(allocator, &view, limits, {}, null)).logical_bytes;
         }
-    };
-    if (source_manifest.format == .native and source_manifest.content_policy == .complete) {
-        // Check every tree before the first shard can enter the repository.
-        for (source_manifest.shards) |shard| {
-            if (indexed) |*index| {
-                try verifyIndexedNativeShard(allocator, index, shard);
-            } else {
-                const extracted = try std.fs.path.join(allocator, &.{ staging_root.?, shard.snapshot_path });
-                defer allocator.free(extracted);
-                try backups_api.verifyShardArtifactIntegrity(allocator, io, .native, extracted, &shard);
-            }
-        }
+    } else if (source_manifest.content_policy == .complete) {
+        // Verify every tree before publishing the first shard.
+        for (source_manifest.shards) |shard| try verifyIndexedNativeShard(allocator, index, shard);
     }
     try checkRestoreArchive(archive, initial_stat);
     var location = try backups_api.openBackupLocation(allocator, location_uri);
     defer location.deinit(allocator);
     // Server manifests name immutable artifact generations independently of
-    // their public backup ID. Extraction validates every archive path; validate
+    // their public backup ID. The index validates every archive path. Validate
     // manifest references too, then rebase copies into this staging repository.
     var target_manifest = try backups_api.deriveRestoreManifestForTargetTable(
         allocator,
@@ -1674,7 +1582,7 @@ fn stageFileBundleRestore(
     defer target_manifest.deinit(allocator);
     for (@constCast(target_manifest.shards)) |*shard| {
         if (target_manifest.content_policy == .schema_only) continue;
-        const staged_path = if (indexed) |*index| path: {
+        const staged_path = path: {
             if (target_manifest.format == .native) {
                 break :path try publishIndexedNativeShard(allocator, io, &location, index, initial_stat, target_manifest.backup_id, shard);
             }
@@ -1685,10 +1593,6 @@ fn stageFileBundleRestore(
             var view = blob.reader();
             try publishDirectPortableShard(allocator, io, &location, relative, &view, archive, initial_stat, shard);
             break :path relative;
-        } else path: {
-            const extracted_shard = try std.fs.path.join(allocator, &.{ staging_root.?, shard.snapshot_path });
-            defer allocator.free(extracted_shard);
-            break :path try publishNativeShard(allocator, io, &location, target_manifest.backup_id, extracted_shard, shard);
         };
         allocator.free(@constCast(shard.snapshot_path));
         shard.snapshot_path = staged_path;
@@ -2811,12 +2715,12 @@ test "backup preflight requires the trusted owner and key for a managed native p
         defer a.free(encrypted.archive);
         defer a.free(encrypted.key);
         defer std.Io.Dir.cwd().deleteFile(io, encrypted.archive) catch {};
-        var extracted_report: preflight.Report = .{ .allocator = a };
-        defer extracted_report.deinit();
+        var clear_report: preflight.Report = .{ .allocator = a };
+        defer clear_report.deinit();
         var options = export_stores.options;
-        options.staging_dir = root;
-        try inspectInput(a, bundle_path, options, &extracted_report, inspectEmbeddedLite);
-        try std.testing.expect(extracted_report.scan_complete);
+        options.staging_dir = bundle_path;
+        try inspectInput(a, bundle_path, options, &clear_report, inspectEmbeddedLite);
+        try std.testing.expect(clear_report.scan_complete);
 
         var archive_report: preflight.Report = .{ .allocator = a };
         defer archive_report.deinit();
@@ -2824,9 +2728,9 @@ test "backup preflight requires the trusted owner and key for a managed native p
         options.staging_dir = encrypted.archive;
         try inspectInput(a, encrypted.archive, options, &archive_report, inspectEmbeddedLite);
         try std.testing.expect(archive_report.scan_complete);
-        try std.testing.expectEqual(extracted_report.documents, archive_report.documents);
-        try std.testing.expectEqual(extracted_report.native_cipher_unclassified_artifacts, archive_report.native_cipher_unclassified_artifacts);
-        try std.testing.expectEqualDeep(extracted_report.native_primary_protection.items, archive_report.native_primary_protection.items);
+        try std.testing.expectEqual(clear_report.documents, archive_report.documents);
+        try std.testing.expectEqual(clear_report.native_cipher_unclassified_artifacts, archive_report.native_cipher_unclassified_artifacts);
+        try std.testing.expectEqualDeep(clear_report.native_primary_protection.items, archive_report.native_primary_protection.items);
     }
 }
 
@@ -2844,7 +2748,7 @@ test "backup preflight rejects conflicting native primary owner bindings" {
     }) |json| try std.testing.expectError(error.InvalidNativePrimaryOwners, NativePrimaryOwners.init(a, json));
 }
 
-test "lite restore staging expands a self-contained native AFB2 bundle" {
+test "lite restore staging publishes a self-contained native AFB2 bundle without extraction" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2925,7 +2829,7 @@ test "lite restore staging expands a self-contained native AFB2 bundle" {
         .{ .max_prepared_bytes = 1 },
     ));
     try std.testing.expect(!fileExists(io, target_root));
-    var staged = try stageInputRestoreBackup(allocator, bundle_path, "restored_docs", "", target_location);
+    var staged = try stageInputRestoreBackupWithOptions(allocator, bundle_path, "restored_docs", "", target_location, .{ .staging_dir = bundle_path });
     defer staged.deinit(allocator);
     try std.testing.expectEqualStrings(backup_id, staged.backup_id);
     try std.testing.expectEqualStrings("restored_docs", staged.table_name);
@@ -3060,7 +2964,7 @@ test "native shard publication moves a verified tree and safely copies across vo
     }
 }
 
-test "remote native shard attempts keep distinct generations readable" {
+test "lite restore staging remote native shard attempts keep distinct generations readable" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var memory = backups_api.object_storage.MemoryObjectStorage.init(a);
@@ -3071,18 +2975,31 @@ test "remote native shard attempts keep distinct generations readable" {
     defer tmp.cleanup();
     const source = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(source);
+    try tmp.dir.createDir(io, "source", .default_dir);
+    const tree = try std.fs.path.join(a, &.{ source, "source" });
+    defer a.free(tree);
     const values = [_][]const u8{ "first generation", "second generation" };
     var paths: [2][]u8 = undefined;
     var n: usize = 0;
     defer for (paths[0..n]) |path| a.free(path);
     for (values, 0..) |value, i| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "row", .data = value });
+        try tmp.dir.writeFile(io, .{ .sub_path = "source/row", .data = value });
         var shard: backups_api.ShardSnapshot = .{ .group_id = 9, .start_key = "", .snapshot_path = "source" };
-        try backups_api.populateShardArtifactIntegrity(a, io, .native, source, &shard);
+        try backups_api.populateShardArtifactIntegrity(a, io, .native, tree, &shard);
         defer a.free(shard.artifact_sha256);
-        paths[i] = try publishNativeShard(a, io, &location, "shared", source, &shard);
+        const file = try tmp.dir.createFile(io, "transfer.afb2", .{ .read = true });
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        var writer = file.writer(io, &buf);
+        try backup_bundle_io.packNativePathsToWriter(a, io, source, &.{"source"}, &writer.interface, .{});
+        try writer.end();
+        const stat = try file.stat(io);
+        var index = try backup_bundle_io.FileBundleIndex.init(a, backup_codec.FileReader.init(io, file, stat.size), 16 << 20, .none);
+        defer index.deinit();
+        try verifyIndexedNativeShard(a, &index, shard);
+        paths[i] = try publishIndexedNativeShard(a, io, &location, &index, stat, "shared", &shard);
         n += 1;
-        const retry = try publishNativeShard(a, io, &location, "shared", source, &shard);
+        const retry = try publishIndexedNativeShard(a, io, &location, &index, stat, "shared", &shard);
         defer a.free(retry);
         try std.testing.expectEqualStrings(paths[i], retry);
     }
@@ -3095,7 +3012,7 @@ test "remote native shard attempts keep distinct generations readable" {
     }
 }
 
-test "encrypted schema-only native bundle restores only the unlogged table definition" {
+test "lite restore staging encrypted schema-only native bundle restores only the unlogged table definition" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3938,7 +3855,6 @@ test "lite restore staging rejects same-size native source changes since admissi
         "test",
         location,
         .{ .representation = .native, .backup_id = "test", .table_name = "docs" },
-        null,
         std.math.maxInt(u64),
     ));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-created", .{}));
@@ -4460,7 +4376,7 @@ test "backup preflight native multishard scans later shards and table producers"
         try backup_bundle_io.packNativePathsToWriter(a, io, root, &.{ "test-metadata.json", shards[0].snapshot_path, shards[1].snapshot_path }, &writer.interface, .{ .backup_id = "test", .table_name = "docs" });
         try writer.end();
     }
-    const json = try inspectInputJsonAlloc(a, bundle_path, null, .{});
+    const json = try inspectInputJsonAlloc(a, bundle_path, null, .{ .staging_dir = bundle_path });
     defer a.free(json);
     const encrypted = try encryptPreflightFixture(a, io, root, bundle_path);
     defer a.free(encrypted.archive);

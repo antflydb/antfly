@@ -240,9 +240,9 @@ scratch tree. AFE reads authenticate the encrypted frames as needed. For
 plaintext bundles, Antfly checks archive identity during publication and
 verifies each local copy against the shard digest. Server restore validates
 every shard before publishing any to the repository.
-Server input restore of a full native bundle inside AFE verifies each complete
+Server input restore of a full native AFB2 bundle verifies each complete
 shard against the table manifest's SHA-256 tree digest directly from the
-encrypted archive. It streams files into a private generation beside the
+open archive. It streams files into a private generation beside the
 local repository destination or uploads them directly to the remote
 repository. Protect the repository with filesystem or object-store
 encryption. The local generation publishes with a no-replace rename. A
@@ -251,10 +251,14 @@ competing imports cannot overwrite each other's files. Antfly publishes the
 restore manifest after all shard files are in place.
 
 Offline inspection reads ordinary and managed physical checkpoints, classified
-index artifacts, and schema-only bundles directly from AFE. Legacy logical shards
+index artifacts and schema-only bundles directly from full AFB2 or AFE archives. Legacy logical shards
 stream into an encrypted temporary database whose key exists only in memory.
-Plaintext native bundle processing can extract component files to
-`--staging-dir`. Put that directory on an encrypted volume.
+For plaintext native and portable-shard bundles, the inventory scan pins
+each 256 KiB page of the blob stream with SHA-256. Budget one page of cache
+and 128 KiB of digests per GiB, in addition to the object and chunk index.
+The reader checks every cache refill against the original digest. This
+detects changes after admission. Only AFE provides keyed authentication.
+Neither path extracts a temporary copy of the full native tree.
 A native backup of an UNLOGGED table contains its definition and no shard
 payload. Encrypted export, inspection and restore preserve that distinction.
 
