@@ -6371,7 +6371,7 @@ pub const DB = struct {
         const view = entry.persistent.writer.acquireStatementSnapshot() catch return;
         defer view.release();
         // The consuming statement checks schema, root and current visibility.
-        entry.publishCut(manager.alloc, &pin.primary, view, revision, pin.identity, pin.binding);
+        _ = entry.publishCut(manager.alloc, &pin.primary, view, revision, pin.identity, pin.binding);
     }
 
     // Replay has released its watermark mutex. Never wait for apply here:
@@ -6409,7 +6409,7 @@ pub const DB = struct {
         // Primary statements resolve tombstones through this pinned txn.
         const view = try entry.persistent.writer.acquireStatementSnapshot();
         defer view.release();
-        entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
+        _ = entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
     }
 
     // A shared payload rebuild can finish after every posting worker
@@ -60834,6 +60834,7 @@ pub const DB = struct {
     }
 
     const TextStatement = struct {
+        publication: ?[16]u8 = null,
         needs_visibility: bool = false,
         db: *DB,
         txn: docstore_mod.DocStore.Txn,
@@ -61476,6 +61477,24 @@ pub const DB = struct {
 
         pub fn revision(statement: *const @This()) u64 {
             return statement.reader.revision;
+        }
+
+        pub fn publicationId(statement: *const @This()) ?[16]u8 {
+            const reader = &statement.reader;
+            if (reader.asset != null or reader.parent_source != null or statement.vectors.len != 0) return null;
+            const first = reader.publication orelse return null;
+            if (reader.peers.len == 0) return first;
+            // All components must be identical, even when independent
+            // text indexes report the same document sequence.
+            var digest = std.crypto.hash.Blake3.init(.{});
+            digest.update(&first);
+            for (reader.peers) |*peer| {
+                const id = peer.publication orelse return null;
+                digest.update(&id);
+            }
+            var combined: [16]u8 = undefined;
+            digest.final(&combined);
+            return combined;
         }
 
         pub fn identity(statement: *const @This()) u64 {
@@ -62190,7 +62209,7 @@ pub const DB = struct {
         const owner_range = try self.captureOwnerRange(arena.allocator());
         if (fence) |held_fence| {
             const sequence = try self.statementFenceSequence(held_fence);
-            if (reader.revision != sequence or reader.target != sequence) return error.IndexRebuilding;
+            if (reader.revision > sequence or reader.target != sequence or (reader.revision < sequence and reader.publication == null)) return error.IndexRebuilding;
         }
         self.core.unlockApplyShared();
         held = false;
@@ -62552,9 +62571,11 @@ pub const DB = struct {
             errdefer pin.deinit();
             break :blk try pin.share(a);
         };
-        if (previous == null and seq != 0 and !pressured)
-            entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding);
-        return .{ .needs_visibility = needs_visibility, .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
+        const publication = if (previous) |cut| cut.publication else if (seq != 0 and !pressured)
+            entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding)
+        else
+            null;
+        return .{ .publication = publication, .needs_visibility = needs_visibility, .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
     }
 
     fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {

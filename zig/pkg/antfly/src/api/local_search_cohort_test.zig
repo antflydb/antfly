@@ -532,6 +532,66 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
         try std.testing.expectEqualStrings("x", moved.hits[0].id);
         try std.testing.expectEqual(@as(f64, 107), try std.fmt.parseFloat(f64, after.aggregation_results[0].value_json.?));
     }
+    if (!reopen) {
+        var reduce = shard;
+        reduce.aggregations_json =
+            \\{"total":{"type":"sum","field":"n"}}
+        ;
+        const catalog = @import("table_catalog.zig");
+        const records = @import("../metadata/table_manager.zig");
+        var tables = [_]records.TableRecord{.{ .table_id = 7, .name = "docs" }};
+        var ranges = [_]records.RangeRecord{
+            .{ .table_id = 7, .group_id = 21, .start_key = "", .end_key = "x" },
+            .{ .table_id = 7, .group_id = 34, .start_key = "x" },
+        };
+        const generation = try catalog.RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .catalog_revision = 1, .tables = &tables, .ranges = &ranges }, .{});
+        var session = generation.session(alloc, coordinator.catalog, true);
+        defer session.deinit();
+        {
+            generation.retain();
+            var earlier = generation.session(alloc, coordinator.catalog, true);
+            defer earlier.deinit();
+            var warm = try Owner.acquireAt(&coordinator, alloc, shard, false, earlier.rankedFrontier(7));
+            warm.deinit();
+        }
+        const frontier = session.rankedFrontier(7) orelse return error.MissingFrontier;
+        {
+            try std.testing.expect(try right.executor.pauseWorker("text"));
+            defer right.executor.resumeWorker("text");
+            try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .write });
+            var cold = sc.Frontier{};
+            try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, &cold));
+            try std.testing.expectError(error.IndexRebuilding, Owner.acquire(&coordinator, alloc, shard, false));
+            {
+                var previous = try Owner.acquireAt(&coordinator, alloc, shard, false, frontier);
+                defer previous.deinit();
+                var info = query_api.QueryResponseMeta{};
+                defer info.deinit(alloc);
+                var rows = try routes.executeRankedCohort(alloc, &ids, reduce, &previous, &info);
+                defer rows.deinit();
+                try std.testing.expectEqual(1, rows.hits.len);
+                try std.testing.expectEqualStrings("x", rows.hits[0].id);
+                try std.testing.expectEqual(@as(f64, 107), try std.fmt.parseFloat(f64, info.aggregation_results[0].value_json.?));
+                try std.testing.expectEqual(info.shard_reads[1].read_revision + 1, info.shard_reads[1].target_revision);
+                peer.revoke_at_delivery = true;
+                defer peer.revoke_at_delivery = false;
+                try std.testing.expectError(error.RetainedReadScopeChanged, previous.readers[1].value.owner.remote.validateCurrent());
+            }
+            // Combining an advanced donor with a lagging receiver has no witness.
+            try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":10}" }}, .sync_level = .full_index });
+            try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, frontier));
+        }
+        try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"text"});
+        var advanced = try Owner.acquireAt(&coordinator, alloc, shard, false, frontier);
+        defer advanced.deinit();
+        var current = query_api.QueryResponseMeta{};
+        defer current.deinit(alloc);
+        var fresh = try routes.executeRankedCohort(alloc, &ids, reduce, &advanced, &current);
+        defer fresh.deinit();
+        try std.testing.expectEqual(2, fresh.hits.len);
+        try std.testing.expectEqual(@as(f64, 118), try std.fmt.parseFloat(f64, current.aggregation_results[0].value_json.?));
+        for (current.shard_reads) |observation| try std.testing.expectEqual(observation.read_revision, observation.target_revision);
+    }
     {
         var lease = try left.beginQueryReadLease();
         defer lease.release();
@@ -623,9 +683,27 @@ fn namedTextLists() !void {
     defer cohort.deinit();
     var first: Group = .{ .db = &left, .request = &shard, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
     var second: Group = .{ .db = &right, .request = &shard, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
-    var ranked = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
+    var witness = sc.Frontier{};
+    var ranked = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5, .frontier = &witness });
     defer ranked.deinit();
     try std.testing.expect(first.held == null and second.held == null);
+    {
+        try std.testing.expect(try right.executor.pauseWorker("beta"));
+        defer right.executor.resumeWorker("beta");
+        try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":79}" }}, .sync_level = .write });
+        try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"alpha"});
+        const options = sc.Options{ .table_id = 7, .topology_epoch = 5, .frontier = &witness };
+        var old = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, options);
+        defer old.deinit();
+        var info = query_api.QueryResponseMeta{};
+        defer info.deinit(a);
+        var rows = try routes.executeRankedCohort(a, &ids, req, &old, &info);
+        defer rows.deinit();
+        try std.testing.expectEqual(2, rows.hits.len);
+        try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, info.aggregation_results[0].value_json.?));
+        try std.testing.expectEqual(1, info.shard_reads[1].read_revision);
+        try std.testing.expectEqual(2, info.shard_reads[1].target_revision);
+    }
     try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":80}" }}, .sync_level = .full_index });
     // Each owner fits the limit independently. The combined domain

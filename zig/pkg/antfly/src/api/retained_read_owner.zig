@@ -110,6 +110,7 @@ pub const Owner = struct {
         target_revision: u64,
         identity_generation: u64,
         range_digest: [32]u8,
+        publication: ?[16]u8 = null,
     };
 
     /// Parse before freezing any owner. Neither the HTTP body nor the
@@ -148,12 +149,12 @@ pub const Owner = struct {
         };
         errdefer read.deinit();
         if (scope.schema_version != 0 and read.schema_version != scope.schema_version) return error.SchemaVersionChanged;
-        if (read.read_revision != read.target_revision) return error.CatalogGenerationChanged;
+        if (read.read_revision > read.target_revision or (read.read_revision < read.target_revision and read.publication == null)) return error.CatalogGenerationChanged;
         try captured.fence.validate();
         try short.validate(time.monotonicNs());
         try lease.validate(time.monotonicNs());
         value.read = read;
-        return .{ .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .range_digest = read.range_digest };
+        return .{ .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .publication = read.publication, .range_digest = read.range_digest };
     }
 
     pub fn validateRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !void {
@@ -620,7 +621,8 @@ fn consumerTests() type {
             var revoked = scope;
             revoked.authorization_revision += 1;
             try std.testing.expectError(error.RetainedReadScopeChanged, owner.rankedSearch(revoked, ranked, a, &.{&.{}}));
-            try std.testing.expectError(error.InvalidRemoteResponse, @import("antfly_local_sources").api_local_query_contract.parsePinnedSearchResult(a, encoded_hits, 7));
+            try std.testing.expectError(error.InvalidRemoteResponse, @import("antfly_local_sources").api_local_query_contract.parsePinnedSearchResult(a, encoded_hits, 7, 7));
+            try std.testing.expectError(error.InvalidRemoteResponse, @import("antfly_local_sources").api_local_query_contract.parsePinnedSearchResult(a, encoded_hits, 6, 7));
             fixture.revoke = .{ .registry = &registry, .scope = scope };
             try std.testing.expectError(error.RetainedReadExpired, owner.rankedSearch(scope, ranked, a, &.{&.{}}));
             fixture.revoke = null;

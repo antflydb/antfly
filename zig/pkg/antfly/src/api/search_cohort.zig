@@ -21,7 +21,46 @@ const std = @import("std");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const time = @import("antfly_platform").time;
 
+/// The immutable route owns one bounded witness, never a reader. An
+/// independently acquired lagging set is usable only if these exact native
+/// publications overlapped under all fences in an earlier current read.
+pub const Frontier = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    last: ?[32]u8 = null,
+
+    fn verify(self: *Frontier, readers: anytype) !void {
+        var digest = std.crypto.hash.Blake3.init(.{});
+        var current = true;
+        var complete = true;
+        for (readers) |*entry| {
+            const p = entry.proof;
+            current = current and p.read_revision == p.target_revision;
+            if (p.publication == null or p.range_digest == null) {
+                complete = false;
+                continue;
+            }
+            for ([_]u64{ p.table_id, p.group_id, p.topology_epoch, if (p.schema_version) |v| v else std.math.maxInt(u64), p.read_revision, p.identity_generation }) |value| {
+                digest.update(std.mem.asBytes(&value));
+            }
+            digest.update(&p.range_digest.?);
+            digest.update(&p.publication.?);
+        }
+        if (!complete) {
+            if (!current) return error.IndexRebuilding;
+            return;
+        }
+        var result: [32]u8 = undefined;
+        digest.final(&result);
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        if (current) {
+            self.last = result;
+        } else if (self.last == null or !std.mem.eql(u8, &result, &self.last.?)) return error.IndexRebuilding;
+    }
+};
+
 pub const Options = struct {
+    frontier: ?*Frontier = null,
     table_id: u64,
     topology_epoch: u64,
     schema_version: ?u32 = null,
@@ -43,6 +82,7 @@ pub const Proof = struct {
     target_revision: u64,
     identity_generation: u64,
     range_digest: ?[32]u8 = null,
+    publication: ?[16]u8 = null,
 
     fn check(self: Proof, opts: Options, group_id: u64) !void {
         if (self.table_id != opts.table_id or self.group_id != group_id or
@@ -50,7 +90,7 @@ pub const Proof = struct {
             self.read_revision > self.target_revision) return error.CatalogGenerationChanged;
         // A lagging reader is safe on one shard, but individual older cuts
         // need a shared transaction frontier before they can be combined.
-        if (self.read_revision < self.target_revision) return error.IndexRebuilding;
+        if (self.read_revision < self.target_revision and opts.frontier == null) return error.IndexRebuilding;
     }
 };
 
@@ -156,6 +196,14 @@ pub fn acquireRouted(comptime Pin: type, alloc: std.mem.Allocator, participants:
     return acquireChecked(Pin, alloc, participants, opts);
 }
 
+fn releaseFences(fences: []Fence, held: *usize) void {
+    while (held.* > 0) {
+        held.* -= 1;
+        const fence = fences[held.*];
+        fence.release_fn(fence.ptr);
+    }
+}
+
 fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
     const readers = try alloc.alloc(Reader(Pin), participants.len);
     errdefer alloc.free(readers);
@@ -164,11 +212,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     const fences = try alloc.alloc(Fence, participants.len);
     defer alloc.free(fences);
     var held: usize = 0;
-    defer while (held > 0) {
-        held -= 1;
-        const fence = fences[held];
-        fence.release_fn(fence.ptr);
-    };
+    defer releaseFences(fences, &held);
     for (participants) |part| {
         try opts.check();
         try part.admit(part.ctx);
@@ -190,10 +234,15 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         try fence.validate_fn(fence.ptr);
     }
     try opts.check();
+    releaseFences(fences, &held);
+    if (opts.frontier) |frontier| try frontier.verify(readers);
+    try opts.check();
     return .{ .alloc = alloc, .readers = readers };
 }
 
 const Fixture = struct {
+    frontier: ?*Frontier = null,
+    changed: enum { none, missing, replaced, identity, bounds } = .none,
     admitted: usize = 0,
     held: usize = 0,
     pinned: usize = 0,
@@ -248,6 +297,15 @@ const Fixture = struct {
             try std.testing.expectEqual(2, state.held);
             const revision = owner.id * 123;
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
+            proof.publication = @splat(@intCast(owner.id));
+            proof.range_digest = @splat(@intCast(owner.id));
+            if (state.pinned == 0) switch (state.changed) {
+                .none => {},
+                .missing => proof.publication = null,
+                .replaced => proof.publication = @splat(42),
+                .bounds => proof.range_digest = @splat(42),
+                .identity => proof.identity_generation += 1,
+            };
             if (state.pinned == 1) switch (state.fault) {
                 .stale => proof.target_revision += 1,
                 .ahead => proof.read_revision += 1,
@@ -268,6 +326,7 @@ const Fixture = struct {
         var left: Owner = .{ .state = state, .id = 10 };
         var right: Owner = .{ .state = state, .id = 4 };
         var opts = options;
+        opts.frontier = state.frontier;
         opts.cancellation = .fromAtomic(&state.signal);
         var cohort = try acquire(Pin, alloc, &.{ left.participant("", "m"), right.participant("m", null) }, opts);
         defer cohort.deinit();
@@ -313,4 +372,28 @@ test "retained read client search cohort rejects incomplete and duplicate routes
     opts.deadline_ns = 0;
     try std.testing.expectError(error.Timeout, acquire(Fixture.Pin, std.testing.allocator, &.{left.participant("", null)}, opts));
     try std.testing.expectEqual(0, state.admitted);
+}
+
+test "retained read client search cohort binds lag to validated publications on every owner" {
+    const a = std.testing.allocator;
+    var frontier = Frontier{};
+    var state = Fixture{ .fault = .lost, .frontier = &frontier };
+    try std.testing.expectError(error.ReadUnavailable, state.run(a));
+    try std.testing.expect(frontier.last == null);
+    state = .{ .fault = .stale, .frontier = &frontier };
+    try std.testing.expectError(error.IndexRebuilding, state.run(a));
+    state = .{ .frontier = &frontier };
+    try state.run(a);
+    const expected = frontier.last.?;
+    // Change the current participant while its peer lags. Even identical
+    // local sequences cannot prove that a replacement coexisted with it.
+    for ([_]@FieldType(Fixture, "changed"){ .missing, .replaced, .identity, .bounds }) |change| {
+        state = .{ .fault = .stale, .frontier = &frontier, .changed = change };
+        try std.testing.expectError(error.IndexRebuilding, state.run(a));
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(0, state.pinned);
+        try std.testing.expectEqualSlices(u8, &expected, &frontier.last.?);
+    }
+    state = .{ .fault = .stale, .frontier = &frontier };
+    try state.run(a);
 }

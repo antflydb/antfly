@@ -297,6 +297,7 @@ fn verifyRankedReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeRes
     defer read.deinit();
     const expected_range = @TypeOf(read).rangeDigest("a", "z");
     if (!std.mem.eql(u8, &expected_range, &read.range_digest)) return error.UnexpectedRankedRange;
+    if (read.publication == null) return error.MissingRankedPublication;
     mark(out, "ranked_replace");
     try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"current\"}" }}, .sync_level = .full_index });
     mark(out, "ranked_score");

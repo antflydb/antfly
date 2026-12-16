@@ -5355,11 +5355,11 @@ pub fn parseRemoteSearchResultWithAuthority(alloc: std.mem.Allocator, scratch: s
 }
 /// A retained shard must prove its pinned cut in the scored response.
 /// Keep the ordinary remote decoder permissive for older peers.
-pub fn parsePinnedSearchResult(a: std.mem.Allocator, body: []const u8, revision: u64) !db_mod.types.SearchResult {
-    return parseRemoteSearchResultOwned(a, a, body, null, null, revision) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
+pub fn parsePinnedSearchResult(a: std.mem.Allocator, body: []const u8, revision: u64, target: u64) !db_mod.types.SearchResult {
+    return parseRemoteSearchResultOwned(a, a, body, null, null, .{ .revision = revision, .target = target }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
 }
 
-fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, authority_group: ?u64, document_allocator: ?std.mem.Allocator, pinned: ?u64) !db_mod.types.SearchResult {
+fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, authority_group: ?u64, document_allocator: ?std.mem.Allocator, pinned: ?struct { revision: u64, target: u64 }) !db_mod.types.SearchResult {
     var parser: RemoteSearchParser = .{
         .authority_group = authority_group,
         .source_workspace = .init(@import("antfly_platform").allocator.reclaimingScratch(scratch)),
@@ -5389,12 +5389,13 @@ fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Alloc
         result.hits = &.{};
         result.deinit();
     }
-    if (pinned) |revision| {
+    if (pinned) |expected| {
+        const revision = expected.revision;
         const observed = response.consistency orelse return error.InvalidRemoteResponse;
         const freshness = response.freshness orelse return error.InvalidRemoteResponse;
         if (response.status != 200 or response.@"error" != null or response.shard_reads != null or
             !std.mem.eql(u8, observed.mode, "published") or observed.read_revision != revision or
-            freshness.target_revision != revision or !freshness.caught_up) return error.InvalidRemoteResponse;
+            expected.target < revision or freshness.target_revision != expected.target or freshness.caught_up != (revision == expected.target)) return error.InvalidRemoteResponse;
         result.read_revision = observed.read_revision;
         result.target_revision = freshness.target_revision;
         if (observed.config) |config| result.read_projection = try std.json.Stringify.valueAlloc(alloc, config, .{});

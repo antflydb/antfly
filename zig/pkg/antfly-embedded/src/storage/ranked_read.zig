@@ -30,6 +30,7 @@ pub const Read = struct {
     schema_version: ?u32,
     identity_generation: u64,
     range_digest: [32]u8,
+    publication: ?[16]u8 = null,
 
     /// Bind both byte strings without exporting document keys in the RPC.
     pub fn rangeDigest(start: []const u8, end: []const u8) [32]u8 {
@@ -110,8 +111,8 @@ pub const Read = struct {
         if (input.schema_version != null and input.schema_version != schema) return error.SchemaVersionChanged;
         // An earlier local view needs a shared frontier certificate to
         // participate in a distributed cut. Never silently combine it.
-        if (owner.pin.revision() < target) return error.IndexRebuilding;
-        if (owner.pin.revision() != target or try db.statementFenceSequence(fence) != target) return error.CatalogGenerationChanged;
+        if (owner.pin.revision() < target and owner.pin.publicationId() == null) return error.IndexRebuilding;
+        if (owner.pin.revision() > target or try db.statementFenceSequence(fence) != target) return error.CatalogGenerationChanged;
         return .{
             .ptr = owner,
             .vtable = &.{ .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .release = Owner.release },
@@ -119,6 +120,7 @@ pub const Read = struct {
             .target_revision = target,
             .schema_version = schema,
             .identity_generation = owner.pin.identity(),
+            .publication = owner.pin.publicationId(),
             .range_digest = rangeDigest(owner.pin.owner_range.start, owner.pin.owner_range.end),
         };
     }

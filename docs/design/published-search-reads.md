@@ -68,7 +68,8 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [x] Certify catalog coverage across the full domain before ranked fanout. Both branches passed six focused cases. The routing regression checks adjacency, gaps, overlaps, empty intervals, missing owners, changed shard identity and deadline expiry.
 - [x] Exclude moved rows before ranking and aggregation. Exercise a transfer with both physical copies still present and hybrid readers retained across a range change on Lite and LSM.
 - [x] Compare the physical interval in every ranked pin with the catalog before collecting statistics. This runs on the reader set, independently of hit count. Check that a mismatched peer cannot start the response sink.
-- [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
+- [x] Exercise scoped in-process RPC, revocation, partial owner failure and certified replay lag with two real databases. Require the exact previously coordinated publications, including every named text component.
+- [ ] Verify authenticated network transport and owner replacement under sustained writes.
 
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
 
@@ -900,7 +901,7 @@ and collects frequencies from its own pinned index. The composed executor
 uses that component's statistics when ranking. A single field projection
 can describe the union only when all readers select that field.
 
-Admission still requires simultaneous primary and replay fences and a
+Initial admission requires simultaneous primary and replay fences and a
 fully caught-up reader per resident shard. Different local sequence
 numbers are expected. Independently choosing older shard generations
 could expose only part of a multi-shard change. Accepting lag requires
@@ -1588,7 +1589,7 @@ invalidates the whole cut. This check supplements the existing route,
 generation, schema and permission checks.
 
 Rebuild the physical engine and consumers together. The storage descriptor
-is 90 on main and 48 on v0.3.x. A peer that omits the new required field
+was 90 on main and 48 on v0.3.x for the range digest. A peer that omits the new required field
 cannot participate in a ranked read. The response format for public
 queries is unchanged.
 
@@ -1599,3 +1600,57 @@ The in-process peer regression changes the remote interval before
 delivery on both provisioned and hosted paths. Neither starts the sink
 on disagreement. Darwin reported duplicate sanitizer symbols at link
 time. Both clients completed with zero leaks.
+
+### Previously coordinated reads while replay lags
+
+- [x] Build the distributed, API kernel, storage adapter and storage engine
+  units with physical boundary validation on both lines (d71c18bc73 and
+  50da35cd54).
+- [x] Reproduce IndexRebuilding with one paused owner after an exact
+  coordinated read on each line. Confirm the old pair is still available.
+- [x] Bind the ordered set of native text publications to one table in
+  one shared routing generation. Check the observed and target revisions
+  independently at the remote response boundary.
+- [ ] Extend the proof to additional reader kinds and recover a compatible
+  frontier when only some members of a previously seen set remain available.
+
+Each text index starts with a random 128-bit seed. Under its existing cut
+mutex it assigns a new identifier only when installing an immutable
+reader. Reopening the owner, replacing the index or republishing the same
+sequence cannot intentionally reuse that identifier. Missing entropy
+disables this optimization. Named text lists include the identifiers of
+every component in order. Readers with additional unbound dependencies
+such as vectors or derived parent projections cannot supply this proof.
+
+When all owner fences overlap and each reader matches its own target,
+the coordinator can remember that exact set. After dropping the fences
+it hashes the ordered table, group, topology, schema, identity, range,
+read revision and publication identifiers with BLAKE3. Only the latest
+digest is held per table in the routing generation. No transaction,
+payload, reader or token is retained by the coordinator. Sessions borrow
+the digest from the generation and retirement frees it with the route.
+The physical storage descriptor is now 91 on main and 49 on v0.3.x.
+
+Only routes permitting stale reads may use the digest. Every request
+still acquires fresh leases and checks current policy, owner fences and
+the catalog cover. An advanced target changes freshness without changing
+the identity of an old publication. If any owner is behind, all members
+must match the same earlier digest. A changed member, cold route, missing
+identity or lack of a shared generation fails closed. This is deliberately
+conservative when a faster shard has already evicted the previous cut.
+No shard sequence is compared with a sequence from another shard.
+
+Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` in each
+Zig tree in sequence. The mixed owner case pauses replay after a range
+transfer and checks a sum of 107 while the receiver is one revision
+behind. Advancing just the donor must fail. After replay resumes, both
+owners report current reads and sum to 118.
+
+Both lines passed six ranked cases, including two named text components
+on a single owner at different replay positions. The lagging request
+returned the old sum of 5 and reported revision 1 with target 2. A
+separate mixed-owner check revalidated a revoked scope with old results
+still pinned. The retained suite passed 12 cases on main and 15 on
+v0.3.x, including rejection of a changed publication at the same
+revision, altered bounds, changed identity, missing proof and a failed
+second fence. The coordinator retained no leases on these paths.

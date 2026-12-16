@@ -11794,6 +11794,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .read_revision = native.read_revision,
                 .target_revision = native.target_revision,
                 .identity_generation = native.identity_generation,
+                .publication = native.publication,
                 .range_digest = native.range_digest,
                 .schema_version = native.schema_version,
             };
