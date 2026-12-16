@@ -36,6 +36,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/native_statistics.zig",
     "../../lib/tile/src/norm.zig",
     "../../lib/tile/src/parallel.zig",
+    "../../lib/tile/src/row_gemv.zig",
     "../../lib/tile/src/rows.zig",
     "../../lib/tile/src/scoring.zig",
     "../../lib/tile/src/source_template.zig",

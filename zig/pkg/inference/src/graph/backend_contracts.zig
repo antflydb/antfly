@@ -126,6 +126,7 @@ pub fn effectiveCudaA4bRequest(request: ?A4bInferenceRequest) A4bInferenceReques
 /// for every expert: the qualified resident lane, which decodes about ten
 /// times faster than the 2 GiB streamed floor.
 pub const metal_resident_a4b_memory_budget_mb: u32 = 16 * 1024;
+pub const metal_resident_a4b_kv_budget_mb: u32 = 512;
 pub const metal_resident_a4b_min_system_bytes: u64 = 32 * 1024 * 1024 * 1024;
 
 pub fn effectiveMetalA4bRequest(request: ?A4bInferenceRequest, system_memory_bytes: u64) ?A4bInferenceRequest {
@@ -133,6 +134,9 @@ pub fn effectiveMetalA4bRequest(request: ?A4bInferenceRequest, system_memory_byt
     if (effective.memory_budget_mb != 0 or effective.residency_mode == .streamed) return request;
     if (system_memory_bytes < metal_resident_a4b_min_system_bytes) return request;
     effective.memory_budget_mb = metal_resident_a4b_memory_budget_mb;
+    // Requests admit their own KV on top of the model's reservation, so keep
+    // the streamed envelope's reservation; a larger one shortens prompts.
+    if (effective.kv_budget_mb == 0) effective.kv_budget_mb = metal_resident_a4b_kv_budget_mb;
     return effective;
 }
 
@@ -146,6 +150,7 @@ test "Metal A4B requests without a budget get the resident envelope on large mac
     try std.testing.expectEqual(metal_resident_a4b_memory_budget_mb, effectiveMetalA4bRequest(.{ .residency_mode = .resident }, large).?.memory_budget_mb);
     const config = try buildA4bInferenceConfig(effectiveMetalA4bRequest(null, large).?, qualified_a4b_geometries[0]);
     try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
+    try std.testing.expectEqual(@as(u64, metal_resident_a4b_kv_budget_mb) * 1024 * 1024, config.kv_budget_bytes);
 }
 
 pub const A4bExpertGeometry = struct {

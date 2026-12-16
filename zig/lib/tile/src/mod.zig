@@ -41,4 +41,5 @@ pub const native_projection = @import("native_projection.zig");
 pub const native_audio = @import("native_audio.zig");
 pub const native_attention = @import("native_attention.zig");
 pub const decode_attention = @import("decode_attention.zig");
+pub const row_gemv = @import("row_gemv.zig");
 pub const native_sampling = @import("native_sampling.zig");

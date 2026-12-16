@@ -3534,6 +3534,12 @@ pub const PrefillSplitHeads = extern struct {
 pub extern fn antfly_metal_prefill_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
 pub extern fn antfly_metal_append_prefill_split_heads(runtime: *RawMetalDecodeRuntime, slot: usize, keys: *anyopaque, key_offset: usize, values: *anyopaque, value_offset: usize, total: usize, rows: usize, kv_heads: usize, width: usize, position_offset: usize, table: [*]const u32, blocks: usize, page: usize, heads: *const PrefillSplitHeads) c_int;
 extern fn antfly_metal_qkv_heads_available(runtime: ?*RawMetalDecodeRuntime) bool;
+extern fn antfly_metal_qkv_heads_geometry_supported(heads: u32, kv_heads: u32, width: u32, rotary_width: u32) bool;
+
+pub fn qkvHeadsGeometrySupported(heads: usize, kv_heads: usize, width: usize, rotary_width: usize) bool {
+    if (heads > std.math.maxInt(u32) or kv_heads > std.math.maxInt(u32) or width > std.math.maxInt(u32) or rotary_width > std.math.maxInt(u32)) return false;
+    return antfly_metal_qkv_heads_geometry_supported(@intCast(heads), @intCast(kv_heads), @intCast(width), @intCast(rotary_width));
+}
 extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32) c_int;
 
 pub fn antflyQkvHeadsAvailable(self: anytype) bool {
@@ -14670,9 +14676,9 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
         }
     }
 
-    // A4B shares E4B's measured 32-token floor; E2B retains its qualified 192
-    // floor. The production E4B 8Q/2KV shapes are covered by the matrix above.
-    for ([_]usize{ 31, 32, 33 }) |kv_tokens| {
+    // Sixteen-head A4B hands keys below 1024 to the shared decode attention;
+    // E4B keeps its measured 32-token floor and E2B its qualified 192.
+    for ([_]usize{ 1023, 1024, 1025 }) |kv_tokens| {
         var resolved: c_uint = 99;
         var split_count: c_uint = 99;
         var scratch_bytes: usize = 99;
@@ -14688,12 +14694,12 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
             &split_count,
             &scratch_bytes,
         );
-        if (kv_tokens < 32) {
+        if (kv_tokens < 1024) {
             try std.testing.expectEqual(@as(c_int, 0), rc);
             try std.testing.expectEqual(@as(c_uint, 0), split_count);
             try std.testing.expectEqual(@as(usize, 0), scratch_bytes);
         } else {
-            const expected_splits = (kv_tokens + 31) / 32;
+            const expected_splits: usize = @min((kv_tokens + 31) / 32, 32);
             try std.testing.expectEqual(@as(c_int, 1), rc);
             try std.testing.expectEqual(@as(c_uint, @backingInt(DecodeGqaSplitVariant.s32_k32_r256)), resolved);
             try std.testing.expectEqual(@as(c_uint, @intCast(expected_splits)), split_count);

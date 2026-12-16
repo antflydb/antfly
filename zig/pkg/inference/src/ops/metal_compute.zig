@@ -35773,12 +35773,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             result.k.deinit();
             result.v.deinit();
         };
-        const register_heads = layer.moe == null and request.global_head_dim != 0 and
-            !request.rope_consecutive_pairs and (head_dim == 256 or head_dim == 512) and
-            request.num_attention_heads == 8 and (layer.kv_heads == 1 or layer.kv_heads == 2) and
-            layer.rope_active_dim <= head_dim and use_layer_planned_block_scope and
+        // Split-half head norms with RoPE, one SIMD group per head, chosen by
+        // head geometry (validated against llama.cpp tokens).
+        const fused_head_shape = request.global_head_dim != 0 and !request.rope_consecutive_pairs and
+            metal_runtime.qkvHeadsGeometrySupported(request.num_attention_heads, layer.kv_heads, head_dim, layer.rope_active_dim) and
             metal_runtime.antflyQkvHeadsAvailable(self.provider_impl);
-        const fuse_heads = register_heads and !layer.shares_kv;
+        const register_heads = fused_head_shape and use_layer_planned_block_scope;
+        // Outside a planned layer the fused kernel needs plain K/V outputs.
+        const fuse_heads = fused_head_shape and !layer.shares_kv and
+            (use_layer_planned_block_scope or kv_suffix_dest == null) and
+            !getenvBool("ANTFLY_METAL_DISABLE_FUSED_QKV_HEADS");
         if (fuse_heads) {
             // Each logical op advances the graph plan once, including a clean pre-encode decline.
             for (0..3) |_| _ = attention_setup_plan.beforeNext();
