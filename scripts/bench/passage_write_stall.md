@@ -7578,3 +7578,20 @@ ingest thresholds. Age alone can request another checkpoint 30 seconds after
 the previous start. Structural row pressure, WAL thresholds and required
 checkpoints bypass that delay. Check the trigger distribution and applied
 sequence progress when comparing runs.
+
+### Scan rotation under contention
+
+Set `ANTFLY_EXPERIMENT_SCAN_ROTATION=1` to test FIFO rescheduling on pinned
+native flat and progressive tree scans. Every 16 leaves with a permit, the
+scanner checks for waiters. When contended it drops the permit and requests
+its original byte credit at the back of the queue. The view, search scratch,
+candidate heap and traversal order stay with the query. This does not preempt
+a single blocked leaf, an ordered prefetch, or reranking. Test phase admission
+separately. The option defaults off.
+
+Run `zig build antfly-cold-split-test` to exercise handoff, compatibility
+fallback, cancellation and growth. Compare control and rotation on the same
+pinned serving layout with identical schedules. Include the number of
+reservations, cumulative bandwidth queue time, end-to-end completion, skipped
+arrivals and replacement progress. A reduction in queue time alone can hide
+slower completion when more callers compete for cold storage.
