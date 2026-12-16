@@ -7102,6 +7102,34 @@ pub fn searchPublicQueryJson(
             search: db_mod.types.SearchResult,
             meta: query_api.QueryResponseMeta,
         };
+        // A standalone Lite read owns its primary and index identity.
+        // Stamping the latest identity before admission can disqualify a
+        // compatible earlier publication while replay is behind.
+        fn local(h: *Handle, request: *db_mod.types.SearchRequest) !?Result {
+            if (h.readable_lease_hook != null or h.owned_lite_backend == null) return null;
+            if (request.read_mode != null and request.read_mode != .published and request.read_mode != .at_least) return null;
+            if (request.relation_aggregations_json.len != 0) return null;
+            var probe = request.*;
+            if (probe.read_mode == null) probe.read_mode = .published;
+            try h.prepareSearchRequest(probe);
+            var captured = h.database().searchWithCapturedRequest(h.alloc, probe) catch |err| switch (err) {
+                error.UnsupportedQueryRequest => if (request.read_mode == null) return null else return err,
+                else => return err,
+            };
+            // A legacy reduction can rerun the query. Keep its entire
+            // lifecycle, including retries, under stamped admission.
+            if (captured.result.read_revision == null or
+                (probe.aggregations_json.len != 0 and captured.result.statement_aggregations.len == 0))
+            {
+                captured.result.deinit();
+                if (request.read_mode != null) return error.UnsupportedQueryRequest;
+                return null;
+            }
+            request.identity_read_generation = captured.request.identity_read_generation;
+            var meta: query_api.QueryResponseMeta = .{};
+            _ = meta.takeStatementAggregations(&captured.result);
+            return .{ .search = captured.result, .meta = meta };
+        }
         pub fn run(_: @This(), h: *Handle, req: db_mod.types.SearchRequest) !Result {
             var search = try h.database().*.search(h.alloc, req);
             errdefer search.deinit();
@@ -7111,7 +7139,8 @@ pub fn searchPublicQueryJson(
             return .{ .search = search, .meta = .{ .aggregation_results = aggregations } };
         }
     };
-    var result = runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err);
+    var result = (DbSearchQuery.local(handle, &owned.req) catch |err| return capi.mapError(err)) orelse
+        (runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err));
     defer result.search.deinit();
     defer result.meta.deinit(handle.alloc);
 
@@ -11110,6 +11139,77 @@ comptime {
 }
 
 pub const antfly_sources = @import("../source_owner_storage.zig");
+
+test "capi search json returns stamped identity generation and complete aggregates on Lite" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("capi-aggregation");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, tmp.path());
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/statement.aflite", .{tmp.path()}, 0);
+    defer a.free(path);
+    const options: capi.OpenOptions = .{ .storage_kind = capi.storage_kind_lite, .flags = capi.open_flag_no_sync };
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(path, &options, &handle));
+    defer antfly_db_close(handle);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_set_schema_json(handle, .fromSlice(
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    )));
+    var batch_out: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch_json(handle, .fromSlice(
+        \\{"inserts":{"a":{"body":"archive","n":2},"b":{"body":"archive","n":3},"c":{"body":"other","n":100}},"sync_level":"write"}
+    ), &batch_out));
+    defer freeRawBuffer(batch_out.ptr, batch_out.len);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_run_until_idle(handle));
+
+    inline for (.{ "", "\"consistency\":{\"mode\":\"published\"}," }) |prefix| {
+        const request = "{" ++ prefix ++
+            \\"full_text_search":{"match":{"field":"body","text":"archive"}},"limit":1,"aggregations":{"total":{"type":"sum","field":"n"}}}
+        ;
+        var out: capi.Buffer = .{};
+        const code = antfly_db_search_json(handle, .fromSlice(request), &out);
+        if (code != .ok) std.debug.print("Lite ranked search failed {s}\n", .{std.mem.span(antfly_last_error_detail())});
+        try std.testing.expectEqual(capi.ErrorCode.ok, code);
+        defer freeRawBuffer(out.ptr, out.len);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, out.ptr.?[0..out.len], .{});
+        defer parsed.deinit();
+        const response = parsed.value.object.get("responses").?.array.items[0].object;
+        const revision = response.get("consistency").?.object.get("read_revision").?.integer;
+        try std.testing.expectEqual(revision, response.get("freshness").?.object.get("target_revision").?.integer);
+        try std.testing.expect(response.get("freshness").?.object.get("caught_up").?.bool);
+        try std.testing.expectEqual(@as(usize, 1), response.get("hits").?.object.get("hits").?.array.items.len);
+        const value = response.get("aggregations").?.object.get("total").?.object.get("value").?;
+        try std.testing.expectEqual(@as(f64, 5), switch (value) {
+            .float => value.float,
+            .integer => @as(f64, @floatFromInt(value.integer)),
+            else => return error.InvalidAggregationValue,
+        });
+    }
+
+    // Hold one local handle through replay lag, so the C entry point
+    // cannot reopen the file and catch up before the assertion.
+    const guard = enterHandle(handle, .exclusive) orelse return error.InvalidHandle;
+    defer guard.leave();
+    const db = guard.handle.database();
+    try std.testing.expect(try db.executor.pauseWorker("full_text_index_v0"));
+    defer db.executor.resumeWorker("full_text_index_v0");
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":88}" }}, .sync_level = .write });
+    const request =
+        \\{"full_text_search":{"match":{"field":"body","text":"archive"}},"limit":1,"aggregations":{"total":{"type":"sum","field":"n"}}}
+    ;
+    var out: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, searchPublicQueryJson(guard.handle, "docs", .fromSlice(request), &out));
+    defer freeRawBuffer(out.ptr, out.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out.ptr.?[0..out.len], .{});
+    defer parsed.deinit();
+    const response = parsed.value.object.get("responses").?.array.items[0].object;
+    try std.testing.expect(!response.get("freshness").?.object.get("caught_up").?.bool);
+    const value = response.get("aggregations").?.object.get("total").?.object.get("value").?;
+    try std.testing.expectEqual(@as(f64, 5), switch (value) {
+        .float => value.float,
+        .integer => @as(f64, @floatFromInt(value.integer)),
+        else => return error.InvalidAggregationValue,
+    });
+}
 
 test "issue1015 concurrent Lite handles sustain primary writes and full-text catch-up" {
     const alloc = std.testing.allocator;

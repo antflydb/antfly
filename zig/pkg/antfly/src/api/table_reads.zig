@@ -2002,8 +2002,9 @@ const LocalQueryExecution = struct {
 // Ask the storage owner for a complete statement before taking the
 // legacy cross-request lease. Only unsupported implicit shapes may fall back.
 fn tryStatementAggregations(db: *db_mod.DB, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?LocalQueryExecution {
-    if (req.aggregations_json.len == 0 or (req.full_text == null and req.full_text_queries.len == 0) or
-        req.dense_queries.len > 1 or req.dense != null or req.profile or req.limit == 0) return null;
+    if (req.aggregations_json.len == 0 or (req.full_text == null and req.full_text_queries.len == 0 and req.dense_queries.len == 0 and req.dense == null) or
+        req.dense_queries.len > 1 or (req.dense != null and (req.full_text != null or req.full_text_queries.len != 0 or req.dense_queries.len != 0)) or req.profile or
+        (req.limit == 0 and (req.dense_queries.len != 0 or req.dense != null))) return null;
     if (req.read_mode != null and req.read_mode != .published and req.read_mode != .at_least) return null;
     var probe = req;
     if (probe.read_mode == null) probe.read_mode = .published;
@@ -33020,7 +33021,7 @@ fn implementationTests() type {
                 .{ .key = "c", .value = "{\"body\":\"other\",\"n\":100,\"_embeddings\":{\"vec\":[0,1]}}" },
             }, .sync_level = .full_index });
             var source = BoundTableReadSource.init("docs", 77, &database, raft_mod.read_gate.alreadyReadSafeBarrier());
-            var req = db_mod.types.SearchRequest{
+            const base = db_mod.types.SearchRequest{
                 .index_name = "text",
                 .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
                 .include_stored = true,
@@ -33030,10 +33031,28 @@ fn implementationTests() type {
                 \\{"total":{"type":"sum","field":"n"}}
                 ,
             };
-            for ([_]bool{ false, true }) |hybrid| {
-                if (hybrid) {
+            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false };
+            for ([_]Case{
+                .{ .text = true, .vector = false, .total = 5 },
+                .{ .text = true, .vector = false, .total = 5, .count_only = true },
+                .{ .text = true, .vector = true, .total = 105 },
+                .{ .text = false, .vector = true, .total = 100 },
+            }) |case| {
+                var req = base;
+                if (case.count_only) {
+                    req.count_only = true;
+                    req.limit = 0;
+                }
+                if (!case.text) {
+                    req.index_name = "vec";
+                    req.full_text = null;
+                    req.merge_config = null;
+                    req.include_stored = false;
+                    req.include_all_fields = false;
+                }
+                if (case.vector) {
                     req.dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }};
-                    req.merge_config = .{ .strategy = .rrf, .rank_constant = 60 };
+                    if (case.text) req.merge_config = .{ .strategy = .rrf, .rank_constant = 60 };
                 }
                 for ([_]bool{ false, true }) |explicit| {
                     req.read_mode = if (explicit) .published else null;
@@ -33044,12 +33063,12 @@ fn implementationTests() type {
                     const first = decoded.value.object.get("responses").?.array.items[0].object;
                     try std.testing.expect(first.get("consistency") != null);
                     const total = first.get("aggregations").?.object.get("total").?.object.get("value").?;
-                    try std.testing.expectEqual(@as(f64, if (hybrid) 105 else 5), switch (total) {
+                    try std.testing.expectEqual(case.total, switch (total) {
                         .float => total.float,
                         .integer => @as(f64, @floatFromInt(total.integer)),
                         else => return error.InvalidAggregationValue,
                     });
-                    try std.testing.expectEqual(@as(usize, 1), first.get("hits").?.object.get("hits").?.array.items.len);
+                    try std.testing.expectEqual(@as(usize, if (case.count_only) 0 else 1), first.get("hits").?.object.get("hits").?.array.items.len);
                 }
             }
         }
