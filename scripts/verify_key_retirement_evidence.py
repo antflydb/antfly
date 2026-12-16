@@ -47,6 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from recovery.archives import (
+    BackupReceiptIndex,
     archive_bindings,
     managed_table_inventory,
     match_archive_payload,
@@ -466,6 +467,7 @@ class FleetEvidence:
 
     def __init__(self, targets, *, manifest=False):
         self.resources = [] if manifest else None
+        self.receipts = BackupReceiptIndex() if manifest else None
         self.targets = (
             targets
             if isinstance(targets, RetirementTargets)
@@ -479,13 +481,15 @@ class FleetEvidence:
         self.snapshot_paths = set()
 
     def components(self, dependencies, *, digest, **resource):
-        self._observe(
+        row = self._observe(
             dependencies.components,
             resource,
             sha256=digest,
             directory_ciphers=sorted(dependencies.directory_ciphers),
             cipher_scope_complete=dependencies.cipher_scope_complete,
         )
+        if self.receipts is not None:
+            self.receipts.register(row)
 
     def provider(self, mode, references, **resource):
         components = []
@@ -522,10 +526,13 @@ class FleetEvidence:
                         component.manifest_record(), matched_retiring_keys=sorted(used)
                     )
                 )
+        row = None
         if rows is not None:
-            self.resources.append(dict(resource=resource, components=rows, **metadata))
+            row = dict(resource=resource, components=rows, **metadata)
+            self.resources.append(row)
         self.matches.extend((key, resource) for key in sorted(matches))
         self.unresolved.extend((key, resource) for key in sorted(unresolved - matches))
+        return row
 
 
 def raft_binding(copy):
@@ -1762,7 +1769,7 @@ def match_gcs_restore(pin, audit, copy, sources, now):
         or not GCS_KMS_KEY.fullmatch(report["kms_key_name"])
     ):
         raise ValueError("GCS recovery differs from audited generation")
-    return match_archive_payload(pin, report, copy)
+    return (*match_archive_payload(pin, report, copy), report)
 
 
 def match_s3_restore(pin, audit, copy, sources, now):
@@ -1819,7 +1826,7 @@ def match_s3_restore(pin, audit, copy, sources, now):
         raise ValueError("S3 restored archive differs from audited dependencies")
     if lite is not None:
         EnvelopeDependency.read(lite, "aflite", required=True)
-    return archive, lite, report["object_encryption"]
+    return archive, lite, report
 
 
 def match_s3_archives(entry, audit, scan, sources, result, now):
@@ -1832,7 +1839,10 @@ def match_s3_archives(entry, audit, scan, sources, result, now):
             errors.append("unexpected or duplicate S3 restore")
             continue
         try:
-            archive, lite, encryption = match_s3_restore(pin, audit, copy, sources, now)
+            archive, lite, receipt = match_s3_restore(pin, audit, copy, sources, now)
+            encryption = receipt["object_encryption"]
+            if scan.receipts is not None:
+                scan.receipts.verified_archive(pin, receipt)
             version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
             scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
             scan.envelope_bindings.extend(recovery_bindings(archive, lite))
@@ -1868,7 +1878,9 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             errors.append("unexpected or duplicate GCS restore")
             continue
         try:
-            archive, retained, lite = match_gcs_restore(pin, audit, copy, sources, now)
+            archive, retained, lite, receipt = match_gcs_restore(
+                pin, audit, copy, sources, now
+            )
             if lite is not None:
                 pinned = "key_dependency_version" in entry
                 EnvelopeDependency.read(archive, "afe", required=pinned)
@@ -1897,6 +1909,8 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             format=retained["format"],
         )
         digest = archive["sha256"]
+        if scan.receipts is not None:
+            scan.receipts.verified_archive(pin, receipt)
         scan.envelope_bindings.extend(
             archive_bindings(retained, retained["format"], local=True)
         )
@@ -2163,6 +2177,15 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
             or any(row[check] is not True for check in checks)
         ):
             raise ValueError("incomplete, stale or mismatched backup recovery")
+        scan = reports[row["scope_id"]][2]
+        if scan is not None and scan.receipts is not None:
+            scan.receipts.verified(
+                row["source"],
+                digest,
+                "backup_recovery",
+                recovery["sha256"],
+                row["recovered_at"],
+            )
     return {"status": "verified", "copy_count": len(copies)}
 
 
@@ -2365,6 +2388,11 @@ def reconcile(
                     clock(),
                     allow_empty="snapshot_recovery" in recoveries or bool(cloud),
                 )
+                if any(
+                    scan.receipts is not None and scan.receipts.pending
+                    for _, _, scan in reports.values()
+                ):
+                    raise ValueError("unverified backup manifest resources")
                 if cloud:
                     outcome.update(cloud, status="verified")
         except (OSError, ValueError, TypeError, KeyError) as error:

@@ -27,6 +27,7 @@ import pytest
 import backup_recovery_drill as recovery
 import verify_retained_backup_keys as local
 import verify_key_retirement_evidence as retirement
+from recovery.archives import BackupReceiptIndex
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     EnvelopeDependency,
@@ -35,6 +36,24 @@ from recovery.key_dependency import (
 )
 
 STREAM = "ab" * 16
+
+
+def test_manifest_receipts_require_one_match_by_location_and_digest():
+    index = BackupReceiptIndex()
+    source = {"ref": "daily"}
+    row = {"resource": dict(source, format="aflite"), "sha256": "ab" * 32}
+    index.register(row)
+    with pytest.raises(ValueError, match="duplicate backup manifest resource"):
+        index.register(row)
+    proof = ("backup_recovery", "ff" * 32, "2026-12-15T01:02:03Z")
+    for location, digest in (({"ref": "offline"}, row["sha256"]), (source, "cd" * 32)):
+        with pytest.raises(ValueError, match="differs from backup manifest resource"):
+            index.verified(location, digest, *proof)
+        assert "backup_recovery" not in row
+    index.verified(source, row["sha256"], *proof)
+    assert not index.pending
+    with pytest.raises(ValueError, match="differs from backup manifest resource"):
+        index.verified(source, row["sha256"], *proof)
 
 
 def envelope(**change):
@@ -397,6 +416,7 @@ def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
     by_ref = {r["resource"]["ref"]: r for r in resources}
     for row in json.loads(audit)["copies"]:
         resource = by_ref[row["ref"]]
+        assert "backup_recovery" not in resource
         assert resource["sha256"] == row["expected_sha256"]
         (component,) = resource["components"]
         assert component["key_reference"] == "test"

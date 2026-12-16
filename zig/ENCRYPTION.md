@@ -40,7 +40,9 @@ The [retirement target index](../scripts/recovery/retirement_targets.py)
 matches application references, Cloud Storage generations, Compute Engine
 copies and rolling voter recovery keys. It groups potential project aliases
 by resource path and version. Unresolved aliases prevent clearance.
-Use `matched_retiring_keys` to locate each affected component.
+Use `matched_retiring_keys` to locate each affected component. For verified
+backups the resource's `backup_recovery` links the pinned report digest and
+recovery time to the exact local reference, S3 version or GCS generation.
 The packaged CLI test collects a Lite file and an encrypted backup sharing
 a wrapping key and compares both envelope descriptors to the reconciled
 manifest. Keep the retirement verdict and recovery receipts with the

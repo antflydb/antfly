@@ -3220,6 +3220,58 @@ def test_complete_backup_receipts_cannot_cover_missing_voter_store(backup_plan):
     assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 2
 
 
+@pytest.mark.parametrize("fmt", ["afe", "aflite"])
+def test_manifest_tracks_each_verified_backup_receipt(backup_plan, tmp_path, fmt):
+    plan, reports, voters, report, _, publish, now = backup_plan
+    local = reports["local"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    if fmt == "aflite":
+        document = json.loads(inventory.read_bytes())
+        for copy in document["copies"] + local["copies"]:
+            if copy["ref"] in {"daily", "offline"}:
+                copy["format"] = fmt
+                if "path" in copy:
+                    copy["path"] = copy["ref"] + ".aflite"
+        inventory.write_text(json.dumps(document))
+        digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+        scope["inventory_sha256"] = local["inventory_sha256"] = digest
+        for voter in voters:
+            voter["inventory_sha256"] = digest
+        for receipt in report["copies"]:
+            if receipt["scope_id"] == "local":
+                receipt["inventory_sha256"] = digest
+
+    # Same digest and recovery report, distinct recovery events, reverse order.
+    report["copies"][1]["recovered_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    report["copies"].reverse()
+    path = publish()
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR, result
+    scopes = manifest_scopes(result)
+    for receipt in report["copies"]:
+        resources = scopes[receipt["scope_id"]]["resources"]
+        source = receipt["source"]
+        locator = {k: v for k, v in source.items() if k != "recovery_role_id"}
+        (copy,) = [r for r in resources if locator.items() <= r["resource"].items()]
+        assert copy["sha256"] == receipt["sha256"]
+        assert copy["backup_recovery"] == {
+            "method": "backup_recovery",
+            "report_sha256": plan["backup_recovery"]["sha256"],
+            "recovered_at": receipt["recovered_at"],
+        }
+    assert not any(
+        "backup_recovery" in row
+        for row in scopes["local"]["resources"]
+        if row["resource"]["format"] != fmt
+    )
+    # A duplicate cannot cover the other location even with identical bytes.
+    report["copies"][-1]["source"] = report["copies"][-2]["source"]
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+
+
 def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
     backup_plan, capsys
 ):
@@ -4924,6 +4976,14 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         gcs_archive_count=1,
         sha256=plan["backup_recovery"]["sha256"],
     )
+    resources = manifest_scopes(reconcile(dependency_manifest=True))["gcs"]["resources"]
+    (verified,) = [row for row in resources if "backup_recovery" in row]
+    assert verified["resource"]["generation"] == source["generation"]
+    assert verified["backup_recovery"] == {
+        "method": "gcs-restore",
+        "report_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        "recovered_at": restore["completed_at"],
+    }
     entry["key_dependency_version"] = 1
     assert reconcile()["status"] == evidence.UNVERIFIED
     archive = restore["archive"]
@@ -5447,6 +5507,14 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
     assert result["status"] == evidence.CLEAR, result
     outcome = result["fleet"]["backup_recovery"]
     assert outcome["copy_count"] == 0 and outcome["s3_archive_count"] == 1
+    resources = manifest_scopes(reconcile(dependency_manifest=True))["s3"]["resources"]
+    (verified,) = [row for row in resources if "backup_recovery" in row]
+    assert verified["resource"]["version_id"] == copy["version_id"]
+    assert verified["backup_recovery"] == {
+        "method": "s3-managed-restore",
+        "report_sha256": pin["report_sha256"],
+        "recovered_at": report["completed_at"],
+    }
     for key, value in [
         ("version", "different"),
         ("bucket_owner", "000000000000"),
@@ -6296,6 +6364,24 @@ def pinned_s3_versions(inventories, tmp_path):
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
     return plan, reports, receipts, verify
+
+
+def test_manifest_links_identical_s3_versions_by_location(pinned_s3_versions):
+    plan, _, receipts, verify = pinned_s3_versions
+    entry = next(s for s in plan["scopes"] if s["audit"] == evidence.S3)
+    result = verify()
+    rows = manifest_scopes(result)["s3"]["resources"]
+    copies = {
+        r["resource"]["version_id"]: r for r in rows if "version_id" in r["resource"]
+    }
+    assert len(copies) == 2
+    assert len({row["sha256"] for row in copies.values()}) == 1
+    for pin, receipt in zip(entry["archive_recoveries"], receipts, strict=True):
+        assert copies[pin["version_id"]]["backup_recovery"] == {
+            "method": "s3-restore",
+            "report_sha256": pin["report_sha256"],
+            "recovered_at": receipt["completed_at"],
+        }
 
 
 def test_s3_identical_versions_require_consistent_recovery_evidence(pinned_s3_versions):

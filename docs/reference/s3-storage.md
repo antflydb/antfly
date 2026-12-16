@@ -1067,6 +1067,18 @@ blocks retirement even when its inventory is complete.
   `directory_ciphers` lists aggregate suites without assigning them to
   individual keys. Component `recovery_checks` describe required backup
   checks. Consult the fleet recovery results for evidence they passed.
+- A resource with a verified backup receipt carries a `backup_recovery`
+  object. Match its `report_sha256` to the pinned report. For method
+  `backup_recovery`, find the observation by scope ID and local reference
+  or S3 object key and version. Its `recovered_at` is the observation time.
+  For `gcs-restore`, `s3-restore` and `s3-managed-restore`, match the
+  generation or version in the scope's archive recovery pins. The time is
+  the drill's completion time. On GCS the link is on the application
+  resource, alongside the archive digest. A temporary destination file
+  from a restore drill does not add a retained key dependency.
+  A missing link gives no evidence of recovery. Older inventory-only
+  plans can still list the resource without one. Identical ciphertext at
+  two locations requires a separate observation for each location.
 
 The manifest covers the plan's observed resources. A missing scope or
 unlisted copy cannot be ruled out from the manifest alone.
