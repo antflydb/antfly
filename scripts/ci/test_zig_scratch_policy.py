@@ -449,6 +449,26 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
+    def test_rotation_admission_and_replay_share_decoder_requirements(self):
+        root = ROOT / "antfly/src/metadata"
+        versions = {
+            t.value
+            for t in tokens((root / "topology_protocol.zig").read_text())
+            if t.value.startswith("managed_file_")
+            and "rotation" in t.value
+            and t.value.endswith("_version")
+        }
+        self.assertIn("managed_file_rotation_cutover_pq_version", versions)
+        source = (root / "managed_table_file.zig").read_text()
+        self.assertEqual(
+            Counter(operations(source, versions)),
+            Counter(("protocolVersion", name) for name in versions),
+        )
+        self.assertEqual(
+            Counter(operations(source, {"protocolVersion"})),
+            Counter({("rotationProtocolVersion", "protocolVersion"): 2}),
+        )
+
     def test_index_adapters_use_the_shared_signature_and_activation_policy(self):
         # Discover new adapters too. Family-specific payloads belong here,
         # direct ML-DSA operations and activation thresholds belong in metadata.

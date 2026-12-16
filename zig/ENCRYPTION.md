@@ -39,6 +39,9 @@ For a machine-readable inventory, pass `--dependency-manifest` to the
 [fleet verifier](../scripts/verify_key_retirement_evidence.py) with a
 version 3 or newer plan. The [manifest contract](../docs/reference/s3-storage.md#fleet-dependency-manifest)
 preserves distinct component roles before matching retirement targets.
+Use `dependency_manifest.key_index` to locate all copies and roles for
+each observed key reference and version. An unknown version has its own
+entry. Use the indices only with the manifest that supplied them.
 The [retirement target index](../scripts/recovery/retirement_targets.py)
 matches application references, Cloud Storage generations, Compute Engine
 copies and rolling voter recovery keys. It groups potential project aliases
@@ -124,10 +127,19 @@ inventory.
   receipts and signed native restore manifests advance on accepted evidence.
   Root enrollment alone leaves these requirements unchanged. Live admission,
   standby replay and Raft snapshot validation use the same descriptors.
+  Register the snapshot projection and every transition that can advance
+  the floor in [`FloorCapture`](pkg/antfly/src/metadata/storage/apply_store.zig).
+  The registry supplies full snapshot keys and incremental capture masks.
   The command journal and standby codec recognize the registry's canonical
   group keys. Each floor needs a matching named bit in the standby wire format.
   Replay and checkpoint restore reject a foreign group, an unexpected or
   missing marker, duplicate markers and mismatched marker bytes.
+
+Managed rotation admission and replay use
+[`RotationState.protocolVersion`](pkg/antfly/src/metadata/managed_table_file.zig).
+Replay also accounts for the retained predecessor's storage requirements.
+A countersigned cutover requires decoder 325 even before activation of the
+separate managed installation policy at version 338.
 
 Historical proof readers use
 [`Identity.confirmedIdentity`](pkg/antfly/src/metadata/store_root_enrollment.zig)

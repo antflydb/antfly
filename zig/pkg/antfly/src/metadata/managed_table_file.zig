@@ -880,6 +880,28 @@ pub const RotationState = struct {
         cancel_recovered: RotationCancellation,
     } = .none,
 
+    // Admission and replay must agree on the minimum rotation decoder.
+    // Recovery also needs to decode the retained predecessor. Root enrollment
+    // is a separate policy and may impose a newer minimum.
+    fn protocolVersion(state: *const RotationState, previous: ?*const RotationState) u16 {
+        const protocol = @import("topology_protocol.zig");
+        if (state.cancel_recovery_requested) return protocol.managed_file_rotation_cancel_recovery_version;
+        if (state.request.local_capture or (previous != null and previous.?.request.local_capture))
+            return protocol.managed_file_local_rotation_version;
+        if (state.request.wrapping_key_refs != null or (previous != null and previous.?.request.wrapping_key_refs != null))
+            return protocol.managed_file_received_rotation_version;
+        if (state.request.live or (previous != null and previous.?.request.live))
+            return protocol.managed_file_live_rotation_version;
+        if (state.request.previous_selected_sequence != null) return protocol.managed_file_successive_rotation_version;
+        if (state.request.confirm_selection or state.completion == .selected) return protocol.managed_file_rotation_selection_version;
+        if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
+        if (state.cutover) |*proof| return if (proof.hybrid != null)
+            protocol.managed_file_rotation_cutover_pq_version
+        else
+            protocol.managed_file_rotation_cutover_version;
+        return protocol.managed_file_rotation_version;
+    }
+
     fn requireHybridProofs(self: *const RotationState) !void {
         if (self.cutover) |proof| if (proof.hybrid == null) return error.Forbidden;
         switch (self.completion) {
@@ -957,39 +979,8 @@ pub const Command = union(enum) {
     }
 
     pub fn rotationProtocolVersion(self: Command) ?u16 {
-        const protocol = @import("topology_protocol.zig");
-        if (self == .request_rotation_cancel_recovery or self == .confirm_rotation_cancel_recovery)
-            return protocol.managed_file_rotation_cancel_recovery_version;
-        if (self.rotationState()) |state| {
-            if (state.request.local_capture) return protocol.managed_file_local_rotation_version;
-            if (state.request.wrapping_key_refs != null) return protocol.managed_file_received_rotation_version;
-            if (state.request.live) return protocol.managed_file_live_rotation_version;
-        }
-        return switch (self) {
-            .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.previous_selected_sequence != null)
-                protocol.managed_file_successive_rotation_version
-            else if (intent.rotation.confirm_selection)
-                protocol.managed_file_rotation_selection_version
-            else if (intent.rotation.resume_cutover)
-                protocol.managed_file_rotation_resumable_version
-            else
-                protocol.managed_file_rotation_version,
-            .commit_rotation => |commit| if (commit.intent.rotation.previous_selected_sequence != null)
-                protocol.managed_file_successive_rotation_version
-            else if (commit.intent.rotation.confirm_selection)
-                protocol.managed_file_rotation_selection_version
-            else if (commit.intent.rotation.resume_cutover)
-                protocol.managed_file_rotation_resumable_version
-            else if (commit.proof.hybrid != null)
-                protocol.managed_file_rotation_cutover_pq_version
-            else
-                protocol.managed_file_rotation_cutover_version,
-            .confirm_rotation_selection => |ack| if (ack.intent.rotation.previous_selected_sequence != null)
-                protocol.managed_file_successive_rotation_version
-            else
-                protocol.managed_file_rotation_selection_version,
-            else => null,
-        };
+        const state = self.rotationState() orelse return null;
+        return state.protocolVersion(null);
     }
 
     pub fn requiresAdmin(self: Command) bool {
@@ -1211,23 +1202,8 @@ pub const Entry = struct {
     }
 
     pub fn rotationProtocolVersion(self: Entry) ?u16 {
-        const state = self.rotation orelse return null;
-        const protocol = @import("topology_protocol.zig");
-        if (state.cancel_recovery_requested) return protocol.managed_file_rotation_cancel_recovery_version;
-        if (state.request.local_capture or (self.previous_selection != null and self.previous_selection.?.request.local_capture))
-            return protocol.managed_file_local_rotation_version;
-        if (state.request.wrapping_key_refs != null or (self.previous_selection != null and self.previous_selection.?.request.wrapping_key_refs != null))
-            return protocol.managed_file_received_rotation_version;
-        if (state.request.live or (self.previous_selection != null and self.previous_selection.?.request.live))
-            return protocol.managed_file_live_rotation_version;
-        if (state.request.previous_selected_sequence != null) return protocol.managed_file_successive_rotation_version;
-        if (state.request.confirm_selection) return protocol.managed_file_rotation_selection_version;
-        if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
-        if (state.cutover) |proof| return if (proof.hybrid != null)
-            protocol.managed_file_rotation_cutover_pq_version
-        else
-            protocol.managed_file_rotation_cutover_version;
-        return protocol.managed_file_rotation_version;
+        const state = if (self.rotation) |*value| value else return null;
+        return state.protocolVersion(if (self.previous_selection) |*prior| prior else null);
     }
 
     pub fn hasHybridInstallation(self: *const Entry) bool {
@@ -1597,6 +1573,24 @@ test "managed table file acknowledgment authenticates the physical owner and cur
                 .request = intent.rotation,
                 .cutover = try RotationCutover.sign(a, intent, reporter, owner_root),
             } };
+            const protocol = @import("topology_protocol.zig");
+            var first = intent;
+            first.rotation.live = false;
+            first.rotation.confirm_selection = false;
+            first.rotation.resume_cutover = false;
+            for ([_]bool{ false, true }) |countersigned| {
+                const proof = if (countersigned)
+                    try RotationCutover.signHybrid(a, first, reporter, generation, owner_root, &pq)
+                else
+                    try RotationCutover.sign(a, first, reporter, owner_root);
+                const commit: Command = .{ .commit_rotation = .{ .intent = first, .proof = proof } };
+                var replay: Entry = .{ .plan = cohort_plan, .installed = installation, .rotation = commit.rotationState() };
+                const minimum = if (countersigned) protocol.managed_file_rotation_cutover_pq_version else protocol.managed_file_rotation_cutover_version;
+                try std.testing.expectEqual(minimum, commit.rotationProtocolVersion().?);
+                try std.testing.expectEqual(minimum, replay.rotationProtocolVersion().?);
+                replay.previous_selection = .{ .request = intent.rotation };
+                try std.testing.expectEqual(protocol.managed_file_live_rotation_version, replay.rotationProtocolVersion().?);
+            }
             const classical = try std.json.Stringify.valueAlloc(scratch, entry, .{});
             if (installation.mldsa87 == null) {
                 _ = try validateStored(a, group, address, classical);
