@@ -8020,3 +8020,28 @@ Each hit validates the current reader and payload checksum and uses the
 request's source sequence and revision. A reclaimed slot or failed allocation
 falls back to the mapped file. This targets repeat access under pressure and
 does not reduce compulsory reads for new vectors.
+
+Two synthetic comparisons used Linux arm64 ReleaseFast runtime
+`eb24bc9f3e`, four CPUs, 2 GiB RAM, no swap and uncapped disk. Each pair
+used its own stopped preload. Use 65,536 rows per table, 131,072 inserts
+in batches of 128, 768 dimensions, two filtered searches per second,
+`--verify-replacement --require-row-scoring --profile-reads --recall-oracle --replacement-warm 1 --idle-seconds 1`.
+Use the protected configuration with trimming and source base filtering
+above, plus both profiling settings. Only EXACT_CACHE varies within each
+pair. The rows follow execution order.
+
+| Pair | Cache | Build arrivals | Search p95 / p99 ms | Write p95 ms | Inserts/s | Catch-up after last ack s | First document ms | Peak RSS MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| A | Off | 226 | 70.6 / 95.6 | 127.4 | 1,461 | 23.22 | 234 | 1,916 |
+| A | On | 96 | 15.6 / 38.2 | 55.9 | 2,832 | 1.65 | 114 | 1,903 |
+| B | On | 94 | 14.4 / 20.3 | 51.4 | 2,926 | 2.16 | 143 | 1,701 |
+| B | Off | 103 | 33.7 / 54.1 | 64.8 | 2,619 | 1.15 | 115 | 1,797 |
+
+The build windows differed in length. For the common first 96 requests in A
+and 94 in B, query indices and ordered ID digests matched exactly. Mapped
+requests fell from 2,103 to 1,029 in A and 2,269 to 1,186 in B. The 32
+serving-only queries matched 228/320 exhaustive neighbors in A and 206/320
+in B with either setting. All 519 build arrivals completed without skips
+or errors. Each process caught up before restart and each restart verified
+262,144 rows. The variation between controls and the longer catch-up with
+caching in B warrant a matched storage trial before changing defaults.
