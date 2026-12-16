@@ -4365,6 +4365,16 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn rowView(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?*NativePostingRows {
+        return self.readRows(posting_id, null);
+    }
+
+    fn cachedRows(self: *@This(), posting_id: u64) ?*NativePostingRows {
+        lockAtomic(&self.row_mu);
+        defer self.row_mu.unlock();
+        return self.row_views.get(posting_id);
+    }
+
+    fn readRows(self: *@This(), posting_id: u64, search: ?*HBCIndex) !?*NativePostingRows {
         // Unchanged leaves share the parent view. Any membership/state change
         // requires validation against this exact publication, even if the
         // scoring origin and quantized manifest did not change.
@@ -4372,15 +4382,22 @@ const ExperimentalPostingReadGeneration = struct {
             var changed = false;
             inline for (.{ vectorindex_posting_wal.RecordKind.base, .posting_state, .quantized_checkpoint }) |kind|
                 changed = changed or self.values.contains(experimentalPostingValueKey(posting_id, kind));
-            if (!changed) return parent.rowView(posting_id);
+            if (!changed) return parent.readRows(posting_id, search);
+        }
+        // A published view already proved membership and the allocation
+        // cursor against this immutable owner. Avoid probing mapped segments
+        // again, including when a later overlay inherits the same leaf.
+        if (self.cachedRows(posting_id)) |rows| return rows;
+        // Only cold scoring misses enter the storage queue. Mutation and
+        // checkpoint callers may already own admission. Never wait under
+        // row_mu, and recheck the cache after another reader gets ahead.
+        var permit: resource_manager_mod.StorageIo.Lease = .{};
+        defer permit.release();
+        if (search) |idx| {
+            permit = try resource_manager_mod.StorageIo.acquireFor(idx.resource_manager, resource_manager_mod.StorageIo.current, idx.runtimeIo());
+            if (permit.owner != null) if (self.cachedRows(posting_id)) |rows| return rows;
         }
         if (!try self.hasValue(0, .row_chunk)) return null;
-        lockAtomic(&self.row_mu);
-        if (self.row_views.get(posting_id)) |view| {
-            self.row_mu.unlock();
-            return view;
-        }
-        self.row_mu.unlock();
         var encoded = (try self.resolveValueAlloc(self.alloc, posting_id, .quantized_checkpoint)) orelse return null;
         defer encoded.deinit(self.alloc);
         if (!posting_rows.isManifest(encoded.bytes)) return null;
@@ -19179,8 +19196,9 @@ pub const HBCIndex = struct {
             }
         }
         if (try generation.leafScanViewDiagnosed(node_id, reason)) |view| return try self.nativeLeafScanView(view);
-        if (try generation.rowView(node_id)) |rows| {
-            if (scoring and immutable_generation != null) {
+        const scoring_snapshot = scoring and immutable_generation != null;
+        if (try generation.readRows(node_id, if (scoring_snapshot) self else null)) |rows| {
+            if (scoring_snapshot) {
                 if (try rows.hot.borrow(&rows.snapshot)) |resident| return resident;
             }
             return .{
@@ -34116,6 +34134,33 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             try std.testing.expect(!try pinned.retainedRowManifest(leaf, true));
             const old_count = old_rows.members.len;
             const old_serial = old_rows.snapshot.runs[0].chunk.serial;
+            {
+                // Expire only the storage permit. An inherited warm lookup
+                // must need none, while a shadowed leaf must queue before
+                // touching the mapped payload and cannot borrow its parent.
+                const overlay = try ExperimentalPostingReadGeneration.createOverlay(alloc, pinned, 65, pinned.wal_generation.load(.acquire), pinned.wal_committed_bytes.load(.acquire));
+                defer overlay.release();
+                const Io = resource_manager_mod.StorageIo;
+                const saved = Io.request;
+                const enabled = manager.storage_io.enabled;
+                manager.storage_io.enabled = true;
+                Io.request = .{ .deadline_ns = 0 };
+                defer {
+                    Io.request = saved;
+                    manager.storage_io.enabled = enabled;
+                }
+                try std.testing.expect((try overlay.readRows(leaf, &idx)).? == old_rows);
+                const manifest = try old_rows.snapshot.encode();
+                defer old_rows.snapshot.alloc.free(manifest);
+                try overlay.set(leaf, .quantized_checkpoint, manifest);
+                try std.testing.expectError(error.Canceled, overlay.readRows(leaf, &idx));
+                try std.testing.expect(overlay.cachedRows(leaf) == null);
+                Io.request = .{};
+                const fresh = (try overlay.readRows(leaf, &idx)).?;
+                try std.testing.expect(fresh != old_rows);
+                try std.testing.expectEqualSlices(u64, old_rows.members, fresh.members);
+                try std.testing.expectEqual(0, manager.storage_io.lanes[0].active);
+            }
             deleted[4] = old_rows.members[1];
             deleted[5] = old_rows.members[2];
             {
