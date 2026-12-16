@@ -297,6 +297,7 @@ pub const SegmentShared = struct {
     /// Set when the segment is replaced/removed from the live index. Runs
     /// once the last reference dies, after resources are deinited.
     retired_cleanup: ?RetiredSegmentCleanup = null,
+    retired_cleanup_id: u64 = 0,
 
     fn observeResidency(self: *SegmentShared, manager: ?*resource_manager_mod.ResourceManager) void {
         while (!self.residency_mutex.tryLock()) spinOrYield();
@@ -833,7 +834,7 @@ pub const SegmentEntry = struct {
         }
         if (@atomicRmw(u32, &self.shared.ref_count, .Sub, 1, .acq_rel) != 1) return;
         const alloc = self.shared.allocator;
-        const seg_id = self.id;
+        const seg_id = self.shared.retired_cleanup_id;
         const cleanup = self.shared.retired_cleanup;
         if (self.shared.physical_parent) |parent| {
             destroyShared(alloc, self.shared);
@@ -1041,6 +1042,10 @@ pub const ReplacementSegmentData = struct {
 pub const RetiredSegmentCleanup = struct {
     ptr: *anyopaque,
     delete: *const fn (ptr: *anyopaque, seg_id: u64) void,
+    /// Reservation precedes the durable commit. Each published slot
+    /// transfers to a final release, and an aborted plan returns its slots.
+    reserve: ?*const fn (*anyopaque, usize) anyerror!void = null,
+    cancel: ?*const fn (*anyopaque, usize) void = null,
     retain_context: ?*const fn (ptr: *anyopaque) void = null,
     release_context: ?*const fn (ptr: *anyopaque) void = null,
 
@@ -4177,6 +4182,7 @@ pub const IndexWriter = struct {
         writer: *IndexWriter,
         snapshot: *IndexSnapshot,
         retired: []SegmentEntry,
+        cleanup: ?RetiredSegmentCleanup,
         staging_alloc: Allocator,
         carried_count: usize,
         next_segment_id: u64,
@@ -4191,7 +4197,8 @@ pub const IndexWriter = struct {
             for (self.retired) |*seg| {
                 seg.data.madviseDiscardCleanPages();
                 std.debug.assert(seg.shared.retired_cleanup == null);
-                seg.shared.retired_cleanup = if (writer.retired_segment_cleanup) |cleanup| cleanup.retained() else null;
+                seg.shared.retired_cleanup = if (self.cleanup) |owner| owner.retained() else null;
+                seg.shared.retired_cleanup_id = seg.id;
             }
             if (self.retired.len > 0) self.staging_alloc.free(self.retired);
 
@@ -4205,6 +4212,7 @@ pub const IndexWriter = struct {
 
         pub fn abort(self: *PreparedSegmentReplacement) void {
             if (!self.active) return;
+            if (self.cleanup) |owner| if (owner.cancel) |cancel| cancel(owner.ptr, self.retired.len);
             const writer = self.writer;
             for (self.snapshot.segments[self.carried_count..]) |*seg| {
                 SegmentEntry.destroyShared(writer.alloc, seg.shared);
@@ -4744,7 +4752,7 @@ pub const IndexWriter = struct {
             .shared = shared,
         };
 
-        try self.rebuildSnapshot(new_segments, old.segments.len, &.{});
+        try self.rebuildSnapshot(new_segments, old.segments.len);
     }
 
     /// Rebuild and swap the index snapshot from a new segment list.
@@ -4753,18 +4761,10 @@ pub const IndexWriter = struct {
     /// `carried_count` entries carried over from the current snapshot: this
     /// function retains one segment reference per carried entry on success
     /// (brand-new entries arrive with their creation reference already owned
-    /// by the slice). `retired` stages entries being merged/removed away —
-    /// their reference stays with the old snapshot; this function only marks
-    /// their shared cells with the retired cleanup and frees the staging
-    /// slice. On error the caller still owns everything it staged.
-    fn rebuildSnapshot(self: *IndexWriter, new_segments: []SegmentEntry, carried_count: usize, retired: []SegmentEntry) !void {
+    /// by the slice). On error the caller still owns everything it staged.
+    fn rebuildSnapshot(self: *IndexWriter, new_segments: []SegmentEntry, carried_count: usize) !void {
         var global_field_lens = try self.buildGlobalFieldLens(new_segments);
         errdefer global_field_lens.deinit(self.alloc);
-        // Keep active mmap-backed segments warm once they are published. The
-        // cleanup path below still drops retired source pages before those old
-        // mappings are released.
-        for (retired) |*seg| seg.data.madviseDiscardCleanPages();
-
         const new_snap = try self.alloc.create(IndexSnapshot);
         new_snap.* = .{
             .alloc = self.alloc,
@@ -4783,18 +4783,7 @@ pub const IndexWriter = struct {
 
         const old = @atomicLoad(*IndexSnapshot, &self.current, .acquire);
 
-        // Commit point — nothing below can fail. Retain the carried
-        // segments for the new snapshot, and mark the retired segments'
-        // cells so the LAST snapshot referencing each runs its cleanup.
-        // Safe to write the cells without synchronization: the writer still
-        // holds a reference on `old`, so no releaseRef can be completing
-        // concurrently for segments old references.
         for (new_segments[0..carried_count]) |*seg| seg.retain();
-        for (retired) |*seg| {
-            std.debug.assert(seg.shared.retired_cleanup == null);
-            seg.shared.retired_cleanup = if (self.retired_segment_cleanup) |cleanup| cleanup.retained() else null;
-        }
-        if (retired.len > 0) self.alloc.free(retired);
 
         // Atomic swap so concurrent readers see a consistent pointer.
         self.publishSnapshot(new_snap);
@@ -5135,6 +5124,12 @@ pub const IndexWriter = struct {
             .bm25_bound_table_cache_mu = .unlocked,
             .bm25_bound_table_cache = .empty,
         };
+        errdefer self.alloc.destroy(new_snap);
+        const cleanup = if (retired.len == 0) null else self.retired_segment_cleanup;
+        if (cleanup) |owner| if (owner.reserve) |reserve| {
+            std.debug.assert(owner.cancel != null);
+            try reserve(owner.ptr, retired.len);
+        };
         replacement_readers_initialized = 0;
         cells_created = 0;
         var next_segment_id = self.next_segment_id;
@@ -5145,6 +5140,7 @@ pub const IndexWriter = struct {
             .writer = self,
             .snapshot = new_snap,
             .retired = retired,
+            .cleanup = cleanup,
             .staging_alloc = scratch_alloc,
             .carried_count = keep_count,
             .next_segment_id = next_segment_id,
