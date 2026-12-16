@@ -1814,6 +1814,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_api_table_writes_docid_tests = @import("linked_tests.zig").runPair(b, api_table_writes_docid_tests, write_implementation_tests);
     const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPair(b, api_table_reads_linked_tests, write_implementation_tests);
     b.step("antfly-api-table-read-test", "Run table-read routing and internal group contracts").dependOn(&run_api_table_reads_docid_tests.step);
+    const retained_snapshot_run = b.addRunArtifact(api_table_reads_linked_tests.executable);
+    @import("../../../build_support/antfly/test_support.zig").configureTestRun(retained_snapshot_run);
+    retained_snapshot_run.addArgs(&.{ "--test-filter", "retained read" });
+    b.step("antfly-api-retained-snapshot-test", "Verify retained read owner and transport lifetimes").dependOn(&retained_snapshot_run.step);
     const statement_capture_retry_run = b.addRunArtifact(api_table_reads_linked_tests.executable);
     @import("../../../build_support/antfly/test_support.zig").configureTestRun(statement_capture_retry_run);
     statement_capture_retry_run.addArgs(&.{ "--test-filter", "relational statement retries unavailable capture and releases fences before pages or deadline" });

@@ -82,6 +82,101 @@ pub const Owner = struct {
             self.alloc.destroy(self);
         }
     };
+    const Native = @import("antfly_local_sources").storage_statement_read_fence;
+    const Query = @import("antfly_local_sources").api_query_contract;
+    const Ranked = struct {
+        alloc: std.mem.Allocator,
+        budget: @import("antfly_local_sources").sql_memory_budget,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        table: []u8,
+        body: []u8,
+        query: Query.OwnedQueryRequest,
+        read: ?Native.RankedRead = null,
+
+        fn close(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.read) |read| read.deinit();
+            const a = self.budget.allocator();
+            self.query.deinit(a);
+            a.free(self.body);
+            a.free(self.table);
+            self.alloc.destroy(self);
+        }
+    };
+
+    pub const RankedRevision = struct {
+        schema_version: ?u32,
+        read_revision: u64,
+        target_revision: u64,
+        identity_generation: u64,
+    };
+
+    /// Parse before freezing any owner. Neither the HTTP body nor the
+    /// short capture's controls are borrowed by the delayed query.
+    pub fn prepareRanked(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, body: []const u8, deadline_ns: u64) !registry_mod.Token {
+        if (table.len == 0 or body.len == 0 or body.len > 4 << 20) return error.InvalidRetainedReadQuery;
+        const alloc = self.registry.alloc;
+        const value = try alloc.create(Ranked);
+        errdefer alloc.destroy(value);
+        value.* = .{ .alloc = alloc, .budget = .{ .backing = alloc, .limit = 16 << 20 }, .table = undefined, .body = undefined, .query = undefined };
+        const a = value.budget.allocator();
+        value.table = try a.dupe(u8, table);
+        errdefer a.free(value.table);
+        value.body = try a.dupe(u8, body);
+        errdefer a.free(value.body);
+        value.query = try Query.parseQueryRequestWithDeadline(a, null, value.table, value.body, deadline_ns);
+        errdefer value.query.deinit(a);
+        value.query.req.cancellation = CancellationToken.fromAtomic(&value.cancelled);
+        return self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = value, .kind = .ranked, .close = Ranked.close, .cancellation = &value.cancelled });
+    }
+
+    pub fn pinRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, capture_token: registry_mod.Token) !RankedRevision {
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        if (value.read != null) return error.RetainedReadSequenceMismatch;
+        var short = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
+        defer short.deinit();
+        const captured: *Capture = @ptrCast(@alignCast(short.resource.ptr));
+        try captured.fence.validate();
+        const read = try captured.fence.captureRanked(self.registry.alloc, .{ .table = value.table, .table_id = scope.table_id, .schema_version = if (scope.schema_version == 0) null else scope.schema_version, .request = value.query.req });
+        errdefer read.deinit();
+        if (scope.schema_version != 0 and read.schema_version != scope.schema_version) return error.SchemaVersionChanged;
+        if (read.read_revision != read.target_revision) return error.CatalogGenerationChanged;
+        try captured.fence.validate();
+        try short.validate(time.monotonicNs());
+        try lease.validate(time.monotonicNs());
+        value.read = read;
+        return .{ .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation };
+    }
+
+    pub fn rankedStats(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, component: usize) ![]u8 {
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        const field = try read.componentField(component);
+        const stats = try read.componentStats(a, component);
+        defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, stats);
+        const encoded = try std.json.Stringify.valueAlloc(a, .{ .field = field, .stats = stats }, .{});
+        errdefer a.free(encoded);
+        try lease.validate(time.monotonicNs());
+        return encoded;
+    }
+
+    pub fn rankedSearch(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, lists: []const Native.RankedRead.Stats) ![]u8 {
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        const read = value.read orelse return error.RetainedReadSequenceMismatch;
+        var page = try read.search(a, lists);
+        defer page.deinit();
+        var encoded = try Query.encodeQueryResponses(a, value.table, value.query.req, .{}, page);
+        errdefer encoded.deinit(a);
+        try lease.validate(time.monotonicNs());
+        return encoded.json;
+    }
+
     const GraphSnapshot = struct {
         alloc: std.mem.Allocator,
         cancelled: std.atomic.Value(bool) = .init(false),
@@ -335,6 +430,9 @@ fn consumerTests() type {
                 capture_token: CancellationToken = .none,
                 cursor_token: CancellationToken = .none,
                 captures_closed: usize = 0,
+                ranked_token: CancellationToken = .none,
+                ranked_closed: usize = 0,
+                revoke: ?struct { registry: *registry_mod.Registry, scope: registry_mod.Scope } = null,
                 snapshots_closed: usize = 0,
                 cursors_closed: usize = 0,
 
@@ -342,7 +440,36 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.capture_token = opts.cancellation.?;
                     try std.testing.expectEqual(self.capture_token.ptr, route.admission_cancellation.ptr);
-                    return .{ .ptr = self, .vtable = &.{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .release = release } };
+                    return .{ .ptr = self, .vtable = &.{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_ranked = captureRanked, .release = release } };
+                }
+                const Read = Owner.Native.RankedRead;
+
+                fn captureRanked(ptr: *anyopaque, _: std.mem.Allocator, input: Owner.Native.RankedInput) !Read {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqualStrings("rows", input.table);
+                    try std.testing.expectEqualStrings("needle", input.request.full_text.?.match.text);
+                    self.ranked_token = input.request.cancellation.?;
+                    try std.testing.expect(self.ranked_token.ptr != self.capture_token.ptr);
+                    return .{ .ptr = self, .vtable = &.{ .field = field, .stats = stats, .search = search, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .schema_version = input.schema_version };
+                }
+                fn field(_: *anyopaque, _: usize) !?[]const u8 {
+                    return "body";
+                }
+                fn stats(ptr: *anyopaque, _: std.mem.Allocator, _: usize) !Read.Stats {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try self.ranked_token.check();
+                    return &.{};
+                }
+                fn search(ptr: *anyopaque, a: std.mem.Allocator, _: []const Read.Stats) !types.SearchResult {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try self.ranked_token.check();
+                    // Simulate work already completing as the caller disconnects.
+                    if (self.revoke) |action| action.registry.disconnectScoped(action.scope, 2);
+                    return .{ .alloc = a, .hits = &.{}, .total_hits = 0, .read_revision = 6, .target_revision = 6, .read_projection = try a.dupe(u8, "{\"field\":\"body\"}") };
+                }
+                fn releaseRanked(ptr: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.ranked_closed += 1;
                 }
                 fn captureSnapshot(ptr: *anyopaque, _: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -385,12 +512,34 @@ fn consumerTests() type {
             const scope = registry_mod.Scope{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
             const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } };
             const deadline = time.monotonicNs() + 5 * std.time.ns_per_s;
+            const a = std.testing.allocator;
+            var body = "{\"full_text_search\":{\"match\":\"needle\",\"field\":\"body\"}}".*;
+            const ranked = try owner.prepareRanked(scope, 2, "rows", &body, deadline);
+            @memset(&body, 0);
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.rankedStats(scope, ranked, a, 0));
             const capture = (try owner.capture(scope, 1, route, "rows", deadline)).?;
+            const revision = try owner.pinRanked(scope, ranked, capture);
+            try std.testing.expectEqual(6, revision.read_revision);
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.pinRanked(scope, ranked, capture));
             try owner.validateCapture(scope, capture);
             const snapshot = try owner.captureSnapshot(scope, capture, 1, deadline);
             const cursor = try owner.open(scope, capture, 1, "", "", .{ .relational_query = .{ .fields = &.{} } }, deadline);
             try registry.close(capture, scope);
             try std.testing.expectEqual(1, fixture.captures_closed);
+            const encoded_stats = try owner.rankedStats(scope, ranked, a, 0);
+            defer a.free(encoded_stats);
+            try std.testing.expect(std.mem.indexOf(u8, encoded_stats, "body") != null);
+            const encoded_hits = try owner.rankedSearch(scope, ranked, a, &.{&.{}});
+            defer a.free(encoded_hits);
+            var revoked = scope;
+            revoked.authorization_revision += 1;
+            try std.testing.expectError(error.RetainedReadScopeChanged, owner.rankedSearch(revoked, ranked, a, &.{&.{}}));
+            try std.testing.expectError(error.InvalidRemoteResponse, @import("antfly_local_sources").api_local_query_contract.parsePinnedSearchResult(a, encoded_hits, 7));
+            fixture.revoke = .{ .registry = &registry, .scope = scope };
+            try std.testing.expectError(error.RetainedReadExpired, owner.rankedSearch(scope, ranked, a, &.{&.{}}));
+            fixture.revoke = null;
+            try std.testing.expectEqual(1, fixture.ranked_closed);
+            try std.testing.expectError(error.RetainedReadNotFound, owner.rankedStats(scope, ranked, a, 0));
             var wrong_scope = scope;
             wrong_scope.group_id += 1;
             try std.testing.expectError(error.RetainedReadScopeChanged, owner.openSnapshot(wrong_scope, snapshot, 1, "", "", .{ .relational_query = .{ .fields = &.{} } }, deadline));
@@ -406,6 +555,54 @@ fn consumerTests() type {
             registry.expire(deadline, 8);
             try std.testing.expectEqual(2, fixture.cursors_closed);
             try std.testing.expectError(error.RetainedReadNotFound, owner.next(std.testing.allocator, scope, cursor, 1, 10));
+
+            // Drive the same fixture through authenticated-transport framing.
+            // The HTTP response buffer is destroyed before the next phase.
+            const Peer = struct {
+                const http = @import("antfly_local_sources").common_http_http_common;
+                const rpc = @import("retained_read_rpc.zig");
+                local: Owner,
+                bound: registry_mod.Scope,
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    var packet = try std.json.parseFromSlice(rpc.Request, alloc, request.body, .{});
+                    defer packet.deinit();
+                    const bytes = try rpc.execute(alloc, self.local, self.bound, "rows", packet.value);
+                    errdefer alloc.free(bytes);
+                    const headers = try alloc.alloc(http.Header, 1);
+                    errdefer alloc.free(headers);
+                    const name = try alloc.dupe(u8, metadata.catalog_route_fence_ack_header);
+                    errdefer alloc.free(name);
+                    headers[0] = .{ .name = name, .value = try alloc.dupe(u8, metadata.catalog_route_fence_ack_value) };
+                    return .{ .status = 200, .body = bytes, .headers = headers };
+                }
+            };
+            var peer = Peer{ .local = owner, .bound = scope };
+            peer.local.source.route_fence = route;
+            peer.local.source.remote_statement_fences_safe = true;
+            const transport = Peer.http.RequestExecutor{ .ptr = &peer, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Peer.execute } };
+            const Client = @import("retained_read_client.zig").Client;
+            const payload = "{\"full_text_search\":{\"match\":\"needle\",\"field\":\"body\"}}";
+            {
+                var remote = try Client.Ranked.prepare(a, transport, "http://peer", "rows", route, 5, payload, time.monotonicNs() + 5 * std.time.ns_per_s, null);
+                defer remote.deinit();
+                {
+                    const fence = (try Client.capture(a, transport, "http://peer", "rows", route, 5, null)).?;
+                    defer fence.deinit();
+                    try remote.pin(fence);
+                    try fence.validate();
+                }
+                try std.testing.expectEqual(2, fixture.captures_closed);
+                var observed = try remote.component(a, 0);
+                defer observed.deinit();
+                try std.testing.expectEqualStrings("body", observed.value.field.?);
+                var result = try remote.search(a, &.{observed.value.stats});
+                defer result.deinit();
+                try std.testing.expectEqual(@as(?u64, 6), result.read_revision);
+                try std.testing.expectEqualStrings("{\"field\":\"body\"}", result.read_projection.?);
+                try std.testing.expectEqual(0, result.hits.len);
+            }
+            try std.testing.expectEqual(2, fixture.ranked_closed);
         }
 
         test "retained read owner expiry runtime joins maintenance before freeing registry" {

@@ -80,6 +80,83 @@ pub const Client = struct {
     /// Adapt a retained transport capture to a coordinator barrier. Keep
     /// storage stable until release. This only proves overlap, and does
     /// not authorize an unfenced remote search as a ranked pin.
+    pub const Ranked = struct {
+        const sc = @import("search_cohort.zig");
+        const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
+        pub const Component = struct { field: ?[]const u8, stats: Stats };
+        client: *Client,
+        proof: sc.Proof,
+        pinned: bool = false,
+        cancelled: ?@import("antfly_cancellation").CancellationToken = null,
+
+        pub fn deinit(self: *@This()) void {
+            Client.close(self.client);
+            self.* = undefined;
+        }
+
+        fn invoke(self: *@This(), a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
+            if (self.cancelled) |token| try token.check();
+            var response = try self.client.callAllocWithCancellation(a, request, self.cancelled);
+            errdefer response.deinit(a);
+            if (self.cancelled) |token| try token.check();
+            if (time.monotonicNs() >= self.client.deadline_ns) return error.DeadlineExceeded;
+            return response;
+        }
+
+        pub fn prepare(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !@This() {
+            const client = try Client.create(a, executor, base_uri, table, route, schema, deadline);
+            errdefer client.destroy();
+            errdefer client.cancelUnknown();
+            var value = @This(){ .client = client, .cancelled = cancellation, .proof = .{ .table_id = route.table_id, .group_id = route.route.group_id, .topology_epoch = route.topology_epoch, .schema_version = schema, .read_revision = 0, .target_revision = 0, .identity_generation = 0 } };
+            const ttl = @min(rpc.max_lease_ms, @max(1, (client.deadline_ns -| time.monotonicNs()) / std.time.ns_per_ms));
+            var response = try value.invoke(a, .{ .operation = .ranked_prepare, .schema_version = schema, .connection = client.connection, .lease_ms = @intCast(ttl), .ranked_body = body });
+            defer response.deinit(a);
+            var parsed = try std.json.parseFromSlice(rpc.Response, a, response.body, .{});
+            defer parsed.deinit();
+            client.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
+            return value;
+        }
+
+        pub fn pin(self: *@This(), fence: reads.StatementReadFence) !void {
+            if (self.pinned or fence.vtable.validate != &Client.validate) return error.RetainedReadSequenceMismatch;
+            const short: *Client = @ptrCast(@alignCast(fence.ptr));
+            const c = self.client;
+            if (!std.mem.eql(u8, c.uri, short.uri) or !std.mem.eql(u8, c.route, short.route) or c.schema_version != short.schema_version) return error.RetainedReadScopeChanged;
+            errdefer c.poisoned = true;
+            var response = try self.invoke(c.alloc, .{ .operation = .ranked_pin, .schema_version = c.schema_version, .token = c.token, .ranked_capture = short.token });
+            defer response.deinit(c.alloc);
+            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            defer parsed.deinit();
+            const revision = parsed.value.ranked_revision orelse return error.InvalidRetainedReadResponse;
+            if (revision.read_revision != revision.target_revision) return error.CatalogGenerationChanged;
+            if (c.schema_version != 0 and revision.schema_version != c.schema_version) return error.SchemaVersionChanged;
+            self.proof.schema_version = revision.schema_version;
+            self.proof.read_revision = revision.read_revision;
+            self.proof.target_revision = revision.target_revision;
+            self.proof.identity_generation = revision.identity_generation;
+            self.pinned = true;
+        }
+
+        pub fn component(self: *@This(), a: std.mem.Allocator, i: usize) !std.json.Parsed(Component) {
+            if (!self.pinned) return error.RetainedReadSequenceMismatch;
+            const c = self.client;
+            var response = try self.invoke(a, .{ .operation = .ranked_stats, .schema_version = c.schema_version, .token = c.token, .ranked_component = i });
+            defer response.deinit(a);
+            return std.json.parseFromSlice(Component, a, response.body, .{ .allocate = .alloc_always });
+        }
+
+        pub fn search(self: *@This(), a: std.mem.Allocator, lists: []const Stats) !types.SearchResult {
+            if (!self.pinned) return error.RetainedReadSequenceMismatch;
+            const c = self.client;
+            var response = try self.invoke(a, .{ .operation = .ranked_search, .schema_version = c.schema_version, .token = c.token, .ranked_lists = lists });
+            defer response.deinit(a);
+            var result = try @import("antfly_local_sources").api_local_query_contract.parsePinnedSearchResult(a, response.body, self.proof.read_revision);
+            errdefer result.deinit();
+            if (self.cancelled) |token| try token.check();
+            return result;
+        }
+    };
+
     pub fn captureSearchFence(storage: *reads.StatementReadFence, alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?@import("search_cohort.zig").Fence {
         storage.* = (try capture(alloc, executor, base_uri, table, route, schema_version, deadline_ns)) orelse return null;
         const Adapter = struct {
@@ -118,6 +195,10 @@ pub const Client = struct {
     }
 
     fn callAlloc(self: *Client, a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
+        return self.callAllocWithCancellation(a, request, null);
+    }
+    fn callAllocWithCancellation(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken) !http.HttpResponse {
+        var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
         if (self.poisoned and !cleanup) return error.RetainedReadRestartRequired;
         const now = time.monotonicNs();
@@ -134,7 +215,7 @@ pub const Client = struct {
         };
         // NEVER retry: capture/open may have allocated a capability; next may
         // already have advanced. Unknown handles are bounded by owner expiry.
-        var response = self.executor.execute(a, .{ .method = .POST, .uri = self.uri, .headers = &headers, .content_type = "application/json", .body = body, .timeout_ms = timeout, .max_response_bytes = rpc.max_response_bytes }) catch |err| {
+        var response = self.executor.execute(a, .{ .method = .POST, .uri = self.uri, .headers = &headers, .content_type = "application/json", .body = body, .timeout_ms = timeout, .cancellation = if (cancellation) |*value| value else null, .max_response_bytes = rpc.max_response_bytes }) catch |err| {
             self.poisoned = true;
             return err;
         };

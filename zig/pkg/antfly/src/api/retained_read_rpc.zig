@@ -68,7 +68,22 @@ pub fn errorStatus(err: anyerror) u16 {
 }
 
 pub const Request = struct {
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open },
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!(comptime std.mem.startsWith(u8, field, "ranked_")) or @field(self, field) != null) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search },
+    ranked_body: ?[]const u8 = null,
+    ranked_capture: ?registry.Token = null,
+    ranked_component: ?usize = null,
+    ranked_lists: ?[]const @FieldType(types.SearchRequest, "distributed_text_stats") = null,
     schema_version: u32,
     graph: ?@import("antfly_local_sources").storage_statement_read_fence.GraphInput = null,
     graph_body: []const u8 = "",
@@ -106,6 +121,18 @@ pub const WireRow = struct {
 const native_page = @import("retained_read_page.zig");
 
 pub const Response = struct {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!(comptime std.mem.startsWith(u8, field, "ranked_")) or @field(self, field) != null) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    ranked_revision: ?owner_mod.Owner.RankedRevision = null,
     range_proofs: []const @import("antfly_local_sources").storage_range_protection.Proof = &.{},
     token: ?registry.Token = null,
     busy: bool = false,
@@ -126,6 +153,10 @@ pub fn executeWithPageFormat(alloc: std.mem.Allocator, owner: owner_mod.Owner, s
     return executeWithCodec(alloc, owner, scope, table, input, if (native) .v1 else .json);
 }
 pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request, format: native_page.Format) ![]u8 {
+    if ((input.operation == .ranked_prepare) != (input.ranked_body != null) or
+        (input.operation == .ranked_pin) != (input.ranked_capture != null) or
+        (input.operation == .ranked_stats) != (input.ranked_component != null) or
+        (input.operation == .ranked_search) != (input.ranked_lists != null)) return error.InvalidRetainedReadQuery;
     if (input.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
     if (input.lease_ms == 0 or input.lease_ms > max_lease_ms) return error.InvalidRetainedReadLease;
     const deadline = time.monotonicNs() +| @as(u64, input.lease_ms) * std.time.ns_per_ms;
@@ -161,6 +192,23 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
             const token = try owner.captureSnapshot(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, deadline);
             errdefer owner.registry.close(token, scope) catch {};
             return encode(alloc, .{ .token = token });
+        },
+        .ranked_prepare => {
+            const token = try owner.prepareRanked(scope, input.connection, table, input.ranked_body.?, deadline);
+            errdefer owner.registry.close(token, scope) catch {};
+            return encode(alloc, .{ .token = token });
+        },
+        .ranked_pin => {
+            const revision = try owner.pinRanked(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_capture.?);
+            return encode(alloc, .{ .ranked_revision = revision });
+        },
+        .ranked_stats, .ranked_search => {
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = max_response_bytes };
+            return (if (input.ranked_component) |i| owner.rankedStats(scope, token, budget.allocator(), i) else owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?)) catch |err| {
+                if (budget.exhausted) return error.RetainedReadPageTooLarge;
+                return err;
+            };
         },
         .graph_snapshot => {
             const graph = input.graph orelse return error.InvalidRetainedReadQuery;
