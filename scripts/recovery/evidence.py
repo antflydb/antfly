@@ -36,3 +36,8 @@ def string_set(values):
     if len(result) != len(values):
         raise ValueError("duplicate list entry")
     return result
+
+
+def file_generation(info):
+    """Identify the file generation through verification, ignoring access time."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns

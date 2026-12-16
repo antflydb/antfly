@@ -56,6 +56,7 @@ from recovery.snapshots import (
     snapshot_identities,
     snapshot_inventory,
     snapshot_observation,
+    verify_mounted_files,
 )
 from recovery.rolling import (
     check_rolling_recovery,
@@ -431,6 +432,14 @@ def read_plan(raw, base):
             continue
         recovery = plan[name]
         fields = {"path", "sha256", extra}
+        if (
+            name == "snapshot_recovery"
+            and isinstance(recovery, dict)
+            and "verify_mounted_files" in recovery
+        ):
+            if recovery["verify_mounted_files"] is not True:
+                raise ValueError("mounted file verification must be explicitly enabled")
+            fields.add("verify_mounted_files")
         if name == "voter_recovery" and isinstance(recovery, dict):
             fields.update({"retained_directories", "rolling"} & recovery.keys())
         if (
@@ -2104,6 +2113,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
     }
     used = set()
     restored_copies = {}
+    mounted_keys = {}
     envelope_count = 0
     for row in rows:
         entry, audit, _ = reports[row["scope_id"]]
@@ -2138,6 +2148,10 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
             or stores.keys() != string_set(retained.get(local, []))
         ):
             raise ValueError("incomplete retained snapshot envelope coverage")
+        if recovery.get("verify_mounted_files"):
+            for ref, store in stores.items():
+                path = local_entry["inventory"].parent / scan.directory_paths[ref]
+                mounted_keys[path] = store["expected_sha256"]
         for provider_id in snapshot_identities(audit, row["source"]):
             restored_copies.setdefault(provider_id, []).append(local_audit["copies"])
         if scan.resources is not None:
@@ -2153,7 +2167,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
 
     for mounts in restored_copies.values():
         check_shared_contents(mounts)
-    check_mounts(
+    owners = check_mounts(
         (
             (scope, entry["scope"], scan.snapshot_paths)
             for scope, (entry, _, scan) in reports.items()
@@ -2161,11 +2175,14 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         ),
         used,
     )
-    return {
+    result = {
         "status": "verified",
         "copy_count": len(rows),
         "envelope_count": envelope_count,
     }
+    if recovery.get("verify_mounted_files"):
+        result["mounted_files"] = verify_mounted_files(owners, used, mounted_keys)
+    return result
 
 
 def match_artifact_recovery(recovery, raw, reports, now):

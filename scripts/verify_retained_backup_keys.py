@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from recovery.evidence import file_generation
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
     RAFT_SNAPSHOT_OWNER,
@@ -617,11 +618,6 @@ def inventory(raw):
         if "control_ref" in copy and copy["control_ref"] not in controls:
             raise ValueError(f"unknown index WAL control reference for {copy['ref']}")
     return copies
-
-
-def file_generation(info):
-    """Identify the file generation through verification, ignoring access time."""
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def native_report(command, timeout, *, request=None):

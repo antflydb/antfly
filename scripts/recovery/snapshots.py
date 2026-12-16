@@ -16,11 +16,14 @@
 
 """Provider-specific identities for fleet snapshot recovery."""
 
+import hashlib
+import os
+import stat
 from collections import Counter
 from itertools import chain
 from pathlib import Path
 
-from recovery.evidence import string_set
+from recovery.evidence import file_generation, string_set
 
 GCP_DISK = "gcp-disk-retirement"
 EBS = "ebs-retirement"
@@ -151,3 +154,89 @@ def check_mounts(local_scopes, restored):
                 path in directory_roots and parent in directory_roots
             ):
                 raise ValueError("overlapping restored audit paths")
+    return owners
+
+
+def verify_mounted_files(owners, restored, envelopes, *, max_entries=2**21):
+    """Verify quiescent local copies on one host, including unlisted children."""
+    pending = [
+        (path, owner)
+        for path, owner in owners.items()
+        if not any(parent in owners for parent in path.parents)
+    ]
+    if len(pending) > max_entries:
+        raise ValueError("mounted snapshot scan limit exceeded")
+    for path, _ in pending:
+        try:
+            resolved = path.resolve(strict=True)
+        except RuntimeError as error:
+            raise ValueError("invalid snapshot path") from error
+        if resolved != path:
+            raise ValueError("snapshot path must be physical")
+    observed = {}
+    identities = {}
+    links = Counter()
+    checked = 0
+    while pending:
+        path, scope = pending.pop()
+        if len(observed) >= max_entries:
+            raise ValueError("mounted snapshot scan limit exceeded")
+        info = path.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        if not directory and not stat.S_ISREG(info.st_mode):
+            raise ValueError("unexpected mounted snapshot member")
+        generation = observed[path] = file_generation(info)
+        identity = generation[:2]
+        previous = identities.get(identity)
+        if not info.st_ino or not info.st_nlink:
+            raise ValueError("unknown mounted snapshot identity")
+        if previous is not None:
+            # Never descend back into an already visited tree. A file
+            # visible twice through a bind mount has no extra hard link.
+            if directory:
+                raise ValueError("repeated mounted directory")
+            if previous != scope and (scope in restored or previous in restored):
+                raise ValueError("shared mounted snapshot identity")
+            if scope in restored and info.st_nlink == 1:
+                raise ValueError("repeated mounted file")
+        identities[identity] = scope
+        if directory:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if file_generation(os.fstat(fd)) != generation:
+                    raise ValueError("mounted directory changed before traversal")
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        if len(observed) + len(pending) >= max_entries:
+                            raise ValueError("mounted snapshot scan limit exceeded")
+                        pending.append((path / entry.name, scope))
+            finally:
+                os.close(fd)
+            continue
+        if scope not in restored:
+            continue
+        # Raft may hard-link snapshots within one restore. All names of
+        # each restored inode must be accounted for by that same restore.
+        if info.st_nlink > 1:
+            links.setdefault(identity, info.st_nlink)
+            links[identity] -= 1
+        if path.name == "directory.key":
+            if path not in envelopes:
+                raise ValueError("unlisted mounted directory key")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if (
+                    file_generation(os.fstat(fd)) != generation
+                    or hashlib.file_digest(stream, "sha256").hexdigest()
+                    != envelopes[path]
+                ):
+                    raise ValueError("mounted directory key differs from audit")
+            checked += 1
+    if any(links.values()):
+        raise ValueError("unaccounted hard link in mounted snapshot")
+    if checked != len(envelopes) or not owners.keys() <= observed.keys():
+        raise ValueError("incomplete mounted snapshot coverage")
+    for path, generation in observed.items():
+        if file_generation(path.lstat()) != generation:
+            raise ValueError("mounted snapshot changed during verification")
+    return {"checked_entries": len(observed), "verified_envelopes": checked}

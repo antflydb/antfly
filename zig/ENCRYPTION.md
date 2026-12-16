@@ -10613,15 +10613,18 @@ EBS snapshot and AWS Backup recovery point to a separate local retirement
 audit of the restored directory stores. The dependency manifest links each
 restored scope to the exact provider resource and recovery report digest.
 Compute Engine receipts pin the project, resource path, immutable ID and
-audited Cloud KMS name. Each
-restore must occur after the provider audit. The local audit precedes
+audited Cloud KMS name. Each restore must occur after the provider
+audit. The local audit precedes
 cold reopen and data verification. Independent restores of the same
 snapshot must agree across EBS and AWS Backup on every retained format,
 payload digest, separate envelope digest and copy count. Each restore
 requires independent paths for its directories, repositories, individual
 payloads and envelopes. A missing, reused or overlapping restore scope
-blocks clearance for all keys. Simulated fleet tests found
-an old wrapping key inside a restored directory despite current provider
+blocks clearance for all keys. On a single host with quiescent mounts,
+pin `snapshot_recovery.verify_mounted_files` to true to compare physical
+file identities, account for hard links, rehash restored directory keys
+and recheck filesystem generations. The default offline check uses only
+the inventory paths. Simulated fleet tests found an old wrapping key inside a restored directory despite current provider
 keys and successful reads from all three live voters. Real IAM, KMS and
 snapshot recovery drills remain deployment gates.
 [Snapshot recovery evidence](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)

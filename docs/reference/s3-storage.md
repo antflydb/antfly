@@ -982,9 +982,33 @@ clearance and preserves known key dependencies.
 Use disjoint paths for each restore, including repository roots, individually
 listed payloads and their envelopes. Resolve relative paths against the
 inventory directory and avoid parent traversal. A restored path cannot
-equal, contain or sit beneath a path in another local scope. These checks
-compare the supplied paths offline. The operator must verify physical mount
-identity and rule out aliases such as bind mounts and hard links.
+equal, contain or sit beneath a path in another local scope. By default the
+verifier compares paths offline. The operator must establish physical
+independence separately when the verifier cannot see the mounts.
+
+When all local inventories are accessible on one POSIX host, add
+`"verify_mounted_files": true` inside the trusted plan's `snapshot_recovery`
+object. Stop writers and keep the audited trees mounted and unchanged
+through verification. Use canonical absolute paths for coverage roots.
+Each local inventory's surviving files, envelopes and repository roots
+must also be accessible. Run the same fleet verifier against that plan.
+
+The verifier walks the local trees, including unlisted descendants, and
+compares device and inode numbers across scopes. It rejects symbolic links,
+special files, repeated directory identities, shared restore files and
+unaccounted hard links. Raft may retain multiple names for the same file
+inside one restore if the scan accounts for every link. The walk checks up
+to 2,097,152 files and directories in total. It rehashes each restored
+`directory.key`, requires an exact match to the audited envelope set and
+rechecks file generations before accepting the scan. Other payloads still
+require the independent local audit and recovery read.
+
+Check `fleet.snapshot_recovery.mounted_files` for `checked_entries` and
+`verified_envelopes`. A failed scan blocks retirement and withholds the
+dependency manifest. A successful scan establishes local filesystem
+identity only. The operator must still verify the provider volume,
+attachment and snapshot provenance, including any storage shared beneath
+the filesystem.
 
 Versions 6 and 7 require at least one snapshot or recovery point. If there are
 no local backup payloads or S3 versions, pin an empty `copies` array in

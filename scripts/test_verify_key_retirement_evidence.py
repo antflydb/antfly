@@ -6045,3 +6045,128 @@ def test_compute_restored_artifact_requires_its_own_mount(
     assert mounted["restored_from"]["scope_id"] == "compute"
     resource = next(r for r in mounted["resources"] if r["resource"]["ref"] == ref)
     assert resource["components"][0]["matched_retiring_keys"] == ["previous"]
+
+
+@pytest.fixture
+def mounted_plan(mixed_snapshots, tmp_path):
+    plan, reports, receipts, reconcile = mixed_snapshots
+    plan["snapshot_recovery"]["verify_mounted_files"] = True
+    entries = {s["id"]: s for s in plan["scopes"]}
+    # The same verifier process sees live and restored paths, even for
+    # copies whose original audits were performed by different workers.
+    for item in json.loads((tmp_path / entries["local"]["inventory"]).read_bytes())[
+        "copies"
+    ]:
+        path = tmp_path / item["path"]
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"live")
+    for row in receipts:
+        scope = row["local_scope_id"]
+        root = tmp_path / scope
+        root.mkdir()
+        content = scope.encode()
+        (root / "directory.key").write_bytes(content)
+        digest = hashlib.sha256(content).hexdigest()
+        entry = entries[scope]
+        audit = reports[scope]
+        inventory = tmp_path / entry["inventory"]
+        doc = json.loads(inventory.read_bytes())
+        doc["copies"][0]["sha256"] = audit["copies"][0]["expected_sha256"] = digest
+        raw = json.dumps(doc).encode()
+        inventory.write_bytes(raw)
+        pin = hashlib.sha256(raw).hexdigest()
+        entry["inventory_sha256"] = audit["inventory_sha256"] = row[
+            "local_inventory_sha256"
+        ] = pin
+    return plan, reconcile
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "external",
+        "other_restore",
+        "live",
+        "symlink",
+        "missing",
+        "changed",
+        "extra",
+        "missing_live",
+    ],
+)
+def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
+    _, reconcile = mounted_plan
+    root = tmp_path / "restored-compute-4"
+    key = root / "directory.key"
+    current = root / "current"
+    current.write_bytes(b"payload")
+    # Internal Raft links are legitimate when every link is accounted for.
+    (root / "retained").hardlink_to(current)
+    if fault == "external":
+        (tmp_path / "outside").hardlink_to(current)
+    elif fault == "other_restore":
+        (tmp_path / "restored-ebs" / "shared").hardlink_to(current)
+    elif fault == "live":
+        (tmp_path / "replica" / "shared").hardlink_to(current)
+    elif fault == "symlink":
+        (root / "alias").symlink_to(current)
+    elif fault == "missing":
+        key.unlink()
+    elif fault == "changed":
+        key.write_bytes(b"replacement")
+    elif fault == "extra":
+        (root / "nested").mkdir()
+        (root / "nested" / "directory.key").write_bytes(b"extra")
+    elif fault == "missing_live":
+        (tmp_path / "daily.afe").unlink()
+    result = reconcile()
+    outcome = result["fleet"]["snapshot_recovery"]
+    if fault:
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert all(
+            row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"]
+        )
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, outcome
+        assert outcome["mounted_files"]["verified_envelopes"] == 4
+        assert outcome["mounted_files"]["checked_entries"] == 20
+
+
+@pytest.mark.parametrize("value", [False, 1, "true", None])
+def test_snapshot_mount_plan_requires_strict_opt_in(mounted_plan, value):
+    plan, reconcile = mounted_plan
+    plan["snapshot_recovery"]["verify_mounted_files"] = value
+    with pytest.raises(ValueError, match="mounted file verification"):
+        reconcile()
+
+
+def test_mounted_snapshot_rechecks_generation_after_key_read(
+    mounted_plan, tmp_path, monkeypatch
+):
+    _, reconcile = mounted_plan
+    key = tmp_path / "restored-compute-4" / "directory.key"
+    read = hashlib.file_digest
+
+    def replace_after_read(stream, algorithm):
+        digest = read(stream, algorithm)
+        if digest.digest() == hashlib.sha256(key.parent.name.encode()).digest():
+            key.write_bytes(b"changed after hash")
+        return digest
+
+    monkeypatch.setattr(hashlib, "file_digest", replace_after_read)
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert (
+        "changed during verification" in result["fleet"]["snapshot_recovery"]["reason"]
+    )
+    assert "dependency_manifest" not in result
+
+
+def test_mounted_snapshot_bounds_directory_walk(tmp_path):
+    (tmp_path / "member").touch()
+    args = ({tmp_path: "restored"}, {"restored"}, {})
+    with pytest.raises(ValueError, match="scan limit"):
+        evidence.verify_mounted_files(*args, max_entries=1)
+    assert evidence.verify_mounted_files(*args, max_entries=2)["checked_entries"] == 2
