@@ -26,11 +26,9 @@ const EncodedPqSignature = detached.EncodedSignature;
 
 pub const route = "/internal/v1/replication-snapshot-attestation";
 pub const max_request_bytes = 4096;
-pub const pq_required_marker = "mldsa87";
-
-pub fn pqRequiredKey(buf: []u8, group: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:replication-bootstrap-mldsa87", .{group});
-}
+const proof_floor = @import("hybrid_proof.zig").GroupFloor.replication_bootstrap.descriptor();
+pub const pqRequiredKey = proof_floor.key;
+pub const pq_required_marker = proof_floor.marker;
 
 pub fn hasHybridProof(command: anytype) bool {
     if (command.initialization) |initialization| {

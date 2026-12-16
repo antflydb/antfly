@@ -17,7 +17,7 @@
 const std = @import("std");
 const capture_mod = @import("antfly_local_sources").storage_txn_mutation_capture;
 const root_enrollment = @import("../../metadata/store_root_enrollment.zig");
-const replication_attest = @import("../../metadata/replication_initialization_attestation.zig");
+const GroupFloor = @import("../../metadata/hybrid_proof.zig").GroupFloor;
 pub const prefix = "\x00\x00__metadata__:standalone_ha:";
 pub const source_key = prefix ++ "source";
 pub const sequence_key = prefix ++ "sequence";
@@ -36,6 +36,36 @@ pub const ProofPolicies = packed struct(u5) {
     initial_child: bool = false,
     managed_checkpoint: bool = false,
     signed_manifest: bool = false,
+
+    /// A new group policy must have a named wire bit. The enum order is
+    /// independent of the historical packed order used by both codecs.
+    fn captureFloor(self: *ProofPolicies, group: u64, key: []const u8) !void {
+        const address = GroupFloor.address(key) orelse return;
+        if (address.group != group) return error.InvalidMetadataHAEffect;
+        switch (address.floor) {
+            inline else => |floor| @field(self, @tagName(floor)) = true,
+        }
+    }
+
+    pub fn observeFloor(self: ProofPolicies, seen: *ProofPolicies, group: u64, row: Row, comptime invalid: anyerror) !void {
+        const address = GroupFloor.address(row.key) orelse return;
+        if (address.group != group) return invalid;
+        switch (address.floor) {
+            inline else => |floor| {
+                const name = @tagName(floor);
+                if (!@field(self, name) or @field(seen, name)) return invalid;
+                if (!std.mem.eql(u8, row.value orelse return invalid, floor.descriptor().marker)) return invalid;
+                @field(seen, name) = true;
+            },
+        }
+    }
+
+    pub fn sameFloors(self: ProofPolicies, seen: ProofPolicies) bool {
+        inline for (comptime std.meta.tags(GroupFloor).*) |floor| {
+            if (@field(self, @tagName(floor)) != @field(seen, @tagName(floor))) return false;
+        }
+        return true;
+    }
 
     const effects = [_]*const [4]u8{
         legacy_magic, native_restore_pq_magic, "AFMQ", "AFMR", "AFMT", "AFMU", "AFMV", "AFMW",
@@ -81,6 +111,40 @@ test "metadata HA proof policy wire combinations" {
     try std.testing.expectError(error.InvalidMetadataHACheckpoint, ProofPolicies.fromCheckpoint("AFMCHK33"));
 }
 
+test "metadata HA proof policy binds every group marker to its historical wire bit" {
+    const testing = std.testing;
+    inline for (comptime std.meta.tags(GroupFloor).*) |floor| {
+        const policy = comptime floor.descriptor();
+        const wire = switch (floor) {
+            .replication_bootstrap => .{ ":replication-bootstrap-mldsa87", "mldsa87", "AFMQ", "AFMCHK03" },
+            .initial_child => .{ ":initial-child-mldsa87", "mldsa87", "AFMT", "AFMCHK05" },
+            .signed_manifest => .{ ":native-restore-manifest-required", "v1", "AFR0", "AFMCHK17" },
+        };
+        var buf: [96]u8 = undefined;
+        const key = try policy.key(&buf, 0xabcd);
+        try testing.expectEqualStrings("metadata:000000000000abcd" ++ wire[0], key);
+        try testing.expectEqualStrings(wire[1], policy.marker);
+        var flags: ProofPolicies = .{};
+        try testing.expectError(error.InvalidMetadataHAEffect, flags.captureFloor(7, key));
+        try flags.captureFloor(0xabcd, key);
+        try testing.expectEqualStrings(wire[2], flags.effectMagic());
+        try testing.expectEqualStrings(wire[3], flags.checkpointMagic());
+        const row = Row{ .key = key, .value = policy.marker };
+        inline for (.{ error.InvalidMetadataHAEffect, error.InvalidMetadataHACheckpoint }) |invalid| {
+            var seen: ProofPolicies = .{};
+            const empty: ProofPolicies = .{};
+            try testing.expectError(invalid, empty.observeFloor(&seen, 0xabcd, row, invalid));
+            try testing.expectError(invalid, flags.observeFloor(&seen, 7, row, invalid));
+            try testing.expectError(invalid, flags.observeFloor(&seen, 0xabcd, .{ .key = key, .value = null }, invalid));
+            try testing.expectError(invalid, flags.observeFloor(&seen, 0xabcd, .{ .key = key, .value = "other" }, invalid));
+            try testing.expect(!flags.sameFloors(seen));
+            try flags.observeFloor(&seen, 0xabcd, row, invalid);
+            try testing.expect(flags.sameFloors(seen));
+            try testing.expectError(invalid, flags.observeFloor(&seen, 0xabcd, row, invalid));
+        }
+    }
+}
+
 pub const Header = struct {
     source: [16]u8,
     sequence: u64,
@@ -112,19 +176,11 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     var iterator = capture.keys.keyIterator();
     var index: usize = 0;
     var policies: ProofPolicies = .{};
-    var manifest_buf: [96]u8 = undefined;
-    const manifest_policy = try @import("../../api/restore_job_inputs.zig").nativeManifestRequiredKey(&manifest_buf, header.group_id);
-    var child_buf: [96]u8 = undefined;
-    const child_policy = try @import("../../metadata/initial_child_root_attestation.zig").pqRequiredKey(&child_buf, header.group_id);
-    var key_buf: [96]u8 = undefined;
-    const replication_policy = try replication_attest.pqRequiredKey(&key_buf, header.group_id);
     while (iterator.next()) |key| {
         if (@import("../../metadata/managed_table_file.zig").isWorkKey(key.*)) continue;
         policies.native_restore = policies.native_restore or root_enrollment.nativeRestorePqRequiredParent(header.group_id, key.*) != null;
         policies.managed_checkpoint = policies.managed_checkpoint or @import("../../metadata/managed_checkpoint_rollout.zig").isRecordKey(key.*);
-        policies.signed_manifest = policies.signed_manifest or std.mem.eql(u8, key.*, manifest_policy);
-        policies.initial_child = policies.initial_child or std.mem.eql(u8, key.*, child_policy);
-        policies.replication_bootstrap = policies.replication_bootstrap or std.mem.eql(u8, key.*, replication_policy);
+        try policies.captureFloor(header.group_id, key.*);
         keys[index] = key.*;
         index += 1;
     }

@@ -5945,15 +5945,17 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
     var policy_buf: [96]u8 = undefined;
     const policy_key = try attest.pqRequiredKey(&policy_buf, group);
     const effect = effect: {
-        var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
-        defer capture.deinit();
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
-        txn.mutation_capture = &capture;
+        var journal = command_journal.Journal.init(alloc, &txn);
+        defer journal.deinit();
+        try journal.attach();
+        try std.testing.expectError(error.MetadataCommandMutationScope, journal.capture.touch("metadata:800000000000000g:replication-bootstrap-mldsa87"));
         try source.requireSubscriptionSignerTxn(&txn, group, hybrid);
         try txn.put(policy_key, attest.pq_required_marker);
-        const encoded = try ApplyStore.metadata_hot_standby.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
-        txn.mutation_capture = null;
+        try std.testing.expect(journal.originals.contains(policy_key));
+        try journal.accept();
+        const encoded = try ApplyStore.metadata_hot_standby.encode(a, &journal.capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
         try txn.commit();
         break :effect encoded;
     };
@@ -20949,8 +20951,6 @@ pub const ApplyStore = struct {
         const native_restore_prefix = try native_birth.VerifiedRestoreRange.prefix(&native_restore_buf, descriptor.group_id);
         const native_publication_prefix = try native_birth.Publication.prefix(&native_publication_buf, descriptor.group_id);
         var new_publication: ?native_birth.Publication = null;
-        var manifest_buf: [96]u8 = undefined;
-        const manifest_policy_key = try signed_manifest_floor.key(&manifest_buf, descriptor.group_id);
         var jobs_buf: [128]u8 = undefined;
         const jobs_prefix = try restoreJobPrefixForGroup(&jobs_buf, descriptor.group_id);
         var pending_root: StandbyEnrollment = .{};
@@ -20959,10 +20959,6 @@ pub const ApplyStore = struct {
         var rollout_buf: [96]u8 = undefined;
         const floor_prefix = try checkpoint_policy.keyPrefix(&floor_buf, descriptor.group_id);
         const rollout_prefix = try checkpoint_rollout.prefix(&rollout_buf, descriptor.group_id);
-        var child_key_buf: [96]u8 = undefined;
-        const child_policy_key = try initial_child_floor.key(&child_key_buf, descriptor.group_id);
-        var replication_key_buf: [96]u8 = undefined;
-        const replication_policy_key = try replication_bootstrap_floor.key(&replication_key_buf, descriptor.group_id);
         var proof_activation_buf: [160]u8 = undefined;
         const proof_activation_key = try topologyActivationKeyForGroup(&proof_activation_buf, descriptor.group_id);
         var sql_buf: [96]u8 = undefined;
@@ -21070,12 +21066,7 @@ pub const ApplyStore = struct {
                     seen_policies.native_restore = true;
                 }
             } else if (store_root_enrollment.recordParent(row.key) != null) return error.InvalidMetadataHAEffect;
-            if (std.mem.eql(u8, row.key, manifest_policy_key)) {
-                const marker = row.value orelse return error.InvalidMetadataHAEffect;
-                if (!decoder.header.policies.signed_manifest or !std.mem.eql(u8, marker, signed_manifest_floor.marker))
-                    return error.InvalidMetadataHAEffect;
-                seen_policies.signed_manifest = true;
-            } else if (restore_inputs.isNativeManifestRequiredKey(row.key)) return error.InvalidMetadataHAEffect;
+            try decoder.header.policies.observeFloor(&seen_policies, descriptor.group_id, row, error.InvalidMetadataHAEffect);
             if (isRestoreJobHeader(jobs_prefix, row.key)) {
                 if (row.value) |job| {
                     self.validateStandbyNativeJob(&txn, descriptor.group_id, row.key, job, decoder.header.policies.signed_manifest) catch |err| switch (err) {
@@ -21083,18 +21074,6 @@ pub const ApplyStore = struct {
                         else => return error.InvalidMetadataHAEffect,
                     };
                 }
-            }
-            if (std.mem.eql(u8, row.key, replication_policy_key)) {
-                const marker = row.value orelse return error.InvalidMetadataHAEffect;
-                if (!decoder.header.policies.replication_bootstrap or !std.mem.eql(u8, marker, replication_bootstrap_floor.marker))
-                    return error.InvalidMetadataHAEffect;
-                seen_policies.replication_bootstrap = true;
-            }
-            if (std.mem.eql(u8, row.key, child_policy_key)) {
-                const marker = row.value orelse return error.InvalidMetadataHAEffect;
-                if (!decoder.header.policies.initial_child or !std.mem.eql(u8, marker, initial_child_floor.marker))
-                    return error.InvalidMetadataHAEffect;
-                seen_policies.initial_child = true;
             }
             if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
                 std.mem.startsWith(u8, row.key, try managed_cohort.prefix(&cohort_key, descriptor.group_id)) or
@@ -21133,11 +21112,11 @@ pub const ApplyStore = struct {
                 else => return error.InvalidMetadataHAEffect,
             };
         }
-        if (!std.meta.eql(seen_policies, decoder.header.policies) or
-            (seen_policies.signed_manifest and !try self.nativeRestoreManifestRequiredTxn(&txn, descriptor.group_id)) or
-            (seen_policies.replication_bootstrap and !try self.replicationBootstrapPqActiveTxn(&txn, descriptor.group_id)) or
-            (seen_policies.initial_child and !try self.initialChildMldsa87RequiredTxn(&txn, descriptor.group_id)))
-            return error.InvalidMetadataHAEffect;
+        if (!std.meta.eql(seen_policies, decoder.header.policies)) return error.InvalidMetadataHAEffect;
+        inline for (comptime std.meta.tags(GroupFloor).*) |floor| {
+            if (@field(seen_policies, @tagName(floor)) and !try self.groupFloorRequiredTxn(&txn, descriptor.group_id, floor))
+                return error.InvalidMetadataHAEffect;
+        }
         if (!relation_writer and try relationWriterEnabledTxn(&txn, descriptor.group_id) and publication == null)
             return error.InvalidCatalogRecord;
         if (relation_writer) {
@@ -21324,16 +21303,17 @@ pub const ApplyStore = struct {
     }
 
     fn hotStandbyProofPolicies(self: *ApplyStore, txn: *docstore.DocStore.Txn) !metadata_hot_standby.ProofPolicies {
-        return .{
+        var policies: metadata_hot_standby.ProofPolicies = .{
             .native_restore = try self.validateHotStandbyRootEnrollments(txn),
-            .signed_manifest = try self.nativeRestoreManifestRequiredTxn(txn, group_ids.main_metadata_group_id),
-            .replication_bootstrap = try self.replicationBootstrapPqActiveTxn(txn, group_ids.main_metadata_group_id),
-            .initial_child = try self.initialChildMldsa87RequiredTxn(txn, group_ids.main_metadata_group_id),
             .managed_checkpoint = self.validateStandbyCheckpointPolicies(txn, group_ids.main_metadata_group_id, true) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
                 else => return error.InvalidMetadataHACheckpoint,
             },
         };
+        inline for (comptime std.meta.tags(GroupFloor).*) |floor| {
+            @field(policies, @tagName(floor)) = try self.groupFloorRequiredTxn(txn, group_ids.main_metadata_group_id, floor);
+        }
+        return policies;
     }
 
     fn writeHotStandbyCheckpointTxn(self: *ApplyStore, io: std.Io, path: []const u8, txn: *docstore.DocStore.Txn) !metadata_hot_standby.CheckpointArtifact {
@@ -21374,12 +21354,7 @@ pub const ApplyStore = struct {
         var magic: [8]u8 = undefined;
         if (try file.readPositionalAll(io, &magic, 0) != 8) return error.InvalidMetadataHACheckpoint;
         const policies = try metadata_hot_standby.ProofPolicies.fromCheckpoint(&magic);
-        var manifest_buf: [96]u8 = undefined;
-        const manifest_key = try signed_manifest_floor.key(&manifest_buf, group_ids.main_metadata_group_id);
-        var child_buf: [96]u8 = undefined;
-        const child_key = try initial_child_floor.key(&child_buf, group_ids.main_metadata_group_id);
-        var policy_buf: [96]u8 = undefined;
-        const policy_key = try replication_bootstrap_floor.key(&policy_buf, group_ids.main_metadata_group_id);
+        var seen_floors: metadata_hot_standby.ProofPolicies = .{};
         var offset: u64 = 8;
         var previous: ?[]u8 = null;
         defer if (previous) |key| self.alloc.free(key);
@@ -21404,10 +21379,7 @@ pub const ApplyStore = struct {
                 if (!policies.native_restore and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
                     return error.InvalidMetadataHACheckpoint;
                 if (!policies.managed_checkpoint and checkpoint_rollout.isRecordKey(key)) return error.InvalidMetadataHACheckpoint;
-                if (restore_inputs.isNativeManifestRequiredKey(key) and (!policies.signed_manifest or !std.mem.eql(u8, key, manifest_key)))
-                    return error.InvalidMetadataHACheckpoint;
-                if (!policies.initial_child and std.mem.eql(u8, key, child_key)) return error.InvalidMetadataHACheckpoint;
-                if (!policies.replication_bootstrap and std.mem.eql(u8, key, policy_key)) return error.InvalidMetadataHACheckpoint;
+                try policies.observeFloor(&seen_floors, group_ids.main_metadata_group_id, .{ .key = key, .value = bytes[key_len..] }, error.InvalidMetadataHACheckpoint);
                 if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;
                 if (previous) |before| if (!std.mem.lessThan(u8, before, key)) return error.InvalidMetadataHACheckpoint;
                 const next_key = try self.alloc.dupe(u8, key);
@@ -21426,7 +21398,7 @@ pub const ApplyStore = struct {
             var read = try self.store.beginReadTxn();
             defer read.abort();
             try verifyRelationCheckpointTxn(self.alloc, &read);
-            if (!std.meta.eql(try self.hotStandbyProofPolicies(&read), policies)) return error.InvalidMetadataHACheckpoint;
+            if (!policies.sameFloors(seen_floors) or !std.meta.eql(try self.hotStandbyProofPolicies(&read), policies)) return error.InvalidMetadataHACheckpoint;
         }
         try self.store.sync(true);
     }
@@ -57067,10 +57039,6 @@ pub const ApplyStore = struct {
             return error.ExternalTransactionDecisionChanged;
         try self.requireSubscriptionSignerTxn(txn, group, proof);
         return .{ .source_point = snapshot.ready.source_point, .total_rows = snapshot.ready.total_rows, .capture_digest = snapshot.ready.capture.content_digest, .page_chain = snapshot.page_chain, .custody = .{ .purpose = held, .ready = snapshot.ready } };
-    }
-
-    fn replicationBootstrapPqActiveTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
-        return self.groupFloorRequiredTxn(txn, group, .replication_bootstrap);
     }
 
     fn requireSubscriptionSignerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, proof: @import("../replication_initialization_attestation.zig").Proof) !void {

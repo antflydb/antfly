@@ -117,6 +117,10 @@ inventory.
   receipts and signed native restore manifests advance on accepted evidence.
   Root enrollment alone leaves these requirements unchanged. Live admission,
   standby replay and Raft snapshot validation use the same descriptors.
+  The command journal and standby codec recognize the registry's canonical
+  group keys. Each floor needs a matching named bit in the standby wire format.
+  Replay and checkpoint restore reject a foreign group, an unexpected or
+  missing marker, duplicate markers and mismatched marker bytes.
 
 Historical proof readers use
 [`Identity.confirmedIdentity`](pkg/antfly/src/metadata/store_root_enrollment.zig)

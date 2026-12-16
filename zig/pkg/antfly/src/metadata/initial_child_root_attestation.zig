@@ -20,25 +20,9 @@ const std = @import("std");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 
 pub const Attestation = @import("owner_root_attestation.zig").Proof(.initial_child);
-pub const pq_required_marker = "mldsa87";
-const pq_key_prefix = "metadata:";
-const pq_key_suffix = ":initial-child-mldsa87";
-const group_hex_len = 16;
-
-pub fn pqRequiredKey(buf: []u8, group: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, pq_key_prefix ++ "{x:0>16}" ++ pq_key_suffix, .{group});
-}
-
-pub fn isPqRequiredKey(key: []const u8) bool {
-    if (key.len != pq_key_prefix.len + group_hex_len + pq_key_suffix.len or
-        !std.mem.startsWith(u8, key, pq_key_prefix) or
-        !std.mem.endsWith(u8, key, pq_key_suffix)) return false;
-    for (key[pq_key_prefix.len..][0..group_hex_len]) |digit| switch (digit) {
-        '0'...'9', 'a'...'f' => {},
-        else => return false,
-    };
-    return true;
-}
+const proof_floor = @import("hybrid_proof.zig").GroupFloor.initial_child.descriptor();
+pub const pqRequiredKey = proof_floor.key;
+pub const pq_required_marker = proof_floor.marker;
 
 test "initial child physical attestation binds logical receipt and replica generation" {
     const seed: [32]u8 = @splat(9);

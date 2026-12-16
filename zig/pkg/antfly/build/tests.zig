@@ -1030,7 +1030,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const alias_receipt_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = metadata_unit_baseline_mods[8],
-        .filters = &.{"standalone metadata HA preserves incremental jobs outbox recovery and full checkpoint authority"},
+        .filters = &.{ "standalone metadata HA preserves incremental jobs outbox recovery and full checkpoint authority", "metadata HA proof policy", "managed checkpoint proof floor survives standby replay", "CDC initialization metadata", "initial child ML-DSA policy survives Raft snapshots", "native restore manifest requirement survives snapshot recovery" },
     });
     b.step("antfly-index-alias-receipt-test", "Verify nonwaiting receipt reconciliation preserves durable publication authority")
         .dependOn(&b.addRunArtifact(alias_receipt_tests).step);

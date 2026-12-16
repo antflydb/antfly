@@ -112,15 +112,53 @@ pub const GroupFloor = enum {
         version: u16,
     };
 
-    pub fn descriptor(comptime self: GroupFloor) Descriptor {
-        const child = @import("initial_child_root_attestation.zig");
-        const replication = @import("replication_initialization_attestation.zig");
-        const restore = @import("../api/restore_job_inputs.zig");
+    const prefix = "metadata:";
+    const group_end = prefix.len + 16;
+
+    fn suffix(comptime self: GroupFloor) []const u8 {
         return switch (self) {
-            .replication_bootstrap => .{ .key = replication.pqRequiredKey, .marker = replication.pq_required_marker, .version = self.version() },
-            .initial_child => .{ .key = child.pqRequiredKey, .marker = child.pq_required_marker, .version = self.version() },
-            .signed_manifest => .{ .key = restore.nativeManifestRequiredKey, .marker = restore.native_manifest_required_marker, .version = self.version() },
+            .replication_bootstrap => ":replication-bootstrap-mldsa87",
+            .initial_child => ":initial-child-mldsa87",
+            .signed_manifest => ":native-restore-manifest-required",
         };
+    }
+
+    pub fn descriptor(comptime self: GroupFloor) Descriptor {
+        return .{
+            .key = struct {
+                fn format(buf: []u8, group: u64) ![]const u8 {
+                    return std.fmt.bufPrint(buf, prefix ++ "{x:0>16}" ++ self.suffix(), .{group});
+                }
+            }.format,
+            .marker = switch (self) {
+                .replication_bootstrap, .initial_child => "mldsa87",
+                .signed_manifest => "v1",
+            },
+            .version = self.version(),
+        };
+    }
+
+    pub const Address = struct { floor: GroupFloor, group: u64 };
+
+    /// Only parse the group for recognized floor keys. Most captured rows
+    /// belong to other projections and require no decoding or allocation.
+    pub fn address(key: []const u8) ?Address {
+        if (key.len <= group_end or !std.mem.startsWith(u8, key, prefix)) return null;
+        inline for (comptime std.meta.tags(GroupFloor).*) |floor| {
+            if (std.mem.eql(u8, key[group_end..], floor.suffix())) {
+                var group: u64 = 0;
+                for (key[prefix.len..group_end]) |c| {
+                    const digit = switch (c) {
+                        '0'...'9' => c - '0',
+                        'a'...'f' => c - 'a' + 10,
+                        else => return null,
+                    };
+                    group = (group << 4) | digit;
+                }
+                return .{ .floor = floor, .group = group };
+            }
+        }
+        return null;
     }
 
     pub const all = blk: {

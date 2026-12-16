@@ -395,7 +395,7 @@ class HybridProofPolicy(unittest.TestCase):
             "native_manifest_required_marker",
         }
         observed = []
-        for layer in ("metadata", "system_catalog"):
+        for layer in ("metadata", "system_catalog", "storage/hot_standby"):
             for path in (root / layer).rglob("*.zig"):
                 name = path.relative_to(root).as_posix()
                 if name == registry:
