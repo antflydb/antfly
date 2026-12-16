@@ -784,6 +784,28 @@ def test_automatically_split_initial_fk_child_keeps_references(
             timeout_s=180,
         ), cluster.debug_logs()
         cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+
+        def child_rows_match(*, present: bool) -> bool:
+            for voter in (0, 1):
+                for key in ("child:000", "child:063"):
+                    try:
+                        response = session.get(
+                            f"{cluster.data_api_urls[voter]}/tables/{child}/documents/{key}",
+                            params={"consistency": "read_index"},
+                            timeout=5,
+                        )
+                    except requests.RequestException:
+                        return False
+                    if present:
+                        if response.status_code != 200 or response.json() != rows[key]:
+                            return False
+                    elif response.status_code != 404:
+                        return False
+            return True
+
+        assert wait_until(lambda: child_rows_match(present=True), timeout_s=45), (
+            cluster.debug_logs()
+        )
         # This key addresses the new right range and must still enlist the
         # correct parent owner before it can publish a child.
         backups._assert_constraint_rejected(
@@ -798,21 +820,9 @@ def test_automatically_split_initial_fk_child_keeps_references(
             cluster, session, parent, deletes=("parent",), offline_data=(2,)
         )
 
-        def cascade_complete():
-            try:
-                return all(
-                    session.get(
-                        f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
-                        params={"consistency": "read_index"},
-                        timeout=5,
-                    ).status_code
-                    == 404
-                    for key in ("child:000", "child:063")
-                )
-            except requests.RequestException:
-                return False
-
-        assert wait_until(cascade_complete, timeout_s=45), cluster.debug_logs()
+        assert wait_until(lambda: child_rows_match(present=False), timeout_s=45), (
+            cluster.debug_logs()
+        )
 
 
 @backups._replication_backends(auth_enabled=True)
