@@ -252,6 +252,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .root_source_file = b.path("lib/quepaxa/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
     });
     const json_mod = b.addModule("antfly-json", .{
         .root_source_file = b.path("lib/json/src/mod.zig"),

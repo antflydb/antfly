@@ -359,6 +359,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
             .root_source_file = b.path("bench/consensus/" ++ suite[1]),
             .target = target,
             .optimize = optimize,
+            .strip = options.strip,
         });
         module.addImport("antfly", antfly_mod);
         module.addImport("raft_engine", raft_engine_mod);
