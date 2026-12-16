@@ -20989,6 +20989,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
                 .commit_identified_batch = commitIdentifiedBatch,
+                .commit_batch_with_context = commitBatchWithContext,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
                 .commit_transaction_with_fresh_id = commitTransactionWithFreshId,
@@ -23302,7 +23303,7 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, begin_timestamp, tables, sync_level, attempt, cancellation, null);
+        return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, begin_timestamp, tables, sync_level, attempt, .{ .cancellation = cancellation }, null);
     }
 
     /// A validation session plans against its private restore catalog. Physical
@@ -23322,13 +23323,13 @@ pub const ProvisionedTableWriteSource = struct {
         fn commit(ptr: *anyopaque, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const io = if (self.owner.backend_runtime) |runtime| runtime.io() else null;
-            return self.owner.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, cancellation, null);
+            return self.owner.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, .{ .cancellation = cancellation }, null);
         }
     };
 
     pub fn commitWithOwnedPrepare(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, scope: *const distributed_txn.OwnedPrepare) !?distributed_txn.CommitOutcome {
         const io = if (self.backend_runtime) |runtime| runtime.io() else null;
-        return self.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, scope.context.cancellation, scope);
+        return self.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, scope.context, scope);
     }
 
     fn commitTransactionInCatalog(
@@ -23340,7 +23341,7 @@ pub const ProvisionedTableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
         attempt: CommitAttempt,
-        cancellation: db_mod.types.CancellationToken,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
         owned_prepare: ?*const distributed_txn.OwnedPrepare,
     ) !?distributed_txn.CommitOutcome {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
@@ -23368,12 +23369,12 @@ pub const ProvisionedTableWriteSource = struct {
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
                 .completion = completion,
-                .completion_context = if (owned_prepare) |scope| scope.context else .{ .cancellation = cancellation },
+                .completion_context = context,
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,
                 .fanout_io = self.tableActivityIo(),
-                .post_commit_cancellation = cancellation,
+                .post_commit_cancellation = context.deadlineCancellation(),
             },
         );
     }
@@ -23394,9 +23395,20 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        return commitBatchWithContext(ptr, alloc, tables, sync_level, .{ .cancellation = cancellation });
+    }
+
+    fn commitBatchWithContext(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        return commitStatelessBatchWithRetries(self, commitProvisionedBatchOnce, alloc, tables, sync_level, cancellation);
+        if (context.batch_identity != null) return try self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, context);
+        return commitStatelessBatchWithRetries(self, commitProvisionedBatchOnce, alloc, tables, sync_level, context);
     }
 
     fn commitProvisionedBatchOnce(
@@ -23404,16 +23416,16 @@ pub const ProvisionedTableWriteSource = struct {
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
         _ = try @import("antfly_local_sources").api_distributed_txn_contract.transactionProducer(tables);
         for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
         const atomic_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
-        if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, cancellation)) |outcome| return outcome;
-        if (try self.commitSingleGroupBatch(alloc, tables, sync_level, cancellation)) |outcome| return outcome;
+        if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, context)) |outcome| return outcome;
+        if (try self.commitSingleGroupBatch(alloc, tables, sync_level, context)) |outcome| return outcome;
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return commitProvisionedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, cancellation) catch |err| {
+        return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context, null) catch |err| {
             if (err == error.CommitDecisionUnknown)
                 public_table_http.setLastAmbiguousBatchTxnId(distributed_txn.encodeTxnIdHex(txn_id));
             return err;
@@ -23451,10 +23463,11 @@ pub const ProvisionedTableWriteSource = struct {
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
         if (self.replicated_batcher != null)
-            return try self.commitSingleGroupTransactionViaReplicatedBatcher(alloc, tables, sync_level, cancellation);
+            return self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, context);
+        const cancellation = context.deadlineCancellation();
         // A forwarding facade does not own the activity fence for the local
         // writer. Leave it on the normal participant route until the hosted
         // path has an equivalent single-shard callback.
@@ -23554,16 +23567,6 @@ pub const ProvisionedTableWriteSource = struct {
         return .{ .committed = .{ .participant_count = 1 } };
     }
 
-    fn commitSingleGroupTransactionViaReplicatedBatcher(
-        self: *ProvisionedTableWriteSource,
-        alloc: std.mem.Allocator,
-        tables: []const distributed_txn.TableCommitRequest,
-        sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
-    ) !?distributed_txn.CommitOutcome {
-        return self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, null);
-    }
-
     fn commitIdentifiedBatch(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -23573,11 +23576,21 @@ pub const ProvisionedTableWriteSource = struct {
         identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        try enforceReplicationWriteGateOptional(self.replication_write_gate);
+        return self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, .{ .cancellation = cancellation, .batch_identity = identity });
+    }
+
+    fn commitIdentifiedBatchWithContext(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+    ) !distributed_txn.CommitOutcome {
         if (sync_level != .write or tables.len != 1 or
             (tables[0].writes.len == 0 and tables[0].deletes.len == 0 and tables[0].transforms.len == 0))
             return error.IdentifiedBatchUnsupported;
-        try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, identity)) orelse
+        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, context)) orelse
             error.IdentifiedBatchUnsupported;
     }
 
@@ -23586,17 +23599,18 @@ pub const ProvisionedTableWriteSource = struct {
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
-        identity: ?@import("antfly_local_sources").api_operation.ShardWriteIdentity,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
+        const identity = context.batch_identity;
         if (tables.len == 0) return .{ .committed = .{ .participant_count = 0 } };
         if (tables.len != 1) return null;
         const table_req = tables[0];
         if (requiresCoordinatedBatch(table_req) or table_req.predicates.len != 0) return null;
 
         var budget = self.catalog.budget(null);
-        budget.deadline_ns = budget.nowNs() +| write_routing_snapshot_timeout_ns;
-        budget.cancellation = cancellation;
+        const deadline = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+        budget.deadline_ns = @min(deadline orelse std.math.maxInt(u64), budget.nowNs() +| write_routing_snapshot_timeout_ns);
+        budget.cancellation = context.cancellation;
         var routing = (table_catalog.tableRoutingSnapshotForWriteWithBudget(
             alloc,
             self.catalog,
@@ -23638,11 +23652,14 @@ pub const ProvisionedTableWriteSource = struct {
 
         const batcher = self.replicated_batcher orelse return null;
         const req = routedDocumentBatch(table_req, sync_level);
-        const fence = routing.fenceForRoute(route);
+        context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
+        var fence = routing.fenceForRoute(route);
+        fence.admission_deadline_ns = context.deadline_ns;
+        fence.admission_deadline_io = context.deadline_io;
         const result = if (identity) |identified|
-            batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified)
+            batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, context.cancellation, identified)
         else
-            batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
+            batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, context.cancellation);
         result catch |err| switch (err) {
             error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
             else => return err,
@@ -27095,6 +27112,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
+                .commit_batch_with_context = commitBatchWithContext,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
                 .commit_transaction_with_fresh_id = commitTransactionWithFreshId,
@@ -27850,7 +27868,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         const txn_source: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const txn_io: ?Io = if (txn_source.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return try commitHostedTransaction(ptr, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, cancellation);
+        return try commitHostedTransaction(ptr, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, .{ .cancellation = cancellation });
     }
 
     fn commitBatch(
@@ -27869,8 +27887,19 @@ pub const HostedProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        return commitBatchWithContext(ptr, alloc, tables, sync_level, .{ .cancellation = cancellation });
+    }
+
+    fn commitBatchWithContext(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
+        if (context.batch_identity != null) return error.IdentifiedBatchUnsupported;
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        return commitStatelessBatchWithRetries(self, commitHostedBatchOnce, alloc, tables, sync_level, cancellation);
+        return commitStatelessBatchWithRetries(self, commitHostedBatchOnce, alloc, tables, sync_level, context);
     }
 
     fn commitHostedBatchOnce(
@@ -27878,14 +27907,14 @@ pub const HostedProvisionedTableWriteSource = struct {
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
         for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
         const atomic_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
-        if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, cancellation)) |outcome| return outcome;
+        if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, context)) |outcome| return outcome;
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return try commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, cancellation);
+        return try commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context);
     }
 
     fn batchGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {
@@ -27946,7 +27975,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
-        return try commitHostedTransaction(ptr, alloc, txn_id, begin_timestamp, tables, sync_level, .replayable, cancellation);
+        return try commitHostedTransaction(ptr, alloc, txn_id, begin_timestamp, tables, sync_level, .replayable, .{ .cancellation = cancellation });
     }
 
     fn commitTransactionWithFreshId(
@@ -27958,7 +27987,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
-        return try commitHostedTransaction(ptr, alloc, txn_id, begin_timestamp, tables, sync_level, .first, cancellation);
+        return try commitHostedTransaction(ptr, alloc, txn_id, begin_timestamp, tables, sync_level, .first, .{ .cancellation = cancellation });
     }
 
     fn acknowledgeTransactionCommit(
@@ -27988,7 +28017,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
         attempt: CommitAttempt,
-        cancellation: db_mod.types.CancellationToken,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         var worker_impl = distributed_txn.HostedParticipantWorker.init(self.catalog, self.router, self.source(), self.executor);
@@ -28007,12 +28036,12 @@ pub const HostedProvisionedTableWriteSource = struct {
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
                 .completion = if (self.completion_admission) completion_transport.coordinator() else null,
-                .completion_context = .{ .cancellation = cancellation },
+                .completion_context = context,
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,
                 .fanout_io = if (self.backend_runtime) |runtime| runtime.apiIo() else null,
-                .post_commit_cancellation = cancellation,
+                .post_commit_cancellation = context.deadlineCancellation(),
             },
         );
     }
@@ -29537,13 +29566,14 @@ fn commitStatelessBatchWithRetries(
     alloc: std.mem.Allocator,
     tables: []const distributed_txn.TableCommitRequest,
     sync_level: db_mod.types.SyncLevel,
-    cancellation: db_mod.types.CancellationToken,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
 ) !?distributed_txn.CommitOutcome {
     const retry_conflicts = statelessBatchMayRetry(tables);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
-        try cancellation.check();
-        const outcome = commit_once(source, alloc, tables, sync_level, cancellation) catch |err| {
+        try context.cancellation.check();
+        context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
+        const outcome = commit_once(source, alloc, tables, sync_level, context) catch |err| {
             const retryable = switch (err) {
                 error.TopologyChanged,
                 error.PreDispatchDecisionAdmissionUnavailable,
@@ -35846,7 +35876,7 @@ fn consumerTests() type {
                 failure: ?anyerror = null,
                 calls: usize = 0,
 
-                fn commit(self: *@This(), _: std.mem.Allocator, _: []const distributed_txn.TableCommitRequest, _: db_mod.types.SyncLevel, _: db_mod.types.CancellationToken) !?distributed_txn.CommitOutcome {
+                fn commit(self: *@This(), _: std.mem.Allocator, _: []const distributed_txn.TableCommitRequest, _: db_mod.types.SyncLevel, _: @import("antfly_local_sources").api_operation.RequestContext) !?distributed_txn.CommitOutcome {
                     self.calls += 1;
                     if (self.calls < 3) {
                         if (self.failure) |err| return err;
@@ -35869,7 +35899,7 @@ fn consumerTests() type {
             for ([_]?anyerror{ null, error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged, error.TransactionPrepareAbortedUnavailable }) |failure| {
                 var attempt = Attempt{ .backend_runtime = &runtime, .failure = failure };
                 clock = .{};
-                const result = (try commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &tables, .write, .none)).?;
+                const result = (try commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &tables, .write, .{})).?;
                 try std.testing.expect(result == .committed);
                 try std.testing.expectEqual(@as(usize, 3), attempt.calls);
                 try std.testing.expectEqual(@as(usize, 2), clock.calls);
@@ -35878,7 +35908,7 @@ fn consumerTests() type {
             for ([_]anyerror{ error.CommitDecisionUnknown, error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.StorageReadTemporarilyUnavailable, error.UnexpectedHttpStatus }) |failure| {
                 var attempt = Attempt{ .backend_runtime = &runtime, .failure = failure };
                 clock = .{};
-                try std.testing.expectError(failure, commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &tables, .write, .none));
+                try std.testing.expectError(failure, commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &tables, .write, .{}));
                 try std.testing.expectEqual(@as(usize, 1), attempt.calls);
                 try std.testing.expectEqual(@as(usize, 0), clock.calls);
             }
@@ -35888,13 +35918,13 @@ fn consumerTests() type {
             }};
             var attempt = Attempt{ .backend_runtime = &runtime };
             clock = .{};
-            const conflict = (try commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &conditional, .write, .none)).?;
+            const conflict = (try commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &conditional, .write, .{})).?;
             try std.testing.expect(conflict == .conflict);
             try std.testing.expectEqual(@as(usize, 1), attempt.calls);
             try std.testing.expectEqual(@as(usize, 0), clock.calls);
 
             attempt = .{ .backend_runtime = &runtime, .failure = error.TransactionPrepareAbortedUnavailable };
-            try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &conditional, .write, .none));
+            try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &conditional, .write, .{}));
             try std.testing.expectEqual(@as(usize, 1), attempt.calls);
             try std.testing.expectEqual(@as(usize, 0), clock.calls);
         }
@@ -35944,20 +35974,20 @@ fn consumerTests() type {
             fixture.source = &source;
             const token = db_mod.types.CancellationToken.fromAtomic(&fixture.stopped);
             const req: distributed_txn.TableCommitRequest = .{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} };
-            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
+            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, .{ .cancellation = token }));
             fixture.stopped.store(false, .release);
             try std.testing.expectError(error.Canceled, source.batchWithVisibilityCancellation(std.testing.allocator, "docs", .{ .writes = &.{.{ .key = "doc:a", .value = "{}" }} }, token));
             fixture.stopped.store(false, .release);
             fixture.allow_admin = true;
-            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
+            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, .{ .cancellation = token }));
             fixture.allow_admin = false;
             fixture.stopped.store(false, .release);
             _ = source.withReplicatedBatcher(.{ .ptr = &fixture, .vtable = &.{ .batch_group = Fixture.batch, .batch_group_local = Fixture.batch } });
-            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
+            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, .{ .cancellation = token }));
             fixture.stopped.store(false, .release);
             var native_req = req;
             native_req.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1, .owner = null };
-            try std.testing.expectError(error.Canceled, distributed_txn.executeNativeAtomicBatch(std.testing.allocator, source.catalog, .{ .ptr = &fixture, .apply = Fixture.native }, &.{native_req}, 1, .write, token));
+            try std.testing.expectError(error.Canceled, distributed_txn.executeNativeAtomicBatch(std.testing.allocator, source.catalog, .{ .ptr = &fixture, .apply = Fixture.native }, &.{native_req}, 1, .write, .{ .cancellation = token }));
             try std.testing.expectEqual(5, fixture.captures);
             try std.testing.expectEqual(0, fixture.effects);
         }
@@ -35998,15 +36028,15 @@ fn consumerTests() type {
                 const req: distributed_txn.TableCommitRequest = .{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} };
                 // Even an older caller with no captured optional descriptor
                 // must discover native kind in the existing routing snapshot.
-                try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, .none)) == null);
+                try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, .{})) == null);
                 var routed_source = ProvisionedTableWriteSource.init("unused-native-fast-path", catalog.source());
                 defer routed_source.deinit();
                 _ = routed_source.withReplicatedBatcher(.{ .ptr = &effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
-                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{req}, .write, .none)) == null);
+                try std.testing.expect((try routed_source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{req}, .write, .{})) == null);
                 var captured = req;
                 captured.sql_persistence = descriptor;
-                try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{captured}, .write, .none)) == null);
-                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{captured}, .write, .none)) == null);
+                try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{captured}, .write, .{})) == null);
+                try std.testing.expect((try routed_source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{captured}, .write, .{})) == null);
                 try std.testing.expectEqual(@as(usize, 0), effects.calls);
                 try std.testing.expect(catalog.calls >= 2);
             }
@@ -36014,7 +36044,7 @@ fn consumerTests() type {
             var ordinary = ProvisionedTableWriteSource.init("unused-native-fast-path", ProvisionedWriteCoalesceTestCatalog.iface());
             defer ordinary.deinit();
             _ = ordinary.withReplicatedBatcher(.{ .ptr = &ordinary_effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
-            const result = (try ordinary.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            const result = (try ordinary.commitRoutedSingleGroupBatch(std.testing.allocator, &.{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }}, .write, .{})) orelse return error.TestUnexpectedResult;
             try std.testing.expect(result == .committed);
             try std.testing.expectEqual(@as(usize, 1), ordinary_effects.calls);
         }
@@ -36025,6 +36055,7 @@ fn consumerTests() type {
                 transforms: usize = 0,
                 expected_transforms: usize = 1,
                 requirement: ?db_mod.types.CommitRequires = null,
+                deadline: ?u64 = null,
 
                 fn batchGroup(
                     ptr: *anyopaque,
@@ -36046,6 +36077,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u64, 7), route_capability.table_id);
                     const capture: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(capture.expected_transforms, req.transforms.len);
+                    capture.deadline = route_capability.admission_deadline_ns;
                     if (req.transforms.len == 1 and req.transforms[0].operations.len == 2) {
                         try std.testing.expectEqual(.inc, req.transforms[0].operations[0].op);
                         try std.testing.expectEqualStrings("n", req.transforms[0].operations[0].path);
@@ -36088,20 +36120,22 @@ fn consumerTests() type {
                     },
                 }},
             };
-            const graph = (try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{graph_request}, .write, .none)) orelse return error.TestUnexpectedResult;
+            const deadline = platform.time.monotonicNs() +| std.time.ns_per_s;
+            const graph = (try source.source().commitBatchWithContext(std.testing.allocator, &.{graph_request}, .write, .{ .deadline_ns = deadline })) orelse return error.TestUnexpectedResult;
             try std.testing.expect(graph == .committed);
+            try std.testing.expectEqual(@as(?u64, deadline), capture.deadline);
             try std.testing.expectEqual(@as(usize, 1), capture.calls);
             try std.testing.expectEqual(@as(usize, 1), capture.transforms);
 
             var protected = graph_request;
             protected.row_policy_principal_proof = "must-not-drop";
-            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{protected}, .write, .{})) == null);
             protected = graph_request;
             protected.schema_version = 1;
-            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{protected}, .write, .{})) == null);
             protected = graph_request;
             protected.restore_staging_plan_id = @splat(1);
-            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{protected}, .write, .{})) == null);
             var local = ProvisionedTableWriteSource.init("unused", ProvisionedWriteCoalesceTestCatalog.iface());
             defer local.deinit();
             const handoff: @import("antfly_local_sources").storage_document_revision_reservation.Handoff = .{ .scope = .{
@@ -36122,7 +36156,7 @@ fn consumerTests() type {
                 var guarded = request;
                 guarded.transforms = graph_request.transforms;
                 for ([_]*ProvisionedTableWriteSource{ &local, &source }) |writer|
-                    try std.testing.expect((try writer.commitSingleGroupBatch(std.testing.allocator, &.{guarded}, .write, .none)) == null);
+                    try std.testing.expect((try writer.commitSingleGroupBatch(std.testing.allocator, &.{guarded}, .write, .{})) == null);
             }
             try std.testing.expectEqual(@as(usize, 1), capture.calls);
 
@@ -36144,34 +36178,34 @@ fn consumerTests() type {
                 .table_name = "docs",
                 .writes = &.{.{ .key = "doc:a", .value = "{}" }},
                 .seed_report = .{ .ptr = &seed, .report = Seed.report },
-            }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            }}, .write, .{})) orelse return error.TestUnexpectedResult;
             try std.testing.expect(seeded == .committed);
             try std.testing.expectEqual(1, seed.reports);
 
-            const ordinary = (try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
+            const ordinary = (try source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{.{
                 .table_name = "docs",
                 .transforms = &.{.{
                     .key = "doc:a",
                     .operations = &.{.{ .op = .set, .path = "title", .value_json = "\"updated\"" }},
                 }},
-            }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            }}, .write, .{})) orelse return error.TestUnexpectedResult;
             try std.testing.expect(ordinary == .committed);
             try std.testing.expectEqual(@as(usize, 2), capture.calls);
             try std.testing.expectEqual(@as(usize, 1), capture.transforms);
             capture.expected_transforms = 0;
             for ([_]db_mod.types.CommitRequires{ .direct_enrichments, .none }) |requirement| {
-                _ = try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
+                _ = try source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{.{
                     .table_name = "docs",
                     .commit_requires = requirement,
                     .writes = &.{.{ .key = "doc:a", .value = "{}" }},
-                }}, .write, .none);
+                }}, .write, .{});
                 try std.testing.expectEqual(requirement, capture.requirement.?);
             }
             const before_empty = capture.calls;
-            _ = try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
+            _ = try source.commitRoutedSingleGroupBatch(std.testing.allocator, &.{.{
                 .table_name = "docs",
                 .commit_requires = .direct_enrichments,
-            }}, .write, .none);
+            }}, .write, .{});
             try std.testing.expectEqual(before_empty + 1, capture.calls);
             try std.testing.expectEqual(db_mod.types.CommitRequires.direct_enrichments, capture.requirement.?);
         }
@@ -45948,7 +45982,7 @@ fn implementationTests() type {
             const outcome = (try source.commitSingleGroupBatch(alloc, &.{.{
                 .table_name = "docs",
                 .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }},
-            }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            }}, .write, .{})) orelse return error.TestUnexpectedResult;
             try std.testing.expect(outcome == .committed);
             try std.testing.expectEqual(@as(usize, 1), outcome.committed.participant_count);
 
@@ -45998,7 +46032,7 @@ fn implementationTests() type {
                         .{ .op = .push, .path = "$._edges.graph.FRIEND", .value_json = "{\"target\":\"doc:b\"}" },
                     },
                 }},
-            }}, .full_index, .none));
+            }}, .full_index, .{}));
 
             {
                 var cached = try source.getOrOpenCachedDbMode(alloc, &write_cache, db_path, 7001, "docs", .default, null, null);
@@ -46015,7 +46049,7 @@ fn implementationTests() type {
                     .key = "doc:a",
                     .operations = &.{.{ .op = .set, .path = "title", .value_json = "\"updated\"" }},
                 }},
-            }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            }}, .write, .{})) orelse return error.TestUnexpectedResult;
             try std.testing.expect(transformed == .committed);
 
             var cached = try source.getOrOpenCachedDbMode(alloc, &write_cache, db_path, 7001, "docs", .default, null, null);

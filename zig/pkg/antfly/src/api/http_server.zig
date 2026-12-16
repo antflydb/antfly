@@ -17455,12 +17455,13 @@ pub const ApiHttpServer = struct {
         const graph = @import("sql/session/prepared_coordinator.zig");
         const credential: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         const user = if (credential) |value| value.* else null;
+        request.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
         if (request.batch_identity) |identity| {
             // A windowed key authorizes one shard history. The graph
             // coordinator's opaque reservation cannot replace that proof.
             if (identity.windowed_incarnation != null)
-                return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity);
-            if (source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity)) |outcome| {
+                return try source.commitBatchWithContext(alloc, tables, sync_level, request);
+            if (source.commitBatchWithContext(alloc, tables, sync_level, request)) |outcome| {
                 return outcome;
             } else |err| switch (err) {
                 error.IdentifiedGraphRequired => {},
@@ -17474,7 +17475,7 @@ pub const ApiHttpServer = struct {
         }
         if (try graph.commitGraphMutation(self, alloc, user, request, tables, sync_level)) |outcome| return outcome;
         if (request.batch_identity != null) return error.GraphConstraintNotReady;
-        return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
+        return source.commitBatchWithContext(alloc, tables, sync_level, request);
     }
 
     /// Only use at read-only preparation boundaries, never around commit.
@@ -17890,6 +17891,9 @@ pub const ApiHttpServer = struct {
             error.HASyncCommitWaitStandbyNotInPolicy,
             => return error.HAWriteDurabilityPending,
             error.RaftBatchWriteOutcomeUnknown,
+            error.DeadlineExceeded,
+            error.Canceled,
+            error.Cancelled,
             // Transport shutdown is an expected lifecycle outcome, but by
             // itself does not prove that this batch's commit never began.
             // Preserve the conservative do-not-retry signal, not an internal
@@ -48633,6 +48637,7 @@ test "api http server routes table batches through the batch commit hook" {
         batch_calls: usize = 0,
         transaction_calls: usize = 0,
         batch_commit_calls: usize = 0,
+        expire_during_commit: ?anyerror = null,
         commit_error: ?anyerror = null,
         repair_outcome: bool = false,
         legacy_visibility_pending_outcome: bool = false,
@@ -48646,6 +48651,7 @@ test "api http server routes table batches through the batch commit hook" {
                     .batch = batch,
                     .commit_transaction = commitTransaction,
                     .commit_batch = commitBatch,
+                    .commit_batch_with_cancellation = commitBatchWithCancellation,
                 },
             };
         }
@@ -48670,6 +48676,24 @@ test "api http server routes table batches through the batch commit hook" {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.transaction_calls += 1;
             return error.TestUnexpectedResult;
+        }
+
+        fn commitBatchWithCancellation(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            cancellation: CancellationToken,
+        ) anyerror!?distributed_txn.CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.expire_during_commit) |outcome| {
+                try cancellation.check();
+                try std.testing.io.sleep(.fromMilliseconds(120), .awake);
+                try std.testing.expect(cancellation.isCancelled());
+                try std.testing.expectError(error.DeadlineExceeded, cancellation.check());
+                return outcome;
+            }
+            return commitBatch(ptr, alloc, tables, sync_level);
         }
 
         fn commitBatch(
@@ -48743,6 +48767,20 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(std.mem.indexOf(u8, unknown_resp.body, "write outcome unknown") != null);
         try std.testing.expectEqual(calls_before + 1, writes.batch_commit_calls);
     }
+
+    for ([_]anyerror{ error.DeadlineExceeded, error.EnrichmentWaitTimeout }, [_]u16{ 409, 202 }) |failure, expected_status| {
+        writes.expire_during_commit = failure;
+        var expired = try executeHttpxTestRequest(&server, .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .headers = &.{.{ .name = @import("antfly_public_limits").Execution.timeout_header, .value = "100" }},
+            .body = batch_body,
+        });
+        defer expired.deinit(std.testing.allocator);
+        try std.testing.expectEqual(expected_status, expired.status);
+    }
+    writes.expire_during_commit = null;
 
     const abort_causes = [_]anyerror{ error.TransactionPrepareAbortedUnavailable, error.TransactionPrepareAbortedRowPolicyDenied };
     for (abort_causes, [_]u16{ 503, 403 }) |failure, expected_status| {

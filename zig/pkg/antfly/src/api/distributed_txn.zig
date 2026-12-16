@@ -1469,7 +1469,7 @@ pub const NativeAtomicWorker = struct {
 /// Reuse the existing exact participant preparation. No native owner acts as
 /// a durable coordinator: only a single captured primary batch is eligible.
 /// Explicit transactions never call this stateless entry point.
-pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, worker: NativeAtomicWorker, tables: []const TableCommitRequest, timestamp: u64, sync: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?CommitOutcome {
+pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, worker: NativeAtomicWorker, tables: []const TableCommitRequest, timestamp: u64, sync: db_mod.types.SyncLevel, context: @import("antfly_local_sources").api_operation.RequestContext) !?CommitOutcome {
     const producer = try contract.transactionProducer(tables);
     if (producer == .scoped_source or producer == .legacy_cdc) return null;
     for (tables) |table| if (table.document_revision_handoffs.len != 0 or table.source_admission != null) return null;
@@ -1477,6 +1477,7 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
         if (table.sql_persistence != null) break true;
     } else false;
     if (!has_native) return null;
+    const cancellation = context.deadlineCancellation();
     try cancellation.check();
     var participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, null, cancellation);
     const scoped = for (participants.items) |participant| {
@@ -1492,7 +1493,9 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
     if (captured.participants.items.len != 1 or captured.manifest.len != 1 or captured.manifest[0].route.route.execution != .native_local) return null;
     const participant = captured.participants.items[0];
     var route = participant.route_fence orelse return error.CatalogRouteFenceRequired;
-    route.admission_cancellation = cancellation;
+    route.admission_cancellation = context.cancellation;
+    route.admission_deadline_ns = context.deadline_ns;
+    route.admission_deadline_io = context.deadline_io;
     var intent = participant.intentRequest();
     // Atomic writes carry provenance on the row envelope, with no durable
     // transaction BEGIN or completion authority.
@@ -1508,6 +1511,7 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
         request = try @import("antfly_local_sources").sql_catalog.trigger_native_admission.seal(a, minter, participant.group_id, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), request);
         trigger_proof = request.trigger_preparation_proof;
     }
+    context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
     worker.apply(worker.ptr, a, route, participant.table_name, request, cancellation) catch |err| switch (err) {
         error.IntentConflict, error.VersionConflict => return .{ .conflict = .{ .table_name = participant.table_name, .key = "", .message = "native atomic precondition failed", .group_id = participant.group_id } },
         error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress => return .{ .committed = .{ .participant_count = 1, .visibility_pending = true, .visibility_retry_pending = true } },
@@ -11021,14 +11025,14 @@ fn qualifyNativeParticipantCapture(atomic: bool) !void {
         tables[0].relational_integrity_generation_set = @splat(6);
         tables[0].predicates = &.{.{ .key = "key", .expected_version = 7 }};
         var effects: Effects = .{};
-        const result = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .none)).?;
+        const result = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .{})).?;
         try std.testing.expect(result == .committed);
         try std.testing.expectEqual(@as(usize, 1), result.committed.participant_count);
         effects.failure = error.UniqueConstraintViolation;
-        try std.testing.expectError(error.UniqueConstraintViolation, executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .none));
+        try std.testing.expectError(error.UniqueConstraintViolation, executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .{}));
         try std.testing.expectEqual(@as(usize, 2), effects.calls);
         effects.failure = error.EnrichmentWorkerFailed;
-        const pending = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .none)).?;
+        const pending = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .{})).?;
         try std.testing.expect(pending.committed.visibility_repair_required and pending.committed.visibility_pending);
     }
     catalog.tables[0].sql_persistence.?.data_generation += 1;

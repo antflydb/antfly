@@ -3547,7 +3547,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-native-query-repository-test", "Run native query checkpoint reuse, retention and executor ownership contracts").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, native_query_repository_tests, native_query_repository_filters).step);
-    const execution_budget_filters = &.{ "internal transaction ingress establishes", "retained read ingress translates transport deadlines", "online merge ingress bounds", "public execution", "remote shard query phases propagate deadline and request cancellation", "remote scan fails closed without streaming and honors cancellation before transport", "table reads translate request deadlines into the routing clock", "scoped expiry at a read barrier preserves the deadline error" };
+    const execution_budget_filters = &.{ "internal transaction ingress establishes", "api http server routes table batches through the batch commit hook", "retained read ingress translates transport deadlines", "online merge ingress bounds", "public execution", "remote shard query phases propagate deadline and request cancellation", "remote scan fails closed without streaming and honors cancellation before transport", "table reads translate request deadlines into the routing clock", "scoped expiry at a read barrier preserves the deadline error" };
     const execution_budget_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = execution_budget_filters,
@@ -5702,6 +5702,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // root, so use the shared reservation rather than per-mode estimates.
     const full_cluster_vopr_max_rss = production_vopr_compile_max_rss;
     const transaction_runtime_filters: []const []const u8 = &.{
+        "raft single-group fast path retains ordinary graph transforms and rejects protected effects",
         "table transaction identities borrow runtime entropy and realtime",
         "table transaction recovery preserves fresh transactions on the runtime clock",
         "shared stateless batch retries borrow IO and preserve unknown outcomes",

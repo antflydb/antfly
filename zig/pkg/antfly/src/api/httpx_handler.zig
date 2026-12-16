@@ -7524,7 +7524,7 @@ pub const AntflyApiHandler = struct {
             return outcome;
         return switch (mode) {
             .transaction => writer.commitTransactionWithCancellation(alloc, tables, sync, context.cancellation),
-            .multi_batch => writer.commitBatchWithCancellation(alloc, tables, sync, context.cancellation),
+            .multi_batch => writer.commitBatchWithContext(alloc, tables, sync, context),
         };
     }
 
@@ -7713,7 +7713,8 @@ pub const AntflyApiHandler = struct {
                     )),
                 };
             },
-            error.CommitDecisionUnknown => {
+            error.PreDecisionDeadlineExceeded => return textResponse(ctx, 504, "request deadline exceeded before commit"),
+            error.CommitDecisionUnknown, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Canceled, error.Cancelled => {
                 _ = ctx.status(500);
                 return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
             },

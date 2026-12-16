@@ -298,6 +298,28 @@ pub const RequestContext = struct {
         return false;
     }
 
+    /// Borrow this context for a synchronous call that accepts only a
+    /// cancellation token. Preserve any caller-supplied checkpoint error.
+    pub fn deadlineCancellation(self: *const RequestContext) CancellationToken {
+        if (self.deadline_ns == null) return self.cancellation;
+        return .{
+            .ptr = self,
+            .is_cancelled_fn = struct {
+                fn probe(raw: *const anyopaque) bool {
+                    const context: *const RequestContext = @ptrCast(@alignCast(raw));
+                    return context.isCancellationRequested();
+                }
+            }.probe,
+            .check_fn = struct {
+                fn check(raw: *const anyopaque) !void {
+                    const context: *const RequestContext = @ptrCast(@alignCast(raw));
+                    try context.cancellation.check();
+                    try context.ensureDeadlineActive();
+                }
+            }.check,
+        };
+    }
+
     /// Check time without calling a fallible cancellation callback.
     pub fn ensureDeadlineActive(self: RequestContext) ApiError!void {
         if (self.deadline_ns) |deadline| {
