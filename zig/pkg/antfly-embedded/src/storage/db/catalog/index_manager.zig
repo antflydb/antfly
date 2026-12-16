@@ -1627,6 +1627,7 @@ pub const IndexManager = struct {
     test_resolver_query_proof_builds: usize = 0,
     test_resolver_reservation_visits: usize = 0,
     catalog_mutex: apply_rw_lock_mod.ApplyRwLock = .{},
+    text_cut_sweep: @import("antfly_platform").atomic.Value(u64) = .init(0),
     artifact_semantic_cache: @import("../artifact_inventory.zig").SemanticDigestCache = .{},
     /// Serialize local receipt counter preparation through its physical commit.
     /// Acquire after primary/graph/index guards; never acquire an index guard
@@ -1992,7 +1993,38 @@ pub const IndexManager = struct {
         }
     };
 
+    /// One native primary/index pair for an actively queried projection.
+    /// The catalog owns one reference. Readers fork their own cursor state.
+    pub const TextCut = struct {
+        alloc: Allocator,
+        refs: std.atomic.Value(usize) = .init(1),
+        primary: docstore_mod.DocStore.Txn,
+        snapshot: *index_mod.IndexSnapshot,
+        revision: u64,
+        identity: u64,
+        binding: Binding,
+
+        pub const Binding = struct {
+            root: u64,
+            schema: u64,
+            version: ?u32,
+            projection: u64,
+            instance: u64,
+        };
+
+        pub fn release(self: *TextCut) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            self.snapshot.release();
+            self.primary.abort();
+            self.alloc.destroy(self);
+        }
+    };
+
     pub const TextIndex = struct {
+        cut_mutex: std.atomic.Mutex = .unlocked,
+        cut: ?*TextCut = null,
+        pending_cut: ?TextCut.Binding = null,
+
         /// Monotonic catalog identity. Admission planning may release the
         /// catalog lock while it waits, then reject a delete/recreate ABA
         /// before publishing a plan derived from the old schema.
@@ -2093,6 +2125,66 @@ pub const IndexManager = struct {
             // Generated members use encoded artifact keys.
             return self.coversPrimaryDocuments() and (internal_keys.isStoredDocumentRowKey(key) or
                 (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null));
+        }
+
+        // Demand is metadata only. A query during the first replay window
+        // can request publication before a matching primary pin exists.
+        pub fn requestCut(self: *TextIndex, binding: TextCut.Binding) void {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            self.pending_cut = binding;
+        }
+
+        pub fn pendingCut(self: *TextIndex) ?TextCut.Binding {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            return self.pending_cut;
+        }
+
+        pub fn acquireCut(self: *TextIndex) ?*TextCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const cut = self.cut orelse return null;
+            _ = cut.refs.fetchAdd(1, .monotonic);
+            return cut;
+        }
+
+        // Only the pointer exchange is serialized. Backend cleanup can wait
+        // for pending I/O and must happen after dropping this mutex.
+        pub fn retireCutBefore(self: *TextIndex, revision: ?u64) void {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            const old = self.cut;
+            if (revision == null) self.pending_cut = null;
+            if (old == null or (revision != null and old.?.revision >= revision.?)) {
+                self.cut_mutex.unlock();
+                return;
+            }
+            self.cut = null;
+            self.cut_mutex.unlock();
+            old.?.release();
+        }
+
+        pub fn publishCut(self: *TextIndex, a: Allocator, primary: *docstore_mod.DocStore.Txn, snapshot: *index_mod.IndexSnapshot, revision: u64, identity: u64, binding: TextCut.Binding) void {
+            if (!snapshot.private_visibility) return;
+            if (self.acquireCut()) |old| {
+                defer old.release();
+                if (old.revision >= revision and std.meta.eql(old.binding, binding)) return;
+            }
+            const candidate = a.create(TextCut) catch return;
+            const fork = primary.forkStatementRead() catch {
+                a.destroy(candidate);
+                return;
+            };
+            candidate.* = .{ .alloc = a, .primary = fork, .snapshot = snapshot.retain(), .revision = revision, .identity = identity, .binding = binding };
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            const old = self.cut;
+            const install = old == null or old.?.revision < revision or !std.meta.eql(old.?.binding, binding);
+            if (install) self.cut = candidate;
+            if (self.pending_cut) |pending| if (std.meta.eql(pending, binding)) {
+                self.pending_cut = null;
+            };
+            self.cut_mutex.unlock();
+            if (!install) candidate.release() else if (old) |cut| cut.release();
         }
 
         pub fn lockAnalysisShared(self: *TextIndex) void {
@@ -6414,7 +6506,36 @@ pub const IndexManager = struct {
         self.deinitTextIndexEntry(entry, true);
     }
 
+    // Bound inactive cuts as the journal advances, including indexes whose
+    // replay has stopped. Existing readers own independent pins.
+    pub const max_text_cut_lag: u64 = 1024;
+    pub fn textCutPressure(self: *IndexManager) bool {
+        const rm = self.resource_manager orelse return false;
+        inline for (.{ .full_text_segment_residency, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
+            if (rm.pressureDecision(slice).pressure == .hard) return true;
+        }
+        return false;
+    }
+
+    pub fn expireTextCuts(self: *IndexManager, sequence: u64) void {
+        // Grouped commits can jump across an arbitrary number of boundaries.
+        const swept = self.text_cut_sweep.load(.acquire);
+        if (sequence -| swept < 64 or !self.catalog_mutex.tryLockShared()) return;
+        defer self.catalog_mutex.unlockShared();
+        self.text_cut_sweep.store(sequence, .release);
+        if (self.text_indexes.items.len == 0) return;
+        const threshold: ?u64 = if (self.textCutPressure()) null else sequence -| max_text_cut_lag;
+        for (self.text_indexes.items) |*entry| entry.retireCutBefore(threshold);
+    }
+
+    /// Drop owner pins before portable publication drains primary readers.
+    /// The caller has exclusive apply admission.
+    pub fn releaseTextCuts(self: *IndexManager) void {
+        for (self.text_indexes.items) |*entry| entry.retireCutBefore(null);
+    }
+
     fn deinitTextIndexEntry(self: *IndexManager, entry: *TextIndex, abandon_after_crash: bool) void {
+        entry.retireCutBefore(null);
         entry.detachAllMergeDeletionStates();
         entry.merge_deletion_states.deinit(self.alloc);
         entry.analysis_mutex.lockExclusive();
@@ -8062,6 +8183,7 @@ pub const IndexManager = struct {
     /// rollback. This fence must precede device.crash(); abandonAfterCrash()
     /// may then safely release the stale in-memory generation.
     pub fn prepareForCrashRollback(self: *IndexManager) void {
+        self.releaseTextCuts();
         for (self.text_indexes.items) |*entry| {
             entry.persistent.prepareForCrashRollback();
         }

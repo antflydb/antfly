@@ -6321,8 +6321,40 @@ pub const DB = struct {
         notifyQueryVisibilityHook(ctx, .activity);
     }
 
+    // This notification is advisory. Never block a worker behind a writer
+    // waiting for replay. A foreground read can also publish a matching tip.
+    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) void {
+        const manager = ctx.index_manager;
+        if (!ctx.apply_mutex.tryLockShared()) return;
+        defer ctx.apply_mutex.unlockShared();
+        if (!manager.catalog_mutex.tryLockShared()) return;
+        defer manager.catalog_mutex.unlockShared();
+        const entry = manager.textIndexEntry(name) orelse return;
+        const binding = entry.pendingCut() orelse return;
+        // Only capture after an actual lagging read. Coalesce all intermediate
+        // replay positions until both owners are at the same committed tip.
+        if (ctx.store.lastReplaySequence(0) != revision) return;
+        if (entry.backfill_active.load(.acquire) != 0 or !entry.apply_mutex.tryLock()) return;
+        defer entry.apply_mutex.unlock();
+        if (!entry.analysis_mutex.tryLockShared()) return;
+        defer entry.analysis_mutex.unlockShared();
+        if (entry.projection_revision != binding.projection or entry.instance_id != binding.instance or manager.activeSchemaVersion() != binding.version) return;
+        if (manager.schema_registry) |registry| if (registry.namespace_generation.load(.acquire) != binding.schema) return;
+        if (manager.textCutPressure()) return;
+        var primary = ctx.store.beginReadTxn() catch return;
+        defer primary.abort();
+        const summary = (doc_identity.readVisibilitySummaryTxn(&primary) catch return) orelse return;
+        const identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
+        if (!doc_identity.allVisibleFromSummary(summary, identity)) return;
+        const view = entry.persistent.writer.acquireStatementSnapshot() catch return;
+        defer view.release();
+        if (ctx.store.lastReplaySequence(0) != revision) return;
+        entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
+    }
+
     fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64) void {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
+        refreshTextCut(ctx, index_name, applied_sequence);
         // The executor invokes this only after persistence, publishing its live
         // applied watermark, and releasing its mutex. Dense lifecycle status
         // must be captured at this post-watermark boundary: the preceding
@@ -52054,6 +52086,7 @@ pub const DB = struct {
         var apply_locked = true;
         defer if (apply_locked) self.core.unlockApply();
         if (!(try self.portableImportTargetEmptyLocked(alloc))) return error.LiteImportTargetNotEmpty;
+        self.core.index_manager.releaseTextCuts();
         try self.core.store.beginPortableImportPublication(
             self.backend_runtime.io() orelse self.backend_runtime.filesystemIo() orelse std.Options.debug_io,
         );
@@ -52105,6 +52138,7 @@ pub const DB = struct {
         var apply_locked = true;
         defer if (apply_locked) self.core.unlockApply();
         if (!(try self.portableImportTargetEmptyLocked(alloc))) return error.LiteImportTargetNotEmpty;
+        self.core.index_manager.releaseTextCuts();
         try self.core.store.beginPortableImportPublication(
             self.backend_runtime.io() orelse self.backend_runtime.filesystemIo() orelse std.Options.debug_io,
         );
@@ -55082,11 +55116,11 @@ pub const DB = struct {
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
             const text_read = req.full_text != null or req.full_text_queries.len != 0 or db_query_search.simpleTextQuery(req.query) != null;
             if (req.read_mode == null and req.minimum_revision == null and text_read) {
-                // Prefer statement execution for ordinary reads. Unsupported
-                // shapes and owners without a matching cut retain the existing
-                // execution path. Never downgrade an explicit requirement.
+                // Legacy shapes keep their existing executor. Once the
+                // statement shape is admitted, missing visibility must never
+                // fall back to mixing current rows with older postings.
                 const captured: ?SearchWithCapturedRequestResult = self.searchPublishedPrimaryText(alloc, req) catch |err| switch (err) {
-                    error.UnsupportedQueryRequest, error.IndexRebuilding => null,
+                    error.UnsupportedQueryRequest => null,
                     else => return err,
                 };
                 if (captured) |result| return result;
@@ -60551,6 +60585,7 @@ pub const DB = struct {
         source: db_query_search.PinnedTextSource,
         generation: u64,
         revision: u64,
+        target: u64,
         request: types.SearchRequest,
 
         fn release(self: *@This()) void {
@@ -60648,7 +60683,7 @@ pub const DB = struct {
         try db_query_search.checkSearchRequestDeadline(request);
         try externalizeSearchResultArtifactIds(a, &result);
         result.read_revision = reader.revision;
-        result.target_revision = reader.revision;
+        result.target_revision = reader.target;
         if (reader.source.selected_field) |field| result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
         return .{ .request = request, .result = result };
     }
@@ -60668,14 +60703,35 @@ pub const DB = struct {
         try self.proveTextQueryAccessPaths(a, name, term);
         const seq = self.core.nextDerivedSequence();
         const applied = try self.managedIndexAppliedSequence(a, name);
-        if (entry.backfill_active.load(.acquire) != 0 or applied < seq or seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
+        if (entry.backfill_active.load(.acquire) != 0 or seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
         var schema = self.core.acquireSchemaView();
         errdefer if (schema) |*v| v.release();
-        var txn = try self.core.store.beginReadTxn();
+        entry.lockAnalysisShared();
+        defer entry.unlockAnalysisShared();
+        const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
+            .root = self.core.root_generation,
+            .schema = self.core.schemaNamespaceGeneration(),
+            .version = if (schema) |view| view.version() else null,
+            .projection = entry.projection_revision,
+            .instance = entry.instance_id,
+        };
+        if (applied < seq) entry.requestCut(binding);
+        const previous = if (applied < seq) entry.acquireCut() orelse return error.IndexRebuilding else null;
+        defer if (previous) |cut| cut.release();
+        var resolved = request;
+        if (previous) |cut| {
+            if (seq -| cut.revision > index_manager_mod.IndexManager.max_text_cut_lag or self.core.index_manager.textCutPressure()) {
+                entry.retireCutBefore(cut.revision +| 1);
+                return error.IndexRebuilding;
+            }
+            if (cut.revision > applied or cut.revision < (req.minimum_revision orelse 0) or
+                !std.meta.eql(binding, cut.binding) or
+                (req.identity_read_generation != null and req.identity_read_generation.? != cut.identity)) return error.IndexRebuilding;
+            resolved.identity_read_generation = cut.identity;
+        }
+        var txn = if (previous) |cut| try cut.primary.forkStatementRead() else try self.core.store.beginReadTxn();
         errdefer txn.abort();
         const source: db_query_search.PinnedTextSource = blk: {
-            entry.lockAnalysisShared();
-            defer entry.unlockAnalysisShared();
             var analysis = entry.text_analysis;
             const fields = analysis.field_analyzers;
             analysis.field_analyzers = &.{};
@@ -60686,11 +60742,13 @@ pub const DB = struct {
             analysis.field_analyzers = copies;
             if (entry.runtime_schema) |runtime| if (schema == null or runtime.version != schema.?.version()) return error.UnsupportedQueryRequest;
             const field = if (entry.selected_field) |field| try arena.allocator().dupe(u8, field) else null;
-            var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = try entry.persistent.writer.acquireStatementSnapshot(), .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
+            var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = if (previous) |cut| cut.snapshot.retain() else try entry.persistent.writer.acquireStatementSnapshot(), .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
             errdefer pin.deinit();
             break :blk try pin.share(a);
         };
-        return .{ .db = self, .txn = txn, .schema = schema, .source = source, .generation = request.identity_read_generation.?, .revision = seq, .request = request };
+        if (previous == null and seq != 0 and !self.core.index_manager.textCutPressure())
+            entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding);
+        return .{ .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
     }
 
     fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {
@@ -136489,6 +136547,75 @@ test "published text query pins primary while a writer replaces it" {
     try std.testing.expect(!reader.timed_out);
     reader.outcome catch return error.InvalidPinnedProjection;
     scoped.verify(&db, "after") catch return error.InvalidReplacementProjection;
+    const published = db.core.nextDerivedSequence();
+    {
+        const cut = db.core.textIndexEntry("text").?.acquireCut() orelse return error.MissingRetainedStatement;
+        defer cut.release();
+        try std.testing.expectEqual(published, cut.revision);
+        var fork = try cut.primary.forkStatementRead();
+        defer fork.abort();
+        if (cut.primary.payload_session) |session| try std.testing.expect(fork.payload_session.? != session);
+    }
+    {
+        try std.testing.expect(try db.executor.pauseWorker("text"));
+        defer db.executor.resumeWorker("text");
+        for (0..3) |_| {
+            try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"new\",\"tenant\":\"archive\"}" }}, .sync_level = .write });
+            const target = db.core.nextDerivedSequence();
+            try std.testing.expect(target > published);
+            for ([_]?types.ReadMode{ null, .published, .at_least }) |mode| {
+                var page = try db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1, .read_mode = mode, .minimum_revision = if (mode == .at_least) published else null });
+                defer page.deinit();
+                try std.testing.expectEqual(@as(?u64, published), page.read_revision);
+                try std.testing.expectEqual(@as(?u64, target), page.target_revision);
+                try std.testing.expectEqual(@as(usize, 1), page.hits.len);
+                const body = try std.json.parseFromSlice(std.json.Value, a, page.hits[0].stored_data.?, .{});
+                defer body.deinit();
+                try std.testing.expectEqualStrings("after", body.value.object.get("page").?.string);
+            }
+        }
+    }
+    const replayed = db.core.nextDerivedSequence();
+    try db.executor.waitForIndexes(replayed, &.{"text"});
+    // The callback follows the live watermark. Verify its publication
+    // without allowing a foreground query to seed the view first.
+    const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (true) {
+        const cut = db.core.textIndexEntry("text").?.acquireCut() orelse return error.MissingReplayCut;
+        const current = cut.revision;
+        cut.release();
+        if (current == replayed) break;
+        if (platform_time.monotonicNs() >= deadline) return error.ReplayDidNotPublish;
+        sleepNs(std.time.ns_per_ms);
+    }
+    try scoped.verify(&db, "new");
+    {
+        const entry = db.core.textIndexEntry("text").?;
+        const leased = entry.acquireCut() orelse return error.MissingReplayCut;
+        defer leased.release();
+        db.core.index_manager.expireTextCuts(index_manager_mod.IndexManager.max_text_cut_lag + 71);
+        try std.testing.expect(entry.acquireCut() == null);
+        var child = try leased.primary.forkStatementRead();
+        child.abort();
+    }
+    {
+        try std.testing.expect(try db.executor.pauseWorker("text"));
+        defer db.executor.resumeWorker("text");
+        try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"page\":\"last\",\"tenant\":\"archive\"}" }}, .sync_level = .write });
+        try std.testing.expectError(error.IndexRebuilding, db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1 }));
+    }
+    try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
+    const cold_deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (true) {
+        if (db.core.textIndexEntry("text").?.acquireCut()) |cut| {
+            defer cut.release();
+            try std.testing.expectEqual(db.core.nextDerivedSequence(), cut.revision);
+            break;
+        }
+        if (platform_time.monotonicNs() >= cold_deadline) return error.ColdReplayDidNotPublish;
+        sleepNs(std.time.ns_per_ms);
+    }
+    try scoped.verify(&db, "last");
     try std.testing.expectError(error.Timeout, db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1, .read_mode = .at_least, .minimum_revision = std.math.maxInt(u64), .execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_ms }));
 }
 

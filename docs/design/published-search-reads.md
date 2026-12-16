@@ -4,9 +4,9 @@
 
 A ranked read can be consistent and behind. The reader must see the same document versions during scoring, filtering, grouping, highlighting and projection. Source authorization is always current and is checked again before delivery.
 
-The embedded text executor can query a published pair of index snapshot and primary read transaction. The Go Sources adapter can consume a runtime proof. The DB selects a statement snapshot by default for eligible primary full-text reads. Eligible snapshot-backed dense reads also report their observed revision. An explicit published request requires a valid proof. The text path pins the primary transaction, schema and immutable text reader under the apply boundary and releases that boundary before scoring. It currently requires replay to have reached the current sequence. An explicit minimum revision waits outside the boundary until the request deadline, with a one-second default. The vector path reports a proof only for a compatible graph, block and primary snapshot. Neither path establishes a common hybrid frontier.
+The embedded text executor can query a published pair of index snapshot and primary read transaction. The Go Sources adapter can consume a runtime proof. The DB selects a statement snapshot by default for eligible primary full-text reads. Eligible snapshot-backed dense reads also report their observed revision. An explicit published request requires a valid proof. The text path pins the primary transaction, schema and immutable text reader under the apply boundary and releases that boundary before scoring. During replay an eligible query can fork the previous compatible primary and text snapshot. The response reports its revision separately from the committed target. An explicit minimum revision waits outside the boundary until the request deadline, with a one-second default. The vector path reports a proof only for a compatible graph, block and primary snapshot. Neither path establishes a common hybrid frontier.
 
-The default text path accepts one match, phrase or term query with a compatible projection and complete identity visibility. An implicit request outside that scope or without a compatible cut continues through ordinary execution with no snapshot claim. The response includes consistency and freshness only when storage supplies the evidence. In particular, a successful unfiltered primary query does not certify scoped Sources queries. Hierarchy, filters and authorization callbacks require their own compatible pins. Keep capability negotiation off until the owner and the transport meet the following contract. A successful health check, a version string or support for retained cursors is insufficient evidence.
+The default text path accepts one match, phrase or term query with a compatible projection and complete identity visibility. Unsupported implicit shapes continue through ordinary execution without claiming consistency. An admitted text statement during replay without a compatible pair requests publication and returns IndexRebuilding until one is ready. The response includes consistency and freshness only when storage supplies the evidence. In particular, a successful unfiltered primary query does not certify scoped Sources queries. Hierarchy, filters and authorization callbacks require their own compatible pins. Keep capability negotiation off until the owner and the transport meet the following contract. A successful health check, a version string or support for retained cursors is insufficient evidence.
 
 ## Statement ownership
 
@@ -17,6 +17,12 @@ A reference on IndexSnapshot alone preserves physical readers but allows later d
 Start with the latest compatible revision. A searchable delta is a separate optimization that would also need consistent scoring statistics, duplicate suppression and deletion visibility. Reserve cross-request leases for explicit retained snapshots.
 
 ## Publication owner
+
+The embedded database retains one native primary transaction and one immutable text snapshot per queried projection. Each reader forks independent cursor and payload decoding state. When a query encounters lag, it records demand even if no previous pair exists. After replay advances, the worker attempts to publish a compatible pair at the current primary tip. It skips publication if the tip has moved or acquisition would block. Continuous writes can still prevent publication.
+
+A best-effort sweep after 64 or more sequence advances retires owner references more than 1024 revisions behind, or all owner references under hard resource pressure. This policy limits lag without establishing a physical byte budget. Active readers keep their own references. Portable import and crash rollback release owner pins before draining readers.
+
+The embedded test `published text query pins primary while a writer replaces it` pauses replay, updates the document repeatedly, checks lagged reads and minimum revisions, then verifies worker publication after both warm and cold reads.
 
 The owner captures a primary snapshot at the commit boundary. It joins that snapshot to replay of the same commit sequence, schema, index incarnation and policy generation. For multiple indexes it must select a common cut. Sampling each latest reader independently can mix versions. Coalesce intermediate candidates under pressure and retain the current usable publication until a successor is valid. Never substitute the latest primary if a matching historical pin is missing.
 
@@ -72,7 +78,7 @@ Production qualification must compare the same optimized build and corpus with t
 
 ## Activation checks
 
-- Connect commit capture and replay publication to the DB lifetime and account for retained pages, including readers delayed by cancellation.
+- Cover missed replay boundaries during continuous writes and index replacement. Measure retained pages, obsolete files and delayed reader cleanup.
 - Bind all query callbacks to the lease, including hierarchy and deferred projection. Verify hybrid participation before advertising vector support.
 - Verify the parser and response contract through each deployed HTTP route and its storage owner. Gate the Sources adapter on a positive capability for that route. Never downgrade a malformed proof.
 - Run the embedded storage tests on both branches. Also exercise the real public route during sustained multi-source writes, slow readers, replacement, deletes, revocation, cancellation and shutdown. Require matching versions, convergence, bounded retained bytes and no response failures due solely to advancing the target.

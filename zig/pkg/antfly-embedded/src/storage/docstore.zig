@@ -919,6 +919,21 @@ pub const DocStore = struct {
             };
         }
 
+        /// Parallel statement readers share the MVCC cut and the backing
+        /// payload store, but must not share the payload decoding arena.
+        pub fn forkStatementRead(self: *Txn) !Txn {
+            var child = try self.forkRead();
+            errdefer child.abort();
+            if (child.payload_session) |session| {
+                const private = try artifact_payload.Session.create(self.alloc, session.store);
+                private.capture_inline = session.capture_inline;
+                private.migration_allowance = session.migration_allowance;
+                child.payload_session = private;
+                session.release();
+            }
+            return child;
+        }
+
         /// Preserve the immutable visibility cut through the erased Store
         /// adapter too. The returned handle retains its payload session and
         /// import-reader admission independently; it may outlive this handle.
