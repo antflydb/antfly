@@ -5721,11 +5721,14 @@ def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
     assert local["sha256"] == reports["local"]["copies"][0]["expected_sha256"]
     assert local["cipher_scope_complete"] is None
     assert local["components"][0]["role"] == "directory"
+    assert local["components"][0]["recovery"] == "cold_reopen_and_read"
+    assert scopes["ebs"]["resources"][0]["components"][0]["recovery"] is None
     assert scopes["view"]["resources"][0]["components"] == []
     assert scopes["ebs"]["resources"][0]["components"][0]["role"] == "kms"
     assert scopes["vaults"]["resources"][1]["resource"]["recovery_point_arn"]
     default, archive = scopes["s3"]["resources"]
     assert default["components"][0]["role"] == "default"
+    assert default["components"][0]["recovery"] is None
     assert archive["resource"] == dict(object_key="vault/backup", version_id="pinned")
     assert archive["sha256"] == reports["s3"]["copies"][0]["sha256"]
     components = archive["components"]
@@ -5736,6 +5739,14 @@ def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
         ("file", "relations"),
         ("field", "relations"),
         ("s3_kms", "pinned"),
+    ]
+    assert [row["recovery"] for row in components] == [
+        "restore_and_read",
+        "cold_reopen_and_read",
+        "cold_reopen_and_read",
+        "cold_reopen_and_read",
+        "cold_reopen_and_read",
+        "restore_and_read",
     ]
     assert all(row["key_version"] is None for row in components)
     assert all(row["key_reference"] == "current" for row in components[:-1])
@@ -5787,6 +5798,8 @@ def test_manifest_preserves_distinct_root_dependencies(artifact_plan):
         assert "voter_recovery" not in resource
     for ref in ("lake", "mirror", "cdc"):
         assert [c["role"] for c in uses[ref]] == ["root_envelope", "root_data"]
+        assert all(c["recovery"] == "cold_reopen_and_read" for c in uses[ref])
+        assert uses[ref][1]["envelope"] is None
 
 
 def test_manifest_separates_disposable_cache_from_retained_archives(lake_cache_plan):

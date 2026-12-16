@@ -368,11 +368,33 @@ class KeyDependency:
             "key_version": self.key_version,
             "ciphers": sorted(self.ciphers),
             "envelope": asdict(self.envelope) if self.envelope else None,
-            "recovery": self.envelope.recovery
-            if self.envelope
-            else ("disposable" if self.scope == "lake_cache_key" else None),
+            "recovery": self.recovery,
             "recovery_checks": sorted(self.recovery_checks),
         }
+
+    @property
+    def recovery(self):
+        """Required operation, independent of a verified envelope or drill receipt."""
+        if self.envelope is not None:
+            return self.envelope.recovery
+        # Legacy inventories and root data keys can lack a descriptor. Keep
+        # the envelope null and derive only the work required by the format.
+        if self.scope not in RETAINED_FORMATS:
+            # Provider-only inventory cannot identify an engine recovery path.
+            return None
+        if self.scope == "lake_cache_key":
+            return "disposable"
+        if self.scope in BACKUP_FORMATS:
+            # The outer archive and provider key permit restore. Its nested
+            # data keys must also work when reopening the restored storage.
+            if (
+                self.scope == "aflite"
+                or (self.scope == "managed_afe" and self.role in ("file", "field"))
+                or (self.scope == NATIVE_PRIMARY_AFE_FORMAT and self.role == "primary")
+            ):
+                return "cold_reopen_and_read"
+            return "restore_and_read"
+        return "cold_reopen_and_read"
 
     @property
     def recovery_checks(self):

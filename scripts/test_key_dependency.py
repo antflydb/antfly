@@ -30,12 +30,37 @@ from recovery import drills
 from recovery.evidence import RecoveryReceiptIndex
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
+    RETAINED_FORMATS,
     EnvelopeDependency,
     KeyDependency,
     require_descriptors,
 )
 
 STREAM = "ab" * 16
+
+
+@pytest.mark.parametrize("scope", sorted(RETAINED_FORMATS))
+def test_legacy_manifest_recovery_requirement_is_not_a_receipt(scope):
+    record = KeyDependency(scope, None, "local").manifest_record()
+    expected = {
+        "afe": "restore_and_read",
+        "managed_afe": "restore_and_read",
+        "native_primary_afe": "restore_and_read",
+        "native_repository": "restore_and_read",
+        "lake_cache_key": "disposable",
+    }
+    assert record["recovery"] == expected.get(scope, "cold_reopen_and_read")
+    assert record["envelope"] is None
+    assert record["key_version"] is None
+    assert record["ciphers"] == []
+
+
+def test_native_primary_recovery_requires_both_restore_and_reopen():
+    archive = KeyDependency("native_primary_afe", "archive", "shared")
+    primary = KeyDependency("native_primary_afe", "primary", "shared", member=1)
+    assert archive.recovery == "restore_and_read"
+    assert primary.recovery == "cold_reopen_and_read"
+    assert archive.recovery_checks == primary.recovery_checks
 
 
 def test_manifest_receipts_require_one_match_by_location_and_digest():

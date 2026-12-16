@@ -11228,6 +11228,15 @@ inventory audit. Pinned S3 reports replace generic observations for those
 versions. Local tests used simulated AWS responses and real encrypted
 Lite and managed archives. Hosted AWS recovery remains unqualified.
 
+Each retained engine key in the dependency manifest names its required
+recovery operation, including keys from older inventories without envelope
+descriptors. Archive keys require restore and read. Nested data keys
+require a cold reopen and read of the restored data. Lake cache entries
+are disposable. A provider-only key cannot establish an engine recovery
+operation. These requirements do not prove a drill succeeded or supply
+missing key versions, ciphers or envelope evidence. Backup clearance
+still requires separate evidence of restore, cold reopen and data checks.
+
 Versions 6 and 7 join every global and regional Compute Engine snapshot,
 EBS snapshot and AWS Backup recovery point to a separate local retirement
 audit of the restored directory stores. The dependency manifest links each
