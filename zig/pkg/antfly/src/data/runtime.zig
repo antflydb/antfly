@@ -11234,7 +11234,7 @@ pub const DataServer = struct {
         if (hidden.initial_child) {
             const before = candidate.table.initialized orelse return error.SqlRelationRecoveryIncomplete;
             if (before.boot_generation == boot.generation and std.mem.eql(u8, &before.binding.native_instance, &boot.instance)) return;
-            if (boot.phase != .recovering or boot.unclean_restart or candidate.table.descriptor.kind != .unlogged)
+            if (boot.phase != .recovering or candidate.table.descriptor.kind != .unlogged)
                 return error.SqlRelationRecoveryIncomplete;
             var authority = context;
             authority.fk_generation_publication_authority = true;
@@ -11248,6 +11248,32 @@ pub const DataServer = struct {
                 !std.meta.eql(job.native_initialized, candidate.table.initialized) or job.plan.child_ranges.len != 1 or
                 job.plan.child_ranges[0].group_id != hidden.group or child.sql_persistence == null or !child.sql_persistence.?.eql(candidate.table.descriptor))
                 return error.SqlRelationOwnerChanged;
+            if (boot.unclean_restart) {
+                if (!@import("../metadata/fk_generation_publication.zig").InitialLoss.eligible(job.phase)) return error.SqlRelationRecoveryIncomplete;
+                const command: @import("../metadata/fk_generation_publication.zig").InitialCommand = .{
+                    .action = .cancel,
+                    .catalog_coverage = job.plan.catalog_coverage,
+                    .plan_id = job.plan.id,
+                    .child_table_id = hidden.table,
+                    .expected_revision = job.revision,
+                    .lost_native_boot = .{ .phase = job.phase, .physical_root_incarnation = before.binding.physical_root_incarnation, .generation = boot.generation, .claim_digest = boot.claim_digest, .child_digest = try before.digest() },
+                };
+                // Journal the exact private identity before proposing removal.
+                // Recovery rechecks the terminal decision on an unknown reply.
+                try self.prepareInitialFkRetirementOwner();
+                var prepared = try self.liveRuntimeWriteSource().prepareReplicaRetirements(a, &.{.{
+                    .group_id = hidden.group,
+                    .table_name = child.name,
+                    .initial_fk_proof = .{ .child_table_id = hidden.table, .plan_id = job.plan.id, .plan_digest = job.plan_digest },
+                }});
+                defer prepared.deinit();
+                const result = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = &command });
+                defer a.free(result);
+                try self.liveRuntimeWriteSource().completePreparedReplicaRetirements(&prepared);
+                // The next lifetime sweep observes the committed removal.
+                // Never adopt or reopen this lost physical image.
+                return;
+            }
             // Reconstruct the expected private catalog from the sealed plan.
             // Recovery may observe an existing image, never provision one.
             var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(a, child.schema_json);
@@ -38563,10 +38589,68 @@ pub const DataServer = struct {
         return raft_state orelse error.ReplicaRetirementOwnershipUnavailable;
     }
 
+    fn classifyLostNativeInitialChild(ptr: *anyopaque, group: u64, proof: @import("../common/initial_fk_retirement_proof.zig").InitialFkRetirementProof) !antfly.public_api.ProvisionedTableWriteSource.ReplicaRetirementOwnership.State {
+        if (comptime !linked_storage) return error.ReplicaRetirementOwnershipUnavailable;
+        return checkNativeInitialChild(ptr, group, proof, false);
+    }
+
+    fn validateNativeInitialChild(ptr: *anyopaque, group: u64, proof: @import("../common/initial_fk_retirement_proof.zig").InitialFkRetirementProof, cleanup: bool) !void {
+        const state = checkNativeInitialChild(ptr, group, proof, !cleanup) catch |err| {
+            if (comptime @import("builtin").mode == .debug) std.log.debug("native initial retirement deferred group={d} cleanup={} err={s}", .{ group, cleanup, @errorName(err) });
+            return err;
+        };
+        if ((cleanup and state != .retired) or (!cleanup and state != .retained))
+            return error.InitialChildPublicationChanged;
+    }
+
+    fn checkNativeInitialChild(ptr: *anyopaque, group: u64, proof: @import("../common/initial_fk_retirement_proof.zig").InitialFkRetirementProof, preparing: bool) !antfly.public_api.ProvisionedTableWriteSource.ReplicaRetirementOwnership.State {
+        if (comptime !linked_storage) return error.ReplicaRetirementOwnershipUnavailable;
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try proof.validate();
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        const raw = try self.status_source.systemCatalog(a, .{ .fk_generation_publication_authority = true, .deadline_ns = deadline }, .{ .fk_initial_create_status = proof.child_table_id });
+        const job = try std.json.parseFromSliceLeaky(@import("../metadata/fk_generation_publication.zig").InitialPublication, a, raw, .{});
+        try job.validateState(a);
+        if (job.plan.child.table_id != proof.child_table_id or job.plan.child_ranges.len != 1 or job.plan.child_ranges[0].group_id != group or
+            !std.mem.eql(u8, &proof.plan_id, &job.plan.id) or !std.mem.eql(u8, &proof.plan_digest, &job.plan_digest) or
+            !std.mem.eql(u8, &proof.plan_digest, &try job.plan.digest(a))) return error.InitialChildPublicationChanged;
+        const descriptor = job.plan.child.sql_persistence orelse return error.InitialChildPublicationChanged;
+        if (descriptor.kind != .unlogged or job.plan.retirement_scope != .hosted_store) return error.InitialChildPublicationChanged;
+        const root = if (preparing) blk: {
+            const before = job.native_initialized orelse return error.InitialChildPublicationChanged;
+            if (job.lost_native_boot != null or !@import("../metadata/fk_generation_publication.zig").InitialLoss.eligible(job.phase))
+                return error.InitialChildPublicationChanged;
+            break :blk before.binding.physical_root_incarnation;
+        } else blk: {
+            const loss = job.lost_native_boot orelse return .retained;
+            if (job.phase != .canceled or job.native_initialized != null) return error.InitialChildPublicationChanged;
+            const current = try self.write_source.catalog.sqlRelationBinding(a, .{ .retired_group = group }, deadline);
+            if (current.native_group_active) return .retained;
+            break :blk loss.physical_root_incarnation;
+        };
+        const source = try self.ensureKernelOwnerSource();
+        const image = try source.inspectUnpublishedNativeImage(a, group, descriptor);
+        if (!image.root_present) return if (preparing) .retained else .retired;
+        const ns = image.namespace orelse return error.IdentityNamespaceMismatch;
+        if (!image.primary_present or image.physical_root_incarnation != root or
+            image.descriptor == null or !image.descriptor.?.eql(descriptor) or ns.table_id != proof.child_table_id or
+            ns.shard_id != group or ns.range_id != job.plan.child_ranges[0].range_id) return error.InitialChildPublicationChanged;
+        const record = image.initial_child orelse return error.InitialChildRetirementProofUnavailable;
+        if (!std.mem.eql(u8, &record.plan_id, &proof.plan_id) or !std.mem.eql(u8, &record.plan_digest, &proof.plan_digest) or
+            record.table_id != ns.table_id or record.shard_id != ns.shard_id or record.range_id != ns.range_id)
+            return error.InitialChildPublicationChanged;
+        return if (preparing) .retained else .retired;
+    }
+
     pub fn replicaRetirementOwnership(self: *DataServer) antfly.public_api.ProvisionedTableWriteSource.ReplicaRetirementOwnership {
         return .{
             .ptr = self,
             .classify = classifyLocalDataRaftReplicaRetirement,
+            .classify_initial_fk = classifyLostNativeInitialChild,
+            .validate_native_initial = validateNativeInitialChild,
         };
     }
 

@@ -176,6 +176,10 @@ pub fn requiresSqlSubscriptionDdl(bytes: []const u8) bool {
     return requiresMarker(bytes, "sql_subscription_ddl");
 }
 
+pub fn requiresLostInitialChild(bytes: []const u8) bool {
+    return requiresMarker(bytes, "lost_native_boot");
+}
+
 pub fn requiresNativeInitialChild(bytes: []const u8) bool {
     // A parent and a child receipt are mutually exclusive in InitialCommand.
     // A null child field is emitted by older parent commands.

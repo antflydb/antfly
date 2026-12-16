@@ -31020,6 +31020,37 @@ pub const ApplyStore = struct {
         return self.groupFloorRequiredTxn(txn, group, .initial_child);
     }
 
+    fn requireLostInitialFkTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, loss: fk_generation_publication.InitialLoss) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.lost_initial_child_version);
+        const plan = job.plan;
+        if (job.phase != loss.phase or !fk_generation_publication.InitialLoss.eligible(job.phase) or plan.partition_birth != null or
+            plan.partition_parent or plan.parents.len == 0) return error.StaleInitialFkCreateCommand;
+        const reservation = try hidden_fk.validateJob(a, txn, group, plan.child.table_id, hidden_fk.scopeFor(plan.id, job.plan_digest), .recover, job);
+        const before = job.native_initialized orelse return error.StaleInitialFkCreateCommand;
+        try reservation.requireBinding(group, before);
+        try before.verifyRetainedPq(txn, group);
+        const boot = (try sql_relation_boots.read(a, txn, group, before.identity.node_id)) orelse return error.StaleInitialFkCreateCommand;
+        if (boot.phase != .recovering or !boot.unclean_restart or !std.meta.eql(before.identity, boot.identity) or
+            loss.physical_root_incarnation != before.binding.physical_root_incarnation or boot.generation <= before.boot_generation or boot.generation != loss.generation or
+            std.mem.eql(u8, &before.binding.native_instance, &boot.instance) or
+            !std.mem.eql(u8, &loss.claim_digest, &boot.claim_digest) or !std.mem.eql(u8, &loss.child_digest, &try before.digest()))
+            return error.StaleInitialFkCreateCommand;
+        try self.requireSqlRelationRegistrationTxn(txn, group, .{ .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .instance = boot.instance });
+        // An owner loss substitutes for cancellation receipts only when no
+        // participant can resume serving its old physical generation.
+        for (plan.parents) |parent| {
+            const descriptor = parent.table.sql_persistence orelse return error.StaleInitialFkCreateCommand;
+            if (descriptor.kind != .unlogged) return error.StaleInitialFkCreateCommand;
+            try self.validateFkGenerationTableTxn(txn, group, parent.table, parent.ranges);
+            const entry = (try sql_relation_lifetimes.read(a, txn, group, parent.table.table_id)) orelse return error.StaleInitialFkCreateCommand;
+            const image = entry.initialized orelse return error.StaleInitialFkCreateCommand;
+            if (!entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor) or image.binding.table_id != parent.table.table_id or
+                !std.meta.eql(image.identity, before.identity) or image.boot_generation != before.boot_generation or
+                !std.mem.eql(u8, &image.binding.native_instance, &before.binding.native_instance)) return error.StaleInitialFkCreateCommand;
+            try image.verifyRetainedPq(txn, group);
+        }
+    }
+
     fn requireHiddenFkBindingTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, use: hidden_fk.Use) !@import("../sql/relation_lifecycle/attestation.zig").SignedBinding {
         _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
         const scope = hidden_fk.scopeFor(job.plan.id, job.plan_digest);
@@ -31325,6 +31356,12 @@ pub const ApplyStore = struct {
             // only that stale command while preserving all other validation.
             if (command.expected_revision != previous.revision)
                 return error.StaleInitialFkCreateCommand;
+            if (command.lost_native_boot) |loss| self.requireLostInitialFkTxn(a, txn, group_id, previous, loss) catch |err| switch (err) {
+                // These checks precede every write. A concurrent registration
+                // or table fence change invalidates this proposal.
+                error.SqlRelationOwnerChanged, error.GenerationPublicationChanged => return error.StaleInitialFkCreateCommand,
+                else => return err,
+            };
             const native_publication = previous.plan.retirement_scope == .hosted_store and previous.plan.child.sql_persistence != null;
             const transfer = if (native_publication and command.action == .publish_child)
                 try self.requireHiddenFkBindingTxn(a, txn, group_id, previous, .publish)

@@ -6533,6 +6533,7 @@ pub const ProvisionedTableWriteSource = struct {
 
         ptr: *anyopaque,
         classify: *const fn (ptr: *anyopaque, group_id: u64) anyerror!State,
+        validate_native_initial: ?*const fn (ptr: *anyopaque, group_id: u64, proof: InitialFkRetirementProof, cleanup: bool) anyerror!void = null,
         classify_initial_fk: ?*const fn (ptr: *anyopaque, group_id: u64, proof: InitialFkRetirementProof) anyerror!State = null,
 
         fn state(self: @This(), group_id: u64, proof: ?InitialFkRetirementProof) !State {
@@ -8847,6 +8848,12 @@ pub const ProvisionedTableWriteSource = struct {
         proof: ?InitialFkRetirementProof,
         purpose: InitialChildRetirementPurpose,
     ) !void {
+        // A lost native image has no Raft owner. Validate its exact cold
+        // stamp and canceled metadata plan without a serving DB open.
+        if (proof) |identity| if (self.replicaRetirementOwnershipSnapshot()) |ownership| {
+            if (ownership.validate_native_initial) |validate|
+                return validate(ownership.ptr, group_id, identity, purpose == .physical_cleanup);
+        };
         const group_path = try std.fmt.allocPrint(alloc, "{s}/group-{d}", .{ self.replica_root_dir, group_id });
         defer alloc.free(group_path);
         const io = self.tableActivityIo();

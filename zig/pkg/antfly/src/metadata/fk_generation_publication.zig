@@ -34,7 +34,7 @@ pub const CatalogCoverage = @import("antfly_local_sources").schema_relational_de
 fn writeCoverageFields(value: anytype, writer: anytype) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| {
-        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else if (comptime std.mem.eql(u8, field, "native_owner")) value.native_owner != null else true;
+        const include = if (comptime std.mem.eql(u8, field, "lost_native_boot")) value.lost_native_boot != null else if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else if (comptime std.mem.eql(u8, field, "native_owner")) value.native_owner != null else true;
         if (include) {
             try writer.objectField(field);
             try writer.write(@field(value, field));
@@ -1198,7 +1198,25 @@ pub const InitialPhase = enum {
     canceled,
 };
 
+/// A reference to an independently authenticated boot. Metadata rechecks
+/// this claim and every participating physical lifetime in the apply txn.
+pub const InitialLoss = struct {
+    phase: InitialPhase,
+    physical_root_incarnation: u128,
+    generation: u64,
+    claim_digest: Digest,
+    child_digest: Digest,
+
+    pub fn eligible(phase: InitialPhase) bool {
+        return switch (phase) {
+            .provisioning_child, .staging_parents, .activating_parents, .acknowledging_parents, .published_hidden, .publishing_child, .canceling => true,
+            .preparing_support, .published, .canceled => false,
+        };
+    }
+};
+
 pub const InitialCommand = struct {
+    lost_native_boot: ?InitialLoss = null,
     catalog_coverage: CatalogCoverage = .legacy,
     plan_id: Id,
     child_table_id: u64,
@@ -1219,6 +1237,10 @@ pub const InitialCommand = struct {
     }
 
     pub fn validateShape(self: InitialCommand) !void {
+        if (self.lost_native_boot) |loss| {
+            if (self.action != .cancel or !InitialLoss.eligible(loss.phase) or loss.physical_root_incarnation == 0 or loss.generation == 0 or std.mem.allEqual(u8, &loss.claim_digest, 0) or
+                std.mem.allEqual(u8, &loss.child_digest, 0)) return error.InvalidGenerationPublication;
+        }
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.child_table_id == 0) return error.InvalidGenerationPublication;
         if (self.plan) |plan| if (plan.catalog_coverage != self.catalog_coverage) return error.InvalidGenerationPublication;
         switch (self.action) {
@@ -1234,6 +1256,7 @@ pub const InitialCommand = struct {
 };
 
 pub const InitialPublication = struct {
+    lost_native_boot: ?InitialLoss = null,
     // Stored with the hidden job until the public lifetime takes ownership.
     // The immutable plan and the work revision do not change on boot adoption.
     native_initialized: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
@@ -1256,7 +1279,7 @@ pub const InitialPublication = struct {
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "native_initialized")) self.native_initialized != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else true;
+            const include = if (comptime std.mem.eql(u8, field, "lost_native_boot")) self.lost_native_boot != null else if (comptime std.mem.eql(u8, field, "native_initialized")) self.native_initialized != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1447,12 +1470,23 @@ pub const InitialPublication = struct {
             },
             .cancel => {
                 if (self.partition_journal != null) return error.GenerationPublicationChanged;
-                if ((self.phase != .preparing_support and self.phase != .provisioning_child and self.phase != .staging_parents and self.phase != .activating_parents) or self.parent_activated.len != 0)
-                    return error.GenerationPublicationChanged;
-                // No child owner has been touched while support is preparing.
-                // The durable name/lock reservation can retire in this txn;
-                // ordinary owned-index cleanup may then remove orphan support.
-                next.phase = if (self.phase == .preparing_support) .canceled else .canceling;
+                if (command.lost_native_boot) |loss| {
+                    // No public child exists. Even activated owner-local
+                    // transitions belong to discarded generations. Preserve
+                    // their exact receipts and phase in the terminal record.
+                    if (self.phase != loss.phase) return error.GenerationPublicationChanged;
+                    const before = self.native_initialized orelse return error.GenerationPublicationChanged;
+                    if (loss.physical_root_incarnation != before.binding.physical_root_incarnation or loss.generation <= before.boot_generation or !std.mem.eql(u8, &loss.child_digest, &try before.digest())) return error.GenerationPublicationChanged;
+                    next.lost_native_boot = loss;
+                    next.phase = .canceled;
+                } else {
+                    if ((self.phase != .preparing_support and self.phase != .provisioning_child and self.phase != .staging_parents and self.phase != .activating_parents) or self.parent_activated.len != 0)
+                        return error.GenerationPublicationChanged;
+                    // No child owner has been touched while support is preparing.
+                    // The durable name/lock reservation can retire in this txn;
+                    // ordinary owned-index cleanup may then remove orphan support.
+                    next.phase = if (self.phase == .preparing_support) .canceled else .canceling;
+                }
             },
         }
         if (next.phase == .canceling and next.child_canceled.len == self.plan.child_ranges.len) {
@@ -1498,8 +1532,9 @@ pub const InitialPublication = struct {
         try validateReceipts(parent_groups.items, self.parent_activated);
         try validateReceipts(parent_groups.items, self.parent_acknowledged);
         try validateReceipts(parent_groups.items, self.parent_canceled);
-        if (self.phase != .canceling and self.phase != .canceled and (self.child_canceled.len != 0 or self.parent_canceled.len != 0)) return error.InvalidGenerationPublication;
-        switch (self.phase) {
+        const receipt_phase = if (self.lost_native_boot) |loss| loss.phase else self.phase;
+        if (receipt_phase != .canceling and receipt_phase != .canceled and (self.child_canceled.len != 0 or self.parent_canceled.len != 0)) return error.InvalidGenerationPublication;
+        switch (receipt_phase) {
             .preparing_support => if (!self.plan.support_pending or self.child_provisioned.len != 0 or self.parent_staged.len != 0) return error.InvalidGenerationPublication,
             .provisioning_child => if (self.parent_staged.len != 0 or self.child_released.len != 0) return error.InvalidGenerationPublication,
             .staging_parents => if (self.child_provisioned.len != self.plan.child_ranges.len or self.parent_activated.len != 0) return error.InvalidGenerationPublication,
@@ -1509,7 +1544,12 @@ pub const InitialPublication = struct {
             .published => if (self.child_released.len != self.plan.child_ranges.len) return error.InvalidGenerationPublication,
             .canceling, .canceled => if (self.parent_activated.len != 0 or self.parent_acknowledged.len != 0 or self.child_released.len != 0) return error.InvalidGenerationPublication,
         }
-        if (self.phase == .canceled) {
+        if (self.lost_native_boot) |loss| {
+            if (self.phase != .canceled or !InitialLoss.eligible(loss.phase) or self.plan.support_pending or self.plan.partition_birth != null or self.plan.partition_parent or
+                self.plan.retirement_scope != .hosted_store or self.plan.child.sql_persistence == null or self.plan.child.sql_persistence.?.kind != .unlogged or
+                loss.physical_root_incarnation == 0 or loss.generation == 0 or
+                std.mem.allEqual(u8, &loss.claim_digest, 0) or std.mem.allEqual(u8, &loss.child_digest, 0)) return error.InvalidGenerationPublication;
+        } else if (self.phase == .canceled) {
             if (self.plan.support_pending) {
                 if (self.child_provisioned.len != 0 or self.parent_staged.len != 0 or
                     self.child_canceled.len != 0 or self.parent_canceled.len != 0)

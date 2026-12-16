@@ -552,6 +552,7 @@ pub const UnpublishedImageInspection = struct {
     root_present: bool,
     primary_present: bool,
     catalog_present: bool = false,
+    initial_child: ?struct { plan_id: [16]u8, plan_digest: [32]u8, table_id: u64, shard_id: u64, range_id: u64 } = null,
     descriptor: ?Descriptor = null,
     namespace: ?struct { table_id: u64, shard_id: u64, range_id: u64 } = null,
     has_user_data: ?bool = null,

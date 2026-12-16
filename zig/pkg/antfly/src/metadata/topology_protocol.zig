@@ -553,7 +553,9 @@ pub const native_fk_finalization_version: u16 = 344;
 pub const relational_activation_commit_version: u16 = 345;
 /// Boot-bound SQL images for hidden unlogged FK creation.
 pub const native_initial_child_version: u16 = 346;
-pub const current_version: u16 = native_initial_child_version;
+// Atomic cancellation of a private unlogged FK plan after a signed owner loss.
+pub const lost_initial_child_version: u16 = 347;
+pub const current_version: u16 = lost_initial_child_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

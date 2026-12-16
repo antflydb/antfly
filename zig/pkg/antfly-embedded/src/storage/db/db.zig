@@ -31194,7 +31194,14 @@ pub const DB = struct {
             const actual_scope = scope orelse return error.InvalidSqlRelationPersistence;
             if (!std.mem.eql(u8, &attempt.scope, &actual_scope)) return error.InvalidSqlRelationPersistence;
         }
-        return .{ .root_present = true, .primary_present = true, .catalog_present = catalog != null, .descriptor = if (catalog) |value| value.sql_persistence else null, .namespace = if (namespace) |value| .{ .table_id = value.table_id, .shard_id = value.shard_id, .range_id = value.range_id } else null, .has_user_data = user_data, .has_transaction_state = transactions, .bootstrap_scope = scope, .physical_root_incarnation = physical, .image_attempt = if (image_attempt) |value| .{ .number = value.number, .digest = value.digest } else null };
+        const initial = try @import("relational/integrity/initial_child_publication.zig").load(&read);
+        return .{ .root_present = true, .primary_present = true, .initial_child = if (initial) |record| .{
+            .plan_id = record.plan_id,
+            .plan_digest = record.plan_digest,
+            .table_id = record.namespace.table_id,
+            .shard_id = record.namespace.shard_id,
+            .range_id = record.namespace.range_id,
+        } else null, .catalog_present = catalog != null, .descriptor = if (catalog) |value| value.sql_persistence else null, .namespace = if (namespace) |value| .{ .table_id = value.table_id, .shard_id = value.shard_id, .range_id = value.range_id } else null, .has_user_data = user_data, .has_transaction_state = transactions, .bootstrap_scope = scope, .physical_root_incarnation = physical, .image_attempt = if (image_attempt) |value| .{ .number = value.number, .digest = value.digest } else null };
     }
 
     /// Replace only a metadata-reserved, unpublished empty target. The caller

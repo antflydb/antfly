@@ -3858,7 +3858,9 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             0,
         else => 0,
     };
-    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresNativeInitialChild(command.apply_fk_initial_create))
+    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresLostInitialChild(command.apply_fk_initial_create))
+        metadata_topology_protocol.lost_initial_child_version
+    else if (command == .apply_fk_initial_create and wire.requiresNativeInitialChild(command.apply_fk_initial_create))
         @import("hybrid_proof.zig").Policy.native_initial_child.version()
     else
         0;
@@ -4864,6 +4866,36 @@ test "catalog projection schema reader facts require their decoder profile at fi
     try std.testing.expect(protocol.current_version >= protocol.clock_defaults_reader_version);
 }
 
+test "FK generation proof decoder binds loss only to a private cancellation" {
+    const a = std.testing.allocator;
+    const fk = @import("fk_generation_publication.zig");
+    var command: fk.InitialCommand = .{
+        .plan_id = @splat(1),
+        .child_table_id = 2,
+        .expected_revision = 3,
+        .action = .cancel,
+    };
+    const legacy = try std.json.Stringify.valueAlloc(a, command, .{});
+    defer a.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "lost_native_boot") == null);
+    try std.testing.expectEqual(metadata_topology_protocol.fk_initial_create_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = legacy }));
+    command.lost_native_boot = .{ .phase = .acknowledging_parents, .physical_root_incarnation = 7, .generation = 4, .claim_digest = @splat(5), .child_digest = @splat(6) };
+    try command.validateShape();
+    const encoded = try std.json.Stringify.valueAlloc(a, command, .{});
+    defer a.free(encoded);
+    try std.testing.expectEqual(metadata_topology_protocol.lost_initial_child_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = encoded }));
+    command.action = .publish_child;
+    try std.testing.expectError(error.InvalidGenerationPublication, command.validateShape());
+    command.action = .cancel;
+    for ([_]fk.InitialPhase{ .published, .canceled, .preparing_support }) |phase| {
+        command.lost_native_boot.?.phase = phase;
+        try std.testing.expectError(error.InvalidGenerationPublication, command.validateShape());
+    }
+    command.lost_native_boot.?.phase = .staging_parents;
+    command.lost_native_boot.?.claim_digest = @splat(0);
+    try std.testing.expectError(error.InvalidGenerationPublication, command.validateShape());
+}
+
 test "FK generation proof decoder gates parent and source evidence across catalog transitions" {
     const a = std.testing.allocator;
     const required = @import("hybrid_proof.zig").Policy.fk_generation.version();
@@ -4871,6 +4903,10 @@ test "FK generation proof decoder gates parent and source evidence across catalo
         \\{"child_receipt":{"native_positi\u006fn":{},"fk_generation_mldsa87":"signature"}}
     ;
     try std.testing.expectEqual(metadata_topology_protocol.native_initial_child_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = child }));
+    const loss =
+        \\{"action":"cancel","lost_native_bo\u006ft":{}}
+    ;
+    try std.testing.expectEqual(metadata_topology_protocol.lost_initial_child_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = loss }));
     const legacy =
         \\{"parent_receipt":{"note":"fk_generation_mldsa87"}}
     ;

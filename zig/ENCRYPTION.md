@@ -10542,11 +10542,35 @@ metadata. An uncertain commit never triggers a second execution.
 The test configures the same SQL preparation issuer and secret across
 the participating processes and both boots.
 
-The control-write tests inject flush and sync failures. A forced crash
-during private provisioning exposed an outstanding recovery issue.
-The owner remains in recovery with the prior signed image still private.
-The initial publication needs to resolve its parent plan before recovery
-can finish. Canceled-root cleanup and QuePaxa execution remain unqualified.
+Decoder 347 adds recovery for an unpublished unlogged child when the
+child and every parent lost their images on the same owner. Upgrade the
+data owner and metadata members before relying on automatic cancellation.
+The [owner](pkg/antfly/src/data/runtime.zig) submits a cancellation bound
+to the exact publication revision, private phase, signed child digest and
+new boot claim. [Metadata](pkg/antfly/src/metadata/storage/apply_store.zig)
+checks the current registration, recovering boot, sealed reservation and
+each parent lifetime in the same transaction. A clean boot, surviving
+parent, different owner or partition birth cannot use this path.
+
+Cancellation preserves the phase and existing owner receipts, releases
+the name and table locks and leaves a retirement tombstone. The native
+owner prepares a local retirement journal before proposing cancellation.
+During cleanup it checks the committed plan, registration of the group,
+storage descriptor, physical root and private plan stamp from a read-only
+inspection of the primary. A stale journal cannot authorize removal by
+table name. Raft replicas retain their separate acknowledgment protocol.
+
+Recovery resets the lost public parents. Check the creation status before issuing
+a fresh create for a canceled child. If publication already committed,
+the public parent and child instead reset together.
+
+The control-write tests inject flush and sync failures. The local crash
+cases cover parent staging, activation, acknowledgment and the intervals
+immediately before and after private child release. They check the old
+group directory before and after recovery, reuse the table name and
+exercise the new constraint. Crashes before the private image is stamped
+or during journal replay remain unqualified, as do mixed-owner recovery
+and QuePaxa execution.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

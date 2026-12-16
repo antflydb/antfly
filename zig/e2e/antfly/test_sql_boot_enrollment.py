@@ -283,6 +283,10 @@ def _catalog_read(metadata_url, request, *, grant="read"):
         "populated_crash",
         "inline_crash",
         "inline_hidden_crash",
+        "inline_hidden_staged_crash",
+        "inline_hidden_activated_crash",
+        "inline_hidden_acknowledged_crash",
+        "inline_hidden_released_crash",
     ],
 )
 def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
@@ -344,13 +348,13 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
         # Observe the physical generation separately from the asynchronous
         # catalog migration. An owner receipt alone cannot certify both.
         expected = [["7"]] if creation.startswith("populated") else []
+        inline_sql = (
+            "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, "
+            "parent_id BIGINT, CONSTRAINT fk_raft_parent FOREIGN KEY (parent_id) "
+            "REFERENCES raft_image(id))"
+        )
         if creation.startswith("inline"):
-            added = _sql(
-                server,
-                "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, "
-                "parent_id BIGINT, CONSTRAINT fk_raft_parent FOREIGN KEY (parent_id) "
-                "REFERENCES raft_image(id))",
-            )
+            added = _sql(server, inline_sql)
         else:
             _sql(
                 server,
@@ -402,12 +406,23 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 "acknowledging_parents",
             }
 
+            stop_phase = {
+                "inline_hidden_crash": "staging_parents",
+                "inline_hidden_staged_crash": "activating_parents",
+                "inline_hidden_activated_crash": "acknowledging_parents",
+                "inline_hidden_acknowledged_crash": "published_hidden",
+                "inline_hidden_released_crash": "publishing_child",
+            }.get(creation)
+
             def provisioned():
                 work = _catalog_read(
                     server.metadata_admin_url, {"fk_initial_create_work": 0}
                 )
-                if work and work["phase"] in private_phases:
-                    assert work["native_owner"]
+                if work and work["phase"] in (
+                    {stop_phase} if stop_phase else private_phases
+                ):
+                    if stop_phase != "publishing_child":
+                        assert work["native_owner"]
                     return work["child_table_id"]
                 return None
 
@@ -457,43 +472,19 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             job = _catalog_read(
                 server.metadata_admin_url, {"fk_initial_create_status": child_id}
             )
-            assert job["phase"] in private_phases | {"published_hidden"}
+            assert job["phase"] in (
+                {stop_phase} if crash else private_phases | {"published_hidden"}
+            )
             assert job["native_initialized"] == child_before
+            prior_job = job
+            group = job["plan"]["child_ranges"][0]["group_id"]
+            old_group = server.replica_root / f"group-{group}"
+            assert (old_group / "table-db").is_dir(), old_group
         server.pause()
         server.resume()
 
         # The previous reporter is stale. The new one must answer the remote
         # preflight challenge with a signed claim before any boot can advance.
-        if hidden and crash:
-            # Check isolation while recovery is in progress. Finishing a private
-            # reset also requires coordinating the sealed parent plan.
-            def reclaiming():
-                observed = _boot_observation(server.metadata_admin_url)
-                if observed and observed["registration_current"]:
-                    record = observed["record"]
-                    if record["generation"] > first["generation"]:
-                        return record
-                return None
-
-            recovering = wait_until(reclaiming, timeout_s=30, interval_s=0.2)
-            assert recovering and recovering["phase"] == "recovering", (
-                server.debug_logs()
-            )
-            assert recovering["unclean_restart"]
-            assert recovering["instance"] != first["instance"]
-            job = _catalog_read(
-                server.metadata_admin_url, {"fk_initial_create_status": child_id}
-            )
-            assert job["phase"] in private_phases | {"published_hidden"}
-            assert job["native_initialized"] == child_before
-            response = requests.get(
-                server.api_url + "/tables/raft_child",
-                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-                timeout=5,
-            )
-            assert response.status_code == 404, response.text
-            return
-
         second = wait_until(ready, timeout_s=30, interval_s=0.2)
         assert second, server.debug_logs()
         assert second["generation"] == first["generation"] + 1
@@ -501,6 +492,39 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
         assert second["unclean_restart"] == crash
         if crash:
             seen = {table_id, child_id, retire_id}
+            if hidden:
+                # Cancellation must be durable before the owner can serve.
+                job = _catalog_read(
+                    server.metadata_admin_url, {"fk_initial_create_status": child_id}
+                )
+                assert job["phase"] == "canceled", job
+                assert job.get("native_initialized") is None
+                loss = job["lost_native_boot"]
+                assert loss["phase"] == stop_phase
+                for receipts in (
+                    "child_provisioned",
+                    "parent_staged",
+                    "parent_activated",
+                    "parent_acknowledged",
+                    "child_released",
+                ):
+                    assert job[receipts] == prior_job[receipts]
+                assert loss["generation"] == second["generation"]
+                assert loss["claim_digest"] == second["claim_digest"]
+                assert any(loss["child_digest"])
+                assert (
+                    loss["physical_root_incarnation"]
+                    == child_before["binding"]["physical_root_incarnation"]
+                )
+                response = requests.get(
+                    server.api_url + "/tables/raft_child",
+                    auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                    timeout=5,
+                )
+                assert response.status_code == 404, response.text
+                # A fresh DDL request must reclaim the name and parent locks.
+                _sql(server, inline_sql)
+                assert wait_until(published, timeout_s=30), server.debug_logs()
             for name in ("raft_image", "raft_child", "raft_retire"):
                 assert _sql(server, f"SELECT id FROM {name}")["rows"] == []
                 response = requests.get(
@@ -517,7 +541,9 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 ]
                 assert receipt["version"] == 2 and receipt["kind"] == "initialized"
                 assert receipt["boot_generation"] == second["generation"]
-                assert receipt["binding"]["descriptor"]["data_generation"] == 2
+                assert receipt["binding"]["descriptor"]["data_generation"] == (
+                    1 if hidden and name == "raft_child" else 2
+                )
                 for previous in (original, child_before):
                     assert (
                         receipt["binding"]["physical_root_incarnation"]
@@ -548,6 +574,11 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 )
             assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["17"]]
             assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == [["17"]]
+            if hidden:
+                assert wait_until(lambda: not old_group.exists(), timeout_s=25), (
+                    old_group,
+                    server.debug_logs(),
+                )
             return
         assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["7"]]
         adopted = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
