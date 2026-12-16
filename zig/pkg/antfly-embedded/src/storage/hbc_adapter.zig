@@ -20242,6 +20242,11 @@ pub const HBCIndex = struct {
         previous: ?*@This() = null,
         active: bool = false,
 
+        pub fn forkStatement(self: *const @This()) @This() {
+            self.generation.retain();
+            return .{ .index = self.index, .generation = self.generation, .cache_fill_epoch = self.cache_fill_epoch, .source_sequence = self.source_sequence };
+        }
+
         pub fn retainedFileBytes(self: *const @This()) u64 {
             var total = self.generation.wal_committed_bytes.load(.acquire);
             if (experimentalPostingRootState(self.generation)) |root| {

@@ -60833,8 +60833,27 @@ pub const DB = struct {
                 self.local_execution.table_storage.dense_embeddings != .vector_store or
                 !self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(name)) return error.UnsupportedQueryRequest;
             try self.proveVectorSearchAccessPath(name, .dense_vector, req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0);
-            if (reader.revision != reader.target) return error.IndexRebuilding;
-            vector_snapshot = (try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, reader.revision, true)) orelse return error.IndexRebuilding;
+            const text_entry = self.core.textIndexEntry(selected) orelse return error.IndexRebuilding;
+            if (reader.revision == reader.target)
+                vector_snapshot = try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, reader.revision, true);
+            if (vector_snapshot) |*pin| {
+                if (!self.core.index_manager.textCutPressure()) {
+                    if (text_entry.acquireCut()) |cut| {
+                        defer cut.release();
+                        if (cut.snapshot == reader.source.snapshot and cut.identity == reader.generation)
+                            entry.publishHybrid(cut, pin);
+                    }
+                }
+            } else {
+                var pair = entry.acquireHybrid(text_entry.instance_id) orelse return error.IndexRebuilding;
+                defer pair.release(entry);
+                // Reuse the ordinary text binding, minimum revision, identity
+                // and pressure checks even if text-only replay has moved on.
+                const compatible = try self.captureTextReaderLocked(a, &arena, req, selected, term, .{ .hybrid = pair.text });
+                reader.release();
+                reader = compatible;
+                vector_snapshot = try pair.forkDense(entry);
+            }
         }
         self.core.unlockApplyShared();
         held = false;
@@ -60971,6 +60990,7 @@ pub const DB = struct {
 
     const TextReaderFrontier = union(enum) {
         primary,
+        hybrid: *index_manager_mod.IndexManager.TextCut,
         asset: u64,
         parent: u64,
     };
@@ -60987,8 +61007,10 @@ pub const DB = struct {
         var seq = self.core.nextDerivedSequence();
         // Pin first. The worker advances its watermark before publishing
         // the pair. Reading these in reverse can reject a newer valid pair.
-        const cached = entry.acquireCut();
-        defer if (cached) |cut| cut.release();
+        const cached = if (frontier == .hybrid) frontier.hybrid else entry.acquireCut();
+        defer if (frontier != .hybrid) {
+            if (cached) |cut| cut.release();
+        };
         const applied = self.executor.appliedSequence(name) orelse try self.managedIndexAppliedSequence(a, name);
         if (entry.backfill_active.load(.acquire) != 0 or seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
         var schema = self.core.acquireSchemaView();
@@ -61009,6 +61031,7 @@ pub const DB = struct {
         // primary transaction for later publication with generated postings.
         const can_refresh = switch (frontier) {
             .primary => true,
+            .hybrid => false,
             .asset => |through| through >= seq,
             .parent => |wanted| wanted == seq,
         };
@@ -137581,9 +137604,9 @@ test "published text query pins hybrid ranking and hydration during replacement"
         fn read(self: *@This()) void {
             DB.test_snapshot_before_scoring = .{ .ctx = self, .pause = pause };
             defer DB.test_snapshot_before_scoring = null;
-            self.outcome = check(self.db, "ready", false, self.filtered);
+            self.outcome = check(self.db, "ready", false, self.filtered, null);
         }
-        fn check(database: *DB, expected: []const u8, explicit: bool, filtered: bool) !void {
+        fn check(database: *DB, expected: []const u8, explicit: bool, filtered: bool, lag: ?u64) !void {
             var result = try database.search(a, .{
                 .read_mode = if (explicit) .published else null,
                 .filter_query_json = if (filtered) "{\"term\":{\"tenant\":\"archive\"}}" else "",
@@ -137597,7 +137620,11 @@ test "published text query pins hybrid ranking and hydration during replacement"
             });
             defer result.deinit();
             try std.testing.expect(result.read_revision != null);
-            try std.testing.expectEqual(result.read_revision, result.target_revision);
+            if (lag) |revision| {
+                try std.testing.expectEqual(revision, result.read_revision.?);
+                try std.testing.expect(result.target_revision.? > revision);
+                try std.testing.expectEqual(database.core.nextDerivedSequence(), result.target_revision.?);
+            } else try std.testing.expectEqual(result.read_revision, result.target_revision);
             try std.testing.expectEqual(@as(usize, if (filtered) 1 else 2), result.hits.len);
             var text = false;
             var vector = false;
@@ -137615,7 +137642,7 @@ test "published text query pins hybrid ranking and hydration during replacement"
         .{ .key = "text", .value = "{\"page\":\"ready\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" },
         .{ .key = "ready", .value = "{\"page\":\"ready\",\"tenant\":\"other\",\"_embeddings\":{\"vec\":[0,1]}}" },
     }, .sync_level = .full_index });
-    try scoped.check(&db, "ready", true, false);
+    try scoped.check(&db, "ready", true, false, null);
     var reader: scoped = .{ .db = &db, .filtered = true };
     var unfiltered: scoped = .{ .db = &db, .filtered = false };
     {
@@ -137637,8 +137664,59 @@ test "published text query pins hybrid ranking and hydration during replacement"
     try std.testing.expect(!unfiltered.timed_out);
     try reader.outcome;
     try std.testing.expect(!reader.timed_out);
-    try scoped.check(&db, "later", false, false);
-    try scoped.check(&db, "later", true, true);
+    try scoped.check(&db, "later", false, false, null);
+    try scoped.check(&db, "later", true, true, null);
+
+    const common = db.core.nextDerivedSequence();
+    {
+        try std.testing.expect(try db.executor.pauseWorker("vec"));
+        defer db.executor.resumeWorker("vec");
+        try db.batch(.{ .writes = &.{
+            .{ .key = "text", .value = "{\"page\":\"final\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" },
+            .{ .key = "later", .value = "{\"page\":\"final\",\"tenant\":\"other\",\"_embeddings\":{\"vec\":[1,0]}}" },
+            .{ .key = "final", .value = "{\"page\":\"final\",\"tenant\":\"other\",\"_embeddings\":{\"vec\":[0,1]}}" },
+        }, .sync_level = .write });
+        const target = db.core.nextDerivedSequence();
+        try db.executor.waitForIndexes(target, &.{"text"});
+        var plain = try db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .limit = 1, .include_stored = true, .include_all_fields = false, .fields = &.{"page"} });
+        defer plain.deinit();
+        try std.testing.expectEqual(target, plain.read_revision.?);
+        try scoped.check(&db, "later", false, false, common);
+        try scoped.check(&db, "later", true, true, common);
+        const request: types.SearchRequest = .{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } },
+            .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+            .include_stored = true,
+            .include_all_fields = false,
+            .fields = &.{"page"},
+            .limit = 2,
+            .read_mode = .published,
+            .identity_read_generation = target,
+        };
+        try std.testing.expectError(error.IndexRebuilding, db.search(a, request));
+        var bounded = request;
+        bounded.identity_read_generation = null;
+        bounded.minimum_revision = target;
+        bounded.read_mode = .at_least;
+        bounded.execution_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_ms;
+        try std.testing.expectError(error.Timeout, db.search(a, bounded));
+        try scoped.check(&db, "later", false, false, common);
+    }
+    try waitForDerivedReplayTarget(&db);
+    try scoped.check(&db, "final", true, false, null);
+    const manager = db.core.index_manager;
+    const dense = manager.denseIndex("vec").?;
+    const instance = db.core.textIndexEntry("text").?.instance_id;
+    var held = dense.acquireHybrid(instance) orelse return error.MissingHybridCut;
+    defer held.release(dense);
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), held.text.revision);
+    manager.expireTextCuts(held.text.revision + index_manager_mod.IndexManager.max_text_cut_lag + 65);
+    try std.testing.expect(dense.acquireHybrid(instance) == null);
+    var fork = try held.forkDense(dense);
+    defer fork.deinit();
+    try std.testing.expectEqual(held.text.revision, fork.ann.sourceSequence());
+    try std.testing.expectEqual(held.text.revision, try db.core.store.lastReplaySequenceFromTxn(try fork.documentReadTxn(), 0));
 }
 
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
