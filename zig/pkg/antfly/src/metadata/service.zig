@@ -4418,12 +4418,18 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .apply_scope_retirement or (command == .apply_fk_generation_publication and @import("schema_reader_wire.zig").requiresScopeRetirementAuthority(command.apply_fk_generation_publication)) or (command == .apply_sql_lock_scope and @import("schema_reader_wire.zig").requiresScopeRetirementAuthority(command.apply_sql_lock_scope)) or (command == .apply_table_retirement and @import("schema_reader_wire.zig").requiresScopeRetirementAuthority(command.apply_table_retirement))) return metadata_topology_protocol.sql_scope_retirement_version;
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedCatalogAtomicAdmission(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_catalog_atomic_admission_version;
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_catalog_completion_version;
-    if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationAbortFence(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_abort_fence_version;
-    if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationDecisionJournal(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_slot_version;
-    if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresGraphUnadmittedAbort(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.graph_unadmitted_abort_version;
-    if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresGraphRequestReceipt(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.graph_request_receipt_version;
-    if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationTerminal(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_terminal_version;
-    if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationCapture(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_capture_version;
+    if (command == .apply_sql_prepared_transaction) {
+        const wire = @import("schema_reader_wire.zig");
+        const publication = wire.sqlPreparedPublicationDecoder(command.apply_sql_prepared_transaction);
+        if (publication) |version| {
+            if (version == metadata_topology_protocol.quepaxa_logical_publication_version or
+                version == metadata_topology_protocol.sql_publication_abort_fence_version or
+                version == metadata_topology_protocol.sql_publication_slot_version) return version;
+        }
+        if (wire.requiresGraphUnadmittedAbort(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.graph_unadmitted_abort_version;
+        if (wire.requiresGraphRequestReceipt(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.graph_request_receipt_version;
+        if (publication) |version| return version;
+    }
     const notifications = switch (command) {
         .apply_sql_lock_scope, .apply_sql_prepared_transaction => |bytes| @import("schema_reader_wire.zig").requiresSqlNotifications(bytes),
         else => false,
@@ -5044,6 +5050,8 @@ pub fn ensureQueryPopulationDecoderWithContext(service: anytype, bytes: []const 
 
 /// Shared transition floor for logical replication catalog mutations.
 pub fn sqlReplicationCatalogDecoder(markers: @import("schema_reader_wire.zig").CatalogMarkers) ?u16 {
+    if (markers.contains(.quepaxa_prefix) and (markers.contains(.sql_publication_collection_ack) or markers.contains(.sql_publication_advance)))
+        return metadata_topology_protocol.quepaxa_logical_publication_version;
     if (markers.contains(.sql_subscription_ddl)) {
         return if (markers.contains(.subscription_apply)) metadata_topology_protocol.sql_subscription_apply_version else metadata_topology_protocol.sql_replication_catalog_version;
     }
@@ -5117,7 +5125,10 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
         .advance => |advance| switch (advance.action) {
             .catalog_complete => metadata_topology_protocol.sql_catalog_completion_version,
             .history_published, .history_released => metadata_topology_protocol.sql_external_completion_version,
-            .publication_capacity, .publication_vote, .publication_terminal, .publication_abort_fence => publisher,
+            inline .publication_capacity, .publication_vote, .publication_terminal, .publication_abort_fence => |receipt| if (receipt.proof.quepaxa_prefix != null)
+                metadata_topology_protocol.quepaxa_logical_publication_version
+            else
+                publisher,
             .commit => |decision| if (decision.commit_time_unix_us != null) publisher else minimum,
             else => minimum,
         },

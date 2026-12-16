@@ -2090,6 +2090,7 @@ pub const Adapter = struct {
         };
         binding.sql_access = table.sql_access;
         binding.trigger_functions_active = table.sql_trigger_functions_active;
+        binding.publication_capture = table.sql_publication_capture;
         binding.incoming_foreign_keys = table.sql_incoming_foreign_keys;
         if (binding.incoming_foreign_keys) |proof| {
             if (!binding.trigger_functions_active) return error.InvalidSqlBackendResponse;

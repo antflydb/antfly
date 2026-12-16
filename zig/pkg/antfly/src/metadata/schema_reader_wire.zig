@@ -178,6 +178,21 @@ pub fn requiresSqlPreparedPublicationCapture(bytes: []const u8) bool {
     return requiresMarker(bytes, "publication_capture") or requiresMarker(bytes, "publication_capacity") or requiresMarker(bytes, "publication_vote");
 }
 
+pub fn sqlPreparedPublicationDecoder(bytes: []const u8) ?u16 {
+    const protocol = @import("topology_protocol.zig");
+    const required = if (requiresSqlPreparedPublicationAbortFence(bytes))
+        protocol.sql_publication_abort_fence_version
+    else if (requiresSqlPreparedPublicationDecisionJournal(bytes))
+        protocol.sql_publication_slot_version
+    else if (requiresSqlPreparedPublicationTerminal(bytes))
+        protocol.sql_publication_terminal_version
+    else if (requiresSqlPreparedPublicationCapture(bytes))
+        protocol.sql_publication_capture_version
+    else
+        return null;
+    return if (requiresMarker(bytes, "quepaxa_prefix")) protocol.quepaxa_logical_publication_version else required;
+}
+
 pub fn requiresSqlSubscriptionApplyState(bytes: []const u8) bool {
     return requiresMarker(bytes, "replication_source") or requiresMarker(bytes, "provider_export") or requiresMarker(bytes, "provider_preflight_identity");
 }
@@ -211,6 +226,7 @@ pub fn requiresSqlCollationDdl(bytes: []const u8) bool {
 }
 
 pub const CatalogMarker = enum {
+    quepaxa_prefix,
     sql_subscription_ddl,
     subscription_apply,
     sql_publication_slot_control,

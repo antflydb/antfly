@@ -472,7 +472,25 @@ pub fn Server(comptime voters: usize) type {
 
         fn publicationOwnerCall(self: *Self, a: std.mem.Allocator, group: u64, table: []const u8, comptime operation: PublicationWorker.OwnerOperation, request: anytype, context: RequestContext) !operation.Result() {
             try context.ensureActive();
-            const source = catalog_http.catalogSource(&self.host.voter.catalog);
+            const owner: PublicationWorker.RemoteOwner = .{
+                .executor = self.host.http.executor(),
+                .secret = self.service_auth.primary.secret,
+                .issuer = self.service_auth.primary.issuer,
+            };
+            const catalog = &self.host.voter.catalog;
+            const admin = catalog_http.adminSource(catalog);
+            var snapshot = try admin.vtable.linearizable_snapshot.?(admin.ptr, context);
+            defer admin.vtable.free_admin_snapshot(admin.ptr, &snapshot);
+            for (snapshot.ranges) |range| {
+                if (range.group_id != group) continue;
+                if (try owner.shardOwner(a, &snapshot, range.table_id, group, context)) |uri| {
+                    defer a.free(uri);
+                    return owner.call(a, uri, group, table, operation, request, context);
+                }
+                break;
+            } else return error.TopologyChanged;
+
+            const source = catalog_http.catalogSource(catalog);
             var router = TableRouter.CatalogBackedGroupRouter.init(source, 0);
             const routes_at_deadline = router.router().withBudget(.{ .clock = .{
                 .deadline_ns = context.deadline_ns,
@@ -483,11 +501,6 @@ pub fn Server(comptime voters: usize) type {
             const remote = switch (route) {
                 .remote => |remote| remote,
                 .local => return error.GroupLeaderUnavailable,
-            };
-            const owner: PublicationWorker.RemoteOwner = .{
-                .executor = self.host.http.executor(),
-                .secret = self.service_auth.primary.secret,
-                .issuer = self.service_auth.primary.issuer,
             };
             return owner.call(a, remote.base_uri, group, table, operation, request, context);
         }

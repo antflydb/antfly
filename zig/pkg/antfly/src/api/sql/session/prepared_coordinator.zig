@@ -291,7 +291,14 @@ pub const Registry = struct {
             if (!try self.releaseScopeQuantum(a, record.identity)) return error.MetadataMutationOutcomeUnknown;
         }
         const owner = try record.identity.owner(a);
-        for (0..2) |attempt| {
+        const publication_receipt = switch (action) {
+            .publication_capacity, .publication_vote, .publication_terminal, .publication_abort_fence => true,
+            else => false,
+        };
+        var refreshed_window = false;
+        var publication_retries: u8 = 0;
+        while (true) {
+            try self.context.ensureActive();
             if (self.anchor == null) _ = try self.snapshot(a, .{ .operation = record.identity.operation_id });
             const anchor = self.anchor.?;
             if (!std.mem.eql(u8, &record.identity.metadata_incarnation, &std.fmt.bytesToHex(anchor.incarnation, .lower))) return error.CatalogGenerationChanged;
@@ -299,11 +306,20 @@ pub const Registry = struct {
             try self.server.embedding_provider_runtime.io.randomSecure(&nonce);
             const request: registry.Mutation = .{ .notification_control = if (record.identity.notification_plan != null) true else null, .admission = .{ .nonce = nonce, .head = anchor.head }, .incarnation = anchor.incarnation, .actor = if (action == .commit or action == .abort) self.actor else .{ .session_user = .bootstrap, .credential = "" }, .native_admin = self.native_admin, .standalone = anchor.standalone, .database_id = self.database_id, .operation = .{ .advance = .{ .owner = owner, .expected_revision = record.revision, .action = action } } };
             self.mutate(a, request) catch |err| {
-                if (err != error.SequenceAdmissionExpired or attempt != 0) return err;
+                if (err == error.CatalogPublicationProofPending and publication_receipt and publication_retries < 8) {
+                    // This attempt retained a rejection for its nonce. The
+                    // same signed receipt can be checked against a newer
+                    // store report, with the original prepared revision.
+                    publication_retries += 1;
+                    try self.server.embedding_provider_runtime.io.sleep(.fromMilliseconds(@as(i64, publication_retries) * 20), .awake);
+                    continue;
+                }
+                if (err != error.SequenceAdmissionExpired or refreshed_window) return err;
                 // Refresh only a proven exhausted admission window. Reusing
                 // the same job CAS prevents a lost prior reply from applying
                 // this transition twice, even after its receipt was evicted.
                 _ = try self.snapshot(a, .{ .operation = record.identity.operation_id });
+                refreshed_window = true;
                 continue;
             };
             if (action == .lock_handoff or action == .lock_release or action == .catalog_complete) {
@@ -318,7 +334,6 @@ pub const Registry = struct {
             // durable success, including retirement of its operation row.
             return registry.advance(a, record, record.revision, owner, action);
         }
-        return error.MetadataMutationOutcomeUnknown;
     }
 
     const CatalogStages = @import("../../../metadata/restore_staging.zig");

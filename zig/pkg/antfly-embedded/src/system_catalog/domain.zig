@@ -233,6 +233,7 @@ pub const ResolvedTable = struct {
     logical_relation_id: ?u64 = null,
     sql_incoming_foreign_keys: ?QualifiedIncomingForeignKeys = null,
     sql_trigger_functions_active: bool = false,
+    sql_publication_capture: bool = false,
     sql_persistence: ?RelationPersistence.Descriptor = null,
     native_service: ?ServiceOwner = null,
     table_id: u64,
@@ -257,6 +258,14 @@ pub const ResolvedTable = struct {
         if (self.sql_persistence) |descriptor| try descriptor.requireConnectionOwner(owner);
     }
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        if (self.sql_publication_capture) {
+            try jw.beginObject();
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                try jw.objectField(field);
+                try jw.write(@field(self, field));
+            }
+            return jw.endObject();
+        }
         if (self.partition_family != null) return jw.write(.{ .partition_family = self.partition_family, .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active, .logical_relation_id = self.logical_relation_id });
         if (self.logical_relation_id != null) return jw.write(.{ .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active, .logical_relation_id = self.logical_relation_id });
         if (self.sql_incoming_foreign_keys != null or self.sql_trigger_functions_active) return jw.write(.{ .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active });
@@ -279,7 +288,7 @@ pub const ResolvedTable = struct {
             try value.validate(self);
             break :family try value.clone(alloc);
         } else null;
-        return .{ .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
+        return .{ .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_publication_capture = self.sql_publication_capture, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
     }
 
     pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {

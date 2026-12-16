@@ -513,6 +513,10 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.sql_collation_catalog_version and
                     required_version != topology_protocol.sql_replication_catalog_version and
                     required_version != topology_protocol.sql_publication_capture_version and
+                    required_version != topology_protocol.sql_publication_terminal_version and
+                    required_version != topology_protocol.sql_publication_slot_version and
+                    required_version != topology_protocol.sql_publication_abort_fence_version and
+                    required_version != topology_protocol.quepaxa_logical_publication_version and
                     required_version != topology_protocol.sql_publication_collection_version and
                     required_version != topology_protocol.sql_publication_slot_control_version and
                     required_version != topology_protocol.sql_subscription_apply_version and

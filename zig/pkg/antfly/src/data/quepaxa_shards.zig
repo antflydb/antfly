@@ -483,6 +483,7 @@ pub const Host = struct {
             .restore_descriptor = options.restore_descriptor,
             .max_local_batch = options.max_local_batch,
             .sql_lock_authorizer = options.sql_lock_authorizer,
+            .publication_prepare_authorizer = options.publication_prepare_authorizer,
             .split_authority = options.split_authority,
         };
     }

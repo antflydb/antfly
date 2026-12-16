@@ -117,6 +117,13 @@ pub const RemoteOwner = struct {
     secret: ?[]const u8,
     issuer: ?[]const u8,
 
+    pub fn shardOwner(self: @This(), a: std.mem.Allocator, snapshot: *const @import("../metadata/api.zig").AdminSnapshot, table_id: u64, group: u64, context: Context) !?[]const u8 {
+        var client = @import("http_client.zig").ApiHttpClient.init(a, self.executor);
+        _ = client.withInternalServiceAuth(self.secret, self.issuer);
+        const route = try @import("../metadata/quepaxa_shard_work.zig").resolvePublicOwner(a, snapshot, table_id, group, &client, context) orelse return null;
+        return route.uri;
+    }
+
     pub fn call(self: @This(), a: std.mem.Allocator, uri: []const u8, group: u64, table: []const u8, comptime operation: OwnerOperation, request: anytype, context: Context) !operation.Result() {
         const Cancellation = struct {
             fn requested(raw: *const anyopaque) bool {

@@ -23543,34 +23543,12 @@ pub const DataServer = struct {
                         dag_source_admission = .{ .command = admission.command, .authority = local_work };
                     }
                 }
-                if (req.transaction) |command| if (command == .prepare) if (command.prepare.publication_capture) |demand| {
-                    if (demand.owner_group_id != group_id) return error.IdentityNamespaceMismatch;
-                    const context: antfly.public_api.operation.RequestContext = .{
+                if (req.transaction) |command| if (command == .prepare and command.prepare.publication_capture != null) {
+                    try authorizePublicationPrepare(self, admission_arena.allocator(), group_id, table_name, req, .{
                         .setting_admin = true,
                         .deadline_ns = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()),
                         .cancellation = route.visibility_cancellation,
-                    };
-                    const a = admission_arena.allocator();
-                    try demand.validate(a);
-                    const record = try self.publicationPreparingRecord(a, table_name, demand, context);
-                    const granted = demand.capacity orelse return error.LogicalCaptureReceiptPending;
-                    const intent = try antfly.db.types.TransactionIntentRequest.fromBatch(req);
-                    const ns = record.participants[demand.member].route.route.identity_namespace;
-                    const witnesses = try @import("antfly_local_sources").storage_db_logical_replication_request.digests(a, .{
-                        .namespace = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },
-                        .owner_group_id = group_id,
-                        .transaction_id = command.prepare.txn_id,
-                        .member = demand.member,
-                        .topology_epoch = command.prepare.topology_epoch,
-                    }, intent);
-                    if (!std.mem.eql(u8, &witnesses.body, &demand.reference.pregrant_body_digest) or
-                        !std.mem.eql(u8, &witnesses.request, &demand.reference.request_digest)) return error.LogicalCaptureControlChanged;
-                    for (record.publication_capacities) |capacity| {
-                        if (capacity.member != demand.member) continue;
-                        if (!std.mem.eql(u8, &capacity.demand_digest, &try demand.preCapacityDigest(a)) or
-                            !std.meta.eql(granted, try capacity.grant(a))) return error.LogicalCaptureControlChanged;
-                        break;
-                    } else return error.LogicalCaptureReceiptPending;
+                    });
                     try ensureDataRaftBatchRouteActive(route);
                 };
                 if (req.sql_lock != null or source_permit != null) {
@@ -29809,31 +29787,21 @@ pub const DataServer = struct {
     fn signedPublicationCollection(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, permission: PublicationPublisher.GcPermission, input: antfly.public_api.operation.RequestContext) !CaptureWorker.Proofs.CollectionReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const context = try input.platformDeadline();
-        if (self.data_raft == null) return error.UnsupportedOperation;
         if (!std.mem.eql(u8, table, permission.debt.table_name)) return error.IdentityNamespaceMismatch;
         try self.requirePublicationCollectionPermission(a, permission, context);
         const ref = permission.debt.reference;
         const group = ref.group_id;
         const source = try self.ensureKernelOwnerSource();
         const observed = try source.observePublicationCollectionAtRoot(a, group, table, permission, context);
+        const ownership = if (observed.value == null) try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context) else null;
         const value = observed.value orelse blk: {
-            const initial = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
-            const now = platform_time.monotonicNs();
-            const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
-            if (remaining == 0) return error.DeadlineExceeded;
-            try self.proposeRaftBatchGroupWithLeaderWait(a, group, table, .{ .logical_publication_gc = permission }, .{
-                .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining,
-                .required_local_term = initial.scope.leader_term,
-                .allow_remote_forward = false,
-                .discovery = .cached,
-                .visibility_cancellation = context.cancellation,
-                .publication_capture_context = context,
-            }, remaining);
+            try self.submitPublicationControl(a, group, table, .{ .logical_publication_gc = permission }, ownership.?.scope.leader_term, ownership.?.work, context);
             const applied = try source.observePublicationCollectionAtRoot(a, group, table, permission, context);
             if (applied.root_generation != observed.root_generation) return error.LogicalCaptureControlChanged;
             break :blk applied.value orelse return error.LogicalCaptureReceiptPending;
         };
         const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
+        if (ownership) |initial| try requireSamePublicationWork(initial.work, signer.work);
         try self.refreshPublicationReceiptStatus(a, group, table, context);
         return (CaptureWorker.Proofs.CollectionReceipt{ .permission = permission, .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
     }
@@ -29863,7 +29831,14 @@ pub const DataServer = struct {
     fn signedPublicationCapture(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: CaptureWorker.Capture.Request, context: antfly.public_api.operation.RequestContext) !CaptureWorker.Receipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (!context.setting_admin) return error.Forbidden;
-        if (self.data_raft != null) return self.signedRaftPublicationCapture(a, table, request, context);
+        const group = try CaptureWorker.ownerGroup(request);
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => return self.signedOrderedPublicationCapture(a, table, request, context),
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
+        if (self.data_raft != null) return self.signedOrderedPublicationCapture(a, table, request, context);
+        if (self.api_server_cfg.deployment_mode != .standalone) return error.UnsupportedOperation;
         try context.ensureActive();
         try self.requirePublicationCapturePermission(a, request, context);
         const source = try self.ensureKernelOwnerSource();
@@ -29886,6 +29861,36 @@ pub const DataServer = struct {
     }
 
     const PublicationRegistry = @import("../system_catalog/prepared_transactions.zig");
+
+    fn authorizePublicationPrepare(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const command = req.transaction orelse return error.InvalidTxnRequest;
+        if (command != .prepare) return error.InvalidTxnRequest;
+        const prepare = command.prepare;
+        const demand = prepare.publication_capture orelse return error.InvalidTxnRequest;
+        if (demand.owner_group_id != group) return error.IdentityNamespaceMismatch;
+        try demand.validate(a);
+        const record = try self.publicationPreparingRecord(a, table, demand, context);
+        const granted = demand.capacity orelse return error.LogicalCaptureReceiptPending;
+        const intent = try antfly.db.types.TransactionIntentRequest.fromBatch(req);
+        const ns = record.participants[demand.member].route.route.identity_namespace;
+        const witnesses = try @import("antfly_local_sources").storage_db_logical_replication_request.digests(a, .{
+            .namespace = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },
+            .owner_group_id = group,
+            .transaction_id = prepare.txn_id,
+            .member = demand.member,
+            .topology_epoch = prepare.topology_epoch,
+        }, intent);
+        if (!std.mem.eql(u8, &witnesses.body, &demand.reference.pregrant_body_digest) or
+            !std.mem.eql(u8, &witnesses.request, &demand.reference.request_digest)) return error.LogicalCaptureControlChanged;
+        for (record.publication_capacities) |capacity| {
+            if (capacity.member != demand.member) continue;
+            if (!std.mem.eql(u8, &capacity.demand_digest, &try demand.preCapacityDigest(a)) or
+                !std.meta.eql(granted, try capacity.grant(a))) return error.LogicalCaptureControlChanged;
+            return;
+        }
+        return error.LogicalCaptureReceiptPending;
+    }
 
     fn publicationPreparingRecord(self: *DataServer, a: std.mem.Allocator, table: []const u8, demand: anytype, context: antfly.public_api.operation.RequestContext) !PublicationRegistry.Record {
         const record = try self.publicationOperationRecord(a, table, demand, context);
@@ -29980,7 +29985,6 @@ pub const DataServer = struct {
 
     fn signedPublicationOutbox(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, demand: CaptureWorker.Capacity.Observation, context: antfly.public_api.operation.RequestContext) !?CaptureWorker.Proofs.OutboxReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.data_raft == null) return error.UnsupportedOperation;
         var region: std.heap.ArenaAllocator = .init(a);
         defer region.deinit();
         try demand.validate();
@@ -30000,7 +30004,6 @@ pub const DataServer = struct {
 
     fn signedPublicationTerminal(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, demand: CaptureWorker.Capacity.Observation, context: antfly.public_api.operation.RequestContext) !?CaptureWorker.Proofs.TerminalResult {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.data_raft == null) return error.UnsupportedOperation;
         var region: std.heap.ArenaAllocator = .init(a);
         defer region.deinit();
         try demand.validate();
@@ -30030,7 +30033,6 @@ pub const DataServer = struct {
     fn signedPublicationCapacity(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: CaptureWorker.Capacity.Request, context: antfly.public_api.operation.RequestContext) !CaptureWorker.Proofs.CapacityReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (!context.setting_admin) return error.Forbidden;
-        if (self.data_raft == null) return error.UnsupportedOperation;
         const demand = request.demand;
         try demand.validate(a);
         if (demand.capacity != null) return error.InvalidLogicalCaptureControl;
@@ -30046,7 +30048,7 @@ pub const DataServer = struct {
         return (CaptureWorker.Proofs.CapacityReceipt{ .value = observation.value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
     }
 
-    fn signedRaftPublicationCapture(self: *DataServer, a: std.mem.Allocator, table: []const u8, request: CaptureWorker.Capture.Request, context: antfly.public_api.operation.RequestContext) !CaptureWorker.Receipt {
+    fn signedOrderedPublicationCapture(self: *DataServer, a: std.mem.Allocator, table: []const u8, request: CaptureWorker.Capture.Request, context: antfly.public_api.operation.RequestContext) !CaptureWorker.Receipt {
         const source = try self.ensureKernelOwnerSource();
         switch (request) {
             .observe => |input| {
@@ -30065,23 +30067,12 @@ pub const DataServer = struct {
                 const group = target.owner_group_id;
                 const observed = try source.observePublicationCaptureOwnerAtRoot(a, group, table, target, context);
                 const before = try self.publicationCaptureProof(CaptureWorker.Proofs.GuardProof, a, group, target.namespace, observed.root_generation, target.scope.realm.incarnation, context);
-                const normalized = try context.platformDeadline();
-                const now = platform_time.monotonicNs();
-                const remaining = (normalized.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
-                if (remaining == 0) return error.DeadlineExceeded;
-                const until = self.dataRaftMonotonicNs() +| remaining;
-                try self.proposeRaftBatchGroupWithLeaderWait(a, group, table, .{ .logical_publication_control = control }, .{
-                    .admission_deadline_ns = until,
-                    .required_local_term = before.scope.leader_term,
-                    .allow_remote_forward = false,
-                    .discovery = .cached,
-                    .visibility_cancellation = context.cancellation,
-                    .publication_capture_context = context,
-                }, remaining);
+                try self.submitPublicationControl(a, group, table, .{ .logical_publication_control = control }, before.scope.leader_term, before.work, context);
                 const applied = try source.observePublicationCaptureControlAtRoot(a, group, table, control, context);
                 const value = applied.value orelse return error.LogicalCaptureReceiptPending;
                 if (applied.root_generation != observed.root_generation) return error.LogicalCaptureControlChanged;
                 const signer = try self.publicationCaptureProof(CaptureWorker.Proofs.GuardProof, a, group, target.namespace, applied.root_generation, target.scope.realm.incarnation, context);
+                try requireSamePublicationWork(before.work, signer.work);
                 if (value.position != .raft or signer.scope.completed_index < value.position.raft.index or signer.scope.leader_term < value.position.raft.term) return error.ReadUnavailable;
                 try self.refreshPublicationReceiptStatus(a, group, table, context);
                 const receipt = try (CaptureWorker.Proofs.GuardReceipt{ .value = value, .proof = signer.proof }).sign(signer.root, a);
@@ -30091,13 +30082,97 @@ pub const DataServer = struct {
         }
     }
 
-    fn publicationCaptureProof(self: *DataServer, comptime Proof: type, a: std.mem.Allocator, group: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace, generation: u64, incarnation: [32]u8, context: antfly.public_api.operation.RequestContext) !struct { proof: Proof, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, scope: @import("../metadata/store_root_attestation.zig").RaftLocalScope, completed: antfly.raft.ReadSafetyBarrier.FrozenProof } {
+    const PublicationWork = @import("quepaxa_table.zig").WorkToken;
+
+    fn requireSamePublicationWork(before: ?PublicationWork, after: ?PublicationWork) !void {
+        if (!std.meta.eql(before, after)) return error.NotLeader;
+    }
+
+    fn submitPublicationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, request: antfly.db.types.BatchRequest, term: u64, work: ?PublicationWork, input: antfly.public_api.operation.RequestContext) !void {
+        const context = try input.platformDeadline();
+        if (work) |token| {
+            const host = self.quepaxa_shards orelse return error.NotLeader;
+            const mounted = switch (host.route(group)) {
+                .mounted => |owner| owner,
+                else => return error.NotLeader,
+            };
+            const catalog = self.write_source.catalog;
+            var budget = catalog.budget(null);
+            budget.deadline_ns = @min(
+                budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64),
+                budget.nowNs() +| 5 * std.time.ns_per_s,
+            );
+            budget.cancellation = context.cancellation;
+            var fence = try captureQuePaxaWriteFence(a, catalog, group, table, budget);
+            fence.admission_deadline_ns = budget.deadline_ns;
+            fence.admission_deadline_io = budget.io;
+            fence.admission_cancellation = budget.cancellation;
+            if (request.logical_publication_control) |control| {
+                try self.requirePublicationCapturePermission(a, .{ .apply = control }, context);
+            } else {
+                try self.requirePublicationCollectionPermission(a, request.logical_publication_gc.?, context);
+            }
+            return mounted.batchOwned(a, fence, table, request, context.cancellation, token);
+        }
+
+        const now = platform_time.monotonicNs();
+        const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
+        if (remaining == 0) return error.DeadlineExceeded;
+        return self.proposeRaftBatchGroupWithLeaderWait(a, group, table, request, .{
+            .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining,
+            .required_local_term = term,
+            .allow_remote_forward = false,
+            .discovery = .cached,
+            .visibility_cancellation = context.cancellation,
+            .publication_capture_context = context,
+        }, remaining);
+    }
+
+    fn publicationCaptureProof(self: *DataServer, comptime Proof: type, a: std.mem.Allocator, group: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace, generation: u64, incarnation: [32]u8, context: antfly.public_api.operation.RequestContext) !struct { proof: Proof, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, work: ?PublicationWork = null, scope: @import("../metadata/store_root_attestation.zig").RaftLocalScope, completed: antfly.raft.ReadSafetyBarrier.FrozenProof } {
         try context.ensureActive();
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;
         const reporter = try self.reporterIncarnation();
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.FileSystemIoUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => |mounted| {
+                if (!Proof.supports_quepaxa_prefix) return error.UnsupportedReplicationParticipant;
+                const work = try mounted.acquireAvailableWork(group, context.cancellation);
+                if (work.node != registration.node_id or generation == 0) return error.StoreRootEnrollmentChanged;
+                const view = try mounted.captureWorkPrefix(namespace.table_id, work, context);
+                const cut = view.completed.quepaxa orelse return error.ReadUnavailable;
+                if (!std.mem.eql(u8, &cut.incarnation, &incarnation)) return error.StoreRootEnrollmentChanged;
+                return .{
+                    .root = root,
+                    .work = work,
+                    .scope = .{
+                        .group_id = group,
+                        .namespace = namespace,
+                        .reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id },
+                        .reporter_incarnation = reporter,
+                        .replica_id = view.replica_id,
+                        .replica_catalog_revision = cut.mount_generation,
+                        .root_generation = generation,
+                        .leader_term = cut.configuration,
+                        .completed_index = view.completed.applied_index,
+                        .quepaxa_prefix = view.completed,
+                    },
+                    .completed = view.completed,
+                    .proof = .{
+                        .identity = .{ .metadata_incarnation = incarnation, .node_id = registration.node_id, .store_id = registration.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
+                        .reporter_incarnation = reporter,
+                        .authority = .{ .raft = view.replica_id },
+                        .root_generation = generation,
+                        .signature = @splat(0),
+                        .quepaxa_prefix = .{ .incarnation = cut.incarnation, .configuration = cut.configuration, .index = view.completed.applied_index, .hash = cut.prefix },
+                    },
+                };
+            },
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
+        if (self.data_raft == null) return error.UnsupportedOperation;
         // Capture the actual completed proof and replica catalog in the SAME
         // accepting local ownership cut. A catalog revision is not a read
         // barrier incarnation and must never be substituted for one.
@@ -30152,7 +30227,7 @@ pub const DataServer = struct {
                 // Keep that winner; this cache entry grants no receipt authority.
                 // Actual proof admission still rejoins the exact physical root.
                 if (result == .stale_table) break :ready false;
-                if (self.data_raft == null) self.publishNativeOwnerGroup(group, table, context) catch |err| switch (@as(anyerror, err)) {
+                if (self.data_raft == null and self.api_server_cfg.deployment_mode == .standalone) self.publishNativeOwnerGroup(group, table, context) catch |err| switch (@as(anyerror, err)) {
                     error.ReadUnavailable, error.StorageBusy, error.StorageReadTemporarilyUnavailable => break :ready false,
                     else => return err,
                 };
@@ -32021,6 +32096,7 @@ pub const DataServer = struct {
                 .projection = projection,
                 .restore_descriptor = if (restore_descriptor) |*descriptor| descriptor.view() else null,
                 .sql_lock_authorizer = .{ .ptr = self, .check = authorizeNativeSqlLock },
+                .publication_prepare_authorizer = .{ .ptr = self, .check = authorizePublicationPrepare },
                 .split_authority = self.status_source,
             };
             if (needs_snapshot) {
@@ -32530,6 +32606,7 @@ pub const DataServer = struct {
             .apply = apply,
             .projection = projection,
             .sql_lock_authorizer = .{ .ptr = self, .check = authorizeNativeSqlLock },
+            .publication_prepare_authorizer = .{ .ptr = self, .check = authorizePublicationPrepare },
         }, .{
             .plan = plan,
             .cut = .{ .index = stage.cut.index, .hash = stage.cut.hash },

@@ -328,6 +328,7 @@ pub fn mutationAdmission(a: std.mem.Allocator, backend: catalog.Backend, stateme
         else => true,
     };
     const native_target = table.sql_persistence != null;
+    const publication_scope = discover_command_scope and table.publication_capture;
     const native_foreign_key = discover_command_scope and native_target and
         for (table.constraints) |constraint| {
             if (constraint.kind == .foreign_key) break true;
@@ -336,9 +337,9 @@ pub fn mutationAdmission(a: std.mem.Allocator, backend: catalog.Backend, stateme
     // triggers or incoming effects to bind into the ordered statement graph.
     // An incoming stamp proves coverage without identifying child storage.
     return .{
-        .guarded = effects.requiresCoordination(table) or native_foreign_key,
+        .guarded = effects.requiresCoordination(table) or native_foreign_key or publication_scope,
         .command_scope = discover_command_scope and
-            (native_target or (changes_parent_rows and effects.mayHaveIncomingForeignKeys(table))),
+            (publication_scope or native_target or (changes_parent_rows and effects.mayHaveIncomingForeignKeys(table))),
     };
 }
 
@@ -2357,6 +2358,9 @@ test "SQL protected mutation admission resolves actual source before session sel
         var probe: Probe = .{ .table = base };
         const backend: catalog.Backend = .{ .ptr = &probe, .vtable = &.{ .resolve = Probe.resolve, .scan = undefined, .mutate = undefined, .checkpoint = Probe.checkpoint } };
         try std.testing.expectEqual(MutationAdmission{}, try mutationAdmission(a, backend, compiled.statement, true));
+        probe.table.publication_capture = true;
+        try std.testing.expectEqual(MutationAdmission{ .guarded = true, .command_scope = true }, try mutationAdmission(a, backend, compiled.statement, true));
+        probe.table = base;
 
         probe.table.has_incoming_foreign_keys = true;
         try std.testing.expectEqual(MutationAdmission{ .guarded = true, .command_scope = scenario.changes_parent_rows }, try mutationAdmission(a, backend, compiled.statement, true));

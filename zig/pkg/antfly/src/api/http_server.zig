@@ -6409,6 +6409,21 @@ pub const ApiHttpServer = struct {
         if (demand.owner_group_id != fence.route.group_id) return error.IdentityNamespaceMismatch;
         const context = try input.platformDeadline();
         try context.ensureActive();
+        if (self.cfg.session_executor) |executor| {
+            if (try self.source.linearizableSnapshot(context)) |value| {
+                var snapshot = value;
+                defer self.source.freeAdminSnapshot(&snapshot);
+                const owner: wire.RemoteOwner = .{
+                    .executor = executor,
+                    .secret = self.cfg.internal_service_secret,
+                    .issuer = self.cfg.internal_service_issuer,
+                };
+                if (try owner.shardOwner(a, &snapshot, fence.table_id, demand.owner_group_id, context)) |uri| {
+                    defer a.free(uri);
+                    return self.fetchPreparedPublicationReceipt(a, uri, table, kind, request, context);
+                }
+            }
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveCapturedGroupRoute(a, self.catalogSource(), router, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -6423,23 +6438,28 @@ pub const ApiHttpServer = struct {
                 }) orelse return error.UnsupportedOperation;
                 return observe(driver.ptr, a, table, request, context);
             },
-            .remote => |remote| {
-                var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-                _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                const Cancellation = struct {
-                    fn requested(raw: *const anyopaque) bool {
-                        const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
-                        return token.isCancelled();
-                    }
-                };
-                var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
-                const now = platform_time.monotonicNs();
-                const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
-                if (remaining == 0) return error.DeadlineExceeded;
-                const timeout: u32 = @intCast(@min(wire.max_budget_ms, @max(@as(u64, 1), remaining / std.time.ns_per_ms)));
-                return client.fetchGroupControlReceipt(kind.Result(), remote.base_uri, demand.owner_group_id, table, kind.suffix(), if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes, request, timeout, &cancellation);
-            },
+            .remote => |remote| return self.fetchPreparedPublicationReceipt(a, remote.base_uri, table, kind, request, context),
         }
+    }
+
+    fn fetchPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, uri: []const u8, table: []const u8, comptime kind: PublicationCaptureWorker.ReceiptKind, request: anytype, context: api_operation.RequestContext) !kind.Result() {
+        const wire = PublicationCaptureWorker;
+        const capacity = kind == .capacity;
+        const group = if (capacity) request.demand.owner_group_id else request.owner_group_id;
+        var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
+        const Cancellation = struct {
+            fn requested(raw: *const anyopaque) bool {
+                const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
+                return token.isCancelled();
+            }
+        };
+        var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
+        const now = platform_time.monotonicNs();
+        const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
+        if (remaining == 0) return error.DeadlineExceeded;
+        const timeout: u32 = @intCast(@min(wire.max_budget_ms, @max(@as(u64, 1), remaining / std.time.ns_per_ms)));
+        return client.fetchGroupControlReceipt(kind.Result(), uri, group, table, kind.suffix(), if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes, request, timeout, &cancellation);
     }
 
     const ReplicationReceipts = @import("replication_source_apply_attestation.zig");

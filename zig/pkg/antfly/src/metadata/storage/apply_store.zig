@@ -32540,18 +32540,30 @@ pub const ApplyStore = struct {
         return definition;
     }
 
-    fn resolveSystemCatalogNamespaceTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, database_name: []const u8, namespace_name: []const u8) !?u64 {
+    const SqlNamespaceCut = struct {
+        id: u64,
+        publishes_all_tables: bool,
+    };
+
+    fn resolveSystemCatalogNamespaceCutTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, database_name: []const u8, namespace_name: []const u8) !?SqlNamespaceCut {
         var database = try system_catalog_storage.find(alloc, txn, group_id, .database, 0, database_name);
         defer if (database) |*parsed| parsed.deinit();
         const database_id = if (database) |parsed| parsed.value.id else if (std.mem.eql(u8, database_name, system_catalog.default_database_name)) system_catalog.default_database_id else return null;
         var namespace = try system_catalog_storage.find(alloc, txn, group_id, .namespace, database_id, namespace_name);
         defer if (namespace) |*parsed| parsed.deinit();
-        return if (namespace) |parsed| parsed.value.id else if (database_id == system_catalog.default_database_id and std.mem.eql(u8, namespace_name, system_catalog.default_namespace_name)) system_catalog.default_namespace_id else null;
+        const namespace_id = if (namespace) |parsed| parsed.value.id else if (database_id == system_catalog.default_database_id and std.mem.eql(u8, namespace_name, system_catalog.default_namespace_name)) system_catalog.default_namespace_id else return null;
+        return .{ .id = namespace_id, .publishes_all_tables = if (database) |parsed| parsed.value.sql_all_publications != null else false };
+    }
+
+    fn resolveSystemCatalogNamespaceTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, database_name: []const u8, namespace_name: []const u8) !?u64 {
+        const cut = try resolveSystemCatalogNamespaceCutTxn(alloc, txn, group_id, database_name, namespace_name) orelse return null;
+        return cut.id;
     }
 
     fn resolveSystemCatalogResultTxn(self: *ApplyStore, comptime Result: type, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, target: system_catalog.Target) !?Result {
         try target.validate();
-        const namespace_id = (try resolveSystemCatalogNamespaceTxn(alloc, txn, group_id, target.database, target.namespace)) orelse return null;
+        const namespace = try resolveSystemCatalogNamespaceCutTxn(alloc, txn, group_id, target.database, target.namespace) orelse return null;
+        const namespace_id = namespace.id;
         if (try system_catalog_storage.find(alloc, txn, group_id, .table, namespace_id, target.table)) |value| {
             var binding = value;
             defer binding.deinit();
@@ -32564,6 +32576,11 @@ pub const ApplyStore = struct {
             if (Result == system_catalog.ResolvedTable) {
                 table.native_service = binding.value.native_service;
                 table.logical_relation_id = binding.value.sql_relation_id;
+                if (binding.value.sql_publications != null or (namespace.publishes_all_tables and
+                    table.logical_relation_id != null and table.sql_persistence == null and table.native_service == null))
+                {
+                    table.sql_publication_capture = (try stagingGet(txn, standalone_catalog_key)) == null;
+                }
                 if (binding.value.sql_relation_id != null) _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.sql_table_triggers_version);
             }
             if (table.table_id != binding.value.id or !std.mem.eql(u8, table.name, binding.value.storage_name)) {
@@ -33318,6 +33335,7 @@ pub const ApplyStore = struct {
             try self.requireCurrent(txn, request, false);
             try self.store.requireOwnerRootProofTxn(txn, self.group, observed.ownerScope(), observed.value.position, observed.proof, null, .{
                 .require_source_authority = true,
+                .allow_quepaxa_prefix = true,
                 .allow_empty_preparation = observed.value.position == null,
                 .allow_empty_data_cut = observed.value.position == null and observed.ownerScope().authority == .raft,
                 .completed = observed.completed,
@@ -33327,7 +33345,7 @@ pub const ApplyStore = struct {
         pub fn receipt(self: @This(), txn: *docstore.DocStore.Txn, member: publication_installation.Member, value: proofs.GuardReceipt) !void {
             const request = capture.ObservationRequest.fromBinding(member.binding);
             try self.requireCurrent(txn, request, value.value.action == .activate);
-            try self.store.requireOwnerRootProofTxn(txn, self.group, value.ownerScope(), value.value.position, value.proof, null, .{ .require_source_authority = true, .cleanup = value.value.action == .cancel });
+            try self.store.requireOwnerRootProofTxn(txn, self.group, value.ownerScope(), value.value.position, value.proof, null, .{ .require_source_authority = true, .allow_quepaxa_prefix = true, .cleanup = value.value.action == .cancel, .completed = if (value.proof.quepaxa_prefix) |cut| cut.completed() else null });
             if (value.value.action == .prepare) try self.requireDrained(txn, request.physical_table_id);
         }
 
@@ -33372,7 +33390,7 @@ pub const ApplyStore = struct {
                         metadata_table_manager.rangeDocIdentityShardId(range) != member.binding.namespace.shard_id or
                         metadata_table_manager.rangeDocIdentityRangeId(range) != member.binding.namespace.range_id)
                         return error.LogicalCaptureControlChanged;
-                    try self.store.requireOwnerRootProofTxn(txn, self.group, proof.ownerScope(), proof.value.position, proof.proof, null, .{ .require_source_authority = true });
+                    try self.store.requireOwnerRootProofTxn(txn, self.group, proof.ownerScope(), proof.value.position, proof.proof, null, .{ .require_source_authority = true, .allow_quepaxa_prefix = true, .completed = if (proof.proof.quepaxa_prefix) |cut| cut.completed() else null });
                 }
                 first = end;
             }
@@ -33452,7 +33470,7 @@ pub const ApplyStore = struct {
     }
 
     fn applyPublicationCollectionAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, ack: @import("../../api/logical_replication_publisher_attestation.zig").CollectionReceipt) !void {
-        _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_collection_version);
+        _ = try self.standbyRelationActivationTxn(txn, group, if (ack.proof.quepaxa_prefix == null) topology_protocol.sql_publication_collection_version else topology_protocol.quepaxa_logical_publication_version);
         const journal = @import("../../system_catalog/replication/decision_journal.zig");
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -33465,6 +33483,7 @@ pub const ApplyStore = struct {
         };
         self.requireOwnerRootProofTxn(txn, group, ack.ownerScope(), ack.value.position, ack.proof, null, .{
             .require_source_authority = true,
+            .allow_quepaxa_prefix = true,
             .completed = ack.completed,
         }) catch |err| switch (err) {
             error.IndexOwnerReceiptChanged, error.InvalidControlReceiptPosition => return,
@@ -33475,7 +33494,7 @@ pub const ApplyStore = struct {
 
     fn applyPublicationAdvanceTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, command: publication_installation.Command) !void {
         try command.validate();
-        _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_capture_version);
+        _ = try self.standbyRelationActivationTxn(txn, group, if (command.hasQuePaxaReceipt()) topology_protocol.quepaxa_logical_publication_version else topology_protocol.sql_publication_capture_version);
         if (!std.mem.eql(u8, &command.incarnation, &try catalogIncarnationTxn(txn, group))) return;
         if (command.action == .cancel) return error.InvalidCatalogMutation;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -51437,36 +51456,38 @@ pub const ApplyStore = struct {
 
     fn requirePreparedPublicationActionTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, view: system_catalog_storage.View, record: PreparedTransactions.Record, action: PreparedTransactions.Action) !void {
         if (action == .publication_abort_fence) {
-            _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_abort_fence_version);
             const receipt = action.publication_abort_fence;
+            _ = try self.standbyRelationActivationTxn(txn, group, if (receipt.proof.quepaxa_prefix == null) topology_protocol.sql_publication_abort_fence_version else topology_protocol.quepaxa_logical_publication_version);
             try receipt.validate(a);
             try record.requirePublicationAbortFence(a, receipt.value);
-            try self.requireOwnerRootProofTxn(txn, group, receipt.ownerScope(), .{ .raft = receipt.value.position }, receipt.proof, null, .{
+            try self.requirePreparedPublicationRootTxn(txn, group, receipt.ownerScope(), .{ .raft = receipt.value.position }, receipt.proof, .{
                 .require_source_authority = true,
+                .allow_quepaxa_prefix = true,
                 .completed = receipt.completed,
             });
         }
         if (action == .publication_terminal) {
-            _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_terminal_version);
             const receipt = action.publication_terminal;
+            _ = try self.standbyRelationActivationTxn(txn, group, if (receipt.proof.quepaxa_prefix == null) topology_protocol.sql_publication_terminal_version else topology_protocol.quepaxa_logical_publication_version);
             try receipt.validate(a);
             try record.requirePublicationTerminal(a, receipt.value);
-            try self.requireOwnerRootProofTxn(txn, group, receipt.ownerScope(), .{ .raft = receipt.value.position }, receipt.proof, null, .{
+            try self.requirePreparedPublicationRootTxn(txn, group, receipt.ownerScope(), .{ .raft = receipt.value.position }, receipt.proof, .{
                 .require_source_authority = true,
+                .allow_quepaxa_prefix = true,
                 .completed = receipt.completed,
             });
         }
         if (action == .publication_vote) {
-            _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_capture_version);
             const receipt = action.publication_vote;
+            _ = try self.standbyRelationActivationTxn(txn, group, if (receipt.proof.quepaxa_prefix == null) topology_protocol.sql_publication_capture_version else topology_protocol.quepaxa_logical_publication_version);
             try receipt.validate(a);
             try record.requirePublicationCapture(a, receipt.reference);
             if (receipt.proof.native_pin != null) return error.InvalidLogicalCaptureControl;
-            try self.requireOwnerRootProofTxn(txn, group, receipt.ownerScope(), receipt.reference.position, receipt.proof, null, .{ .require_source_authority = true });
+            try self.requirePreparedPublicationRootTxn(txn, group, receipt.ownerScope(), receipt.reference.position, receipt.proof, .{ .require_source_authority = true, .allow_quepaxa_prefix = true, .completed = if (receipt.proof.quepaxa_prefix) |cut| cut.completed() else null });
         }
         if (action == .publication_capacity) {
-            _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.sql_publication_capture_version);
             const receipt = action.publication_capacity;
+            _ = try self.standbyRelationActivationTxn(txn, group, if (receipt.proof.quepaxa_prefix == null) topology_protocol.sql_publication_capture_version else topology_protocol.quepaxa_logical_publication_version);
             try receipt.validate(a);
             try record.requirePublicationCapacity(a, receipt.value);
             const part = record.participants[receipt.value.member];
@@ -51481,11 +51502,22 @@ pub const ApplyStore = struct {
                 .request_digest = receipt.value.reference.request_digest,
             }) catch |err| return publicationAdmissionError(err)) orelse return error.CatalogPublicationProofPending;
             if (!resolved.reference.eql(receipt.value.reference)) return error.CatalogPublicationProofPending;
-            try self.requireOwnerRootProofTxn(txn, group, receipt.ownerScope(), receipt.value.position, receipt.proof, null, .{
+            try self.requirePreparedPublicationRootTxn(txn, group, receipt.ownerScope(), receipt.value.position, receipt.proof, .{
                 .require_source_authority = true,
+                .allow_quepaxa_prefix = true,
                 .completed = receipt.completed,
             });
         }
+    }
+
+    fn requirePreparedPublicationRootTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, owner: @import("../store_root_attestation.zig").OwnerScope, position: @import("antfly_local_sources").storage_db_receipt_position.Position, proof: anytype, options: OwnerRootProofOptions) !void {
+        return self.requireOwnerRootProofTxn(txn, group, owner, position, proof, null, options) catch |err| switch (err) {
+            // The signed applied result can reach the catalog before the
+            // store report that covers it. The caller may retry the receipt
+            // against the same prepared revision while the report catches up.
+            error.IndexOwnerReceiptChanged => error.CatalogPublicationProofPending,
+            else => err,
+        };
     }
 
     fn verifySubscriptionSnapshotTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, command: @FieldType(@FieldType(PreparedTransactions.Mutation, "operation"), "replication_admit")) !PreparedTransactions.SnapshotBoundary {
@@ -65766,8 +65798,14 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         if (std.mem.startsWith(u8, row.key, index_sources) and index_delivery.SourceRecord.hasQuePaxaPrefix(row.value))
             required_version = @max(required_version, topology_protocol.quepaxa_index_delivery_version);
         if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
-        if (std.mem.startsWith(u8, row.key, capture_prefix))
-            required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
+        if (std.mem.startsWith(u8, row.key, capture_prefix)) {
+            const markers = @import("../schema_reader_wire.zig").catalogMarkers(row.value);
+            const version = if (markers != null and markers.?.contains(.quepaxa_prefix))
+                topology_protocol.quepaxa_logical_publication_version
+            else
+                topology_protocol.sql_publication_capture_version;
+            required_version = @max(required_version, version);
+        }
         if (std.mem.startsWith(u8, row.key, graph_receipt_prefix)) {
             const header = try std.json.parseFromSlice(struct { participant_count: ?u8 = null }, alloc, row.value, .{ .ignore_unknown_fields = true });
             defer header.deinit();

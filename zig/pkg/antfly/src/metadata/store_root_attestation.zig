@@ -72,6 +72,13 @@ pub const QuePaxaPrefix = struct {
         return position == .raft and position.raft.term <= self.configuration and position.raft.index <= self.index;
     }
 
+    pub fn completed(self: QuePaxaPrefix) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof {
+        return .{
+            .applied_index = self.index,
+            .quepaxa = .{ .incarnation = self.incarnation, .configuration = self.configuration, .prefix = self.hash },
+        };
+    }
+
     pub const wire_size = 80;
     pub fn encode(self: QuePaxaPrefix) [wire_size]u8 {
         var bytes: [wire_size]u8 = undefined;
@@ -106,6 +113,7 @@ fn proofFor(comptime message_domain: []const u8, comptime accepted_domain: []con
     }
     return struct {
         const Proof = @This();
+        pub const supports_quepaxa_prefix = ordered_prefix;
         identity: enrollment.Identity,
         reporter_incarnation: u64,
         authority: Authority,

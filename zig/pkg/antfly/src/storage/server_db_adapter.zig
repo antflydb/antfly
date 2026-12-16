@@ -31,6 +31,9 @@ const requiresDurableLifecycleReplication = @import("antfly_local_sources").stor
 pub fn normalizeOrderedApplyError(err: anyerror) anyerror {
     return switch (err) {
         error.WriterLocked, error.GraphMaintenanceInProgress, error.StorageOwnerAdmissionPending => error.RaftApplyWriterUnavailable,
+        // A legacy writer without a capture grant cannot make progress by
+        // retrying the committed entry. The owner rejected it before writing.
+        error.LogicalPublicationTransactionRequired => error.InvalidBatchRequest,
         else => err,
     };
 }

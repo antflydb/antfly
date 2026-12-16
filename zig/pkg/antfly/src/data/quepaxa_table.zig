@@ -92,6 +92,11 @@ pub const SqlLockAuthorizer = struct {
     check: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, sql_locks.Command, operation.RequestContext) anyerror!sql_locks.Command,
 };
 
+pub const PublicationPrepareAuthorizer = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, types.BatchRequest, operation.RequestContext) anyerror!void,
+};
+
 const merge_write = @import("../replication/online_merge_write.zig");
 const merge_rows = @import("storage/merge_row_admission.zig");
 const return_source = @import("../replication/return_source_control.zig");
@@ -922,6 +927,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         apply: *runtime.RaftTableApplyStateMachine,
         binding: Binding,
         sql_lock_authorizer: ?SqlLockAuthorizer = null,
+        publication_prepare_authorizer: ?PublicationPrepareAuthorizer = null,
         split_authority: ?StatusSource = null,
         split_public: std.atomic.Value(bool) = .init(false),
         max_rounds: usize = 128,
@@ -2186,6 +2192,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .shard_id = fence.route.identity_namespace.shard_id,
                     .range_id = fence.route.identity_namespace.range_id,
                 })) return error.IdentityNamespaceMismatch;
+            } else if (req.logical_publication_control != null or req.logical_publication_gc != null) {
+                if (work_token == null) return error.ShardWorkChanged;
+                if (self.binding.native_first or identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                    return error.UnsupportedTableCommand;
+                const namespace = if (req.logical_publication_control) |control| control.binding.namespace else req.logical_publication_gc.?.debt.reference.namespace;
+                const owner = if (req.logical_publication_control) |control| control.binding.owner_group_id else req.logical_publication_gc.?.debt.reference.group_id;
+                if (owner != group or !namespace.eql(.{
+                    .table_id = fence.table_id,
+                    .shard_id = fence.route.identity_namespace.shard_id,
+                    .range_id = fence.route.identity_namespace.range_id,
+                })) return error.IdentityNamespaceMismatch;
+                try local.system_catalog_logical_replication_capture.validateControlBatch(req);
+                try local.system_catalog_logical_replication_publisher.validateCollectionBatch(req);
             } else if (req.relational_generation_gc) |command| {
                 if (work_token == null) return error.ShardWorkChanged;
                 if (self.binding.native_first or req.sync_level != .write or identity != null or
@@ -2444,6 +2463,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try validateSqlLockRoute(checked, fence);
                     req.sql_lock = checked;
                 }
+                if (req.transaction) |transaction| if (transaction == .prepare and transaction.prepare.publication_capture != null) {
+                    const authorizer = self.publication_prepare_authorizer orelse return error.UnsupportedTableCommand;
+                    try authorizer.check(authorizer.ptr, lock_arena.allocator(), group, table, req, .{
+                        .setting_admin = true,
+                        .deadline_ns = fence.admission_deadline_ns,
+                        .deadline_io = fence.admission_deadline_io,
+                        .cancellation = cancellation,
+                    });
+                };
                 // Hold the local structural admission only through the chosen
                 // position. Local application may itself acquire storage gates.
                 var encoded: []u8 = undefined;
@@ -3846,6 +3874,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     if (req.context_dependency != null or req.group_source != null or req.leann_record != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null or req.relational_generation_gc != null) return @max(retirement_protocol, minimum);
+    if (req.logical_publication_control != null or req.logical_publication_gc != null) return @max(row_protocol, minimum);
     if (local.api_internal_batch.requiresCompletionProtocol(req))
         return @max(transaction_protocol, forwarding.externalTransactionProtocol(req) orelse 0, minimum);
     if (forwarding.externalTransactionProtocol(req)) |floor| return @max(floor, minimum);

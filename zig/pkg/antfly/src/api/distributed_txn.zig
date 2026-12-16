@@ -1728,7 +1728,7 @@ pub const ExternalPreparation = struct {
             const binding = candidate orelse continue;
             try binding.roster.validate();
             if (part.route.route.execution != .replicated or binding.roster.relation.physical_table_id != part.route.table_id or
-                part.schema_version != binding.roster.relation.schema_version) return error.CatalogGenerationChanged;
+                physical.relational_schema_version != binding.roster.relation.schema_version) return error.CatalogGenerationChanged;
             const ns = part.route.route.identity_namespace;
             const digests = try hashing.digests(a, .{
                 .namespace = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },

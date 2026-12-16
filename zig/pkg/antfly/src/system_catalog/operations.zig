@@ -3445,8 +3445,9 @@ pub fn callSqlPublication(svc: anytype, alloc: std.mem.Allocator, context: opera
             try context.ensureActive();
             try ack.validate(alloc);
             const service = @import("../metadata/service.zig");
-            try service.ensureSqlPublicationCollectionCapabilityWithContext(svc, context);
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_publication_collection_version);
+            const version = if (ack.proof.quepaxa_prefix == null) protocol.sql_publication_collection_version else protocol.quepaxa_logical_publication_version;
+            try service.ensureSqlReplicationCatalogCapabilityWithContext(svc, context, version);
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, version);
             const command = @import("catalog_mutations.zig").publicationCollectionAckCommand(ack);
             const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
             defer alloc.free(bytes);
@@ -3465,8 +3466,9 @@ pub fn callSqlPublication(svc: anytype, alloc: std.mem.Allocator, context: opera
             try context.ensureActive();
             try request.validate();
             const service = @import("../metadata/service.zig");
-            try service.ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_publication_capture_version);
+            const version = if (request.hasQuePaxaReceipt()) protocol.quepaxa_logical_publication_version else protocol.sql_publication_capture_version;
+            try service.ensureSqlReplicationCatalogCapabilityWithContext(svc, context, version);
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, version);
             const command = @import("catalog_mutations.zig").publicationAdvanceCommand(request);
             const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
             defer alloc.free(bytes);
