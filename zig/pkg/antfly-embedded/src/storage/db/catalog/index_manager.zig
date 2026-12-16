@@ -20360,18 +20360,27 @@ pub const IndexManager = struct {
             const txn = try self.documentReadTxn();
             var values: [256]?[]const u8 = undefined;
             var start: usize = 0;
+            var used: usize = 0;
             while (start < ids.len) {
                 const end = start + @min(values.len, ids.len - start);
                 const batch = values[0 .. end - start];
                 try readDenseOrdinalMappings(alloc, txn, self.entry.config.name, ordinals[start..end], batch);
-                for (ids[start..end], batch) |*id, raw| {
-                    const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
+                for (ordinals[start..end], batch) |ordinal, raw| {
+                    const bytes = raw orelse {
+                        // Replay removes the ordinal mapping with its vector.
+                        // Only the matching primary transaction can prove a
+                        // missing mapping belongs to a deleted document.
+                        const state = try doc_identity.lookupStateTxn(txn, ordinal) orelse return error.DenseSnapshotNeedsPrimary;
+                        if (state.isLive()) return error.DenseSnapshotNeedsPrimary;
+                        continue;
+                    };
                     if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
-                    id.* = std.mem.readInt(u64, bytes[0..8], .little);
+                    ids[used] = std.mem.readInt(u64, bytes[0..8], .little);
+                    used += 1;
                 }
                 start = end;
             }
-            return ids;
+            return if (used == ids.len) ids else try alloc.realloc(ids, used);
         }
         pub fn lookupDocKey(self: *@This(), vector_id: u64) !?[]u8 {
             if (self.source.snapshot_native_only) return error.DenseSnapshotNeedsPrimary;

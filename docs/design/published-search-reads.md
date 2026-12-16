@@ -10,6 +10,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 
 - [x] Compute primary text buckets and nested metrics over the complete scoped domain on Lite and LSM. Preserve the original page and projection during replacement. See the primary aggregation section for embedded and bound API checks.
 - [x] Union primary text matches with one dense window on Lite and LSM. Deduplicate overlaps and preserve filters and freshness through replay lag.
+- [x] Verify deletion during paused vector replay on both dense and hybrid statements. On both branches 33 tests passed, followed by 20 rounds of four deletion cases per branch. The lagging hybrid sum is 10. After convergence the restricted sum is 2 and the unfiltered sum is 102. The vector-only window switches from the deleted winner to the surviving row.
 - [ ] Check hybrid bucket scores and index replacement during reduction.
 - [x] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
 - [x] Reduce grouped scalar assets and passages by source parent. Check projected labels across replacement and paused replay.
@@ -150,6 +151,12 @@ The dense executor records the selected document keys before fusion. The aggrega
 On both branches the initial embedded regression returned `UnsupportedQueryRequest` on Lite and LSM. The first repeat after adding hybrid reduction found a second failure on Lite, `DenseSnapshotNeedsPrimary`. Text publication can precede vector mapping writes at the same document revision. Lite now pairs the immutable text index with the primary transaction checked after vector replay. A retained reader continues to own its original pair.
 
 The regression forces text publication before vector replay. It checks a one-hit projected page, a sum of 12 for the complete union, 5 under the tenant filter, 12 during replay lag and 10 after the new nearest neighbor overlaps a text match. A paused reader still sees 12. The bound API fixture checks implicit and explicit reads with reciprocal rank fusion. These are local reproductions. They do not identify the cause of a specific production 503.
+
+### Identity during asynchronous vector deletion
+
+The new test deletes the best vector match after revision 2 and pauses vector replay. The old pair still owns its primary transaction and the previous document mapping. A current tombstone in the writable database cannot disqualify that cut. At revision 3 the same query must no longer select the deleted document. The retained structured predicate and the tombstone set must constrain both branches of fusion.
+
+The first regression on `7a8899d381` and `84e54cea16` rejected the lagging pair with `UnsupportedQueryRequest` on both engines. Allowing the older compatible visibility set exposed a second failure on both engines. The caught-up vector lookup returned `DenseSnapshotNeedsPrimary` because replay had already removed the deleted vector's mapping. Standalone dense aggregation lost its revision through compatibility fallback. A missing mapping can be skipped only when the ordinal state in the same pinned document transaction records its deletion. Missing live and unknown mappings still fail closed. Compaction of the mapping list invalidates positional hints.
 
 ### Vector windows and count-only text
 
