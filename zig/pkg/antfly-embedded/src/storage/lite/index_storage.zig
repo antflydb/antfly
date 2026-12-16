@@ -709,7 +709,7 @@ const NativeAtomicWriteSink = struct {
         self.write_options.payload_cache = switch (intent) {
             .normal => .normal,
             // Lite serves from a shared page cache and admits payload pages on read.
-            .cold_sequential, .cached_sequential => .cold_sequential,
+            .cold_sequential, .cached_sequential, .cold_sequential_small => .cold_sequential,
         };
     }
 

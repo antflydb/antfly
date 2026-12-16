@@ -7454,12 +7454,44 @@ of 768 MiB. The eviction control explicitly drops the serving mapping's
 pages before each wave. Use disposable files only.
 
 The first wave becomes eligible after 80 MiB of background work, then
-every 96 MiB. The worker can run ahead. Report its duration and progress
+every 96 MiB. The worker pauses at each 96 MiB boundary until the corresponding wave
+finishes. Compare active time (excluding those pauses), total time and progress
 alongside the slowest caller, wave maximum, and initial copy cost.
 Reader input bytes are thread-level Linux resource accounting. They
 exclude setup and background I/O. Compare device counters separately.
 This models repeated access under pressure. It does not exercise HBC
 scoring, authorization, publication or recovery.
+
+#### Checkpoint policy controls
+
+Use `posting64` and `posting16` for the Linux posting sink model. These
+issue fsync and advise release of the synced prefix every 64 or 16 MiB.
+The shipping posting writer already does this every 64 MiB. Set
+`ANTFLY_EXPERIMENT_SMALL_POSTING_WRITEBACK=1` to try the smaller window
+for Linux posting output only. Check writer throughput because smaller
+windows add syncs. Neither mode models header patches or final publication.
+
+Use `vector64` and `vector_drop` to hash each synced 64 MiB range through
+a private mapping before either keeping or discarding clean cache pages.
+These are synthetic readback controls. Real shard sizes and concurrent
+verification differ. Check that readback_bytes is 805306368 in both.
+
+In local arm64 Docker with memory and swap limits both set to 240 MiB,
+run each pair in forward and reverse order, with no protected copy.
+The two observed slowest-reader times per mode were
+
+| Mode | One reader (ms) | Eight readers (ms) |
+| --- | ---: | ---: |
+| posting64 | 17.02, 21.59 | 64.22, 24.91 |
+| posting16 | 1.44, 1.28 | 1.91, 1.90 |
+| vector64 | 16.74, 14.16 | 30.80, 33.53 |
+| vector_drop | 15.61, 12.77 | 26.19, 18.76 |
+
+All posting16 runs had zero reader major faults. At 320 MiB, one run
+of each mode and width had zero reader major faults. Repeat on the
+matched device before drawing conclusions about ingestion throughput
+or setting defaults. These numbers cover a deliberately constrained
+working set and simultaneous callers, not the scheduled search workload.
 
 #### Sustained ingestion control on the matched VM
 
