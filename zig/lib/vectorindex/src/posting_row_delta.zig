@@ -45,6 +45,19 @@ pub fn manifestHasDebt(bytes: []const u8) !bool {
 
 /// Checksummed maintenance metadata, readable without touching scoring pages.
 /// It describes this exact leaf/origin/revision, never aggregate index debt.
+/// Identify a discardable data frame only after checking its checksum,
+/// incarnation and durable key. Preserve unknown or indirect representations.
+pub fn dataOwner(bytes: []const u8, incarnation: u64, serial: u64) !?u64 {
+    if (bytes.len < 4) return null;
+    const origin = std.mem.eql(u8, bytes[0..4], "AFRO");
+    if (!origin and !std.mem.eql(u8, bytes[0..4], "AFRC")) return null;
+    try validateFrame(bytes, if (origin) "AFRO" else "AFRC");
+    const identity = readIdentity(bytes);
+    if (!identity.valid() or identity.incarnation != incarnation or
+        (if (origin) identity.origin else get(u64, bytes, 40)) != serial) return null;
+    return identity.leaf;
+}
+
 pub const ManifestStats = struct {
     identity: Identity,
     revision: u64,
@@ -57,6 +70,14 @@ pub const ManifestStats = struct {
     physical_bytes: u64,
 
     pub const Layout = struct { identity: Identity, serial: u64, revision: u64, rows: u64, bytes: u64 };
+
+    /// Walk the durable reference list without materializing scoring planes.
+    /// One origin is shared by every run, even after deletes split a chunk.
+    pub fn visitReferences(bytes: []const u8, visitor: anytype) !void {
+        const stats = try decode(bytes);
+        visitor.mark(stats.identity.origin);
+        for (0..stats.runs) |i| visitor.mark(get(u64, bytes, manifest_header_len + i * run_len));
+    }
 
     /// The newest compact physical base named by this manifest. Reading this
     /// descriptor does not resolve or fault any scoring payload.
@@ -1082,6 +1103,40 @@ fn expectIds(view: *const Snapshot, expected: []const u64) !void {
         try std.testing.expectEqual(run.chunk.view.codes[run.start * run.chunk.view.width ..].ptr, scan.quantized.rabit.codes.data.ptr);
         offset += run.len;
     }
+}
+
+test "posting row reference walk checks origin, repeated live runs and frame identity" {
+    const alloc = std.testing.allocator;
+    const chunk = try testChunk(alloc, 12, 12, &.{ 1, 2, 3, 4 }, .cosine);
+    defer chunk.release();
+    var base = try Snapshot.init(alloc, test_identity, 12, 10, &.{.{ .chunk = chunk, .start = 0, .len = 4 }});
+    defer base.deinit();
+    var changed = try base.mutate(12, 13, 11, &.{.{ .chunk = 12, .row = 1 }}, null);
+    defer changed.deinit();
+    const encoded = try changed.encode();
+    defer alloc.free(encoded);
+    const Visit = struct {
+        seen: [3]u64 = @splat(0),
+        n: usize = 0,
+        pub fn mark(self: *@This(), id: u64) void {
+            self.seen[self.n] = id;
+            self.n += 1;
+        }
+    };
+    var visited = Visit{};
+    try ManifestStats.visitReferences(encoded, &visited);
+    try std.testing.expectEqualSlices(u64, &.{ 11, 12, 12 }, &visited.seen);
+    try std.testing.expectEqual(@as(?u64, 2), try dataOwner(chunk.bytes, 71, 12));
+    try std.testing.expectEqual(@as(?u64, 2), try dataOwner(chunk.origin.bytes, 71, 11));
+    try std.testing.expect(try dataOwner(chunk.bytes, 72, 12) == null);
+    try std.testing.expect(try dataOwner(chunk.origin.bytes, 71, 12) == null);
+    try std.testing.expect(try dataOwner("AFRR", 71, 12) == null);
+    encoded[encoded.len - 1] ^= 1;
+    try std.testing.expectError(error.PostingRowChecksumMismatch, ManifestStats.visitReferences(encoded, &visited));
+    const bad = try alloc.dupe(u8, chunk.bytes);
+    defer alloc.free(bad);
+    bad[bad.len - 1] ^= 1;
+    try std.testing.expectError(error.PostingRowChecksumMismatch, dataOwner(bad, 71, 12));
 }
 
 test "posting row allocator and recovery debt are authenticated without loading chunks" {

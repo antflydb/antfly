@@ -4816,6 +4816,87 @@ fn experimentalPostingRootState(generation: *ExperimentalPostingReadGeneration) 
     return null;
 }
 
+// New row payloads can become unreachable before the WAL prefix is
+// checkpointed (e.g. insert -> leaf split). A normal delta owns every
+// manifest that can name these serials. Older immutable manifests predate
+// the allocation cursor and later mutations inherit only live runs. Never
+// apply this rule to folding, redirects or a different incarnation.
+const DeltaRowReferences = struct {
+    incarnation: u64,
+    first: u64,
+    bits: std.DynamicBitSetUnmanaged,
+
+    // Cap work memory at 1 MiB per builder. Preserve older serials on a
+    // longer prefix. The checkpoint allocator also enforces shared limits.
+    fn init(alloc: Allocator, incarnation: u64, previous: u64, current: u64) ?@This() {
+        if (previous >= current) return null;
+        const count = @min(current - previous, 8 * 1024 * 1024);
+        return .{
+            .incarnation = incarnation,
+            .first = current - count + 1,
+            .bits = std.DynamicBitSetUnmanaged.initEmpty(alloc, @intCast(count)) catch return null,
+        };
+    }
+
+    pub fn mark(self: *@This(), serial: u64) void {
+        if (serial >= self.first and serial - self.first < self.bits.capacity())
+            self.bits.set(@intCast(serial - self.first));
+    }
+
+    fn unused(self: *const @This(), serial: u64) bool {
+        return serial >= self.first and serial - self.first < self.bits.capacity() and
+            !self.bits.isSet(@intCast(serial - self.first));
+    }
+
+    fn plan(alloc: Allocator, root: *ExperimentalPostingReadState, latest: *const ExperimentalPostingLatestValues, scan: *PostingCheckpointScan) !?@This() {
+        const cursor_key = experimentalPostingValueKey(0, .row_chunk);
+        const encoded = (latest.get(cursor_key) orelse return null) orelse return null;
+        const cursor = try posting_rows.Allocation.decode(encoded);
+        var previous: u64 = 0;
+        var i = root.segments.len;
+        while (i > 0) {
+            i -= 1;
+            if (try root.segments[i].getValue(0, .row_chunk)) |old| {
+                const persisted = try posting_rows.Allocation.decode(old);
+                if (persisted.incarnation != cursor.incarnation) return null;
+                previous = persisted.serial;
+                break;
+            }
+        }
+        var refs = init(alloc, cursor.incarnation, previous, cursor.serial) orelse return null;
+        errdefer refs.bits.deinit(alloc);
+        var it = latest.iterator();
+        while (it.next()) |entry| {
+            try scan.visit();
+            const value = entry.value_ptr.* orelse continue;
+            switch (try experimentalPostingValueKeyKind(entry.key_ptr.*)) {
+                .quantized_checkpoint => if (posting_rows.isManifest(value)) {
+                    try posting_rows.ManifestStats.visitReferences(value, &refs);
+                },
+                .row_chunk => if (posting_rows.Redirect.isRedirect(value)) {
+                    // A redirect can name a payload transitively.
+                    refs.bits.deinit(alloc);
+                    return null;
+                },
+                else => {},
+            }
+        }
+        return refs;
+    }
+};
+
+test "native posting row debt is revision scoped for newly allocated serials" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(DeltaRowReferences.init(alloc, 1, 20, 20) == null);
+    var refs = DeltaRowReferences.init(alloc, 1, 20, 25).?;
+    defer refs.bits.deinit(alloc);
+    refs.mark(21);
+    refs.mark(25);
+    refs.mark(25);
+    try std.testing.expect(refs.unused(22));
+    for ([_]u64{ 0, 20, 21, 25, 26, std.math.maxInt(u64) }) |id| try std.testing.expect(!refs.unused(id));
+}
+
 /// Collects only values changed since the immutable root, newest first. The
 /// slices remain borrowed from `generation`, which the caller must retain.
 fn collectExperimentalPostingLatestValues(
@@ -5167,6 +5248,7 @@ const ExperimentalPostingCheckpointBuildResult = struct {
     patched_value_bytes: u64 = 0,
     encoded_patch_bytes: u64 = 0,
     source_value_count: u64 = 0,
+    trimmed_row_bytes: u64 = 0,
     scan_build: ExperimentalPostingScanBuildStats = .{},
 };
 
@@ -10626,7 +10708,7 @@ pub const HBCIndex = struct {
             build.rebase_stage_ns,    self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start,
         });
         self.native_acceleration_retry = .{};
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -10636,6 +10718,7 @@ pub const HBCIndex = struct {
             result.patch_count,
             result.patched_value_bytes,
             result.encoded_patch_bytes,
+            result.trimmed_row_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -12831,6 +12914,12 @@ pub const HBCIndex = struct {
             try collectExperimentalPostingLatestValues(alloc, generation, &latest, &scan);
         const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
 
+        var refs = if (!compact_deltas and foreground_manager != null and foreground_manager.?.dense_trim_row_delta)
+            try DeltaRowReferences.plan(alloc, root, &latest, &scan)
+        else
+            null;
+        defer if (refs) |*plan| plan.bits.deinit(alloc);
+        var trimmed_bytes: u64 = 0;
         var row_values = std.ArrayListUnmanaged(ExperimentalPostingResolvedValue).empty;
         defer {
             for (row_values.items) |*resolved| resolved.deinit(alloc);
@@ -12921,6 +13010,16 @@ pub const HBCIndex = struct {
             const record_kind = try experimentalPostingValueKeyKind(key);
             if ((record_kind == .row_chunk and redirected_chunks.contains(id)) or
                 (record_kind == .quantized_checkpoint and repacked.contains(id))) continue;
+            if (record_kind == .row_chunk) if (refs) |*plan| {
+                if (plan.unused(id)) if (latest.get(key).?) |bytes| {
+                    if (try posting_rows.dataOwner(bytes, plan.incarnation, id)) |leaf| {
+                        if (latest.contains(experimentalPostingValueKey(leaf, .quantized_checkpoint))) {
+                            trimmed_bytes +|= bytes.len;
+                            continue;
+                        }
+                    }
+                };
+            };
             var resolved = if (deferred_patches.contains(key))
                 (try root.resolveSegmentValueAlloc(alloc, root.segments.len, id, record_kind)) orelse return error.PostingPatchBaseMismatch
             else
@@ -13011,6 +13110,7 @@ pub const HBCIndex = struct {
             .patched_value_bytes = patched_value_bytes,
             .encoded_patch_bytes = encoded_patch_bytes,
             .source_value_count = latest.count(),
+            .trimmed_row_bytes = trimmed_bytes,
             .scan_build = scan_build,
         };
     }
@@ -33432,6 +33532,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
     defer runtime.deinit();
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(alloc);
+    manager.dense_trim_row_delta = true;
     manager.dense_posting_row_deltas = true;
     const Fixture = struct {
         changed_id: u64 = 0,
@@ -33553,6 +33654,28 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 try std.testing.expectError(error.MissingPostingChunk, resolver.get(rows.snapshot.runs[0].chunk.serial));
             };
             try std.testing.expect(row_count > 0);
+            try Fixture.check(&idx, &.{});
+            // Compare the same captured prefix before publication. A no-op
+            // implementation must fail even if the resulting rankings agree.
+            {
+                var control = vectorindex_posting_segment.Writer.init(alloc);
+                defer control.deinit();
+                var candidate = vectorindex_posting_segment.Writer.init(alloc);
+                defer candidate.deinit();
+                const before = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(alloc, generation, null, 64, null, null, null, &control, false, null);
+                const after = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(alloc, generation, null, 64, &manager, null, null, &candidate, false, null);
+                const original = try control.build();
+                defer alloc.free(original);
+                const smaller = try candidate.build();
+                defer alloc.free(smaller);
+                try std.testing.expectEqual(0, before.trimmed_row_bytes);
+                try std.testing.expect(after.trimmed_row_bytes > 0);
+                try std.testing.expect(smaller.len + after.trimmed_row_bytes < original.len);
+                try std.testing.expectEqual(before.source_value_count, after.source_value_count);
+                if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE"))
+                    std.debug.print("row_delta_trim metric={s} original={} encoded={} removed_payload={}\n", .{ @tagName(metric), original.len, smaller.len, after.trimmed_row_bytes });
+            }
+            try Fixture.checkpoint(&idx, .delta);
             try Fixture.check(&idx, &.{});
             try Fixture.checkpoint(&idx, .full);
             {

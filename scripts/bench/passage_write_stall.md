@@ -7891,3 +7891,17 @@ The separate warm experiment used one shared preload and five rounds per arm. Ea
 | Batched | 88 / 99 | 15.7 / 13.1 | 222 / 267 | 49.9 / 45.8 |
 
 Throughput differences changed direction between orders. These runs do not establish the required sub-5% regression bound.
+
+### Account for deferred posting work
+
+The first process can cancel a checkpoint and leave recoverable WAL for the next owner. For completed write trials compare `checkpoint_profile` and `restart_checkpoint_profile` separately. Their local lock and operation IDs can repeat. `posting_lifetimes` sums publication counts and bytes across both processes. Check both `incomplete` and `failures` before interpreting totals. Canceled builds can write temporary data that never appears in published bytes.
+
+`storage_at_shutdown` and `storage_after_restart` count regular files after each process exits. The latter includes the complete restart verification pass. The snapshots distinguish posting segments, posting WAL and other files. Allocated bytes use filesystem block counts, counting hard links once per inode. They cannot measure shared filesystem extents. On Linux with pidfd support, inspect `shutdown_events[].process_io` for the task counters just before reaping each graceful child. These include startup, shutdown and unrelated index work. Compare canceled writes separately. Physical device traffic requires independent device counters.
+
+On v0.3.x runtime `9882d2d255`, the first two synthetic comparisons above published 498 and 958 MB across both processes for the combined setting versus 311 and 300 MB for batching. In a third comparison using the same parameters and a fresh preload, combined published 308 MB versus 314 MB for batching. Neither third run rewrote the full base. Batched posting segments occupied 400 MB versus 394 MB after restart. All 207 scheduled reads in that pair preserved the expected rankings, and both recovered all 262,144 rows. This variation makes the timing of full rewrites important when interpreting the earlier disk differences.
+
+### Trim superseded native row payloads
+
+With `ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1`, compare the same preload with and without `ANTFLY_EXPERIMENT_TRIM_ROW_DELTA=1`. Only ordinary delta builds can trim an origin or chunk allocated since the preceding immutable cursor. The checkpoint checks its frame, incarnation, serial and owning leaf replacement. It retains every serial in the latest manifests and skips trimming if it encounters a redirect. The reference bitmap covers at most the newest 8,388,608 allocations using up to 1 MiB per builder. Allocation failure preserves the original path.
+
+Compare `trim_reports` against `published` before interpreting `trimmed_row_bytes`. Older servers omit that counter. It counts payload bytes only, excluding record headers. The standalone integration test compares two encodings from a single captured 64-row prefix, then exercises publication, mutation, deletion and reopen. Run `ANTFLY_BENCH_BATCH_PROFILE=1 zig build antfly-cold-split-test` from `zig/`. Both branches reduced encoded bytes from 26,479 to 14,682 for squared L2, 31,239 to 18,574 for cosine and 39,730 to 26,397 for inner product in this fixture. These are encoding measurements only.
