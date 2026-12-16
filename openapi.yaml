@@ -38786,6 +38786,14 @@ components:
           $ref: '#/components/schemas/SearchReadObservation'
         freshness:
           $ref: '#/components/schemas/SearchReadFreshness'
+        shard_reads:
+          type: array
+          description: Published observations for a coordinated read across independent shard revision
+            spaces. Replaces top-level consistency and freshness. Revisions are comparable only within
+            the same shard. A scalar minimum_revision cannot describe this frontier.
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/SearchShardRead'
         live_read:
           type: boolean
           description: True when an ordered query read live state because this deployment's storage (Lite)
@@ -38853,6 +38861,21 @@ components:
           format: uint64
           minimum: 0
           description: Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
+    SearchShardRead:
+      type: object
+      required:
+        - group_id
+        - consistency
+        - freshness
+      properties:
+        group_id:
+          type: integer
+          format: uint64
+          minimum: 1
+        consistency:
+          $ref: '#/components/schemas/SearchReadObservation'
+        freshness:
+          $ref: '#/components/schemas/SearchReadFreshness'
     SearchReadFreshness:
       type: object
       required:

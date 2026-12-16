@@ -459,6 +459,13 @@ pub fn queryHitsTotalValueToU32(total: metadata_openapi.QueryHitsTotal) !u32 {
 }
 
 pub const QueryResponseMeta = struct {
+    /// Owned by the coordinator result. Each group's revisions are local.
+    pub const ShardRead = struct {
+        group_id: u64,
+        read_revision: u64,
+        target_revision: u64,
+    };
+
     pub const RerankerProfile = struct {
         provider: reranking_mod.Provider,
         model: []const u8 = "",
@@ -673,6 +680,7 @@ pub const QueryResponseMeta = struct {
     remote_snapshot: ?[]const u8 = null,
     /// Borrowed concrete execution sources; encoding copies and deduplicates.
     resolved_indexes: ?[]const []const u8 = null,
+    shard_reads: []const ShardRead = &.{},
     shard_count: u32 = 1,
     merged: bool = false,
     reranker: ?RerankerProfile = null,
@@ -694,6 +702,7 @@ pub const QueryResponseMeta = struct {
     }
 
     pub fn deinit(self: *QueryResponseMeta, alloc: std.mem.Allocator) void {
+        if (self.shard_reads.len != 0) alloc.free(self.shard_reads);
         if (self.evaluation_json) |data| alloc.free(data);
         aggregations_mod.deinitResults(self.statement_allocator orelse alloc, self.aggregation_results);
         self.* = undefined;
@@ -3390,6 +3399,47 @@ test "api query contract storage public consumers reject evaluation before execu
     try validateStoragePublicQueryRequest(alloc, "{\"full_text_search\":{\"match_all\":{}}}");
 }
 
+test "api query contract published consistency reports independent shard revisions" {
+    const a = std.testing.allocator;
+    const reads = try a.dupe(QueryResponseMeta.ShardRead, &.{
+        .{ .group_id = 19, .read_revision = 103, .target_revision = 105 },
+        .{ .group_id = 23, .read_revision = 8, .target_revision = 8 },
+    });
+    var meta: QueryResponseMeta = .{ .shard_count = 2, .shard_reads = reads };
+    defer meta.deinit(a);
+    var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    for ([_]?db_mod.types.ReadMode{ null, .published }) |mode| {
+        var response = try encodeQueryResponses(a, "docs", .{ .read_mode = mode }, meta, result);
+        defer response.deinit(a);
+        var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+        defer body.deinit();
+        const entry = body.value.object.get("responses").?.array.items[0].object;
+        try std.testing.expect(!entry.contains("consistency") and !entry.contains("freshness"));
+        const shards = entry.get("shard_reads").?.array.items;
+        try std.testing.expectEqual(reads.len, shards.len);
+        for (reads, shards) |read, shard| {
+            const observation = shard.object.get("consistency").?.object;
+            const freshness = shard.object.get("freshness").?.object;
+            try std.testing.expectEqual(@as(i64, @intCast(read.group_id)), shard.object.get("group_id").?.integer);
+            try std.testing.expectEqualStrings("published", observation.get("mode").?.string);
+            try std.testing.expectEqual(@as(i64, @intCast(read.read_revision)), observation.get("read_revision").?.integer);
+            try std.testing.expectEqual(@as(i64, @intCast(read.target_revision)), freshness.get("target_revision").?.integer);
+            try std.testing.expectEqual(read.read_revision == read.target_revision, freshness.get("caught_up").?.bool);
+        }
+    }
+    try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", .{ .read_mode = .at_least, .minimum_revision = 8 }, meta, result));
+    result.read_revision = 8;
+    result.target_revision = 8;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", .{}, meta, result));
+    result.read_revision = null;
+    result.target_revision = null;
+    reads[1].group_id = 19;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", .{}, meta, result));
+    reads[1].group_id = 23;
+    reads[1].read_revision = 9;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", .{}, meta, result));
+}
+
 test "api query contract published consistency is independent of freshness" {
     const a = std.testing.allocator;
     const raw = "{\"consistency\":{\"mode\":\"at_least\",\"minimum_revision\":93},\"full_text_search\":{\"match\":\"needle\",\"field\":\"body\"}}";
@@ -4705,6 +4755,28 @@ test "api query contract response timing includes coordinator planning" {
     try std.testing.expect(parsed.value.responses.?[0].took >= 1500);
 }
 
+fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, meta: QueryResponseMeta, result: db_mod.types.SearchResult) !?[]const metadata_openapi.SearchShardRead {
+    if (meta.shard_reads.len == 0) return null;
+    if ((req.read_mode != null and req.read_mode != .published) or req.minimum_revision != null)
+        return error.UnsupportedQueryRequest;
+    if (meta.shard_reads.len != meta.shard_count or result.read_revision != null or result.target_revision != null)
+        return error.InvalidQueryRequest;
+    const reads = try a.alloc(metadata_openapi.SearchShardRead, meta.shard_reads.len);
+    errdefer a.free(reads);
+    var groups = std.AutoHashMapUnmanaged(u64, void).empty;
+    defer groups.deinit(a);
+    for (meta.shard_reads, reads) |proof, *read| {
+        if (proof.group_id == 0 or proof.read_revision > proof.target_revision or
+            (try groups.getOrPut(a, proof.group_id)).found_existing) return error.InvalidQueryRequest;
+        read.* = .{
+            .group_id = proof.group_id,
+            .consistency = .{ .mode = "published", .read_revision = proof.read_revision },
+            .freshness = .{ .target_revision = proof.target_revision, .caught_up = proof.read_revision == proof.target_revision },
+        };
+    }
+    return reads;
+}
+
 fn observedRead(a: std.mem.Allocator, req: db_mod.types.SearchRequest, result: db_mod.types.SearchResult) !?metadata_openapi.SearchReadObservation {
     const mode = req.read_mode orelse if (result.read_revision != null) db_mod.types.ReadMode.published else return null;
     // A continuation already carries its authenticated snapshot proof.
@@ -4792,7 +4864,8 @@ pub fn encodeQueryResponsesWithDelivery(
                 .table = req.response_table_name orelse table_name,
                 .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
                 .live_read = if (req.response_live_read) true else null,
-                .consistency = try observedRead(arena, req, result),
+                .shard_reads = try observedShardReads(arena, req, meta, result),
+                .consistency = if (meta.shard_reads.len == 0) try observedRead(arena, req, result) else null,
                 .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,
                 .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
             };
@@ -4835,7 +4908,8 @@ pub fn encodeQueryResponsesWithDelivery(
                 .table = req.response_table_name orelse table_name,
                 .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
                 .live_read = if (req.response_live_read) true else null,
-                .consistency = try observedRead(arena, req, result),
+                .shard_reads = try observedShardReads(arena, req, meta, result),
+                .consistency = if (meta.shard_reads.len == 0) try observedRead(arena, req, result) else null,
                 .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,
                 .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
             };
