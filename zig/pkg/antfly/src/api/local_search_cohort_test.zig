@@ -79,6 +79,7 @@ pub fn rankedAggregation(comptime Owner: type) !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
+    try hybridOwners(Owner);
     for ([_]ParentReduction{ .none, .labels, .sum }) |mode| {
         try groupedParents(false, mode);
         try groupedParents(true, mode);
@@ -94,6 +95,7 @@ pub fn rankedAggregation(comptime Owner: type) !void {
     try checkOwnerPair(Owner, false, false);
     try checkOwnerPair(Owner, true, false);
     try checkOwnerPair(Owner, false, true);
+    try checkOwnerPair(Owner, true, true);
 }
 
 const WirePeer = struct {
@@ -105,6 +107,7 @@ const WirePeer = struct {
     const reads = @import("antfly_local_sources").api_table_read_source;
     const rpc = @import("retained_read_rpc.zig");
     const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 5, .route = .{ .group_id = 34, .range_id = 34, .identity_namespace = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
+    resume_after_prepares: usize = 0,
     publish_before_score: bool = false,
     revoke_at_delivery: bool = false,
     reject_pin: bool = false,
@@ -139,6 +142,14 @@ const WirePeer = struct {
         var packet = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
         defer packet.deinit();
         const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = if (self.revoke_at_delivery and packet.value.operation == .ranked_validate) 2 else 1, .table_id = 7, .group_id = 34, .topology_revision = 5, .schema_version = 0 };
+        if (self.resume_after_prepares != 0 and packet.value.operation == .ranked_prepare) {
+            self.resume_after_prepares -= 1;
+            if (self.resume_after_prepares == 0) {
+                try std.testing.expect(self.held == null);
+                self.db.executor.resumeWorker("text");
+                try self.db.executor.waitForIndexes(self.db.core.nextDerivedSequence(), &.{"text"});
+            }
+        }
         if (self.publish_before_score and packet.value.operation == .ranked_search) {
             self.publish_before_score = false;
             // The coordinator has already scored its local rows. Publish a
@@ -210,13 +221,14 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     var right = try db_mod.DB.open(alloc, right_path.path(), .{ .ttl_cleanup = .{ .enabled = false } });
     var right_open = true;
     defer if (right_open) right.close();
+    const mismatch = reopen and missing_projection;
     for ([_]*db_mod.DB{ &left, &right }) |db| {
         try db.setSchemaJson(alloc,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
-        if (missing_projection and db == &left) continue;
-        try db.addIndex(.{ .name = "counts", .kind = .algebraic, .config_json =
+        if (missing_projection and !mismatch and db == &left) continue;
+        try db.addIndex(.{ .name = if (mismatch and db == &left) "alternate" else "counts", .kind = .algebraic, .config_json =
             \\{"version":1,"table":"docs","time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
         });
     }
@@ -262,7 +274,8 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     var signal = std.atomic.Value(bool).init(false);
     var owned_req = shard;
     owned_req.cancellation = db_mod.types.CancellationToken.fromAtomic(&signal);
-    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 4, 4, 30 * std.time.ns_per_s);
+    // Four concurrent retained statements plus a transient preparation fence.
+    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 5, 5, 30 * std.time.ns_per_s);
     defer registry.deinit();
     var peer = WirePeer{ .lifetime = &registry, .db = &right };
     var local = WirePeer{ .lifetime = &registry, .db = &left, .reject_pin = true };
@@ -344,6 +357,17 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     var primary = try Owner.acquire(&coordinator, alloc, primary_request, false);
     var primary_live = true;
     defer if (primary_live) primary.deinit();
+    // The key scope removes y. The positive range removes w, and the
+    // structured exclusion removes z. Only a and x may reach the reducer.
+    var filtered = unranked;
+    filtered.filter_text = .{ .numeric_range = .{ .field = "n", .max = 92 } };
+    filtered.exclusion_query_json =
+        \\{"numeric_range":{"field":"n","min":91,"max":92}}
+    ;
+    const filtered_req = try primary_routes.rankedShardRequest(alloc, filtered) orelse return error.ExpectedScopedReduction;
+    var scoped_rows = try Owner.acquire(&coordinator, alloc, filtered_req, true);
+    var scoped_live = true;
+    defer if (scoped_live) scoped_rows.deinit();
     // The missing-index case excludes the last hour and includes the exact
     // lower endpoint. Both owners must filter their original primary rows.
     const end_time = if (missing_projection) "2026-12-01T03:00:00Z" else "2026-12-02T00:00:00Z";
@@ -410,6 +434,19 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     }
     primary.deinit();
     primary_live = false;
+    for (0..2) |_| {
+        var meta = query_api.QueryResponseMeta{};
+        defer meta.deinit(alloc);
+        var page = try primary_routes.executeRankedCohort(alloc, &.{ 34, 21 }, filtered, &scoped_rows, &meta);
+        defer page.deinit();
+        try std.testing.expectEqual(2, page.total_hits);
+        try std.testing.expectEqual(0, page.hits.len);
+        try std.testing.expectEqualStrings("5", meta.aggregation_results[0].value_json.?);
+        try std.testing.expectEqual(2, meta.aggregation_results[1].buckets.len);
+        try std.testing.expectEqual(2, meta.shard_reads.len);
+    }
+    scoped_rows.deinit();
+    scoped_live = false;
     {
         var meta = query_api.QueryResponseMeta{};
         defer meta.deinit(alloc);
@@ -418,7 +455,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         try std.testing.expectEqual(@as(u32, if (missing_projection) 4 else 5), page.total_hits);
         try std.testing.expectEqual(0, page.hits.len);
         try std.testing.expectEqual(2, meta.shard_reads.len);
-        try std.testing.expectEqualStrings(if (missing_projection) "scan_missing_temporal_index" else "materialized_temporal", meta.aggregation_execution.?);
+        try std.testing.expectEqualStrings(if (mismatch) "scan_temporal_schema_changed" else if (missing_projection) "scan_missing_temporal_index" else "materialized_temporal", meta.aggregation_execution.?);
         const cells = meta.aggregation_results[0].buckets;
         const counts = [_]i64{ 2, 2, 1 };
         const keys = [_][]const u8{ "\"2026-12-01T01:00:00Z\"", "\"2026-12-01T02:00:00Z\"", "\"2026-12-01T03:00:00Z\"" };
@@ -644,7 +681,8 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         try std.testing.expect(routes.publishedRankedFrontier(&session, 7, barrier, .stale) == null);
         {
             try std.testing.expect(try right.executor.pauseWorker("text"));
-            defer right.executor.resumeWorker("text");
+            var armed = false;
+            defer if (!armed or peer.resume_after_prepares != 0) right.executor.resumeWorker("text");
             try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .write });
             // Isolate the intended text lag from unrelated in-flight
             // algebraic replay competing for the acquisition fence.
@@ -671,6 +709,22 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             // Combining an advanced donor with a lagging receiver has no witness.
             try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":10}" }}, .sync_level = .full_index });
             try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, frontier));
+
+            // First admission sees a lagging remote peer. Only the second
+            // preparation, after both fences drop, may let replay advance.
+            // No routing history is available to this coordinator.
+            armed = true;
+            peer.resume_after_prepares = 2;
+            var aligned = try Owner.acquireWithBudget(&coordinator, alloc, published, false, null, .init(null));
+            defer aligned.deinit();
+            try std.testing.expectEqual(0, peer.resume_after_prepares);
+            var proof = query_api.QueryResponseMeta{};
+            defer proof.deinit(alloc);
+            var recovered = try routes.executeRankedCohort(alloc, &ids, reduce, &aligned, &proof);
+            defer recovered.deinit();
+            try std.testing.expectEqual(2, recovered.total_hits);
+            try std.testing.expectEqual(@as(f64, 118), try std.fmt.parseFloat(f64, proof.aggregation_results[0].value_json.?));
+            try std.testing.expectEqual(2, proof.shard_reads.len);
         }
         try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"text"});
         var advanced = try Owner.acquireAt(&coordinator, alloc, shard, false, frontier);
@@ -1164,5 +1218,69 @@ fn expectUnitRow(row: db_mod.types.SearchHit, mode: ParentReduction) !void {
         const data = row.stored_data orelse return error.MissingUnitPayload;
         try std.testing.expect(std.mem.indexOf(u8, data, "launch") != null);
         try std.testing.expect(std.mem.indexOf(u8, data, "_hierarchy_unit_revision_token") == null);
+    }
+}
+
+fn hybridOwners(comptime Owner: type) !void {
+    const a = std.testing.allocator;
+    const alloc = a;
+    const routes = @import("table_reads.zig");
+    var left_dir = try TestDirectory.init("ranked-hybrid-left");
+    defer left_dir.cleanup();
+    var right_dir = try TestDirectory.init("ranked-hybrid-right");
+    defer right_dir.cleanup();
+    var left = try db_mod.DB.open(a, left_dir.path(), .{ .ttl_cleanup = .{ .enabled = false }, .table_storage = .{ .dense_embeddings = .vector_store } });
+    defer left.close();
+    var right = try db_mod.DB.open(a, right_dir.path(), .{ .ttl_cleanup = .{ .enabled = false }, .table_storage = .{ .dense_embeddings = .vector_store } });
+    defer right.close();
+    for ([_]*db_mod.DB{ &left, &right }) |db| {
+        try db.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+        );
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    }
+    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":1,\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .full_index });
+    try right.batch(.{ .writes = &.{
+        .{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":2,\"_embeddings\":{\"vec\":[0,1]}}" },
+        .{ .key = "y", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"vec\":[0.5,1]}}" },
+    }, .sync_level = .full_index });
+    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 5, 5, 30 * std.time.ns_per_s);
+    defer registry.deinit();
+    var peer = WirePeer{ .lifetime = &registry, .db = &right };
+    var local = WirePeer{ .lifetime = &registry, .db = &left, .reject_pin = false };
+    var coordinator = @import("table_reads.zig").ProvisionedTableReadSource{
+        .replica_root_dir = "",
+        .catalog = .{ .ptr = &peer, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } },
+        .distributed_router = .{ .ptr = &peer, .vtable = &.{ .local_node_id = WirePeer.localNode, .local_status = WirePeer.status, .group_leader_node_id = WirePeer.leader, .node_base_uri = WirePeer.endpoint } },
+        .read_safety_barrier = undefined,
+        .local_read_source = local.source(),
+        .distributed_executor = .{ .ptr = &peer, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = WirePeer.execute } },
+    };
+
+    const req = db_mod.types.SearchRequest{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 2 } }},
+        .limit = 2,
+        .include_stored = true,
+        .include_all_fields = false,
+        .fields = &.{"n"},
+    };
+    const shard = try routes.rankedShardRequest(a, req) orelse return error.ExpectedHybrid;
+    var pins = try Owner.acquire(&coordinator, a, shard, false);
+    defer pins.deinit();
+    try right.batch(.{ .deletes = &.{"x"}, .sync_level = .full_index });
+    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"replacement\",\"n\":9,\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .full_index });
+    for (0..2) |_| {
+        var meta = query_api.QueryResponseMeta{};
+        defer meta.deinit(a);
+        var page = try routes.executeRankedCohort(a, &.{ 21, 34 }, req, &pins, &meta);
+        defer page.deinit();
+        try std.testing.expectEqual(2, meta.shard_reads.len);
+        try std.testing.expectEqual(2, page.hits.len);
+        try std.testing.expectEqualStrings("x", page.hits[0].id);
+        try std.testing.expectEqualStrings("{\"n\":2}", page.hits[0].stored_data.?);
+        try std.testing.expectEqual(2, page.hits[0].index_scores.len);
     }
 }

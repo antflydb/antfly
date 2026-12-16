@@ -89,23 +89,45 @@ each of the two alternating write sizes on both branches.
 
 ### Cross-shard acceptance checklist
 
-- [ ] Acquire one fenced target vector even with no coordinator history.
-  Admit only readers at the selected revisions. Exercise overtake, lost
-  ownership, replacement, cancellation and stalled replay. Prove bounded
-  waits, shared native replay targets and stable writer throughput.
+- [ ] Qualify cold acquisition under load. After admission, the coordinator
+  freezes the vector from the overlapping validated primary fences. It
+  releases all fences before waiting. A lagging component can be exchanged
+  for a native reader at exactly its original target after a fresh, short
+  fence and a lineage, range, schema and identity check. It keeps the other
+  readers, with at most one extra pin during replacement. Overtaking the
+  target invalidates the whole attempt. A witnessed older vector can still
+  avoid this wait. Execution itself is never retried.
+- [x] With empty history, align [103, 206, 305] to [105, 207, 309].
+  Release all pins on timeout, cancellation, overtake or owner loss.
+  Test a paused remote worker on an actual storage pair. Bind the selected
+  identity to the **primary at the fence**. Hashing or comparing the old
+  reader identity as the target incorrectly rejected normal replay.
+- [ ] Prove replay coalescing and writer throughput during prolonged churn,
+  owner restart and repeated loss of intermediate publications.
 - [x] A missing temporal index on one owner discards the other owner's
   partials and scans **both original pins** for an exact half-open range.
   In the mixed local/remote test, a delete and overwrite complete before
   reduction. The two retained bins still contain two rows each. Six
   focused tests passed per branch with no skips or leaks.
+- [x] Exercise the pinned fallback for compound row filters, exclusions and
+  incompatible accelerator configurations. A missing, busy or stale
+  accelerator, incompatible config or accelerator transfer limit discards
+  all partials before scanning. Actual schema changes, owner changes,
+  cancellation, authorization and exact scan limits remain errors.
 - [ ] Qualify all eight HTTP cases including the bounded unindexed control.
   The older main binary returned correct counts but no shard evidence.
   Require the same observed revision when switching plans. Preserve
   predicate semantics for compound constraints, unavailable accelerators,
   nested statistics and joins. Never weaken caller resource budgets.
-- [ ] Require hosted and provisioned parity, distributed hybrid fusion,
-  scoped exclusions, deferred projection and highlighting, and real Lake
-  hybrid replacement on compatible native views.
+- [x] Check distributed top-k over per-component windows. A local winner
+  displaced by another shard must not hide a global winner. Run a mixed
+  local and wire owner hybrid request twice after delete and replacement.
+  Verify the original body, two raw scores and both revision observations.
+  Retain the vectors until the statement closes. Charge list fusion and
+  reductions to the bounded coordinator workspace.
+- [ ] Qualify hosted and provisioned parity, hybrid aggregation and
+  hierarchy, scoped exclusions, deferred projections and highlighting,
+  and real Lake hybrid replacement on compatible native views.
 - [ ] Qualify automatic publication under sustained writes and replacement.
   Measure page, segment, memory, disk and compaction retention through
   cancellation, release and eventual reclamation.
@@ -114,6 +136,10 @@ each of the two alternating write sizes on both branches.
   tokens, independently of ordinary Lite statement reads.
 - [ ] Run sustained mixed-load correctness and comparative throughput and
   p99 tests on both branches, followed by live connector acceptance.
+
+Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`
+from `zig`. Both branches passed 12 coordinator cases and two contract
+tests without skips or leaks. This is separate from server qualification.
 
 ### Cross-shard review and open gates
 
@@ -146,9 +172,8 @@ standalone routing edits and v0.3.x server have not been qualified.
   an explicit decline before execution and select an exact pinned scan
   across all owners if any materialization is unavailable. For unsupported
   shapes without a safe scan, return an explicit unavailable result.
-- [ ] Close the cold-frontier gap. The current ring can reject a valid
-  previously unseen vector and the admission wait only bounds that
-  failure. Never treat matching maxima, per-shard freshness or separate
+- [ ] Close the cold-frontier gap under sustained load and lost replay
+  boundaries. Never treat matching maxima, per-shard freshness or separate
   successful observations as proof of simultaneous visibility. Capture
   an exact target vector while the existing primary fences overlap and
   transaction debt is clear. Use that vector to request compatible native

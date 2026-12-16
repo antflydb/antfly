@@ -1,0 +1,162 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Global list ranks from one pinned owner per primary range. A worker
+//! returns the union of its component windows, never a local fused page.
+//! Primary bodies and highlights travel with those rows. No storage calls
+//! are permitted during coordinator fusion.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const types = local.storage_db_types;
+const graph = local.storage_db_query_graph_exec;
+const identity = local.storage_db_query_member_identity;
+const control = local.storage_db_query_control_contract;
+const check = local.api_local_query_contract.checkQueryDeadline;
+const Allocator = std.mem.Allocator;
+
+pub fn enabled(req: types.SearchRequest) bool {
+    return req.aggregations_json.len == 0 and !req.count_only and req.limit != 0 and
+        !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
+        (req.dense_queries.len > 0 or req.full_text_queries.len > 1);
+}
+
+pub fn maximumRows(req: types.SearchRequest) usize {
+    const paging = control.componentPaging(req);
+    var total = @as(usize, control.pagingCandidateWindow(paging)) *| @max(req.full_text_queries.len, 1);
+    for (req.dense_queries) |list| total +|= control.scoreOrderCandidateWindowK(list.query.k, paging);
+    return total;
+}
+
+fn noLoad(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: []const u8) anyerror!?[]u8 {
+    return error.UnsupportedQueryRequest;
+}
+
+const List = struct {
+    name: []const u8,
+    limit: usize,
+    rows: std.ArrayListUnmanaged(types.SearchHit) = .empty,
+
+    fn less(_: void, lhs: types.SearchHit, rhs: types.SearchHit) bool {
+        if (lhs.score.? != rhs.score.?) return lhs.score.? > rhs.score.?;
+        return std.mem.lessThan(u8, lhs.id, rhs.id);
+    }
+};
+
+pub fn merge(a: Allocator, req: types.SearchRequest, parts: []const types.SearchResult) !types.SearchResult {
+    try check(req);
+    const paging = control.componentPaging(req);
+    const texts = @max(1, req.full_text_queries.len);
+    const lists = try a.alloc(List, texts + req.dense_queries.len);
+    defer a.free(lists);
+    for (lists[0..texts], 0..) |*list, i| list.* = .{
+        .name = if (req.full_text_queries.len == 0) "full_text" else req.full_text_queries[i].name,
+        .limit = control.pagingCandidateWindow(paging),
+    };
+    for (lists[texts..], req.dense_queries) |*list, dense| list.* = .{
+        .name = dense.name,
+        .limit = control.scoreOrderCandidateWindowK(dense.query.k, paging),
+    };
+    defer for (lists) |*list| list.rows.deinit(a);
+    var names: std.StringHashMapUnmanaged(usize) = .empty;
+    defer names.deinit(a);
+    for (lists, 0..) |list, i| {
+        const slot = try names.getOrPut(a, list.name);
+        if (slot.found_existing or list.name.len == 0) return error.InvalidQueryRequest;
+        slot.value_ptr.* = i;
+    }
+    var members: std.HashMapUnmanaged(identity.Identity, *const types.SearchHit, identity.Context, std.hash_map.default_max_load_percentage) = .empty;
+    defer members.deinit(a);
+    for (parts) |part| {
+        if (part.hits.len > maximumRows(req)) return error.QueryCandidateBudgetExceeded;
+        for (part.hits) |*hit| {
+            try check(req);
+            const slot = try members.getOrPut(a, identity.Identity.fromHit(hit.*));
+            if (slot.found_existing) return error.CatalogGenerationChanged;
+            slot.value_ptr.* = hit;
+            if (hit.index_scores.len == 0 or hit.index_scores.len > lists.len) return error.InvalidRemoteResponse;
+            for (hit.index_scores, 0..) |raw, i| {
+                const idx = names.get(raw.index_name) orelse return error.InvalidRemoteResponse;
+                for (hit.index_scores[0..i]) |prior|
+                    if (std.mem.eql(u8, prior.index_name, raw.index_name)) return error.InvalidRemoteResponse;
+                var item = hit.*;
+                item.doc_ordinal = null;
+                item.score = @floatCast(raw.score);
+                if (!std.math.isFinite(item.score.?)) return error.InvalidRemoteResponse;
+                try lists[idx].rows.append(a, item);
+            }
+        }
+    }
+    const sets = try a.alloc(graph.NamedResultSet, lists.len);
+    defer a.free(sets);
+    for (lists, sets) |list, *set| {
+        try check(req);
+        std.mem.sort(types.SearchHit, list.rows.items, {}, List.less);
+        set.* = .{
+            .name = list.name,
+            .hits = list.rows.items[0..@min(list.rows.items.len, list.limit)],
+            .total_hits = std.math.cast(u32, list.rows.items.len) orelse return error.QueryCandidateBudgetExceeded,
+            .total_hits_relation = .gte,
+        };
+    }
+    var ranking = req;
+    ranking.include_stored = false;
+    ranking.include_all_fields = false;
+    ranking.fields = &.{};
+    var page = try graph.fuseNamedSets(a, ranking, sets, .{ .ctx = null, .load_projected_document = noLoad });
+    errdefer page.deinit();
+    for (page.hits) |*hit| {
+        try check(req);
+        const source = members.get(identity.Identity.fromHit(hit.*)) orelse return error.InvalidRemoteResponse;
+        var replacement = try source.clone(a);
+        replacement.score = hit.score;
+        replacement.doc_ordinal = null;
+        replacement.native_text_doc_id = null;
+        std.mem.swap(@TypeOf(hit.index_scores), &replacement.index_scores, &hit.index_scores);
+        hit.deinit(a);
+        hit.* = replacement;
+    }
+    try check(req);
+    return page;
+}
+
+test "retained read client search cohort merges global component ranks before paging" {
+    const a = std.testing.allocator;
+    const req = types.SearchRequest{
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+        .limit = 1,
+        .include_stored = true,
+    };
+    // a wins a local tie over b. A stronger text result on the
+    // second owner displaces a. Global fusion must still have b.
+    const Score = std.meta.Elem(@FieldType(types.SearchHit, "index_scores"));
+    var text = [_]Score{.{ .index_name = "full_text", .score = 2 }};
+    var vec = [_]Score{.{ .index_name = "vec", .score = 1 }};
+    var best = [_]Score{.{ .index_name = "full_text", .score = 3 }};
+    var left = [_]types.SearchHit{
+        .{ .id = @constCast("a"), .index_scores = &text, .doc_ordinal = 1 },
+        .{ .id = @constCast("b"), .index_scores = &vec, .doc_ordinal = 2, .stored_data = @constCast("{\"n\":2}") },
+    };
+    var right = [_]types.SearchHit{.{ .id = @constCast("z"), .index_scores = &best, .doc_ordinal = 2 }};
+    const parts = [_]types.SearchResult{ .{ .alloc = a, .hits = &left, .total_hits = 2 }, .{ .alloc = a, .hits = &right, .total_hits = 1 } };
+    var page = try merge(a, req, &parts);
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.hits.len);
+    try std.testing.expectEqualStrings("b", page.hits[0].id);
+    try std.testing.expectEqualStrings("{\"n\":2}", page.hits[0].stored_data.?);
+    try std.testing.expect(page.hits[0].doc_ordinal == null);
+    best[0].index_name = "unknown";
+    try std.testing.expectError(error.InvalidRemoteResponse, merge(a, req, &parts));
+}

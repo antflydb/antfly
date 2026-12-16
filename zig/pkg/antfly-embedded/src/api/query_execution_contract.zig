@@ -7749,6 +7749,12 @@ test "api query contract worker computed spans preserve numbers and reject malfo
     try std.testing.expectError(error.InvalidRemoteResponse, parseRemoteSearchResult(a, prefix ++ "{\"x\":NaN}" ++ suffix));
 }
 
+pub fn supportsPrimaryRowFilters(req: db_mod.types.SearchRequest) bool {
+    if (req.filter_text) |text| if (!query_contract.statementRowPredicate(text)) return false;
+    if (req.exclusion_text) |text| if (!query_contract.statementRowPredicate(text)) return false;
+    return true;
+}
+
 /// A range can be eliminated from the document predicate only when every output
 /// uses that exact range and both boundaries are complete materialized buckets.
 /// A complete histogram partitions every matching timestamp once.

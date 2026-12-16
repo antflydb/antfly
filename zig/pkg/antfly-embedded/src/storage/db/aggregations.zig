@@ -16356,15 +16356,6 @@ fn extractNumericFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, fie
     return jsonValueToF64(value);
 }
 
-/// Use the same timestamp decoder as row-domain date histograms. Refuse
-/// additional predicates until the scan can evaluate their exact semantics.
-pub fn matchesStatementTimeRange(a: Allocator, doc: []const u8, constraints: []const FixedConstraint) !bool {
-    if (constraints.len != 1) return error.UnsupportedQueryRequest;
-    const range = constraints[0].time_range orelse return error.UnsupportedQueryRequest;
-    const stamp = try extractTimestampFieldFromStoredJson(a, doc, constraints[0].field) orelse return false;
-    return stamp >= range.start_ns and stamp < range.end_ns;
-}
-
 fn extractTimestampFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, field_path: []const u8) !?i128 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{});
     defer parsed.deinit();

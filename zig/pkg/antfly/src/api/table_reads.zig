@@ -3489,6 +3489,7 @@ pub const ProvisionedTableReadSource = struct {
                 .target_revision = native.target_revision,
                 .schema_version = native.schema_version,
                 .identity_generation = native.identity_generation,
+                .target_identity_generation = native.target_identity_generation,
                 .publication = native.publication,
                 .range_digest = native.range_digest,
             } };
@@ -3501,6 +3502,10 @@ pub const ProvisionedTableReadSource = struct {
     fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+        // Alignment borrows the same bounded admission interval as retries.
+        // Keep all attempts inside the physical owner and route lifetimes.
+        prepared.replay_budget = budget;
+        defer prepared.replay_budget = null;
         var delay: u64 = std.time.ns_per_ms;
         while (true) {
             try checkQueryDeadline(req);
@@ -3553,7 +3558,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .frontier = prepared.ranked_frontier, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -3611,6 +3616,7 @@ pub const ProvisionedTableReadSource = struct {
             participants[i] = groups[i].participant();
         }
         var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
+            .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
             .frontier = prepared.ranked_frontier,
             .table_id = prepared.table_id,
             .topology_epoch = prepared.topology_epoch,
@@ -3635,6 +3641,7 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     const PreparedSpanRead = struct {
+        replay_budget: ?table_catalog.RoutingBudget = null,
         full_ranked_span: bool = false,
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,
         alloc: std.mem.Allocator,
@@ -5423,10 +5430,10 @@ pub const ProvisionedTableReadSource = struct {
         start_ns: u64,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
-        if (req.aggregations_json.len == 0)
+        if (req.aggregations_json.len == 0 and !statement_fusion.enabled(req))
             return executeRankedPage(self, alloc, alloc, table, req, groups, pins, start_ns, delivery);
 
-        // Row-domain reductions retain complete shard results during fusion.
+        // Row reductions and multi-list fusion retain every shard window.
         // Limit their combined working set independently of row count. Pins
         // and the returned response have separate, longer lifetimes.
         var budget = RankedWorkspace{ .backing = alloc, .limit = 64 << 20 };
@@ -10088,8 +10095,8 @@ fn primaryReduction(req: db_mod.types.SearchRequest) bool {
     return req.aggregations_json.len != 0 and (req.count_only or req.limit == 0) and
         req.index_name == null and req.primary_text_index_name == null and
         (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
-        req.highlight == null and req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and
-        req.filter_text == null and (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
+        req.highlight == null and local_query_contract.supportsPrimaryRowFilters(req) and
+        (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
         db_query_search.isDefaultMatchAll(req.query) and req.dense == null and req.dense_queries.len == 0 and
         req.sparse == null and req.sparse_queries.len == 0 and req.graph_queries.len == 0 and
         req.distributed_text_stats.len == 0 and req.offset == 0;
@@ -10104,7 +10111,10 @@ fn temporalReduction(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !boo
     return try local_query_contract.temporalStatementConstraints(scratch.allocator(), req) != null;
 }
 
+const statement_fusion = @import("statement_fusion.zig");
+
 fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+    if (req.dense_queries.len != 0 and req.aggregations_json.len != 0) return null;
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_api.freeAggregationRequests(a, requests);
@@ -10133,7 +10143,8 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
             (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
         req.hierarchy_children != null or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
-        req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense_queries.len != 0 or req.dense != null)
+        req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense != null or
+        (req.dense_queries.len != 0 and !statement_fusion.enabled(req)))
         return null;
     if (temporal) return req;
     if (req.full_text_queries.len > 1) {
@@ -10272,7 +10283,10 @@ fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
     return switch (decline) {
         .scan_missing_temporal_index => error.StatementIndexMissing,
         .scan_temporal_materialization_declined => error.StatementScanRequired,
-        .scan_temporal_budget => error.QueryCandidateBudgetExceeded,
+        .scan_temporal_index_not_ready => error.StatementProjectionBusy,
+        .scan_stale_temporal_index => error.StatementProjectionBehind,
+        .scan_temporal_schema_changed => error.StatementProjectionMismatch,
+        .scan_temporal_budget => error.StatementTransferLimit,
         else => error.UnsupportedQueryRequest,
     };
 }
@@ -10292,17 +10306,19 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
         try checkQueryDeadline(req);
         const pin = &entry.value;
         const data = try pin.temporalReduce(a, null);
-        if (!transfer.acceptBytes(data.len)) return error.QueryCandidateBudgetExceeded;
+        if (!transfer.acceptBytes(data.len)) return error.StatementTransferLimit;
         try checkPinnedTemporalPayload(a, data);
         shards[i] = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
-        if (!std.mem.eql(u8, shards[0].signature, shards[i].signature)) return error.SchemaVersionChanged;
-        for (shards[i].partials) |cells| if (!transfer.acceptCells(cells.len)) return error.QueryCandidateBudgetExceeded;
+        // Signatures cover the accelerator name and config only.
+        // Schema, range and permission failures still propagate.
+        if (!std.mem.eql(u8, shards[0].signature, shards[i].signature)) return error.StatementProjectionMismatch;
+        for (shards[i].partials) |cells| if (!transfer.acceptCells(cells.len)) return error.StatementTransferLimit;
         identities[i] = pin.identity();
         observations[i] = .{ .group_id = id, .read_revision = pin.revision(), .target_revision = entry.proof.target_revision };
     }
     try checkQueryDeadline(req);
     const shard_payload = try std.json.Stringify.valueAlloc(a, shards, .{});
-    if (shard_payload.len > local_query_contract.temporal_max_bytes) return error.QueryCandidateBudgetExceeded;
+    if (shard_payload.len > local_query_contract.temporal_max_bytes) return error.StatementTransferLimit;
     const folded = try readers[0].value.temporalReduce(a, shard_payload);
     try checkPinnedTemporalPayload(a, folded);
     var meta = query_api.QueryResponseMeta{};
@@ -10344,6 +10360,10 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
             return result;
         } else |err| switch (err) {
             error.StatementIndexMissing => meta.aggregation_execution = "scan_missing_temporal_index",
+            error.StatementProjectionBusy => meta.aggregation_execution = "scan_temporal_index_not_ready",
+            error.StatementProjectionBehind => meta.aggregation_execution = "scan_stale_temporal_index",
+            error.StatementProjectionMismatch => meta.aggregation_execution = "scan_temporal_schema_changed",
+            error.StatementTransferLimit => meta.aggregation_execution = "scan_temporal_budget",
             error.StatementScanRequired => meta.aggregation_execution = "scan_temporal_materialization_declined",
             else => return err,
         }
@@ -10388,6 +10408,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     var used: usize = 0;
     defer for (results[0..used]) |*result| result.deinit();
     const aggregate = req.aggregations_json.len != 0;
+    const fuse_lists = statement_fusion.enabled(req);
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
     // Disjoint source ranges cannot both own the same primary key.
@@ -10411,7 +10432,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         if (!std.mem.eql(u8, results[0].read_projection orelse "", results[i].read_projection orelse ""))
             return error.CatalogGenerationChanged;
         if (aggregate) try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
-        if (routed_pins and results[i].hits.len > page.request.limit) return error.InvalidRemoteResponse;
+        if (routed_pins and !fuse_lists and results[i].hits.len > page.request.limit) return error.InvalidRemoteResponse;
         if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
         if (routed_pins) for (results[i].hits) |hit| {
             try checkQueryDeadline(req);
@@ -10423,7 +10444,9 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const full_rows = aggregate and !numeric;
     // Generic merge treats a zero limit as unbounded. Metrics-only
     // requests have already proved the exact domain on every owner.
-    var merged = if (numeric and (req.count_only or req.limit == 0))
+    var merged = if (fuse_lists)
+        try statement_fusion.merge(alloc, req, results)
+    else if (numeric and (req.count_only or req.limit == 0))
         db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
     else
         try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
@@ -32758,6 +32781,9 @@ fn implementationTests() type {
                     return acquireAt(source, a, shard, remote_first, null);
                 }
                 pub fn acquireAt(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest, remote_first: bool, frontier: ?*@import("search_cohort.zig").Frontier) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
+                    return acquireWithBudget(source, a, shard, remote_first, frontier, null);
+                }
+                pub fn acquireWithBudget(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest, remote_first: bool, frontier: ?*@import("search_cohort.zig").Frontier, budget: ?table_catalog.RoutingBudget) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
                     var ids = if (remote_first) [_]u64{ 34, 21 } else [_]u64{ 21, 34 };
                     var routes: [2]table_catalog.CatalogGroupRoute = undefined;
                     for (&routes, ids) |*route, id| route.* = .{ .group_id = id, .range_id = id, .identity_namespace = .{ .table_id = 7, .shard_id = id, .range_id = id } };
@@ -32774,6 +32800,7 @@ fn implementationTests() type {
                         .full_ranked_span = true,
                     };
                     span.ranked_frontier = frontier;
+                    span.replay_budget = budget;
                     return source.acquireOwnerRankedCohort(a, "docs", &span, shard, .stale);
                 }
             };

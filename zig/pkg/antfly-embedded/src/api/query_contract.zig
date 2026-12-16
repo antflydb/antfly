@@ -9453,6 +9453,33 @@ fn normalizeGeneratedBleveQuery(alloc: std.mem.Allocator, query: std.json.Value)
     return query;
 }
 
+/// Only typed predicates whose truth depends solely on the stored row
+/// can run without a text reader. Analyzer-dependent clauses stay indexed.
+pub fn statementRowPredicate(query: db_mod.types.TextQuery) bool {
+    switch (query) {
+        .match_all, .match_none, .date_range, .numeric_range, .bool_field, .doc_id, .value => return true,
+        .bool_query => |clauses| {
+            for (clauses.must) |child| if (!statementRowPredicate(child)) return false;
+            for (clauses.must_not) |child| if (!statementRowPredicate(child)) return false;
+            for (clauses.should) |child| if (!statementRowPredicate(child)) return false;
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Preserve the public normalizer's AND of positive clauses and OR of
+/// exclusions. Both representations can be populated on the same request.
+pub fn statementRowFilterAlloc(alloc: std.mem.Allocator, structured: []const u8, typed: ?db_mod.types.TextQuery, exclude: bool) ![]u8 {
+    const predicate = typed orelse return alloc.dupe(u8, structured);
+    if (!statementRowPredicate(predicate)) return error.UnsupportedQueryRequest;
+    var encoded = std.ArrayListUnmanaged(u8).empty;
+    defer encoded.deinit(alloc);
+    try appendPatternFilterQueryValue(alloc, &encoded, predicate, true);
+    if (structured.len == 0) return encoded.toOwnedSlice(alloc);
+    return buildStructuredFilterClausesJsonAlloc(alloc, &.{ structured, encoded.items }, if (exclude) .any else .all);
+}
+
 fn encodePatternFilterQuery(alloc: std.mem.Allocator, query: db_mod.types.TextQuery) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
