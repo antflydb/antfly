@@ -16,7 +16,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Reduce grouped scalar assets and passages by source parent. Check projected labels across replacement and paused replay.
 - [ ] Cover multiple vector lists, multiple text indexes, unit grouping, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
-- [ ] Verify candidate limits, allocation failures and cleanup of partially built results. Extend count-only coverage to vector and hybrid requests.
+- [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
+- [ ] Verify candidate limits, allocation failures and cleanup of partially built results.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
 - [x] Pin term statistics and identity visibility through deletion. Main `2d356d758f` and v0.3.x `6207f25673` passed 33 storage tests each and 30 additional rounds per engine and branch. The stripped reader suites also passed 74 and 71 cases respectively, including 200 extra statistics cases combined.
 - [x] Encode per-shard observations. Main `e541cfbc3d` and v0.3.x `755ed582b4` passed schema regeneration and the published consistency contract suites. The checks cover duplicate owners, revisions above target, contradictory scalar observations and unsupported minimum revisions.
@@ -33,6 +34,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Share deletion masks by immutable revision. Preserve mapping lifetime across composed reader retirement and cancelled capture.
 - [x] Account for statement arrays and shared deletion masks. Exercise hard-pressure and age-based retirement in a vector-only catalog while a reader retains its own pin.
 - [x] Reserve deferred unlink capacity before publication and drain a burst larger than the old 256-entry queue. A reader delayed one of 258 files while the other 257 were reclaimed. Verify abort and allocation failure. Main `1a10c12a17` passed 52 tests and v0.3.x `54ca46f741` passed 42. Both passed ten extra rounds of six lifetime tests.
+- [x] Exercise dense generation file accounting, shared pins and reclamation on both branches. The expanded 34-test suite includes two-tenant physical publication, a third simultaneous generation, a smaller replacement at its exact byte limit and rejection under a zero overlap budget.
 - [ ] Measure page and obsolete file retention, allocator overhead and sustained compaction under pressure.
 - [ ] Close missed publication windows during ingestion and index replacement. Coalesce replay work, preserve the last compatible view and account for retained pages, segments and obsolete files without per-commit pins or database copies.
 - [ ] Verify bounded minimum waits, optional retained snapshots, and separate consistency and freshness diagnostics across supported routes.
@@ -151,6 +153,26 @@ The dense executor records the selected document keys before fusion. The aggrega
 On both branches the initial embedded regression returned `UnsupportedQueryRequest` on Lite and LSM. The first repeat after adding hybrid reduction found a second failure on Lite, `DenseSnapshotNeedsPrimary`. Text publication can precede vector mapping writes at the same document revision. Lite now pairs the immutable text index with the primary transaction checked after vector replay. A retained reader continues to own its original pair.
 
 The regression forces text publication before vector replay. It checks a one-hit projected page, a sum of 12 for the complete union, 5 under the tenant filter, 12 during replay lag and 10 after the new nearest neighbor overlaps a text match. A paused reader still sees 12. The bound API fixture checks implicit and explicit reads with reciprocal rank fusion. These are local reproductions. They do not identify the cause of a specific production 503.
+
+### Count-only windows and vector replay demand
+
+A count-only response can still have a nonempty selection window. Compute the requested vector window before discarding page hits. A zero window contributes no neighbors, so the union with text still contains every matching text document. The embedded fixture checks totals of 2 and 3 with sums of 5 and 12, respectively. Standalone vector counts are 0 and 1. All four responses contain no hits. A retained ordinal mapping may omit a verified deletion, while an unknown ordinal still requires primary resolution.
+
+On main `2ea6481a92` and v0.3.x `806bb8f341` both hybrid fixtures returned `UnsupportedQueryRequest`. Both standalone fixtures returned no read revision. After correcting selection, a repeated LSM deletion case sampled revision 2 immediately after the worker reported applying revision 3. An applied watermark is visible before the publication callback completes. A `published` read can legitimately observe that lag. To test convergence independently, the regression now waits up to three seconds for the owner to advance without issuing a query. Both engines on both branches failed that check before the replay changes.
+
+Standalone vector requests record the highest revision requested on the existing index owner. Replay can skip small idle advances when there is no outstanding demand. With demand, it captures a compatible primary after vector mapping writes and replaces the previous pair. A tombstone no longer suppresses the entire publication. Primary and vector statements resolve visibility against their own pinned transactions. The regression then uses `at_least` for a bounded read of revision 3 and checks ordinary published reads as well. This remains best effort under resource pressure and contention.
+
+A combined main run still missed one LSM publication after those changes. The isolated LSM test passed 60 times, and 30 combined rounds with profiling passed per branch. That intermittent miss did not record a reason. The worker previously abandoned a busy catalog or unavailable vector capture immediately. It now tries again once after status notification. Both engines force a first-attempt miss in the regression. This does not promise progress through sustained contention.
+
+The short replay regression once reported zero commits on v0.3.x. It now waits up to five seconds for the first write before issuing the 48 reads. The performance workload retains the original startup and write pacing. The earlier uninstrumented failure on main is unclassified.
+
+### Vector file retention
+
+A subsequent unprofiled repeat still failed. Instrumenting the capture gates on main caught the failure on iteration 185 of the isolated LSM regression. The applied worker had demand for revision 3 and no hard resource pressure. Capture declined with `pin_budget` after the first forced miss. That diagnostic covered two distinct causes, exhaustion of two fixed slots and rejection when the predecessor was larger than the successor. It did not distinguish them.
+
+An exact posting generation, sequence and vector block owner share one reference count. The current pair is the serving baseline. The resource manager charges each overlapping predecessor once for the posting WAL and segments, vector WAL and blocks, optional backing snapshot and pin descriptor. Block extents shared by two generations can be counted twice. This estimates logical retained file space, not heap residency or unique physical disk usage. `Options.dense_retained_file_bytes` defaults to 1 GiB across indexes sharing a resource manager. An index manager without one has a local fallback. A smaller replacement can publish while its predecessor is retained, within budget. When a predecessor's last reader exits its charge is released. If the newest pair goes away first, the remaining head becomes the baseline.
+
+The initial byte-budget change passed all 33 focused storage cases on each branch. The standalone LSM test then passed 220 consecutive times per branch without profiling, including forced capture failure, retained revision 2, automatic publication of revision 3 and release to zero charged bytes. Run `zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all` in each branch's `zig` directory in sequence. Repeat the resulting `test-local` binary with `--suite-filter "published text query pins standalone vector LSM"`. On the final implementation each branch passed another 20 rounds combining continuous replay with two hybrid and two standalone vector cases. These checks establish local behavior only.
 
 ### Identity during asynchronous vector deletion
 

@@ -914,6 +914,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "text query drops hits",
             "published text query pins",
             "published text query pins primary",
+            "dense scoped snapshot keeps two tenant rankings",
             "passage replacement distinguishes a prior primary acknowledgement",
             "published view survives",
             "concurrent writes between ranking",

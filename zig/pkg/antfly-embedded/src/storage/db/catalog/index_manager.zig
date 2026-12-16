@@ -1504,6 +1504,7 @@ pub const IndexManager = struct {
     analysis_contributions_enabled: bool = true,
     analysis_contributions_mutex: std.atomic.Mutex = .unlocked,
     owned_resource_manager: ?*resource_manager_mod.ResourceManager,
+    fallback_dense_files: resource_manager_mod.DenseFileBudget = .init(resource_manager_mod.default_dense_retained_file_bytes),
     bind_cache_resource_manager: bool,
     retained_vector_cache_enabled: ?bool,
     dense_native_migration_policy_source: ?db_config.DenseNativeMigrationPolicySource,
@@ -2526,14 +2527,25 @@ pub const IndexManager = struct {
         bytes: u64 = 0,
     };
 
-    // A source/posting pair may be shared by any number of concurrent queries.
-    // Two slots allow a checkpoint to publish while a cold reader is paused.
-    // Newer cuts use synchronized search when old readers exhaust the budget.
+    // Charge additional generations by logical file extent. Compaction
+    // can shrink the successor without invalidating older active readers.
+    fn denseFileBudget(self: *IndexManager) *resource_manager_mod.DenseFileBudget {
+        return if (self.resource_manager) |manager| &manager.dense_retained_files else &self.fallback_dense_files;
+    }
+
     const DenseSnapshotPins = struct {
         const Slot = struct {
             source: *SharedVectorBlockGeneration,
             ann: hbc_mod.HBCIndex.QuerySnapshot,
             users: usize = 1,
+            next: ?*Slot = null,
+            budget: *resource_manager_mod.DenseFileBudget,
+            charged: usize = 0,
+
+            fn uncharge(self: *Slot) void {
+                self.budget.release(self.charged);
+                self.charged = 0;
+            }
 
             fn fileBytes(self: *const Slot) u64 {
                 var total = self.ann.retainedFileBytes() +| openedBytes(&self.source.opened);
@@ -2546,38 +2558,69 @@ pub const IndexManager = struct {
                 return total;
             }
         };
-        slots: [2]?Slot = .{ null, null },
+        head: ?*Slot = null,
         mu: std.atomic.Mutex = .unlocked,
 
-        fn acquire(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot) ?usize {
-            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
-            defer self.mu.unlock();
-            var empty: ?usize = null;
-            var occupied: ?*const Slot = null;
-            for (&self.slots, 0..) |*slot, i| {
-                if (slot.*) |*pin| {
-                    if (pin.source == source and pin.ann.generation == ann.generation and pin.ann.sourceSequence() == ann.sourceSequence()) {
-                        pin.users += 1;
-                        return i;
-                    }
-                    occupied = pin;
-                } else empty = i;
+        fn shareLocked(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot) ?*Slot {
+            var cursor = self.head;
+            while (cursor) |pin| : (cursor = pin.next) {
+                if (pin.source == source and pin.ann.generation == ann.generation and pin.ann.sourceSequence() == ann.sourceSequence()) {
+                    pin.users += 1;
+                    return pin;
+                }
             }
-            const index = empty orelse return null;
-            const next: Slot = .{ .source = source, .ann = ann };
-            // Count full logical extents, conservatively including shared files.
-            // Only overlapping generations require this comparison. Reading
-            // descriptor lengths performs no file I/O.
-            if (occupied) |old| if (old.fileBytes() > next.fileBytes()) return null;
-            self.slots[index] = next;
-            return index;
+            return null;
         }
-        fn release(self: *@This(), index: usize) void {
+
+        fn acquire(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot, budget: *resource_manager_mod.DenseFileBudget) ?*Slot {
+            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+            const shared = self.shareLocked(source, ann);
+            self.mu.unlock();
+            if (shared) |pin| return pin;
+
+            const fresh = source.alloc.create(Slot) catch return null;
+            var installed = false;
+            defer if (!installed) source.alloc.destroy(fresh);
+            fresh.* = .{ .source = source, .ann = ann, .budget = budget };
             while (!self.mu.tryLock()) std.atomic.spinLoopHint();
             defer self.mu.unlock();
-            const slot = &self.slots[index].?;
+            if (self.shareLocked(source, ann)) |pin| return pin;
+            // Order by sequence even when two concurrent captures finish in
+            // reverse. The newest pair is the serving baseline. Charge each
+            // predecessor exactly once until it retires or becomes the head.
+            var link = &self.head;
+            while (link.*) |pin| {
+                if (pin.ann.sourceSequence() <= ann.sourceSequence()) break;
+                link = &pin.next;
+            }
+            const older = if (link == &self.head) self.head else fresh;
+            if (older) |pin| {
+                const bytes = std.math.cast(usize, pin.fileBytes() +| @sizeOf(Slot)) orelse return null;
+                if (!pin.budget.tryReserve(bytes)) return null;
+                pin.charged = bytes;
+            }
+            fresh.next = link.*;
+            link.* = fresh;
+            installed = true;
+            return fresh;
+        }
+
+        fn release(self: *@This(), slot: *Slot) void {
+            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
             slot.users -= 1;
-            if (slot.users == 0) self.slots[index] = null;
+            if (slot.users != 0) {
+                self.mu.unlock();
+                return;
+            }
+            var link = &self.head;
+            while (link.* != slot) link = &link.*.?.next;
+            link.* = slot.next;
+            slot.uncharge();
+            if (link == &self.head) {
+                if (self.head) |pin| pin.uncharge();
+            }
+            self.mu.unlock();
+            slot.source.alloc.destroy(slot);
         }
     };
 
@@ -2612,9 +2655,12 @@ pub const IndexManager = struct {
                 .lite => |pin| pin.release(),
             }
         }
-        fn retainBlocks(self: *const @This(), entry: *DenseIndex, blocks: ?*SharedVectorBlockGeneration) ?usize {
+        fn retainBlocks(self: *const @This(), entry: *DenseIndex, blocks: ?*SharedVectorBlockGeneration) ?*DenseSnapshotPins.Slot {
             if (self.* == .lite) return null;
-            const slot = entry.snapshot_pins.acquire(blocks.?, self.postings) orelse unreachable;
+            const pins = &entry.snapshot_pins;
+            while (!pins.mu.tryLock()) std.atomic.spinLoopHint();
+            defer pins.mu.unlock();
+            const slot = pins.shareLocked(blocks.?, self.postings) orelse unreachable;
             blocks.?.retain();
             return slot;
         }
@@ -2624,7 +2670,7 @@ pub const IndexManager = struct {
         text: *TextCut,
         blocks: ?*SharedVectorBlockGeneration,
         ann: DenseGeneration,
-        slot: ?usize,
+        slot: ?*DenseSnapshotPins.Slot,
         incarnation: u64,
 
         fn retain(entry: *DenseIndex, text: *TextCut, blocks: ?*SharedVectorBlockGeneration, ann: DenseGeneration) HybridCut {
@@ -2665,6 +2711,10 @@ pub const IndexManager = struct {
     pub const DenseIndex = struct {
         snapshot_pins: DenseSnapshotPins = .{},
         hybrid_mutex: std.atomic.Mutex = .unlocked,
+        // Coalesce demand without retaining a pre-replay primary. Vector
+        // mappings become durable only when that worker finishes replay.
+        statement_requested: std.atomic.Value(u64) = .init(0),
+        test_miss_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
         hybrid_cut: ?HybridCut = null,
 
         apply_mutex: *std.atomic.Mutex,
@@ -20266,7 +20316,7 @@ pub const IndexManager = struct {
     /// helper tasks only borrow immutable read requests and never this scope.
     pub const DenseReadSnapshot = struct {
         entry: *DenseIndex,
-        pin_slot: ?usize,
+        pin_slot: ?*DenseSnapshotPins.Slot,
         ann: DenseGeneration,
         lite_entry: ?*DenseIndex = null,
         source: DenseVectorLoadSession,
@@ -20458,11 +20508,11 @@ pub const IndexManager = struct {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
             return null;
         }
-        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse blk: {
-            // A cached larger generation must not starve its smaller
-            // successor after compaction. Active statement pins stay intact.
+        const pin_slot = entry.snapshot_pins.acquire(generation, ann, self.denseFileBudget()) orelse blk: {
+            // Drop an idle owner reference before retrying admission.
+            // References held by active statements remain valid.
             entry.retireHybrid(sequence, null);
-            break :blk entry.snapshot_pins.acquire(generation, ann) orelse return declineSnapshotCapture("pin_budget", sequence);
+            break :blk entry.snapshot_pins.acquire(generation, ann, self.denseFileBudget()) orelse return declineSnapshotCapture("pin_budget", sequence);
         };
         if (!retain_primary) txn.abort();
         txn_owned = false;
@@ -55272,10 +55322,8 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                     try std.testing.expectEqualStrings(expected_route, gone.profiled.profile.search_route);
                     try std.testing.expectEqual(@as(usize, 0), gone.profiled.result.hits.len);
                 } else db.core.unlockApply();
-                // One paused reader and one successor pin consume the two
-                // distinct generation slots. A third independent owner must
-                // wait for ordinary synchronized search, while another reader
-                // of the successor can share its slot.
+                // A third independent pair must fit the same file budget.
+                // Sharing the exact pair needs no further reservation.
                 var second_pin = (try manager.captureDenseReadSnapshot(entry, 1)) orelse return error.MissingSuccessorPin;
                 defer second_pin.deinit();
                 var extra = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
@@ -55284,7 +55332,39 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                     return err;
                 };
                 defer third_owner.release();
-                try std.testing.expect(entry.snapshot_pins.acquire(third_owner, second_pin.ann.postings) == null);
+                // The standalone fixture owns this descriptor exclusively.
+                // Model WAL compaction without changing any persisted bytes.
+                {
+                    const original = third_owner.opened.store.wal_committed_bytes;
+                    third_owner.opened.store.wal_committed_bytes +|= 4096;
+                    defer third_owner.opened.store.wal_committed_bytes = original;
+                    var pins = IndexManager.DenseSnapshotPins{};
+                    var limit = resource_manager_mod.DenseFileBudget.init(0);
+                    const older = pins.acquire(third_owner, second_pin.ann.postings, &limit) orelse return error.MissingOldPin;
+                    defer pins.release(older);
+                    const smaller = second_pin.source.snapshot_generation.?;
+                    try std.testing.expect(pins.acquire(smaller, second_pin.ann.postings, &limit) == null);
+                    try std.testing.expectEqual(@as(usize, 0), limit.stats().used_bytes);
+                    const bytes: usize = @intCast(older.fileBytes() + @sizeOf(@TypeOf(older.*)));
+                    limit.max_bytes = bytes;
+                    {
+                        const fresh = pins.acquire(smaller, second_pin.ann.postings, &limit) orelse return error.SmallerGenerationRejected;
+                        defer pins.release(fresh);
+                        try std.testing.expect(fresh.fileBytes() < older.fileBytes());
+                        try std.testing.expectEqual(bytes, limit.stats().used_bytes);
+                    }
+                    try std.testing.expectEqual(@as(usize, 0), limit.stats().used_bytes);
+                }
+                const budget = manager.denseFileBudget();
+                const before = budget.stats().used_bytes;
+                const third = entry.snapshot_pins.acquire(third_owner, second_pin.ann.postings, budget) orelse return error.MissingThirdPin;
+                const charged = budget.stats().used_bytes;
+                try std.testing.expect(charged > before);
+                const shared = entry.snapshot_pins.acquire(third_owner, second_pin.ann.postings, budget) orelse return error.MissingSharedPin;
+                try std.testing.expectEqual(charged, budget.stats().used_bytes);
+                entry.snapshot_pins.release(shared);
+                entry.snapshot_pins.release(third);
+                try std.testing.expectEqual(before, budget.stats().used_bytes);
                 var other = tenant;
                 other.filter_query_json = "{\"term\":{\"tenant\":\"beta\"}}";
                 var second = try db.searchDenseProfiledWithCapturedRequest(alloc, other, dense);
