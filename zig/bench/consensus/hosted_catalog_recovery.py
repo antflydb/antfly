@@ -4773,17 +4773,27 @@ def assert_initial_placement(
         table_url = writer + "/db/v1/tables/placed"
         index_url = table_url + "/indexes/" + index_name
 
-        def search(label):
-            return json_request(
-                reader + query_path,
-                "POST",
-                {
-                    "full_text_index": index_name,
-                    "full_text_search": {"match": label, "field": "label"},
-                    "fields": ["label"],
-                    "limit": 10,
-                },
-            )
+        def search(label, deadline):
+            query = {
+                "full_text_index": index_name,
+                "full_text_search": {"match": label, "field": "label"},
+                "fields": ["label"],
+                "limit": 10,
+            }
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    status, body = json_request(
+                        reader + query_path, "POST", query, timeout=min(5, remaining)
+                    )
+                    if status != 503:
+                        return status, body
+                except urllib.error.URLError as error:
+                    if not isinstance(error.reason, (TimeoutError, socket.timeout)):
+                        raise
+                except (TimeoutError, socket.timeout):
+                    pass
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            raise TimeoutError(f"indexed query for {label} stayed unavailable")
 
         def catalog_indexes():
             status, body = request(cluster, node, "POST", admin_route, {})
@@ -4821,7 +4831,7 @@ def assert_initial_placement(
 
             deadline = time.monotonic() + 35
             while True:
-                status, body = search(label)
+                status, body = search(label, deadline)
                 if status == 200:
                     result = json.loads(body)["responses"][0]
                     if result["status"] == 200:
@@ -4834,7 +4844,7 @@ def assert_initial_placement(
                 assert time.monotonic() < deadline, (status, body)
                 time.sleep(0.2)
             if previous_label is not None:
-                status, body = search(previous_label)
+                status, body = search(previous_label, deadline)
                 assert status == 200, (status, body)
                 result = json.loads(body)["responses"][0]
                 assert result["status"] == 200 and not (result.get("hits") or {}).get(
