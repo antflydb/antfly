@@ -676,6 +676,12 @@ The [production process fixture](../../bench/consensus/README.md)
 also exercises populated `DROP SCHEMA CASCADE` and `DROP DATABASE` through
 both engines. It checks publication and recovers the same committed receipt
 after a cold metadata majority restart.
+The stripped ReleaseFast servers at `e038941a8e` also passed the shared
+SQL scope-retirement test on both backends. The test checks that schema
+retirement preserves a sibling table, then drops the database with
+`FORCE` and verifies the recreated database identity and both operation
+receipts after cold metadata and data restarts.
+[Distributed SQL scope test](../../e2e/antfly/test_system_catalog.py)
 
 SQL relation boot claims and lifetime reads use the shared catalog handlers.
 The first authorized operation activates the required catalog decoder.
