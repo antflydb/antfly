@@ -5236,3 +5236,14 @@ expired snapshots produce incomplete/error status (exit 2), never a complete
 no-match (exit 1). Source publication alone does not establish extraction
 completeness. API credentials and current server authorization/RLS govern access;
 client principal/source filters only narrow the result set.
+
+### Provider-authorized shared drives
+
+Use a profile with the source service configured and run
+`grepaf --profile demo --source engineering --search 'replication'`.
+The service searches the index and checks the matching files through your
+connected Google or Microsoft account. Your query stays in the indexed
+search service for this operation. Only item identifiers are needed for
+provider checks. Missing grants can hide a source. Restricted files can
+leave the ranked window short or empty. Exact grep and raw scans exclude
+these sources because they cannot perform delegated item checks.
