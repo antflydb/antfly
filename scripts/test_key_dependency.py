@@ -518,7 +518,18 @@ def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
     code = retirement.main(["--dependency-manifest", str(plan)])
     result = json.loads(capsys.readouterr().out)
     assert code == 1 and result["status"] == retirement.DEPENDENCY, result
-    resources = result["dependency_manifest"]["scopes"][0]["resources"]
+    manifest = result["dependency_manifest"]
+    resources = manifest["scopes"][0]["resources"]
+    assert manifest["key_index"] == [
+        dict(
+            key_reference="test",
+            key_version=None,
+            resources=[
+                dict(scope_id="local", resource_index=i, component_indices=[0])
+                for i in range(2)
+            ],
+        )
+    ]
     assert len(resources) == 2
     by_ref = {r["resource"]["ref"]: r for r in resources}
     for row in json.loads(audit)["copies"]:

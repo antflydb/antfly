@@ -2644,6 +2644,21 @@ def verify_artifact_root(
     )
 
 
+def verify_with_deadline(copy, args, verified_sources, blob_reports):
+    # Subprocess timeouts alone exclude staging, receipt decoding, generation
+    # checks and cleanup. Apply the per-copy limit to every format at dispatch.
+    deadline = time.monotonic() + args.timeout
+    result = verify(copy, args, verified_sources, blob_reports)
+    if time.monotonic() < deadline:
+        return result
+    verified_sources.pop(copy["ref"], None)
+    # A late native repository scan may have populated the shared blob cache.
+    # Force subsequent repositories to authenticate those bytes again.
+    if copy["format"] == "native_repository":
+        blob_reports.clear()
+    return {"status": "unverified", "reason": "verification_timeout"}
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
@@ -3581,7 +3596,7 @@ def main(argv=None):
                 )
                 if field in c
             },
-            **verify(c, args, verified_sources, blob_reports),
+            **verify_with_deadline(c, args, verified_sources, blob_reports),
         }
         for c in copies
     ]

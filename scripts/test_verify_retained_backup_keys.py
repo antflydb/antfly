@@ -591,6 +591,35 @@ def test_native_audit_checks_both_ciphers_across_all_signed_objects(
             ]
 
 
+@pytest.mark.parametrize("elapsed", [0.9, 1.0, 1.1])
+def test_per_copy_deadline_includes_cleanup_and_cache_publication(monkeypatch, elapsed):
+    now = 10.0
+    sources = {}
+    cache = {}
+
+    def scan(copy, args, verified_sources, blob_reports):
+        nonlocal now
+        verified_sources[copy["ref"]] = ["generation"]
+        blob_reports["blob"] = "authenticated"
+        now += elapsed
+        return {"status": "verified_clear"}
+
+    monkeypatch.setattr(retention, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(retention, "verify", scan)
+    result = retention.verify_with_deadline(
+        {"ref": "scan", "format": "native_repository"},
+        SimpleNamespace(timeout=1),
+        sources,
+        cache,
+    )
+    if elapsed < 1:
+        assert result == {"status": "verified_clear"}
+        assert sources and cache
+    else:
+        assert result == {"status": "unverified", "reason": "verification_timeout"}
+        assert not sources and not cache
+
+
 @pytest.mark.parametrize(
     ("payload_format", "reason"),
     [
