@@ -1571,7 +1571,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqualStrings("{\"count\":25}", published.body);
 
             const Windowed = struct {
-                fn verify(host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica, client: *app.public_api.ApiHttpClient, address: []const u8, server: *http.ApiHttpServer) !void {
+                fn verify(shard_host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica, client: *app.public_api.ApiHttpClient, address: []const u8, server: *http.ApiHttpServer) !void {
                     const before = try replica.appliedIndex();
                     const request: qp.WindowedKey = .{
                         .group = replica.log.config.group,
@@ -1579,12 +1579,12 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         .request = @TypeOf(replica.log.*).windowedRequest(before, 41),
                     };
                     const batch: app.db.types.BatchRequest = .{ .deletes = &.{"z-windowed-absent"}, .sync_level = .write };
-                    try host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
+                    try shard_host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
                         .group = request.group,
                         .id = request.request,
                         .windowed_incarnation = request.incarnation,
                     });
-                    try std.testing.expectError(error.TopologyChanged, host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
+                    try std.testing.expectError(error.TopologyChanged, shard_host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
                         .group = request.group + 1,
                         .id = request.request,
                         .windowed_incarnation = request.incarnation,
@@ -1602,7 +1602,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     try std.testing.expectEqual(@as(u16, 201), replay.status);
                     var different = batch;
                     different.deletes = &.{"zulu"};
-                    try std.testing.expectError(error.RequestConflict, host.batchWindowed(alloc, route, "docs", different, .none, request));
+                    try std.testing.expectError(error.RequestConflict, shard_host.batchWindowed(alloc, route, "docs", different, .none, request));
                     var stale = request;
                     stale.incarnation[0] ^= 1;
                     try std.testing.expectError(error.WrongRequestScope, client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
