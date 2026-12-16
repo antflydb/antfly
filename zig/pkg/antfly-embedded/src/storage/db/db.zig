@@ -60876,6 +60876,20 @@ pub const DB = struct {
             windows: *const VectorAggregationWindow,
 
             pub fn search(self: *@This(), a: Allocator, req: types.SearchRequest) !types.SearchResult {
+                // Both paths execute on this statement. Raw text scoring
+                // may omit metadata, while windowRows supplies identity.
+                var part = try self.component(a, req);
+                errdefer part.deinit();
+                if ((part.identity_read_generation orelse self.reader.generation) != self.reader.generation or
+                    (part.read_revision orelse self.reader.revision) != self.reader.revision or
+                    part.shard_identity_read_generations.len != 0) return error.IndexRebuilding;
+                part.identity_read_generation = self.reader.generation;
+                part.read_revision = self.reader.revision;
+                part.target_revision = self.reader.target;
+                return part;
+            }
+
+            fn component(self: *@This(), a: Allocator, req: types.SearchRequest) !types.SearchResult {
                 if (req.dense_queries.len == 0) {
                     if (req.full_text_queries.len > 1) {
                         var composition = HybridStatement{ .text_execution = self.text, .vectors = &.{} };
@@ -60986,16 +61000,27 @@ pub const DB = struct {
             try db_query_search.checkSearchRequestDeadline(request.*);
         }
 
-        fn highlight(self: *TextStatement, request: types.SearchRequest, term: types.TextQuery, result: *types.SearchResult) !void {
-            try db_query_search.checkSearchRequestDeadline(request);
-            const a = result.alloc;
-            const indexed = db_query_search.HighlightQuery{
+        fn highlightBinding(self: *const TextStatement, term: types.TextQuery) db_query_search.HighlightQuery {
+            return .{
                 .query = term,
                 .text_analysis = self.source.text_analysis,
                 .runtime_schema = self.source.runtime_schema,
                 .selected_field = self.source.selected_field,
             };
-            var prepared = try db_query_search.PreparedHighlights.initControlled(a, request.highlight.?, &.{indexed}, .{ .ptr = &request, .check_fn = highlightCheckpoint });
+        }
+
+        fn highlight(self: *TextStatement, request: types.SearchRequest, term: types.TextQuery, result: *types.SearchResult) !void {
+            try db_query_search.checkSearchRequestDeadline(request);
+            const a = result.alloc;
+            var single: [1]db_query_search.HighlightQuery = undefined;
+            const indexed: []db_query_search.HighlightQuery = if (self.peers.len == 0) &single else try a.alloc(db_query_search.HighlightQuery, self.peers.len + 1);
+            defer if (self.peers.len != 0) a.free(indexed);
+            indexed[0] = self.highlightBinding(term);
+            for (self.peers, 1..) |*peer, i| {
+                try db_query_search.checkSearchRequestDeadline(request);
+                indexed[i] = peer.highlightBinding(request.full_text_queries[i].query);
+            }
+            var prepared = try db_query_search.PreparedHighlights.initControlled(a, request.highlight.?, indexed, .{ .ptr = &request, .check_fn = highlightCheckpoint });
             defer prepared.deinit();
             if (request.include_stored and (request.include_all_fields or request.defer_stored_projection)) {
                 try db_query_search.attachPreparedHighlights(a, &prepared, result.hits, null);
@@ -61476,7 +61501,7 @@ pub const DB = struct {
     fn captureRankedStatement(self: *DB, a: Allocator, req: types.SearchRequest, fence: ?*const StatementReadFence) !RankedStatement {
         const direct = db_query_search.simpleTextQuery(req.query);
         const multi_text = req.full_text_queries.len > 1;
-        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0) or req.primary_text_index_name != null or fence != null or req.distributed_text_stats.len != 0 or req.highlight != null or
+        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0) or req.primary_text_index_name != null or fence != null or req.distributed_text_stats.len != 0 or
             (req.return_mode != .parent and req.return_mode != .member) or req.profile)) return error.UnsupportedQueryRequest;
         if ((req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
@@ -138599,6 +138624,15 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     var first = try db.search(a, req);
     defer first.deinit();
     try check.run(first, 1, 1, if (vector) 23 else 12);
+    var highlighted = req;
+    highlighted.limit = 8;
+    highlighted.include_stored = false;
+    highlighted.include_all_fields = false;
+    highlighted.aggregations_json = "";
+    highlighted.highlight = .{};
+    highlighted.read_mode = .published;
+    var pinned = try db.captureRankedStatement(a, highlighted, null);
+    defer pinned.deinit();
     var held = try db.captureRankedStatement(a, req, null);
     defer held.deinit();
     {
@@ -138633,6 +138667,27 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     var slow = try held.search(a, &.{});
     defer slow.result.deinit();
     try check.run(slow.result, 1, 1, if (vector) 23 else 12);
+    // Row c has since been deleted. Its two spans must come from the
+    // original body, using both named readers even without source output.
+    var excerpts = try pinned.search(a, &.{});
+    defer excerpts.result.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), excerpts.result.read_revision);
+    var matched: usize = 0;
+    for (excerpts.result.hits) |hit| {
+        try std.testing.expect(hit.stored_data == null);
+        if (std.mem.eql(u8, hit.id, "d")) {
+            try std.testing.expectEqual(@as(usize, 0), hit.highlights.len);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), hit.highlights.len);
+        const fragments = hit.highlights[0].fragments;
+        try std.testing.expectEqual(@as(usize, 1), fragments.len);
+        const both = std.mem.eql(u8, hit.id, "c");
+        try std.testing.expectEqualStrings(if (both) "archive manual" else if (std.mem.eql(u8, hit.id, "b")) "manual" else "archive", fragments[0].text);
+        try std.testing.expectEqual(@as(usize, if (both) 2 else 1), fragments[0].spans.len);
+        matched += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), matched);
     var scoped = req;
     scoped.filter_doc_ids_positive = true;
     scoped.filter_doc_ids = &.{"b"};

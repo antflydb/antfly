@@ -391,13 +391,48 @@ pub noinline fn collectDomain(
             return error.UnsupportedQueryRequest;
         }
     }
-    return try mergeAggregationDomainResults(alloc, parts.items, budget, operation);
+    return try mergeControlled(alloc, parts.items, budget, operation, &plan.aggregation_req);
 }
 
 var moved_hit_id: [0]u8 = .{};
 
 fn sameAllocator(a: std.mem.Allocator, b: std.mem.Allocator) bool {
     return a.ptr == b.ptr and a.vtable == b.vtable;
+}
+
+// Validate the read proof before any hit changes ownership. Target
+// revisions describe freshness and may advance between components.
+// Shard generations are keyed by group, independent of fanout order.
+fn validateComponentFrontiers(alloc: std.mem.Allocator, parts: []const types.SearchResult, request: ?*const types.SearchRequest) !?u64 {
+    if (parts.len == 0) return null;
+    const first = &parts[0];
+    const Token = struct { generation: u64, seen: usize };
+    var groups: std.AutoHashMapUnmanaged(u64, Token) = .empty;
+    defer groups.deinit(alloc);
+    for (first.shard_identity_read_generations, 0..) |shard, index| {
+        if (index % 64 == 0) if (request) |req| try checkQueryDeadline(req.*);
+        const slot = try groups.getOrPut(alloc, shard.group_id);
+        if (slot.found_existing) return error.IndexRebuilding;
+        slot.value_ptr.* = .{ .generation = shard.generation, .seen = 0 };
+    }
+    var target: ?u64 = null;
+    var all_targets = true;
+    for (parts, 0..) |*part, i| {
+        if (part.read_revision != first.read_revision or part.shard_identity_read_generations.len != groups.count()) return error.IndexRebuilding;
+        if (groups.count() == 0 and part.identity_read_generation != first.identity_read_generation) return error.IndexRebuilding;
+        if (part.target_revision) |value| {
+            if (part.read_revision) |revision| if (value < revision) return error.IndexRebuilding;
+            target = @max(target orelse 0, value);
+        } else all_targets = false;
+        if (i == 0) continue;
+        for (part.shard_identity_read_generations, 0..) |shard, index| {
+            if (index % 64 == 0) if (request) |req| try checkQueryDeadline(req.*);
+            const expected = groups.getPtr(shard.group_id) orelse return error.IndexRebuilding;
+            if (expected.generation != shard.generation or expected.seen == i) return error.IndexRebuilding;
+            expected.seen = i;
+        }
+    }
+    return if (all_targets) target else null;
 }
 
 /// Union aggregation domain parts into one complete result, deduplicated by
@@ -410,6 +445,18 @@ pub fn mergeAggregationDomainResults(
     budget: u32,
     operation: []const u8,
 ) !types.SearchResult {
+    return mergeControlled(alloc, parts, budget, operation, null);
+}
+
+fn mergeControlled(
+    alloc: std.mem.Allocator,
+    parts: []types.SearchResult,
+    budget: u32,
+    operation: []const u8,
+    request: ?*const types.SearchRequest,
+) !types.SearchResult {
+    if (request) |req| try checkQueryDeadline(req.*);
+    const target = try validateComponentFrontiers(alloc, parts, request);
     var seen = std.StringHashMapUnmanaged(void).empty;
     defer seen.deinit(alloc);
     var merged = std.ArrayListUnmanaged(types.SearchHit).empty;
@@ -418,8 +465,11 @@ pub fn mergeAggregationDomainResults(
         merged.deinit(alloc);
     }
     for (parts) |*part| {
-        const movable = sameAllocator(part.alloc, alloc);
-        for (part.hits) |*hit| {
+        // A split hydration allocator belongs to the source result.
+        // Cloning keeps each body paired with its own allocator.
+        const movable = sameAllocator(part.alloc, alloc) and part.stored_data_allocator == null;
+        for (part.hits, 0..) |*hit, index| {
+            if (index % 64 == 0) if (request) |req| try checkQueryDeadline(req.*);
             if (seen.contains(hit.id)) continue;
             if (merged.items.len >= budget) {
                 std.log.warn("query aggregation domain exceeded full-result budget operation={s} budget={d}", .{ operation, budget });
@@ -439,31 +489,29 @@ pub fn mergeAggregationDomainResults(
         }
     }
 
-    var identity_read_generation: ?u64 = null;
+    const first = if (parts.len == 0) null else &parts[0];
     var shard_generations: []types.ShardIdentityReadGeneration = &.{};
     errdefer if (shard_generations.len > 0) alloc.free(shard_generations);
-    for (parts) |*part| {
-        if (identity_read_generation == null) identity_read_generation = part.identity_read_generation;
-        if (shard_generations.len == 0 and part.shard_identity_read_generations.len > 0) {
-            // Every part was pinned to the same shard generations, so any
-            // part's tokens describe the union for downstream text statistics.
-            if (sameAllocator(part.alloc, alloc)) {
-                shard_generations = part.shard_identity_read_generations;
-                part.shard_identity_read_generations = &.{};
-            } else {
-                shard_generations = try alloc.dupe(types.ShardIdentityReadGeneration, part.shard_identity_read_generations);
-            }
+    if (first) |part| {
+        if (sameAllocator(part.alloc, alloc)) {
+            shard_generations = part.shard_identity_read_generations;
+            part.shard_identity_read_generations = &.{};
+        } else if (part.shard_identity_read_generations.len > 0) {
+            shard_generations = try alloc.dupe(types.ShardIdentityReadGeneration, part.shard_identity_read_generations);
         }
     }
 
+    if (request) |req| try checkQueryDeadline(req.*);
     const hits = try merged.toOwnedSlice(alloc);
     return .{
         .alloc = alloc,
         .hits = hits,
         .total_hits = @intCast(hits.len),
         .total_hits_relation = .exact,
-        .identity_read_generation = identity_read_generation,
+        .identity_read_generation = if (shard_generations.len == 0 and first != null) first.?.identity_read_generation else null,
         .shard_identity_read_generations = shard_generations,
+        .read_revision = if (parts.len == 0) null else parts[0].read_revision,
+        .target_revision = target,
     };
 }
 
