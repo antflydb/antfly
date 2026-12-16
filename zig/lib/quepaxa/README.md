@@ -51,9 +51,11 @@ can execute once in the next 1,048,576 slots after issuance. A retry lookup
 requires a quorum-confirmed prefix. Once the last eligible slot is committed,
 the lookup returns an expiry error even after the in-memory index evicts the
 ID. Windowed IDs have their own digest and WAL frame so existing opaque IDs
-with the same bits retain their receipts. Compaction and voter catch-up still
-preserve full windowed command frames. Antfly's public write routes currently
-use the existing opaque IDs.
+with the same bits retain their receipts. Once the installed checkpoint
+covers both the decision and the expiry boundary, compaction can discard
+the nonce and command bytes. The authenticated record retains the issuing
+index and decision digest for prefix verification and voter catch-up.
+Antfly's public write routes currently use opaque IDs.
 
 `ReplicaLog(voters, Wal)` stores the command bytes, recorder transitions and learned decisions in one dedicated replica WAL. Provision a fresh replica with `create` and use `recover` on restart. Its first record binds the group, configuration epoch, local node and ordered voter list. A different voter ordering fails recovery. Groups with application ID zero retain the original QPL1 manifest and peer authentication. An explicitly provisioned application writes a QPL2 manifest containing its protocol ID. Its peer key is derived from the shared key, group, epoch, ordered voter set and application ID. A mismatched replica fails WAL recovery or HTTP authentication before taking part in the group.
 

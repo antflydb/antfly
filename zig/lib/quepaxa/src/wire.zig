@@ -175,6 +175,7 @@ pub fn Protocol(comptime voters: usize) type {
             absent = 1,
             fingerprint: [32]u8 = 2,
             slot_bound = 4,
+            expired_windowed = 5,
         };
 
         pub const VoterHistoryEntry = struct {
@@ -230,6 +231,7 @@ pub fn Protocol(comptime voters: usize) type {
                         1 => .{ .compacted = .absent },
                         2 => .{ .compacted = .{ .fingerprint = (try reader.take(32)).* } },
                         4 => .{ .compacted = .slot_bound },
+                        5 => .{ .compacted = .expired_windowed },
                         3 => command: {
                             const len = try reader.int(u32);
                             if (reader.bytes.len < len) return error.InvalidFrame;
@@ -655,6 +657,7 @@ pub fn Protocol(comptime voters: usize) type {
                         1 => .absent,
                         2 => .{ .fingerprint = (try r.take(32)).* },
                         4 => .slot_bound,
+                        5 => .expired_windowed,
                         else => return error.InvalidFrame,
                     };
                     break :blk .{ .compacted_history_entry = .{ .epoch = epoch, .value = value, .request = request, .identity = identity } };
@@ -928,9 +931,16 @@ test "authenticated voter history pages preserve compacted fingerprints and comm
         .request = 5,
         .payload = .{ .command = "new" },
     };
+    const expired: W.VoterHistoryEntry = .{
+        .epoch = 1,
+        .value = 42,
+        .request = @as(u128, 7) << 64,
+        .payload = .{ .compacted = .expired_windowed },
+    };
     var bytes: std.Io.Writer.Allocating = .init(a);
     defer bytes.deinit();
     try W.VoterHistoryRange.writeEntry(&bytes.writer, compacted);
+    try W.VoterHistoryRange.writeEntry(&bytes.writer, expired);
     try W.VoterHistoryRange.writeEntry(&bytes.writer, command);
 
     const budget = W.range_frame_overhead + bytes.written().len;
@@ -938,7 +948,7 @@ test "authenticated voter history pages preserve compacted fingerprints and comm
         .from = 2,
         .to = 1,
         .slot = .{ .group = 7, .configuration = 2, .index = 13 },
-        .message = .{ .voter_history_range = .{ .limit = 2, .max_bytes = @intCast(budget) } },
+        .message = .{ .voter_history_range = .{ .limit = 3, .max_bytes = @intCast(budget) } },
     };
     const encoded = try W.encode(a, &key, budget, request);
     defer a.free(encoded);
@@ -950,7 +960,7 @@ test "authenticated voter history pages preserve compacted fingerprints and comm
         .to = request.from,
         .slot = request.slot,
         .correlation = request_mac,
-        .message = .{ .voter_history_entries = .{ .count = 2, .bytes = bytes.written() } },
+        .message = .{ .voter_history_entries = .{ .count = 3, .bytes = bytes.written() } },
     };
     const page = try W.encode(a, &key, budget, response);
     defer a.free(page);
@@ -958,6 +968,7 @@ test "authenticated voter history pages preserve compacted fingerprints and comm
     try W.verifyResponse(request, request_mac, decoded);
     var entries = decoded.message.voter_history_entries;
     try std.testing.expectEqualDeep(compacted, (try entries.next()).?);
+    try std.testing.expectEqualDeep(expired, (try entries.next()).?);
     try std.testing.expectEqualDeep(command, (try entries.next()).?);
     try std.testing.expect((try entries.next()) == null);
 

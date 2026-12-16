@@ -1509,6 +1509,12 @@ test "windowed commands recheck the ordered slot and survive cold compaction" {
     var compacted: TestWal = .{ .allocator = a };
     defer compacted.deinit();
     const cut = try source.writeCompactedVoter(a, &compacted, options);
+    const expired_frame = for (compacted.rows.items) |frame| {
+        if (std.mem.startsWith(u8, frame, "QPE1")) break frame;
+    } else return error.MissingExpiredWindowRecord;
+    expired_frame[36] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedVoter(a, &compacted, config, cut, options));
+    expired_frame[36] ^= 1;
     var cold = try Log.recoverCompactedVoter(a, &compacted, config, cut, options);
     defer cold.deinit();
     try cold.confirmCompactedApplication(options.snapshot);
@@ -1516,11 +1522,74 @@ test "windowed commands recheck the ordered slot and survive cold compaction" {
     try std.testing.expectEqual(@as(?u64, last_slot.index), try cold.receipt(live, legacy_value));
     try std.testing.expectError(error.RequestExpired, cold.committedWindowedRequest(delayed));
     try std.testing.expectError(error.RequestExpired, cold.committedWindowedRequest(expiring));
-    try std.testing.expectEqual(expiring_value, (try cold.executedCommand(next_slot.index, "expiring")).?.value);
+    try std.testing.expectEqual(try source.prefixHash(cut.index), try cold.prefixHash(cut.index));
+    try std.testing.expectEqual(expiring_value, (try cold.committedPosition(next_slot.index)).value);
+    try std.testing.expectError(error.SnapshotRequired, cold.fetch(a, expiring_value));
+    const expired_history = try cold.compactedVoterHistoryEntry(a, next_slot.index);
+    defer expired_history.deinit(a);
+    try std.testing.expect(expired_history.payload == .compacted);
+    try std.testing.expectEqual(.expired_windowed, std.meta.activeTag(expired_history.payload.compacted));
+    try std.testing.expectEqual(Log.windowedRequest(2, 0), expired_history.request);
     const replay = (try cold.next(a, base)).?;
     defer replay.content.deinit(a);
     try std.testing.expectEqual(.execute, replay.disposition);
     try std.testing.expectEqualStrings("live", replay.content.bytes());
+
+    var lagging_config = config;
+    lagging_config.node = 2;
+    var lagging_wal: TestWal = .{ .allocator = a };
+    defer lagging_wal.deinit();
+    var lagging = try Log.create(a, &lagging_wal, lagging_config);
+    defer lagging.deinit();
+    try lagging.catchUp(1, try lagging.slot(base + 1), live_value, live, "live");
+    const pinned = try lagging.pinVoterRewrite(null);
+    var concurrent_wal: TestWal = .{ .allocator = a };
+    defer concurrent_wal.deinit();
+    var concurrent = try pinned.prepareCatchUp(a, &concurrent_wal, &cold, options);
+    defer concurrent.deinit();
+    try lagging.catchUp(1, next_slot, expiring_value, expiring, "expiring");
+    try std.testing.expect(try pinned.finishCatchUp(&lagging, &concurrent));
+    try concurrent.confirmCompactedApplication(cut);
+    try std.testing.expectError(error.SnapshotRequired, concurrent.fetch(a, expiring_value));
+    var staged_wal: TestWal = .{ .allocator = a };
+    defer staged_wal.deinit();
+    try lagging.writeCaughtUpVoter(a, &staged_wal, &cold, options);
+    var recovered = try Log.recoverCompactedVoter(a, &staged_wal, lagging_config, cut, options);
+    defer recovered.deinit();
+    try recovered.confirmCompactedApplication(cut);
+    try std.testing.expectEqual(try source.prefixHash(cut.index), try recovered.prefixHash(cut.index));
+    try std.testing.expectError(error.RequestExpired, recovered.committedWindowedRequest(expiring));
+    try std.testing.expectError(error.SnapshotRequired, recovered.fetch(a, expiring_value));
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = base + 1, .value = live_value }, (try recovered.committedWindowedRequest(live)).?);
+
+    const members = [3]u64{ 4, 5, 6 };
+    const plan: [32]u8 = @splat(37);
+    const seal = try qp.membership.encodePlanned(a, 2, &members, plan);
+    defer a.free(seal);
+    try cold.catchUp(2, try cold.slot(last_slot.index + 1), Log.sealDigest(seal), 0, seal);
+    const sealed = (try cold.handoffInfo(a)).anchor;
+    var archive_wal: TestWal = .{ .allocator = a };
+    defer archive_wal.deinit();
+    try cold.writeCompactedArchive(a, &archive_wal, options);
+    var archive = try Log.recoverCompactedArchive(a, &archive_wal, config, sealed, options);
+    defer archive.deinit();
+
+    var successor_config = config;
+    successor_config.node = members[0];
+    successor_config.epoch = 2;
+    successor_config.members = members;
+    successor_config.parent = sealed;
+    var successor_wal: TestWal = .{ .allocator = a };
+    defer successor_wal.deinit();
+    var successor = try Log.installCompactedSuccessor(a, &successor_wal, &archive, successor_config, plan, options);
+    successor.deinit();
+    var reopened = try Log.recoverCompactedSuccessor(a, &successor_wal, successor_config, plan, options);
+    defer reopened.deinit();
+    try reopened.confirmCompactedApplication(sealed);
+    try std.testing.expectEqual(sealed.hash, try reopened.prefixHash(sealed.index));
+    try std.testing.expectError(error.RequestExpired, reopened.committedWindowedRequest(expiring));
+    try std.testing.expectError(error.SnapshotRequired, reopened.fetch(a, expiring_value));
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = base + 1, .value = live_value }, (try reopened.committedWindowedRequest(live)).?);
 }
 
 test "slot-bound invocations preserve positions without retaining reusable request keys" {
