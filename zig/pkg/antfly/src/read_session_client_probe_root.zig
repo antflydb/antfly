@@ -23,6 +23,7 @@ const TypeContract = @import("antfly_runtime_abi").native_abi.TypeContract;
 pub const antfly_sources = @import("source_owner_storage.zig");
 pub const capi_dependencies = @import("capi_dependencies.zig");
 comptime {
+    @export(&probeRanked, .{ .name = "antfly_ranked_read_client_probe_v1", .visibility = .hidden });
     @export(&probeDocument, .{ .name = "antfly_read_document_client_probe_v1", .visibility = .hidden });
     @export(&probe, .{ .name = "antfly_read_session_client_probe_v1", .visibility = .hidden });
 }
@@ -264,6 +265,57 @@ fn verifyReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !
     if (page.rows[0].typed.?.object.get("id").?.integer != 9007199254740993) return error.InvalidArgument;
     // Ranked/point payloads use the caller's arena and outlive reader/lease.
     if ((try typed.typed_cells.?.at(0)).value.integer != 9007199254740993 or (try row.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
+}
+
+fn probeRanked(pointer: ?*anyopaque, layout: *const TypeContract, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
+    output.* = .{};
+    mark(output, "ranked_reader");
+    if (@import("builtin").is_test or !engine.enabled or !layout.matches(TypeContract.of(DB))) return failed(output, error.UnsupportedVersion);
+    const raw = pointer orelse return failed(output, error.InvalidArgument);
+    if (@intFromPtr(raw) % @alignOf(DB) != 0) return failed(output, error.InvalidArgument);
+    verifyRankedReader(@ptrCast(@alignCast(raw)), allocator.*, output) catch |err| return failed(output, err);
+    return 0;
+}
+
+fn verifyRankedReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
+    var signal = std.atomic.Value(bool).init(false);
+    const request = local.storage_db_types.SearchRequest{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .include_stored = true,
+        .include_all_fields = true,
+        .limit = 1,
+        .cancellation = local.storage_db_types.CancellationToken.fromAtomic(&signal),
+    };
+    mark(out, "ranked_capture");
+    const read = capture: {
+        var fence = (try db.tryStatementReadFence()) orelse return error.Backpressured;
+        defer fence.release();
+        break :capture try db.captureRankedReadAtFence(alloc, &fence, .{ .table = "docs", .table_id = 1, .schema_version = 1, .request = request });
+    };
+    defer read.deinit();
+    mark(out, "ranked_replace");
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"current\"}" }}, .sync_level = .full_index });
+    mark(out, "ranked_score");
+    try read.validate();
+    const stats = try read.componentStats(alloc, 0);
+    defer local.search_distributed_stats.deinitTextFieldStats(alloc, stats);
+    var page = try read.search(alloc, &.{stats});
+    defer page.deinit();
+    if (page.hits.len != 1 or page.read_revision != read.read_revision or read.read_revision != 1) return error.UnexpectedRankedPage;
+    var doc = try std.json.parseFromSlice(std.json.Value, alloc, page.hits[0].stored_data orelse return error.MissingDocument, .{});
+    defer doc.deinit();
+    const value = doc.value.object.get("body") orelse return error.MissingDocument;
+    if (!std.mem.eql(u8, value.string, "archive")) return error.MixedReadRevision;
+    out.owner_page = 1;
+    mark(out, "ranked_cancel");
+    signal.store(true, .release);
+    if (read.search(alloc, &.{stats})) |unexpected| {
+        var result = unexpected;
+        result.deinit();
+        return error.ExpectedCancellation;
+    } else |err| if (err != error.Cancelled) return err;
+    out.canceled = 1;
 }
 
 fn probeDocument(pointer: ?*anyopaque, layout: *const TypeContract, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
