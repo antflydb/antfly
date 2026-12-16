@@ -350,6 +350,7 @@ pub const ScopedLinearMergeRequest = types.ScopedLinearMergeRequest;
 pub const SearchReadFreshness = types.SearchReadFreshness;
 pub const SearchReadObservation = types.SearchReadObservation;
 pub const SearchReadRequirement = types.SearchReadRequirement;
+pub const SearchShardRead = types.SearchShardRead;
 pub const SecretEntry = types.SecretEntry;
 pub const SecretList = types.SecretList;
 pub const SecretStatus = types.SecretStatus;

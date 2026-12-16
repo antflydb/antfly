@@ -10606,6 +10606,8 @@ pub const QueryResult = struct {
     remote_snapshot: ?[]const u8 = null,
     consistency: ?SearchReadObservation = null,
     freshness: ?SearchReadFreshness = null,
+    /// Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier.
+    shard_reads: ?[]const SearchShardRead = null,
     /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
     live_read: ?bool = null,
     /// Function evaluation scope, population, usage, and scoped aggregations.
@@ -10635,6 +10637,7 @@ pub const QueryResult = struct {
         .{ "remote_snapshot", "remote_snapshot", true },
         .{ "consistency", "consistency", true },
         .{ "freshness", "freshness", true },
+        .{ "shard_reads", "shard_reads", true },
         .{ "live_read", "live_read", true },
         .{ "evaluation", "evaluation", true },
         .{ "hits", "hits", true },
@@ -10680,6 +10683,10 @@ pub const QueryResult = struct {
         }
         if (self.freshness) |value| {
             try jw.objectField("freshness");
+            try jw.write(value);
+        }
+        if (self.shard_reads) |value| {
+            try jw.objectField("shard_reads");
             try jw.write(value);
         }
         if (self.live_read) |value| {
@@ -10741,6 +10748,8 @@ pub const QueryResultBase = struct {
     remote_snapshot: ?[]const u8 = null,
     consistency: ?SearchReadObservation = null,
     freshness: ?SearchReadFreshness = null,
+    /// Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier.
+    shard_reads: ?[]const SearchShardRead = null,
     /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
     live_read: ?bool = null,
     /// Function evaluation scope, population, usage, and scoped aggregations.
@@ -10769,6 +10778,7 @@ pub const QueryResultBase = struct {
         .{ "remote_snapshot", "remote_snapshot", true },
         .{ "consistency", "consistency", true },
         .{ "freshness", "freshness", true },
+        .{ "shard_reads", "shard_reads", true },
         .{ "live_read", "live_read", true },
         .{ "evaluation", "evaluation", true },
         .{ "hits", "hits", true },
@@ -10813,6 +10823,10 @@ pub const QueryResultBase = struct {
         }
         if (self.freshness) |value| {
             try jw.objectField("freshness");
+            try jw.write(value);
+        }
+        if (self.shard_reads) |value| {
+            try jw.objectField("shard_reads");
             try jw.write(value);
         }
         if (self.live_read) |value| {
@@ -16721,6 +16735,12 @@ pub const SearchReadRequirement = struct {
         }
         try jw.endObject();
     }
+};
+
+pub const SearchShardRead = struct {
+    group_id: u64,
+    consistency: SearchReadObservation,
+    freshness: SearchReadFreshness,
 };
 
 pub const SecretEntry = struct {
