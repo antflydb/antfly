@@ -3470,7 +3470,13 @@ pub const DB = struct {
 
     fn lockApplySharedControlled(self: *DB, cancellation: ?types.CancellationToken, deadline_ns: ?u64) !void {
         try self.enforcePortableRuntimeGate();
+        if (builtin.is_test) if (statement_trace) |trace| {
+            trace.waiting = platform_time.monotonicNs();
+        };
         try self.core.apply_mutex.lockSharedControlled(cancellation, deadline_ns);
+        if (builtin.is_test) if (statement_trace) |trace| {
+            trace.acquired = platform_time.monotonicNs();
+        };
         errdefer self.core.unlockApplyShared();
         try self.enforcePortableRuntimeGate();
         // A failed split may have withdrawn only some graph owners. Keep the
@@ -50455,16 +50461,6 @@ pub const DB = struct {
         fn project(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: []const u8, _: []const u8) anyerror![]u8 {
             return error.UnsupportedQueryRequest;
         }
-        fn supportsAggregations(requests: []const aggregations_mod.SearchAggregationRequest) bool {
-            for (requests) |item| {
-                // Background statistics and joins require readers outside
-                // the selected primary domain.
-                if (item.background_query != null or item.algebraic_join != null or std.mem.eql(u8, item.type, "significant_terms") or
-                    !supportsAggregations(item.aggregations)) return false;
-            }
-            return true;
-        }
-
         // The ordinary aggregation planner owns domain limits, completeness
         // and deduplication. Its vector component reuses the exact neighbors
         // seen during fusion instead of performing another approximate search.
@@ -50503,7 +50499,7 @@ pub const DB = struct {
         fn aggregate(self: *TextStatement, requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor, window: ?*const VectorAggregationWindow, result: *types.SearchResult) !void {
             const plan = @import("../../api/aggregation_plan.zig");
             const a = result.alloc;
-            const complete = result.hits.len < scoped.limit and plan.aggregationCanUseCurrentResult(scoped, result.*) and scoped.include_stored and (scoped.include_all_fields or scoped.defer_stored_projection);
+            const complete = self.asset == null and result.hits.len < scoped.limit and plan.aggregationCanUseCurrentResult(scoped, result.*) and scoped.include_stored and (scoped.include_all_fields or scoped.defer_stored_projection);
             var collected: ?types.SearchResult = null;
             defer if (collected) |*rows| rows.deinit();
             if (window) |vector| {
@@ -50538,9 +50534,11 @@ pub const DB = struct {
             try db_query_search.checkSearchRequestDeadline(scoped);
             var options = context;
             options.control = .{ .cancellation = scoped.cancellation, .deadline_ns = scoped.execution_deadline_ns };
-            const buckets = try aggregations_mod.computeSearchAggregations(a, requests, rows, options);
+            const buckets = aggregations_mod.reduceStatementRows(a, requests, rows, options) catch |err| switch (err) {
+                error.Canceled => return error.Cancelled,
+                else => return err,
+            };
             errdefer aggregations_mod.deinitResults(a, buckets);
-            for (buckets) |*bucket| try aggregations_mod.cloneSearchAggregationResultLabelsDeep(a, bucket);
             try db_query_search.checkSearchRequestDeadline(scoped);
             result.statement_aggregations = buckets;
         }
@@ -50693,9 +50691,12 @@ pub const DB = struct {
         if (req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and req.graph_query_transport == null)
             shape.graph_index_complete_snapshot = false;
         if (req.aggregations_json.len != 0) {
-            // A primary row is its own member. Derived members are rejected
-            // after resolving the index below.
-            if ((req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches) return error.UnsupportedQueryRequest;
+            // The reduction domain is one row per selected parent. Member
+            // expansion stays on the response page only.
+            if (req.hierarchy_grouped_matches) {
+                if (req.return_mode != .parent_with_chunks or req.hierarchy_group_level != .source or req.dense_queries.len != 0)
+                    return error.UnsupportedQueryRequest;
+            } else if (req.return_mode != .parent and req.return_mode != .member) return error.UnsupportedQueryRequest;
             shape.aggregations_json = "";
             if (req.dense_queries.len == 0) shape.count_only = false;
         }
@@ -50790,7 +50791,7 @@ pub const DB = struct {
         if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
         scoped.highlight = null;
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), request.aggregations_json);
-        if (aggregates.len != 0 and (reader.asset != null or !TextStatement.supportsAggregations(aggregates))) return error.UnsupportedQueryRequest;
+        if (aggregates.len != 0 and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;
         scoped.aggregations_json = "";
         var parent_filter: doc_set.ResolvedDocFilter = .{};
         defer parent_filter.deinit(a);
@@ -51198,7 +51199,7 @@ pub const DB = struct {
 
     // Test-only stage timestamps permit attributing the tail of a single
     // query without adding an observer or a runtime clock read in production.
-    const StatementTrace = struct { admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0 };
+    const StatementTrace = struct { waiting: u64 = 0, acquired: u64 = 0, admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0 };
     threadlocal var statement_trace: ?*StatementTrace = null;
 
     threadlocal var test_before_passage_expansion: @TypeOf(test_snapshot_before_scoring) = null;
@@ -51381,7 +51382,7 @@ pub const DB = struct {
         self.core.unlockApplyShared();
         apply_held = false;
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(privacy_arena.allocator(), req.aggregations_json);
-        if (reducing and (aggregates.len == 0 or !TextStatement.supportsAggregations(aggregates))) return declineDenseSnapshot("aggregation_kind");
+        if (reducing and (aggregates.len == 0 or !aggregations_mod.supportsStatementRows(aggregates))) return declineDenseSnapshot("aggregation_kind");
         scope.req.aggregations_json = "";
         if (reducing) {
             scope.req.limit = req.limit +| req.offset;
@@ -123417,6 +123418,9 @@ test "published text query pins one document generation under continuous replay"
         const Sample = struct {
             total: u64,
             admission: u64,
+            setup: u64,
+            wait: u64,
+            gate: u64,
             capture: u64,
             rank: u64,
             cleanup: u64,
@@ -123466,7 +123470,12 @@ test "published text query pins one document generation under continuous replay"
             if (!locked) return database.search(a, req);
             try database.lockApplySharedForPortableRuntime();
             defer database.core.unlockApplyShared();
-            return database.searchLockedWithExecutionContext(a, try database.searchRequestAtCurrentIdentityGeneration(req), .{});
+            if (DB.statement_trace) |trace| trace.admitted = platform_time.monotonicNs();
+            const stamped = try database.searchRequestAtCurrentIdentityGeneration(req);
+            if (DB.statement_trace) |trace| trace.captured = platform_time.monotonicNs();
+            const result = try database.searchLockedWithExecutionContext(a, stamped, .{});
+            if (DB.statement_trace) |trace| trace.ranked = platform_time.monotonicNs();
+            return result;
         }
     };
     const bench = platform.env.getenv("ANTFLY_BENCH_STATEMENT") != null;
@@ -123510,7 +123519,8 @@ test "published text query pins one document generation under continuous replay"
                 const samples = try a.alloc(Harness.Sample, if (!bench) 48 else if (rate == 0) 512 else 4096);
                 defer a.free(samples);
                 var trace = DB.StatementTrace{};
-                if (bench and !locked) DB.statement_trace = &trace;
+                const locks_before = database.core.apply_mutex.snapshot();
+                if (bench) DB.statement_trace = &trace;
                 defer DB.statement_trace = null;
                 var stale: usize = 0;
                 var mismatches: usize = 0;
@@ -123534,9 +123544,12 @@ test "published text query pins one document generation under continuous replay"
                         sample.* = .{
                             .total = end - before,
                             .admission = trace.admitted -| before,
+                            .setup = trace.waiting -| before,
+                            .wait = trace.acquired -| trace.waiting,
+                            .gate = trace.admitted -| trace.acquired,
                             .capture = trace.captured -| trace.admitted,
                             .rank = trace.ranked -| trace.captured,
-                            .cleanup = if (locked) 0 else end -| trace.ranked,
+                            .cleanup = if (bench) end -| trace.ranked else 0,
                         };
                         defer result.deinit();
                         if (!locked) {
@@ -123564,6 +123577,7 @@ test "published text query pins one document generation under continuous replay"
                     }
                 }
                 const elapsed = platform_time.monotonicNs() - start;
+                const locks_after = database.core.apply_mutex.snapshot();
                 if (mixed) {
                     try writer.outcome;
                     try std.testing.expect(writer.commits.load(.acquire) > 0);
@@ -123576,7 +123590,18 @@ test "published text query pins one document generation under continuous replay"
                     try std.testing.expectEqual(@as(u64, 0), stats.failed_merges);
                     std.debug.print("segments={d} merges={d} ", .{ stats.active_segments, stats.completed_merges });
                     std.mem.sort(Harness.Sample, samples, {}, Harness.Sample.less);
-                    const tail = samples[(samples.len * 99 - 1) / 100];
+                    const percentile = (samples.len * 99 - 1) / 100;
+                    const tail = samples[percentile];
+                    // Independent percentiles. Different stages can peak
+                    // in different statements and their p99s do not add.
+                    const stage = try a.alloc(u64, samples.len);
+                    defer a.free(stage);
+                    inline for (.{ "setup", "wait", "gate", "capture", "rank", "cleanup" }) |name| {
+                        for (samples, stage) |item, *value| value.* = @field(item, name);
+                        std.mem.sort(u64, stage, {}, std.sort.asc(u64));
+                        std.debug.print("{s}_p99_us={d} ", .{ name, stage[percentile] / 1000 });
+                    }
+                    std.debug.print("shared_wait_us={d} exclusive_wait_us={d} ", .{ (locks_after.shared_wait_ns -| locks_before.shared_wait_ns) / 1000, (locks_after.exclusive_wait_ns -| locks_before.exclusive_wait_ns) / 1000 });
                     std.debug.print("rate={d} actual_wps={d} catchup_us={d} p99_stages_us={d}/{d}/{d}/{d} ", .{ rate, writer.commits.load(.acquire) * std.time.ns_per_s / @max(1, elapsed), (caught_up - start - elapsed) / 1000, tail.admission / 1000, tail.capture / 1000, tail.rank / 1000, tail.cleanup / 1000 });
                     std.debug.print("statement lite={} mixed={} locked={} qps={d} p99_ns={d} writes={d} behind={d} peak_lag={d} mismatches={d}\n", .{ lite, mixed, locked, samples.len * std.time.ns_per_s / @max(1, elapsed), tail.total, writer.commits.load(.acquire), stale, max_lag, mismatches });
                 }
@@ -123681,7 +123706,7 @@ fn checkPublishedSource(comptime chunks: bool) !void {
     try db.batch(.{ .writes = &.{
         .{ .key = "doc:drop", .value = "{\"body\":\"alpha alpha alpha\",\"source_id\":\"other\",\"doc_type\":\"source_item\"}" },
         .{ .key = "doc:wrong", .value = "{\"body\":\"alpha alpha\",\"source_id\":\"wanted\",\"doc_type\":\"other\"}" },
-        .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha launch ") else "alpha launch") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"metadata\":{\"label\":\"before\"}}" },
+        .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha launch ") else "alpha launch") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"before\",\"metadata\":{\"label\":\"before\"}}" },
     }, .sync_level = .enrichments });
     try db.runUntilIdle();
     const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc:keep", "asset", "units");
@@ -123691,9 +123716,9 @@ fn checkPublishedSource(comptime chunks: bool) !void {
     try std.testing.expectEqualStrings(if (chunks) repeatedPassage("alpha launch ") else "alpha launch", raw);
     const contract = @import("../../api/query_contract.zig");
     var public = try contract.parsePublicQueryRequest(a, null, "docs", if (chunks)
-        \\{"full_text_index":"unit_text","full_text_search":{"query":"alpha"},"fields":["source","permissions","metadata","content.mime_type"],"filter_query":{"bool":{"filter":[{"term":{"path":"/source_id","value":"wanted"}},{"term":{"path":"/doc_type","value":"source_item"}}]}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":3,"fields":["text"]}}},"consistency":{"mode":"published"}}
+        \\{"full_text_index":"unit_text","full_text_search":{"query":"alpha"},"fields":["source","permissions","metadata","content.mime_type"],"filter_query":{"bool":{"filter":[{"term":{"path":"/source_id","value":"wanted"}},{"term":{"path":"/doc_type","value":"source_item"}}]}},"limit":1,"aggregations":{"labels":{"type":"terms","field":"label"}},"hierarchy":{"group_by":{"level":"source","matches":{"limit":3,"fields":["text"]}}},"consistency":{"mode":"published"}}
     else
-        \\{"full_text_index":"unit_text","full_text_search":{"query":"alpha"},"fields":["source","permissions","metadata","content.mime_type"],"filter_query":{"bool":{"filter":[{"term":{"path":"/source_id","value":"wanted"}},{"term":{"path":"/doc_type","value":"source_item"}}]}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":3,"fields":["$","provenance"]}}},"consistency":{"mode":"published"}}
+        \\{"full_text_index":"unit_text","full_text_search":{"query":"alpha"},"fields":["source","permissions","metadata","content.mime_type"],"filter_query":{"bool":{"filter":[{"term":{"path":"/source_id","value":"wanted"}},{"term":{"path":"/doc_type","value":"source_item"}}]}},"limit":1,"aggregations":{"labels":{"type":"terms","field":"label"}},"hierarchy":{"group_by":{"level":"source","matches":{"limit":3,"fields":["$","provenance"]}}},"consistency":{"mode":"published"}}
     );
     defer public.deinit(a);
     const request = public.req;
@@ -123729,7 +123754,19 @@ fn checkPublishedSource(comptime chunks: bool) !void {
             try std.testing.expectEqual(@as(usize, 1), result.hits.len);
             try std.testing.expectEqualStrings("doc:keep", result.hits[0].id);
             try std.testing.expect(result.read_revision != null);
-            var response = try contract.encodeQueryResponses(a, "docs", query, .{}, result);
+            // The label is not projected onto hits. Repeated passages
+            // contribute one parent to the bucket even at a page limit of 1.
+            var meta: contract.QueryResponseMeta = .{};
+            defer meta.deinit(a);
+            if (query.aggregations_json.len != 0) {
+                try std.testing.expect(meta.takeStatementAggregations(&result));
+                try std.testing.expectEqual(@as(usize, 1), meta.aggregation_results.len);
+                const buckets = meta.aggregation_results[0].buckets;
+                try std.testing.expectEqual(@as(usize, 1), buckets.len);
+                try std.testing.expectEqual(@as(i64, 1), buckets[0].count);
+                try std.testing.expectEqualStrings(label, std.mem.trim(u8, buckets[0].key_json, "\""));
+            }
+            var response = try contract.encodeQueryResponses(a, "docs", query, meta, result);
             defer response.deinit(a);
             try std.testing.expect(std.mem.indexOf(u8, response.json, label) != null);
             try std.testing.expect(std.mem.indexOf(u8, response.json, text) != null);
@@ -123760,6 +123797,8 @@ fn checkPublishedSource(comptime chunks: bool) !void {
     defer a.free(wire);
     var worker = try contract.parseQueryRequest(a, null, "docs", wire);
     defer worker.deinit(a);
+    try std.testing.expect(request.aggregations_json.len != 0);
+    try Scenario.verify(&db, request, "before", "alpha launch");
     try Scenario.verify(&db, worker.req, "before", "alpha launch");
     if (chunks) {
         // Compare against a complete ungrouped ranking, including the two
@@ -123839,7 +123878,7 @@ fn checkPublishedSource(comptime chunks: bool) !void {
         defer reader.release.set(std.testing.io);
         try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
         try db.batch(.{ .writes = &.{
-            .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha replacement ") else "alpha replacement") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"metadata\":{\"label\":\"after\"}}" },
+            .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha replacement ") else "alpha replacement") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"after\",\"metadata\":{\"label\":\"after\"}}" },
         }, .sync_level = .enrichments });
         try db.runUntilIdle();
     }
@@ -123851,7 +123890,7 @@ fn checkPublishedSource(comptime chunks: bool) !void {
         try std.testing.expect(try db.executor.pauseWorker("unit_text"));
         defer db.executor.resumeWorker("unit_text");
         try db.batch(.{ .writes = &.{
-            .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha final ") else "alpha final") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"metadata\":{\"label\":\"final\"}}" },
+            .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha final ") else "alpha final") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"final\",\"metadata\":{\"label\":\"final\"}}" },
         }, .sync_level = .write });
         try Scenario.verify(&db, request, "after", "alpha replacement");
         var lag = try db.search(a, request);

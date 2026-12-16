@@ -1042,20 +1042,13 @@ const AggregationRows = struct {
     }
 };
 
-fn validateAggregations(requests: []const local.storage_db_aggregations_contract.SearchAggregationRequest) !void {
-    for (requests) |item| {
-        if (item.background_query != null or item.algebraic_join != null or std.mem.eql(u8, item.type, "significant_terms")) return error.UnsupportedQueryRequest;
-        try validateAggregations(item.aggregations);
-    }
-}
-
 fn aggregatePinned(a: A, req: types.SearchRequest, meta: *local.api_query.QueryResponseMeta, reader: anytype) !void {
     const plan = local.api_aggregation_plan;
     const aggs = local.storage_db_aggregations;
     try search.checkSearchRequestDeadline(req);
     const requests = try local.api_query.parseAggregationRequestsJson(a, req.aggregations_json);
     defer local.api_query.freeAggregationRequests(a, requests);
-    try validateAggregations(requests);
+    if (!aggs.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
     var full = plan.aggregationCollectionRequest(retrievalRequest(req), plan.aggregationFullResultBudget(), req.identity_read_generation);
     full.include_all_fields = true;
     full.fields = &.{};
@@ -1065,9 +1058,8 @@ fn aggregatePinned(a: A, req: types.SearchRequest, meta: *local.api_query.QueryR
     defer rows.deinit();
     try search.checkSearchRequestDeadline(req);
     try reader.hydrate(a, full, rows.hits);
-    const results = try aggs.computeSearchAggregations(a, requests, rows, .{ .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns } });
+    const results = try aggs.reduceStatementRows(a, requests, rows, .{ .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns } });
     errdefer aggs.deinitResults(a, results);
-    for (results) |*item| try aggs.cloneSearchAggregationResultLabelsDeep(a, item);
     try search.checkSearchRequestDeadline(req);
     meta.aggregation_results = results;
 }
