@@ -1824,6 +1824,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
+            try cancellation.check();
+            // Repeated scheduling on a follower can defer during the probe
+            // interval without reading the quorum for each queued producer.
+            // A new local assignment or an expired probe still takes the
+            // normal quorum path. The hint can never grant authority.
+            if (self.work_probe_mutex.tryLock()) {
+                const probe = self.work_probe;
+                self.work_probe_mutex.unlock(self.peer.io);
+                if (probe) |last| {
+                    const elapsed = std.Io.Clock.now(.awake, self.peer.io).nanoseconds -| last.checked_ns;
+                    if (elapsed < WorkProbe.interval_ns and mountedWorkOwnerHint(self) == last.owner.node)
+                        return error.ShardWorkChanged;
+                }
+            }
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const quorum = self.workWait(cancellation);
             var observation: WorkObservation = .{ .mount = self };
