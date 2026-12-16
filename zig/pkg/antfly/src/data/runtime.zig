@@ -20599,9 +20599,13 @@ pub const DataServer = struct {
             return;
         }
         if (self.quepaxa_shards) |host| switch (host.route(fence.route.group_id)) {
-            .mounted => |table_host| return table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation),
+            .mounted => |table_host| {
+                if ((req.sync_level == .full_index or req.sync_level == .enrichments) and
+                    try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null, .projection_owner)) return;
+                return table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
+            },
             .unavailable => {
-                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null)) return;
+                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null, .placement)) return;
                 return error.PreDispatchDecisionAdmissionUnavailable;
             },
             .raft => {},
@@ -20684,7 +20688,7 @@ pub const DataServer = struct {
             .mounted => |table_host| {
                 table_host.batchRoutedIdentity(alloc, fence, table_name, req, cancellation, identity) catch |err| switch (err) {
                     error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.PreDispatchDecisionAdmissionUnavailable => {
-                        if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity)) return;
+                        if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity, .placement)) return;
                         return err;
                     },
                     else => return err,
@@ -20692,13 +20696,13 @@ pub const DataServer = struct {
                 return;
             },
             .unavailable => {
-                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity)) return;
+                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity, .placement)) return;
                 return error.PreDispatchDecisionAdmissionUnavailable;
             },
             .raft => {},
         };
         if (identity.windowed_incarnation != null) {
-            if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity)) return;
+            if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity, .placement)) return;
             return error.StorageReadTemporarilyUnavailable;
         }
         return self.commitNativeReturnBatch(alloc, fence, table_name, req, cancellation, identity.id);
@@ -24560,6 +24564,7 @@ pub const DataServer = struct {
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
         identity: ?antfly.public_api.internal_batch_forwarding.RequestIdentity,
+        target: enum { placement, projection_owner },
     ) !bool {
         if (self.api_server_cfg.internal_service_secret == null or
             fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or
@@ -24594,6 +24599,28 @@ pub const DataServer = struct {
             .cancellation = &signal,
             .write_route_fence = fence,
         };
+        if (target == .projection_owner) {
+            const group = fence.route.group_id;
+            const preferred = dataProjectionWorkRoute(self, alloc, group, .{
+                .clock = .{ .deadline_ns = deadline, .io = clock.io },
+                .cancellation = signal.token(),
+            }) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => null,
+            };
+            var destination = preferred orelse return false;
+            defer destination.deinit(alloc);
+            if (destination != .remote) return false;
+            const remote = destination.remote;
+            const local = self.store_registration orelse return false;
+            if (local.node_id == remote.node_id) return false;
+            // A lost or ambiguous reply must never fall back to a second
+            // submission. The forwarding client separates that from refusal.
+            return self.forwardBatchToReplica(alloc, group, table_name, req, local.node_id, remote.node_id, remote.base_uri, deadline, route, false, identity) catch |err| switch (err) {
+                error.StorageReadTemporarilyUnavailable => false,
+                else => err,
+            };
+        }
         return self.forwardQuePaxaPlacementRequest(alloc, fence.route.group_id, table_name, req, cancellation, deadline, route, identity);
     }
 

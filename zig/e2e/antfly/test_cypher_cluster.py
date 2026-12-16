@@ -550,11 +550,19 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
     entered, released = threading.Event(), threading.Event()
     original_vector = embedder._vector_for_text
     marker = "beta cypher-failover-barrier"
+    replacement_vectors = {
+        "visibility replacement 0": [0.0, 0.0, 1.0],
+        "visibility replacement 1": [0.8, 0.0, 0.6],
+        "visibility replacement 2": [0.0, 0.8, 0.6],
+    }
 
     def vector(text):
         if marker in text:
             entered.set()
             assert released.wait(90), "embedding visibility barrier was not released"
+        for body, replacement in replacement_vectors.items():
+            if body in text:
+                return replacement
         return original_vector(text)
 
     embedder._vector_for_text = vector
@@ -576,9 +584,10 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         accepted=(200, 201, 202, 204),
         timeout=30,
         retry_aborted=False,
+        endpoint=None,
     ):
         request = urllib.request.Request(
-            base + "/db/v1" + path,
+            (endpoint or base) + "/db/v1" + path,
             data=None if body is None else json.dumps(body).encode(),
             headers={
                 "Authorization": authorization,
@@ -736,6 +745,60 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
             },
         )
         assert {row[0]["value"] for row in ranked["rows"]} == {"a", "c"}, ranked
+
+        # Check each replacement before dispatching the next. A committed
+        # pending receipt calls for read-only polling, with no mutation replay.
+        key = "visibility-ack"
+        for endpoint, body in zip(cluster.data_urls, replacement_vectors, strict=True):
+            receipt = call(
+                f"/tables/{table}/batch",
+                {
+                    "sync_level": "full_index",
+                    "inserts": {key: {"id": key, "body": body}},
+                },
+                accepted=(200, 202, 204),
+                retry_aborted=True,
+                endpoint=endpoint,
+            )
+            if receipt is not None:
+                assert receipt.get("status", "committed") in (
+                    "committed",
+                    "committed_pending",
+                ), receipt
+            document = call(
+                f"/tables/{table}/documents/{key}?consistency=read_index",
+                method="GET",
+                endpoint=endpoint,
+                accepted=(200,),
+            )
+            assert document["body"] == body, document
+
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    ranked = call(
+                        f"/graphs/{graph}/query",
+                        {
+                            "query": f"CALL antfly.search('{table}', {{query:$query,mode:'semantic',indexes:['semantic_idx'],limit:1}}) YIELD node RETURN node.id",
+                            "parameters": {"query": body},
+                        },
+                        accepted=(200, 503),
+                        timeout=5,
+                    )
+                except TimeoutError as error:
+                    assert time.monotonic() < deadline, (
+                        endpoint,
+                        body,
+                        receipt,
+                        cluster.debug_logs(),
+                    )
+                    ranked = {"timeout": str(error)}
+                if ranked.get("complete") and ranked.get("rows") == [
+                    [{"type": "string", "value": key}]
+                ]:
+                    break
+                assert time.monotonic() < deadline, (ranked, cluster.debug_logs())
+                time.sleep(0.2)
     finally:
         released.set()
         if crashed:
