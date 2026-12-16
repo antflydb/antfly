@@ -3016,33 +3016,15 @@ fn executeMultiTableCommitOnce(
     const special_routes = for (tables) |table| {
         if (table.dag_owners.len != 0 or table.trigger_receipts.len != 0 or table.sql_persistence != null or table.restore_staging_scope != null) break true;
     } else false;
-    const admitted = if (special_routes) special: {
-        participants = try buildParticipantTxns(alloc, catalog, tables, false);
-        const authority = table_catalog.decisionCatalog(catalog);
-        const budget = transactionRoutingBudget(authority);
-        var snapshot = try catalog.adminSnapshotWithBudget(catalog.budget(catalog.deadlineFrom(budget)));
-        defer catalog.freeAdminSnapshot(&snapshot);
-        const identity: RoutingIdentity = .{ .group_id = snapshot.status.metadata_group_id, .incarnation = snapshot.status.metadata_incarnation };
-        for (participants.items) |*participant| {
-            if (participant.route_fence) |fence| {
-                if (fence.metadata_group_id != identity.group_id or !std.meta.eql(fence.metadata_incarnation, identity.incarnation)) return error.CatalogGenerationChanged;
-            }
-            participant.decision_epoch = table_catalog.decisionEpochForAuthority(identity.group_id, identity.incarnation, participant.topology_epoch);
-        }
-        try validateParticipantEpochs(alloc, catalog, participants.items, identity, null);
-        break :special identity;
-    } else ordinary: {
+    const admitted = if (special_routes)
+        routeSpecialParticipants(alloc, catalog, tables, &participants) catch |err| return preDispatchRoutingError(err, options)
+    else ordinary: {
         var rejected_table: []const u8 = "";
         break :ordinary routeParticipants(alloc, catalog, tables, &participants, options.retain_terminal, if (worker.owned_prepare) |scope| scope.group else null, &rejected_table) catch |err| {
-            // Only this call site proves that BEGIN has not been dispatched.
+            // Route planning has not dispatched BEGIN.
             if (err == error.TopologyChanged and rejected_table.len != 0 and (!options.retain_terminal or options.fresh_retained_id))
                 return .{ .conflict = .{ .table_name = rejected_table, .key = "", .message = "topology changed", .phase = .begin, .retryable = true } };
-            if ((!options.retain_terminal or options.fresh_retained_id) and err == error.CatalogGenerationChanged) return error.PreDispatchCatalogGenerationChanged;
-            if (err == error.CatalogRouteFenceUnsupported or err == error.CatalogRoutingSnapshotTimeout or err == error.StorageReadTemporarilyUnavailable) {
-                if (!options.retain_terminal or options.fresh_retained_id) return error.PreDispatchDecisionAdmissionUnavailable;
-                return error.StorageReadTemporarilyUnavailable;
-            }
-            return err;
+            return preDispatchRoutingError(err, options);
         };
     };
     defer if (admitted) |stamp| alloc.free(stamp.enlisted);
@@ -3103,7 +3085,7 @@ fn executeMultiTableCommitOnce(
             // The completion coordinator reports uncertain mutation dispatch
             // as CommitDecisionUnknown. These errors come from qualifying
             // participants or reading the decision before it dispatches.
-            error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout => if (!options.retain_terminal or options.fresh_retained_id)
+            error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => if (!options.retain_terminal or options.fresh_retained_id)
                 return error.PreDispatchDecisionAdmissionUnavailable
             else
                 return err,
@@ -4242,6 +4224,39 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
     } else if (bound) {
         participant.route_fence = fence;
     }
+}
+
+fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror {
+    // A resumed stable ID may already have a decision despite this attempt
+    // stopping before dispatch.
+    const fresh = !options.retain_terminal or options.fresh_retained_id;
+    return switch (err) {
+        error.CatalogGenerationChanged => if (fresh) error.PreDispatchCatalogGenerationChanged else err,
+        error.CatalogRouteFenceUnsupported, error.CatalogRoutingSnapshotTimeout, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable,
+        else => err,
+    };
+}
+
+fn routeSpecialParticipants(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    tables: []const TableCommitRequest,
+    participants: *std.ArrayListUnmanaged(ParticipantTxn),
+) !RoutingIdentity {
+    participants.* = try buildParticipantTxns(alloc, catalog, tables, false);
+    const authority = table_catalog.decisionCatalog(catalog);
+    const budget = transactionRoutingBudget(authority);
+    var snapshot = try catalog.adminSnapshotWithBudget(catalog.budget(catalog.deadlineFrom(budget)));
+    defer catalog.freeAdminSnapshot(&snapshot);
+    const identity: RoutingIdentity = .{ .group_id = snapshot.status.metadata_group_id, .incarnation = snapshot.status.metadata_incarnation };
+    for (participants.items) |*participant| {
+        if (participant.route_fence) |fence| {
+            if (fence.metadata_group_id != identity.group_id or !std.meta.eql(fence.metadata_incarnation, identity.incarnation)) return error.CatalogGenerationChanged;
+        }
+        participant.decision_epoch = table_catalog.decisionEpochForAuthority(identity.group_id, identity.incarnation, participant.topology_epoch);
+    }
+    try validateParticipantEpochs(alloc, catalog, participants.items, identity, null);
+    return identity;
 }
 
 fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, participants: *std.ArrayListUnmanaged(ParticipantTxn), retain_terminal: bool, owned_group: ?u64, failure: ?*[]const u8) !?RoutingIdentity {
@@ -8337,6 +8352,8 @@ fn consumerTests() type {
         test "data raft ordered history distributed txn coordinator groups by range and commits all participants" {
             const FakeCatalog = struct {
                 var snapshots: usize = 0;
+                var initial_snapshot_failure: ?anyerror = null;
+
                 fn iface() table_catalog.CatalogSource {
                     return .{
                         .ptr = undefined,
@@ -8349,6 +8366,7 @@ fn consumerTests() type {
 
                 fn adminSnapshot(_: *anyopaque) !@import("../metadata/api.zig").AdminSnapshot {
                     snapshots += 1;
+                    if (initial_snapshot_failure) |err| return err;
                     const metadata_table_manager = @import("../metadata/table_manager.zig");
                     const raft_reconciler = @import("../raft/reconciler.zig");
                     const metadata_transition_state = @import("../metadata/transition_state.zig");
@@ -8909,6 +8927,22 @@ fn consumerTests() type {
                 }
             }
             try std.testing.expectEqual(before_timeout, recorder.begins.items.len);
+            {
+                defer FakeCatalog.initial_snapshot_failure = null;
+                const special: []const TableCommitRequest = &.{.{
+                    .table_name = "docs",
+                    .restore_staging_scope = @splat(4),
+                    .writes = &.{.{ .key = "doc:a", .value = "{}" }},
+                }};
+                for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable }) |failure| {
+                    FakeCatalog.initial_snapshot_failure = failure;
+                    for ([_]bool{ true, false }) |fresh| {
+                        const unavailable = executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), recorder.worker(), @splat(10), 70_000, 70_001, special, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
+                        try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, unavailable);
+                    }
+                }
+                try std.testing.expectEqual(before_timeout, recorder.begins.items.len);
+            }
             compact.initial_failure = null;
             compact.checks = 0;
             compact.recheck_failure = null;

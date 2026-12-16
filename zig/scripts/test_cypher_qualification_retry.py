@@ -220,6 +220,19 @@ class QualificationRetryTests(unittest.TestCase):
             retry_allowed(503, json.dumps(payload), path="/graphs/g/query")
         )
 
+    def test_batch_retry_requires_a_confirmed_abort(self):
+        payload = {"code": "transaction_precommit_aborted", "retryable": True}
+        for disposition in ("aborted", "committed", "unknown", None):
+            with self.subTest(disposition=disposition):
+                self.assertEqual(
+                    retry_allowed(
+                        503,
+                        json.dumps({**payload, "status": disposition}),
+                        path="/tables/docs/batch",
+                    ),
+                    disposition == "aborted",
+                )
+
     def test_only_opted_in_idle_sql_reads_restart(self):
         for status, code in ((503, "53300"), (409, "40001")):
             payload = {"code": code, "retryable": True, "transaction_status": "idle"}

@@ -104,8 +104,14 @@ def retry_allowed(status, content, *, path, body=None, read_only=False):
     if (
         status == 503
         and path.endswith("/batch")
-        and failure.get("code") == "transaction_precommit_read_unavailable"
         and failure.get("retryable") is True
+        and (
+            failure.get("code") == "transaction_precommit_read_unavailable"
+            or (
+                failure.get("code") == "transaction_precommit_aborted"
+                and failure.get("status") == "aborted"
+            )
+        )
     ):
         return True
     sql_path = path == "/sql" or (
