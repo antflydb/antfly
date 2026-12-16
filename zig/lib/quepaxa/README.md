@@ -55,6 +55,10 @@ with the same bits retain their receipts. Once the installed checkpoint
 covers both the decision and the expiry boundary, compaction can discard
 the nonce and command bytes. The authenticated record retains the issuing
 index and decision digest for prefix verification and voter catch-up.
+On a grouped-append WAL, a follower can persist a predecessor's decision
+and the next vote in one durability barrier when their windowed IDs differ.
+If both carry the same ID, the follower learns the predecessor before
+validating the next vote against its receipt.
 The mounted table write queue accepts an authenticated, incarnation-scoped
 windowed key and returns the durable result for the matching admitted batch.
 The internal `batch-windowed-v1` endpoint carries the group and incarnation

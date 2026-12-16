@@ -1507,6 +1507,83 @@ test "command backup preserves opaque, slot-bound and windowed decisions" {
     try std.testing.expectError(error.InvalidBackupCommand, qp.BackupCommand.next(&invalid));
 }
 
+test "a pipelined windowed vote shares durability and fences predecessor retries" {
+    const PipelinedWal = struct {
+        inner: TestWal,
+        pipelined_appends: usize = 0,
+        lose_reply: bool = false,
+
+        pub fn lastLsn(self: *@This()) u64 {
+            return self.inner.lastLsn();
+        }
+        pub fn readAt(self: *@This(), allocator: std.mem.Allocator, lsn: u64) @TypeOf(self.inner.readAt(allocator, lsn)) {
+            return self.inner.readAt(allocator, lsn);
+        }
+        pub fn appendAt(self: *@This(), lsn: u64, bytes: []const u8) !u64 {
+            return self.inner.appendAt(lsn, bytes);
+        }
+        pub fn append(self: *@This(), bytes: []const u8) !u64 {
+            return self.inner.append(bytes);
+        }
+        pub fn sync(self: *@This(), durable: bool) !void {
+            return self.inner.sync(durable);
+        }
+        pub fn appendSyncedTriple(self: *@This(), first: []const u8, second: []const u8, third: []const u8) !u64 {
+            const lsn = try self.inner.append(first);
+            _ = try self.inner.append(second);
+            _ = try self.inner.append(third);
+            try self.inner.sync(true);
+            self.pipelined_appends += 1;
+            if (self.lose_reply) return error.LostAcknowledgement;
+            return lsn;
+        }
+    };
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, PipelinedWal);
+    const config: Log.Config = .{ .node = 2, .group = 7, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true, .incarnation = @splat(21) };
+    var wal: PipelinedWal = .{ .inner = .{ .allocator = a } };
+    defer wal.inner.deinit();
+    const first = Log.windowedRequest(0, 11);
+    const first_value = Log.windowedDigest(first, "first command");
+    const second = Log.windowedRequest(1, 12);
+    const second_value = Log.windowedDigest(second, "second command");
+    {
+        var follower = try Log.create(a, &wal, config);
+        defer follower.deinit();
+        try follower.retain(first_value, first, "first command");
+        const vote: Log.Request = .{ .slot = try follower.slot(2), .step = 4, .proposal = .{ .value = second_value, .priority = 1, .author = 0 } };
+        wal.lose_reply = true;
+        try std.testing.expectError(error.LostAcknowledgement, follower.recordWithPredecessor(
+            1,
+            vote,
+            .{ .value = second_value, .request = second, .bytes = "second command" },
+            first_value,
+        ));
+        try std.testing.expectEqual(@as(usize, 1), wal.pipelined_appends);
+        try std.testing.expectError(error.RecoveryRequired, follower.readUpperBound());
+    }
+    wal.lose_reply = false;
+    {
+        var follower = try Log.recover(a, &wal, config);
+        defer follower.deinit();
+        try std.testing.expectEqual(Log.RequestReceipt{ .index = 1, .value = first_value }, (try follower.committedWindowedRequest(first)).?);
+        try std.testing.expectEqual(@as(?u256, second_value), try follower.recordedValue(try follower.slot(2)));
+        const duplicate = Log.windowedDigest(second, "different command");
+        const vote: Log.Request = .{ .slot = try follower.slot(3), .step = 4, .proposal = .{ .value = duplicate, .priority = 1, .author = 0 } };
+        try std.testing.expectError(error.RequestAlreadyCommitted, follower.recordWithPredecessor(
+            1,
+            vote,
+            .{ .value = duplicate, .request = second, .bytes = "different command" },
+            second_value,
+        ));
+        try std.testing.expectEqual(@as(usize, 1), wal.pipelined_appends);
+    }
+    var reopened = try Log.recover(a, &wal, config);
+    defer reopened.deinit();
+    try std.testing.expectEqual(Log.RequestReceipt{ .index = 2, .value = second_value }, (try reopened.committedWindowedRequest(second)).?);
+    try std.testing.expectEqual(null, try reopened.recordedValue(try reopened.slot(3)));
+}
+
 test "windowed receipt index preserves keys across growth and cold replay" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, TestWal);

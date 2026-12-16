@@ -1473,9 +1473,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         error.MissingPayload => return error.MissingPredecessorPayload,
                         else => return err,
                     };
-                    // A terminal decision seals the configuration. A vote
-                    // without content can still need a separate payload fetch.
-                    if (payload.identity == .control or payload.identity == .windowed or content == null or !@hasDecl(Wal, "appendSyncedTriple")) {
+                    // A terminal decision seals the configuration. A next
+                    // vote that carries the predecessor's windowed ID must
+                    // see its receipt before it can be checked for reuse.
+                    const shares_windowed_id = if (content) |incoming|
+                        payload.identity == .windowed and payload.identity.windowed == incoming.request
+                    else
+                        false;
+                    if (payload.identity == .control or shares_windowed_id or content == null or !@hasDecl(Wal, "appendSyncedTriple")) {
                         try self.learn(try self.slot(index), value);
                     } else {
                         pending_decision = .{ .index = index, .value = value, .request = payload.identity.request() };
