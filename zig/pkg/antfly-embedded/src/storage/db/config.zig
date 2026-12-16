@@ -318,6 +318,7 @@ pub const IndexBackendOptions = struct {
     /// requirement once, even if only one native sink is present.
     pub fn resolveProtection(self: *const IndexBackendOptions, mounted: IndexProtection) IndexProtection {
         if (mounted != .plaintext) return mounted;
+        if (lsm_backend_mod.Options.childrenRequireProtectedScratch(self)) return .scratch_only;
         const Sink = persistent_mod.NativeCatalogSink;
         // New native catalog sinks participate automatically.
         inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |field| {
@@ -847,6 +848,25 @@ test "index backend resolver forwards the native catalog sink override" {
             @field(input, field).?.scratch_policy = .plaintext;
             try std.testing.expect(input.resolveProtection(.plaintext) == .plaintext);
             try std.testing.expect(input.resolveProtection(.scratch_only) == .scratch_only);
+        }
+    }
+}
+
+test "index backend resolver inherits protected scratch from every child LSM" {
+    const io = std.testing.io;
+    var wal = lsm_backend_mod.WalProtection.initForStore(io, &@as([32]u8, @splat(9)), @splat(3));
+    defer wal.deinit();
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = std.testing.allocator, .io = io, .path = "unopened" };
+    inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |field| {
+        if (@FieldType(IndexBackendOptions, field) == lsm_backend_mod.Options) {
+            var input: IndexBackendOptions = .{};
+            try std.testing.expect(input.resolveProtection(.plaintext) == .plaintext);
+            @field(input, field).wal_protection = &wal;
+            try std.testing.expect(input.resolveProtection(.plaintext) == .scratch_only);
+            @field(input, field).wal_protection = null;
+            @field(input, field).directory_key = .{ .io = io, .provider = ring.provider(), .owner = "child" };
+            try std.testing.expect(input.resolveProtection(.plaintext) == .scratch_only);
+            try std.testing.expect(input.resolveProtection(.{ .directory = &wal }).directory == &wal);
         }
     }
 }

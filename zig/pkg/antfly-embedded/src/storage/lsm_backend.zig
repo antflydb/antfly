@@ -355,6 +355,20 @@ fn atomicMaxCounter(counter: *CounterU64, candidate: u64) void {
 }
 
 pub const Options = struct {
+    /// A staging run can contain data from any child store. Inspect the
+    /// options in place before opening the children, without resolving keys.
+    /// WAL-only owners require the same scratch isolation as managed roots.
+    pub fn childrenRequireProtectedScratch(parent: anytype) bool {
+        const Parent = @TypeOf(parent.*);
+        inline for (@typeInfo(Parent).@"struct".field_names) |field| {
+            if (@FieldType(Parent, field) == Options) {
+                const child = &@field(parent, field);
+                if (child.directory_key != null or child.wal_protection != null) return true;
+            }
+        }
+        return false;
+    }
+
     /// Backend-owned internal cleanup sink; reset on every open/init.
     unpublished_outputs: ?*output_cleanup.Queue = null,
     backend: backend_types.OpenOptions = .{},

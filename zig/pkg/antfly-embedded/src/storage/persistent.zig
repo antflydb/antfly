@@ -136,7 +136,15 @@ pub const PersistentIndexOptions = struct {
     /// file-backed artifacts). Borrowed: the caller (Lite's `Handle`) must
     /// outlive this index. See `privateScratchDirectory`.
     scratch_dir: ?[]const u8 = null,
+    /// A parent may strengthen scratch policy. Child LSM and catalog
+    /// protections remain mandatory even for direct PersistentIndex opens.
     scratch_requires_encryption: bool = false,
+
+    fn requiresProtectedScratch(self: *const PersistentIndexOptions) bool {
+        return self.scratch_requires_encryption or self.directory_text != null or
+            lsm_backend.Options.childrenRequireProtectedScratch(self) or
+            NativeCatalogSink.protectScratch(self.main_native_catalog_sink);
+    }
 
     pub fn resolvedWalBackend(self: PersistentIndexOptions) wal_mod.StorageBackend {
         return self.wal_backend orelse switch (self.main_backend) {
@@ -1959,8 +1967,7 @@ pub const PersistentIndex = struct {
             alloc.free(wal_entries);
         }
 
-        const protected_scratch = opts.scratch_requires_encryption or scopes != null or
-            NativeCatalogSink.protectScratch(opts.main_native_catalog_sink);
+        const protected_scratch = opts.requiresProtectedScratch();
         var pi = PersistentIndex{
             .storage_mu = storage_mu,
             .io = opts.io,
@@ -11511,6 +11518,30 @@ test "persistent index applies peer level-0, merge and rebuild deltas" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
     try std.testing.expectEqual(rebuilt_id, snapshot.segments[0].id);
     try std.testing.expectEqual(@as(u32, 1), snapshot.liveDocCount());
+}
+
+test "protected directory text scratch inherits either child LSM without an explicit flag" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var wal = lsm_backend.WalProtection.initForStore(io, &@as([32]u8, @splat(7)), @splat(2));
+    defer wal.deinit();
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = "unopened" };
+    inline for (.{ "main_lsm_options", "wal_lsm_options" }) |field| {
+        var path_buf: [256]u8 = undefined;
+        const path = persistTmpPath(&path_buf);
+        defer cleanupPersistDir(path);
+        var opts = PersistentIndexOptions{ .path = path, .io = io };
+        try std.testing.expect(!opts.requiresProtectedScratch());
+        @field(opts, field).directory_key = .{ .io = io, .provider = ring.provider(), .owner = "child" };
+        try std.testing.expect(opts.requiresProtectedScratch());
+        @field(opts, field).directory_key = null;
+        @field(opts, field).wal_protection = &wal;
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        try std.testing.expect(index.privateScratchDirectory("fallback") == null);
+        const scratch = index.authenticatedScratchDirectory("fallback");
+        try std.testing.expectEqualStrings(index.segment_files.?.root_dir, scratch.?);
+    }
 }
 
 test "protected directory text index publishes searchable ciphertext and checkpoints pinned bytes" {
