@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 
@@ -149,14 +150,60 @@ def verify_index(table, expected):
     return text[0]["text_active_segments"]
 
 
-def restore(root):
+def verify_restored(path, recovery, info):
+    import antfly_embedded as af
+
+    verification = {}
+    if searches := info.get("index_searches"):
+        verification["search"] = measure_index_reads(
+            path, info["rows"], searches, recovery
+        )
+        verification["peak_through_search_bytes"] = peak_rss_bytes()
+    with af.open_readonly(path, file_keyring=recovery) as db:
+        if searches:
+            verification["segments"] = [verify_index(db, info["rows"])]
+            for key, value in indexed_rows(info["rows"], info["value_bytes"]):
+                if db.lookup(key) != value:
+                    raise ValueError(f"restore mismatch at row {key}")
+        else:
+            with db.open_table("named") as named:
+                if "without_text" in info:
+                    verification["segments"] = [
+                        verify_index(
+                            table,
+                            None
+                            if info["without_text"]
+                            else (info["rows"] + 1 - parity) // 2,
+                        )
+                        for parity, table in enumerate((db, named))
+                    ]
+                for i in range(info["rows"]):
+                    table = named if i % 2 else db
+                    if table.lookup(str(i)) != document(i, info["value_bytes"]):
+                        raise ValueError(f"restore mismatch at row {i}")
+    return verification
+
+
+@contextmanager
+def restore_directory(root, destination):
+    if destination is None:
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            yield Path(tmp)
+    else:
+        # Never overwrite an earlier run. Keep even a failed trial confined
+        # to the new private directory for inspection.
+        destination.mkdir(mode=0o700)
+        yield destination
+
+
+def restore(root, destination=None, file_keyring=None):
     import antfly_embedded as af
 
     info = json.loads((root / "fixture.json").read_text())
     archive = root / "backup.afe"
-    recovery = root / "restore-key.json"
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        path = Path(tmp) / "target.aflite"
+    recovery = file_keyring or root / "restore-key.json"
+    with restore_directory(root, destination) as tmp:
+        path = tmp / "target.aflite"
         start = time.monotonic()
         with af.create(path, file_keyring=recovery) as db:
             ready = time.monotonic()
@@ -167,33 +214,7 @@ def restore(root):
             import_peak = peak_rss_bytes()
         closed = time.monotonic()
         peak = peak_rss_bytes()
-        verification = {}
-        if searches := info.get("index_searches"):
-            verification["search"] = measure_index_reads(
-                path, info["rows"], searches, recovery
-            )
-        with af.open_readonly(path, file_keyring=recovery) as db:
-            if searches:
-                verification["segments"] = [verify_index(db, info["rows"])]
-                for key, value in indexed_rows(info["rows"], info["value_bytes"]):
-                    if db.lookup(key) != value:
-                        raise ValueError(f"restore mismatch at row {key}")
-            else:
-                with db.open_table("named") as named:
-                    if "without_text" in info:
-                        verification["segments"] = [
-                            verify_index(
-                                table,
-                                None
-                                if info["without_text"]
-                                else (info["rows"] + 1 - parity) // 2,
-                            )
-                            for parity, table in enumerate((db, named))
-                        ]
-                    for i in range(info["rows"]):
-                        table = named if i % 2 else db
-                        if table.lookup(str(i)) != document(i, info["value_bytes"]):
-                            raise ValueError(f"restore mismatch at row {i}")
+        verification = verify_restored(path, recovery, info)
         print(
             json.dumps(
                 {
@@ -247,11 +268,17 @@ def parse_profile(stderr):
     return events
 
 
-def profiled_restore(root):
+def profiled_restore(root, destination=None, file_keyring=None):
     # Use a separate process so native diagnostics and RSS belong to one
     # restore. Its internal timer still excludes startup and verification.
+    command = [sys.executable, __file__, "restore", str(root)]
+    if destination is not None:
+        command.extend(["--destination-dir", str(destination)])
+    if file_keyring is not None:
+        command.extend(["--file-keyring", str(file_keyring)])
     result = subprocess.run(
-        [sys.executable, __file__, "restore", str(root)],
+        command,
+        check=False,
         capture_output=True,
         text=True,
         env={**os.environ, "ANTFLY_LITE_RESTORE_PROFILE": "1"},
@@ -283,17 +310,36 @@ def main():
         "--index-searches",
         type=int,
         default=0,
-        help="use the single-table base64 workload and verify this many named searches twice",
+        help="verify this many distinct single-table searches twice and report first and repeat pass latency and throughput",
     )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
     read = commands.add_parser("restore", help="measure one restore")
     read.add_argument("directory", type=Path)
     read.add_argument(
+        "--file-keyring",
+        type=Path,
+        help="use a separate destination keyring instead of the generated fixture key",
+    )
+    read.add_argument(
+        "--destination-dir",
+        type=Path,
+        help="create a new private staging directory and retain target.aflite there, including partial output on failure",
+    )
+    read.add_argument(
         "--profile",
         action="store_true",
         help="include native phase times, process memory and staged file sizes",
     )
+    reopen = commands.add_parser(
+        "reopen",
+        help="verify a restored database in a fresh process without the archive",
+    )
+    reopen.add_argument("database", type=Path)
+    reopen.add_argument(
+        "--fixture", required=True, type=Path, help="prepared fixture.json"
+    )
+    reopen.add_argument("--file-keyring", required=True, type=Path)
     args = parser.parse_args()
     if args.command == "prepare":
         if args.rows < 2 or args.value_bytes < 1:
@@ -312,10 +358,14 @@ def main():
             without_text=args.without_text,
             index_searches=args.index_searches,
         )
+    elif args.command == "reopen":
+        info = json.loads(args.fixture.read_text())
+        result = verify_restored(args.database, args.file_keyring, info)
+        print(json.dumps({**result, "peak_rss_bytes": peak_rss_bytes()}))
     elif args.profile:
-        profiled_restore(args.directory)
+        profiled_restore(args.directory, args.destination_dir, args.file_keyring)
     else:
-        restore(args.directory)
+        restore(args.directory, args.destination_dir, args.file_keyring)
 
 
 if __name__ == "__main__":

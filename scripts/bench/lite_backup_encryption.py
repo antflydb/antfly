@@ -30,7 +30,6 @@ import tempfile
 import time
 from pathlib import Path
 
-
 DEFAULT_TEXT_INDEX = "full_text_index_v0"
 
 
@@ -89,28 +88,61 @@ def verified_text_count(status, rows):
     return index["doc_count"]
 
 
+MAX_LATENCY_SAMPLES = 4096
+
+
+def measure_search_pass(db, probes):
+    """Time search calls, including decoding. Batch throughput includes validation."""
+    count = len(probes)
+    if not count:
+        raise ValueError("at least one index probe is required")
+    # Select the same positions on both passes without reducing result checks.
+    positions = None
+    if count > MAX_LATENCY_SAMPLES:
+        positions = set(random.Random(2011).sample(range(count), MAX_LATENCY_SAMPLES))
+    samples = []
+    started = time.monotonic_ns()
+    for position, index in enumerate(probes):
+        request = {
+            "full_text_index": DEFAULT_TEXT_INDEX,
+            "full_text_search": {"match": index_term(index), "field": "term"},
+            "limit": 2,
+        }
+        before = time.monotonic_ns()
+        result = db.search(request)
+        elapsed = time.monotonic_ns() - before
+        if position == 0:
+            first_ns = elapsed
+        if positions is None or position in positions:
+            samples.append(elapsed)
+        hits = result["responses"][0]["hits"]["hits"]
+        ids = [hit["_id"] for hit in hits]
+        if ids != [str(index)]:
+            raise ValueError(
+                f"{DEFAULT_TEXT_INDEX} returned {ids} for document {index}"
+            )
+        del hits, result
+    seconds = (time.monotonic_ns() - started) / 1e9
+    samples.sort()
+
+    def percentile(p):
+        # Nearest rank, also well-defined for a single search.
+        return samples[(p * len(samples) - 1) // 100] / 1e6
+
+    return seconds, {
+        "queries_per_second": count / seconds if seconds else None,
+        "first_query_ms": first_ns / 1e6,
+        "latency_samples": len(samples),
+        "p50_ms": percentile(50),
+        "p95_ms": percentile(95),
+        "p99_ms": percentile(99),
+    }
+
+
 def measure_index_reads(database, rows, searches, keyring=None):
     import antfly_embedded as af
 
     probes = random.Random(2008).sample(range(rows), searches)
-
-    def search_batch(db):
-        started = time.monotonic()
-        for index in probes:
-            result = db.search(
-                {
-                    "full_text_index": DEFAULT_TEXT_INDEX,
-                    "full_text_search": {"match": index_term(index), "field": "term"},
-                    "limit": 2,
-                }
-            )
-            hits = result["responses"][0]["hits"]["hits"]
-            ids = [hit["_id"] for hit in hits]
-            if ids != [str(index)]:
-                raise ValueError(
-                    f"{DEFAULT_TEXT_INDEX} returned {ids} for document {index}"
-                )
-        return time.monotonic() - started
 
     started = time.monotonic()
     with af.open(
@@ -120,13 +152,15 @@ def measure_index_reads(database, rows, searches, keyring=None):
         file_keyring=keyring,
     ) as db:
         open_seconds = time.monotonic() - started
-        first_batch_seconds = search_batch(db)
-        repeat_batch_seconds = search_batch(db)
+        first_batch_seconds, first = measure_search_pass(db, probes)
+        repeat_batch_seconds, repeat = measure_search_pass(db, probes)
     return {
         "queries_per_batch": searches,
         "open_seconds": open_seconds,
         "first_batch_seconds": first_batch_seconds,
         "repeat_batch_seconds": repeat_batch_seconds,
+        "first_pass": first,
+        "repeat_pass": repeat,
     }
 
 
@@ -361,6 +395,7 @@ def benchmark(args, root):
         for credentials in ([], source_credentials):
             probe = subprocess.run(
                 [*cli, *credentials, "lookup", database, "--key", "0", "--readonly"],
+                check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

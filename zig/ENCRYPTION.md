@@ -37,6 +37,13 @@ stores and restart positions, including voters still awaiting recovery. Progress
 always withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
 
+For local Lite snapshots and portable archives, the
+[local restore drill](../docs/reference/s3-storage.md#verifying-retained-backup-recovery)
+generates per-copy fleet receipts after a cold read. Local, S3 and GCS
+archives use the same [recovery checks](../scripts/recovery/drills.py).
+The verifier still requires a separate restore for each retained native
+repository or native primary archive.
+
 For a machine-readable inventory, pass `--dependency-manifest` to the
 [fleet verifier](../scripts/verify_key_retirement_evidence.py) with a
 version 3 or newer plan. The [manifest contract](../docs/reference/s3-storage.md#fleet-dependency-manifest)
@@ -1082,6 +1089,45 @@ python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
   --encrypted-source --rows 1024 --value-bytes 32768
 python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE"
 ```
+
+### Index queries after an encrypted volume remount
+
+The [two-volume trial](../scripts/bench/test_embedded_volume_recovery.py)
+uses disposable encrypted APFS or LUKS2 storage. It writes a synthetic
+encrypted Lite source and exports an authenticated archive. After closing
+the source and removing its key, the test remounts the backup volume and
+checks the archive digest. Each restore uses a fresh destination key on
+the separate data volume. With backup storage offline, the test remounts
+the data volume, rejects missing and incorrect keys and starts a new
+process to verify every row, the text index and two passes of the same
+searches. It checks for a known plaintext search term in both files.
+The test uses temporary keys and deletes both volumes on success.
+
+From the repository root, use a Python environment with pytest and the
+embedded SDK dependencies. Build the stripped ReleaseFast library above
+first. Set `ANTFLY_LIBRARY` to its absolute path.
+
+```sh
+PYTHONPATH=py/packages/embedded/src ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+  ANTFLY_RESTORE_ROWS=32768 ANTFLY_RESTORE_TRIALS=3 \
+  python3 -m pytest -s -q scripts/bench/test_embedded_volume_recovery.py
+```
+
+The `restore` report measures create, import and close through publication.
+The `remounted` report measures a separate reader. Its
+`peak_through_search_bytes` includes opening the file and both query passes
+before the full row comparison. Query throughput includes checking each
+returned ID. Latency includes the SDK call and response decoding, with up
+to 4,096 deterministic samples per pass and nearest-rank percentiles.
+Every requested result is checked even when the timing sample is smaller.
+The first pass runs after a fresh open. Filesystem caches may still be warm.
+
+For a retained test fixture, use `restore --destination-dir` to place the
+database and staging files in a new private directory. The directory
+remains available for inspection on failure. Pass `--file-keyring` to
+override the generated destination key. The `reopen` command requires just
+the restored database, `--file-keyring` and the original `--fixture`
+metadata file.
 
 ### Native Lite writer recovery
 

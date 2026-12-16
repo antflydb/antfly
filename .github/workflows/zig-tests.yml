@@ -414,6 +414,14 @@ jobs:
             scripts/test_kind_recovery.py \
             scripts/verify_artifact_recovery.py \
             scripts/test_verify_artifact_recovery.py \
+            scripts/verify_local_backup_recovery.py \
+            scripts/test_verify_local_backup_recovery.py \
+            scripts/bench/embedded_archive_restore.py \
+            scripts/bench/lite_backup_encryption.py \
+            scripts/bench/test_lite_backup_encryption.py \
+            scripts/bench/test_embedded_archive_restore.py \
+            scripts/bench/test_embedded_volume_recovery.py \
+            scripts/bench/directory_primary_encryption.py \
             scripts/test_key_dependency.py \
             scripts/verify_retained_backup_keys.py \
             scripts/test_verify_retained_backup_keys.py \
@@ -2288,6 +2296,10 @@ jobs:
           ANTFLY_REQUIRE_KEY_DESCRIPTORS: '1'
         run: >-
           uv run --no-project --with pytest python -m pytest -q
+          scripts/test_verify_local_backup_recovery.py
+          scripts/bench/test_lite_backup_encryption.py
+          scripts/bench/test_embedded_archive_restore.py
+          scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py
           scripts/test_kind_recovery.py
           scripts/test_verify_artifact_recovery.py
