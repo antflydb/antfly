@@ -286,6 +286,11 @@ pub const SegmentShared = struct {
     // retain it under the deletion lease. The next mutation detaches the
     // cache reference without waiting for those statements to finish.
     statement_visibility: std.atomic.Value(?*SegmentShared) = .init(null),
+    // A cached mask borrows the physical data through its statement's
+    // inventory. Independent users of the entry (a composed index or a
+    // query-bound reader) must separately retain that data. Holding such
+    // a reference on the cache itself would create an ownership cycle.
+    visibility_source: ?struct { cell: *SegmentShared, id: u64 } = null,
 
     /// Lazily populated physical column summaries plus an atomically
     /// maintained count of missing values that still belong to live
@@ -328,13 +333,17 @@ pub const SegmentShared = struct {
         if (self.statement_visibility.swap(null, .acq_rel)) |cell| cell.releaseVisibility();
     }
 
-    fn retainVisibility(self: *SegmentShared, data: SegmentData) !*SegmentShared {
-        self.lockDeletionShared();
+    fn retainVisibility(self: *SegmentShared, data: SegmentData, id: u64, control: query_mod.ExecutionControl) !*SegmentShared {
+        try self.lockDeletionSharedWithControl(control);
         defer self.unlockDeletionShared();
         const cell = self.statement_visibility.load(.acquire) orelse blk: {
             const a = self.allocator;
             const candidate = try a.create(SegmentShared);
             SegmentEntry.initShared(a, candidate, data, &.{});
+            // Predicate cache keys must describe the exact observed mask.
+            // The candidate is private until the release CAS below.
+            candidate.deletion_revision.raw = self.deletionRevision();
+            candidate.visibility_source = self.visibility_source orelse .{ .cell = self, .id = id };
             errdefer SegmentEntry.destroyShared(a, candidate);
             if (self.deleted) |*mask| {
                 candidate.deleted = try mask.clone(a);
@@ -342,6 +351,7 @@ pub const SegmentShared = struct {
                 // writer lease. Derive the exact count from the same mask.
                 candidate.deleted_count.store(@intCast(mask.cardinality()), .monotonic);
             }
+            try control.check();
             if (self.statement_visibility.cmpxchgStrong(null, candidate, .acq_rel, .acquire)) |winner| {
                 SegmentEntry.destroyShared(a, candidate);
                 break :blk winner.?;
@@ -751,18 +761,18 @@ pub const SegmentEntry = struct {
     }
 
     pub fn noteAccess(self: *const SegmentEntry) void {
-        if (self.data.isMapped()) self.shared.noteMappedAccess();
+        if (self.data.isMapped()) self.physicalShared().noteMappedAccess();
     }
 
     pub fn beginAccess(self: *const SegmentEntry) void {
         if (!self.data.isMapped()) return;
-        _ = self.shared.active_mapped_readers.fetchAdd(1, .acq_rel);
-        self.shared.noteMappedAccess();
+        _ = self.physicalShared().active_mapped_readers.fetchAdd(1, .acq_rel);
+        self.physicalShared().noteMappedAccess();
     }
 
     pub fn endAccess(self: *const SegmentEntry) void {
         if (!self.data.isMapped()) return;
-        _ = self.shared.active_mapped_readers.fetchSub(1, .acq_rel);
+        _ = self.physicalShared().active_mapped_readers.fetchSub(1, .acq_rel);
     }
 
     /// Composition shares physical immutable state, never another execution's
@@ -780,6 +790,8 @@ pub const SegmentEntry = struct {
     }
 
     fn retain(self: *const SegmentEntry) void {
+        if (self.shared.visibility_source) |source|
+            _ = @atomicRmw(u32, &source.cell.ref_count, .Add, 1, .monotonic);
         _ = @atomicRmw(u32, &self.shared.ref_count, .Add, 1, .monotonic);
     }
 
@@ -793,6 +805,14 @@ pub const SegmentEntry = struct {
             self.reader = base;
             self.query_base_reader = null;
             self.query_source = null;
+        }
+        if (self.shared.visibility_source) |source| {
+            var owner = self.*;
+            owner.shared = source.cell;
+            owner.id = source.id;
+            self.shared.releaseVisibility();
+            owner.releaseRef();
+            return;
         }
         if (@atomicRmw(u32, &self.shared.ref_count, .Sub, 1, .acq_rel) != 1) return;
         const alloc = self.shared.allocator;
@@ -819,7 +839,8 @@ pub const SegmentEntry = struct {
     /// The cell holding this segment's physical data: its own, or its
     /// owner's when this entry is a fork.
     pub fn physicalShared(self: *const SegmentEntry) *SegmentShared {
-        return if (self.shared.physical_parent) |owner| owner.shared else self.shared;
+        const base = if (self.shared.visibility_source) |source| source.cell else self.shared;
+        return if (base.physical_parent) |owner| owner.shared else base;
     }
 
     /// The owner entry forks of this segment reference, made once per
@@ -4638,6 +4659,11 @@ pub const IndexWriter = struct {
     /// transaction. Writers may mutate deletion cells even on retained
     /// segments. Keep the physical owner alive and isolate only visibility.
     pub fn acquireStatementSnapshot(self: *IndexWriter) !*IndexSnapshot {
+        return self.acquireStatementSnapshotControlled(.{});
+    }
+
+    pub fn acquireStatementSnapshotControlled(self: *IndexWriter, control: query_mod.ExecutionControl) !*IndexSnapshot {
+        try control.check();
         const old = self.acquireSnapshot();
         errdefer old.release();
         const a = self.alloc;
@@ -4646,9 +4672,10 @@ pub const IndexWriter = struct {
         var built: usize = 0;
         errdefer for (entries[0..built]) |seg| seg.shared.releaseVisibility();
         for (entries) |*entry| {
-            entry.shared = try entry.shared.retainVisibility(entry.data);
+            entry.shared = try entry.shared.retainVisibility(entry.data, entry.id, control);
             built += 1;
         }
+        try control.check();
         const empty = try IndexWriter.init(a);
         const view = empty.current;
         view.segments = entries;
@@ -4699,12 +4726,12 @@ pub const IndexWriter = struct {
             if (!seg.data.isMapped()) continue;
             const bytes: u64 = @intCast(seg.data.len());
             stats.virtual_mapped_bytes +|= bytes;
-            if (seg.shared.mapped_residency_state.load(.acquire) != mapped_residency_cold) {
+            if (seg.physicalShared().mapped_residency_state.load(.acquire) != mapped_residency_cold) {
                 stats.estimated_resident_bytes +|= bytes;
             } else {
                 stats.cold_mapped_bytes +|= bytes;
             }
-            const last_access_ns = seg.shared.last_mapped_access_ns.load(.acquire);
+            const last_access_ns = seg.physicalShared().last_mapped_access_ns.load(.acquire);
             if (last_access_ns != 0 and now_ns -| last_access_ns <= mapped_residency_recent_ns) {
                 stats.recently_touched_bytes +|= bytes;
             }
@@ -4737,7 +4764,7 @@ pub const IndexWriter = struct {
         defer self.mapped_residency_mu.unlock();
 
         const manager = self.resource_manager orelse return;
-        for (snap.segments) |segment| if (segment.data.isFileBacked()) segment.shared.observeResidency(manager);
+        for (snap.segments) |segment| if (segment.data.isFileBacked()) segment.physicalShared().observeResidency(manager);
 
         var decision = manager.pressureDecision(.full_text_segment_residency);
         if (decision.action != .shrink_cache or decision.pressure == .normal) return;
@@ -4755,9 +4782,9 @@ pub const IndexWriter = struct {
             var candidate_access_ns: u64 = std.math.maxInt(u64);
             for (snap.segments) |*seg| {
                 if (!seg.data.isMapped()) continue;
-                if (seg.shared.mapped_residency_state.load(.acquire) != mapped_residency_resident) continue;
-                if (seg.shared.active_mapped_readers.load(.acquire) != 0) continue;
-                const last_access_ns = seg.shared.last_mapped_access_ns.load(.acquire);
+                if (seg.physicalShared().mapped_residency_state.load(.acquire) != mapped_residency_resident) continue;
+                if (seg.physicalShared().active_mapped_readers.load(.acquire) != 0) continue;
+                const last_access_ns = seg.physicalShared().last_mapped_access_ns.load(.acquire);
                 if (last_access_ns != 0 and now_ns -| last_access_ns < min_age_ns) continue;
                 if (candidate == null or last_access_ns < candidate_access_ns) {
                     candidate = seg;
@@ -4765,7 +4792,7 @@ pub const IndexWriter = struct {
                 }
             }
             const coldest = candidate orelse break;
-            if (coldest.shared.mapped_residency_state.cmpxchgStrong(
+            if (coldest.physicalShared().mapped_residency_state.cmpxchgStrong(
                 mapped_residency_resident,
                 mapped_residency_evicting,
                 .acq_rel,
@@ -4773,15 +4800,15 @@ pub const IndexWriter = struct {
             ) != null) continue;
 
             coldest.data.madviseDiscardCleanPages();
-            if (coldest.shared.last_mapped_access_ns.load(.acquire) == candidate_access_ns) {
-                _ = coldest.shared.mapped_residency_state.cmpxchgStrong(
+            if (coldest.physicalShared().last_mapped_access_ns.load(.acquire) == candidate_access_ns) {
+                _ = coldest.physicalShared().mapped_residency_state.cmpxchgStrong(
                     mapped_residency_evicting,
                     mapped_residency_cold,
                     .acq_rel,
                     .acquire,
                 );
             } else {
-                _ = coldest.shared.mapped_residency_state.cmpxchgStrong(
+                _ = coldest.physicalShared().mapped_residency_state.cmpxchgStrong(
                     mapped_residency_evicting,
                     mapped_residency_resident,
                     .acq_rel,
@@ -4789,7 +4816,7 @@ pub const IndexWriter = struct {
                 );
             }
             self.mapped_residency_evictions +|= 1;
-            coldest.shared.observeResidency(manager);
+            coldest.physicalShared().observeResidency(manager);
             decision = manager.pressureDecision(.full_text_segment_residency);
         }
     }
@@ -5934,7 +5961,7 @@ test "resource-managed mapped residency evicts cold segments and preserves hot m
     // access completes, even under pressure.
     const old_segment = &writer.snapshot().segments[0];
     old_segment.beginAccess();
-    old_segment.shared.last_mapped_access_ns.store(1, .release);
+    old_segment.physicalShared().last_mapped_access_ns.store(1, .release);
     const aged_now_ns = @max(now_ns, mapped_residency_recent_ns + std.time.ns_per_s);
     writer.maintainMappedResidencyAt(writer.snapshot(), aged_now_ns);
     stats = writer.mappedResidencyStats();
@@ -6814,6 +6841,93 @@ test "index writer removeSegments frees staged segment lists when rebuild alloca
     failing.fail_index = std.math.maxInt(usize);
 
     try std.testing.expectEqual(@as(usize, 2), writer.snapshot().segments.len);
+}
+
+test "published text query pins physical mapping across composed statement retirement" {
+    const a = std.testing.allocator;
+    const bytes = try buildTestSegment(a, &.{.{ .terms = &.{.{ .term = "shared", .freq = 1, .norm = 8 }} }});
+    defer a.free(bytes);
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    var writer = try IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegmentWithIdData(1, try mapTestSegment(bytes));
+    writer.attachResourceManager(&manager);
+    {
+        var composed = try IndexWriter.init(a);
+        defer composed.deinit();
+        {
+            const view = try writer.acquireStatementSnapshot();
+            defer view.release();
+            const segment = &view.segments[0];
+            segment.beginAccess();
+            defer segment.endAccess();
+            const base = writer.snapshot().segments[0].shared;
+            try std.testing.expectEqual(@as(u32, 1), base.active_mapped_readers.load(.acquire));
+            try composed.shareImmutableSegments(&.{.{ .snapshot = view, .ordinal = 0, .target_id = 42 }});
+            composed.attachResourceManager(&manager);
+            try std.testing.expectEqual(@as(u64, bytes.len), manager.sliceStats(.full_text_segment_residency).used_bytes);
+        }
+        try writer.replaceSegments(&.{1}, 2, bytes);
+        try std.testing.expectEqual(@as(u64, bytes.len), manager.sliceStats(.full_text_segment_residency).used_bytes);
+        const result = try composed.snapshot().search(a, "body", &.{"shared"}, 10);
+        defer a.free(result.hits);
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    }
+    try std.testing.expectEqual(@as(u64, 0), manager.sliceStats(.full_text_segment_residency).used_bytes);
+}
+
+test "published text query pins immutable deletion revisions across replacement and interrupted capture" {
+    const a = std.testing.allocator;
+    var writer = try IndexWriter.init(a);
+    defer writer.deinit();
+    const first = try buildTestSegmentWithIds(a, &.{
+        .{ .id = "a", .terms = &.{.{ .term = "hello", .freq = 1, .norm = 10 }} },
+        .{ .id = "b", .terms = &.{.{ .term = "hello", .freq = 1, .norm = 10 }} },
+    });
+    defer a.free(first);
+    const second = try buildTestSegmentWithIds(a, &.{
+        .{ .id = "c", .terms = &.{.{ .term = "hello", .freq = 1, .norm = 10 }} },
+    });
+    defer a.free(second);
+    try writer.addSegment(first);
+    try writer.addSegment(second);
+    try std.testing.expect(try writer.deleteById("a"));
+
+    const held = try writer.acquireStatementSnapshot();
+    defer held.release();
+    const entries = writer.snapshot().segments;
+    const mask = held.segments[0].shared;
+    try std.testing.expect(mask.deletionRevision() != 0);
+    try std.testing.expectEqual(entries[0].shared.deletionRevision(), mask.deletionRevision());
+    {
+        const sibling = try writer.acquireStatementSnapshot();
+        defer sibling.release();
+        try std.testing.expect(sibling.segments[0].shared == mask);
+    }
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, writer.acquireStatementSnapshotControlled(.{ .cancellation = CancellationToken.fromAtomic(&cancelled) }));
+    {
+        // Stop on the second mask after retaining the first one.
+        entries[1].shared.lockDeletionExclusive();
+        defer entries[1].shared.unlockDeletionExclusive();
+        const refs = @atomicLoad(u32, &mask.ref_count, .acquire);
+        try std.testing.expectError(error.Timeout, writer.acquireStatementSnapshotControlled(.{
+            .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_ms,
+        }));
+        try std.testing.expectEqual(refs, @atomicLoad(u32, &mask.ref_count, .acquire));
+    }
+    try std.testing.expect(try writer.deleteById("b"));
+    const current = try writer.acquireStatementSnapshot();
+    defer current.release();
+    try std.testing.expect(current.segments[0].shared != mask);
+    try std.testing.expect(current.segments[0].shared.deletionRevision() > mask.deletionRevision());
+
+    try writer.replaceSegments(&.{ entries[0].id, entries[1].id }, entries[1].id + 1, second);
+    for ([_]*IndexSnapshot{ held, current, writer.snapshot() }, [_]usize{ 2, 1, 1 }) |snapshot, expected| {
+        const result = try snapshot.search(a, "body", &.{"hello"}, 10);
+        defer a.free(result.hits);
+        try std.testing.expectEqual(expected, result.hits.len);
+    }
 }
 
 test "held snapshot pins exactly the retired segments it references" {
