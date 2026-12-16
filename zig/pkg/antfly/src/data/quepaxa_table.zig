@@ -2495,11 +2495,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try self.submitQueuedRows(a, table, waiter.work);
             }
             if (req.sync_level == .propose or req.sync_level == .write) return;
+            // The mutation is already durable. Honor the routed deadline
+            // while waiting for its projection so a forwarding peer can
+            // return the committed-pending outcome before the transport ends.
+            const visibility: VisibilityWait = .{
+                .clock = if (fence.admission_deadline_ns != null) clock else .{},
+                .cancellation = cancellation,
+            };
             if (comptime linked_storage) {
                 const owner = self.apply.kernel_owner_source orelse return error.RaftBatchWriteOutcomeUnknown;
-                owner.waitForCurrentSyncGroupLocalWithCancellation(group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
+                owner.waitForCurrentSyncGroupLocalWithCancellation(group, table, req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
                 source.publishStorageOwnerRuntimeStatusChange(a, group, table);
-            } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
+            } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
         }
 
         fn submitHistoryControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: HistoryCommand, receipt: *?types.OrderedApplyReceipt) anyerror!void {
@@ -4003,12 +4010,33 @@ const ConsensusWait = struct {
     }
 };
 
-fn visibilityError(err: anyerror) anyerror {
-    return switch (err) {
-        error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.EnrichmentWorkerFailed => err,
-        else => error.RaftBatchWriteOutcomeUnknown,
-    };
-}
+const VisibilityWait = struct {
+    clock: catalog.RoutingBudget,
+    cancellation: types.CancellationToken,
+
+    fn token(self: *const VisibilityWait) types.CancellationToken {
+        return .{ .ptr = self, .is_cancelled_fn = isCancelled };
+    }
+
+    fn isCancelled(ptr: *const anyopaque) bool {
+        const self: *const VisibilityWait = @ptrCast(@alignCast(ptr));
+        return self.cancellation.isCancelled() or self.clock.cancellation.isCancelled() or self.expired();
+    }
+
+    fn expired(self: VisibilityWait) bool {
+        const deadline = self.clock.deadline_ns orelse return false;
+        return self.clock.nowNs() >= deadline;
+    }
+
+    fn classify(self: VisibilityWait, err: anyerror) anyerror {
+        return switch (err) {
+            error.Canceled, error.Cancelled, error.EnrichmentWaitCanceled => if (self.expired()) error.EnrichmentWaitTimeout else error.EnrichmentWaitCanceled,
+            error.Timeout => error.EnrichmentWaitTimeout,
+            error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.EnrichmentWorkerFailed => err,
+            else => error.RaftBatchWriteOutcomeUnknown,
+        };
+    }
+};
 
 fn checkActive(source: *writes.ProvisionedTableWriteSource, fence: metadata.CatalogRouteFence, cancellation: types.CancellationToken, deadline: u64) !void {
     try cancellation.check();
