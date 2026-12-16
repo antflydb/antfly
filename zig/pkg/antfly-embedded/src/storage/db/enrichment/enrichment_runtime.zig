@@ -27123,6 +27123,11 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
         if (pdf_prefetch_future) |*future| {
             if (pdf_prefetch_io) |io| future.await(io);
         }
+        // The shared session outlives this batch and its stack-owned cancellation flag.
+        if (pdf_window_preparer) |*preparer| {
+            const coordinator = preparer.coordinator;
+            coordinator.session.setCancellationProbe(coordinator.deadline.probe());
+        }
         if (pdf_prefetch_job.window) |*window| window.deinit();
         const content_alloc = if (pdf_render_window) |*window| window.allocator() else working_alloc;
         clearRuntimeGeneratedTextBatchParts(content_alloc, &parts_values);
@@ -28944,6 +28949,44 @@ fn runtimeGeneratedTextKind(config: document_extraction_mod.Config, route_type: 
     return null;
 }
 
+fn resumableOcrPage(a: Allocator, page: document_extraction_mod.Unit) !bool {
+    if (!page.ocr_attempted or page.ocr_failure_stage != null or page.ocr_failure_retryable != null) return false;
+    const status = page.extraction_status orelse return false;
+    if (!page.ocr_used) {
+        const blank = std.mem.trim(u8, page.text, &std.ascii.whitespace).len == 0;
+        return std.mem.eql(u8, status, if (blank) "completed_no_text" else "completed_embedded_preferred");
+    }
+    if (!std.mem.eql(u8, status, "completed")) return false;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    return !try @import("antfly_documents").tabular.unresolvedOcr(scratch.allocator(), page.text);
+}
+
+test "OCR resume retains successful blank and embedded pages but rejects inconsistent outcomes" {
+    const a = std.testing.allocator;
+    var page = document_extraction_mod.Unit{
+        .unit_id = &.{},
+        .unit_type = &.{},
+        .method = &.{},
+        .text = &.{},
+        .ocr_attempted = true,
+        .extraction_status = @constCast("completed_no_text"),
+    };
+    try std.testing.expect(try resumableOcrPage(a, page));
+    page.text = @constCast("native");
+    try std.testing.expect(!try resumableOcrPage(a, page));
+    page.extraction_status = @constCast("completed_embedded_preferred");
+    try std.testing.expect(try resumableOcrPage(a, page));
+    page.ocr_failure_stage = @constCast("reader");
+    try std.testing.expect(!try resumableOcrPage(a, page));
+    page.ocr_failure_stage = null;
+    page.ocr_used = true;
+    page.extraction_status = @constCast("completed");
+    try std.testing.expect(try resumableOcrPage(a, page));
+    page.text = @constCast("<table>");
+    try std.testing.expect(!try resumableOcrPage(a, page));
+}
+
 const RuntimeDocumentExtractionCollectContext = struct {
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
     runtime: *EnrichmentRuntime,
@@ -29047,12 +29090,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
             else => return false,
         };
         defer saved.deinit();
-        const page = saved.unit;
-        if (page.page_number != number or !page.ocr_attempted or !page.ocr_used or page.ocr_failure_stage != null or
-            !std.mem.eql(u8, page.extraction_status orelse "", "completed")) return false;
-        var scratch = std.heap.ArenaAllocator.init(a);
-        defer scratch.deinit();
-        if (try @import("antfly_documents").tabular.unresolvedOcr(scratch.allocator(), page.text)) return false;
+        if (saved.unit.page_number != number or !try resumableOcrPage(a, saved.unit)) return false;
         try self.acceptUnit(&saved.unit, null);
         return true;
     }

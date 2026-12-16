@@ -31,7 +31,7 @@ fn ocrConfig(root: *Value) ?*Value {
 /// execution-only updates must never reinterpret a stored recipe.
 pub fn newProducer(a: std.mem.Allocator, raw: []const u8) !?[]u8 {
     if (std.mem.indexOf(u8, raw, "\"ocr\"") == null) return null;
-    var parsed = try std.json.parseFromSlice(Value, a, raw, .{});
+    var parsed = try std.json.parseFromSlice(Value, a, raw, .{ .parse_numbers = false });
     defer parsed.deinit();
     const ocr = ocrConfig(&parsed.value) orelse return null;
     const scratch = parsed.arena.allocator();
@@ -74,10 +74,11 @@ pub fn describe(arena: std.mem.Allocator, raw: []const u8) !?Value {
 test "adaptive OCR is persisted on creation only and diagnostics omit private fields" {
     const a = std.testing.allocator;
     const raw =
-        \\{"type":"document_extraction","config":{"ocr":{"reader":{"model":"private","api_key":"private"},"render":{"dpi":150}}}}
+        \\{"type":"document_extraction","config":{"ocr":{"reader":{"model":"private","api_key":"private","parameter":9007199254740993.01},"render":{"dpi":150}}}}
     ;
     const normalized = (try newProducer(a, raw)).?;
     defer a.free(normalized);
+    try std.testing.expect(std.mem.indexOf(u8, normalized, "9007199254740993.01") != null);
     try std.testing.expect(try newProducer(a, normalized) == null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
