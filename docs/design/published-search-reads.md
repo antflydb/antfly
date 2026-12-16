@@ -10,7 +10,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Union primary text matches with one dense window on Lite and LSM. Deduplicate overlaps and preserve filters and freshness through replay lag.
 - [ ] Check hybrid bucket scores and index replacement during reduction.
 - [x] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
-- [ ] Cover multiple vector lists, multiple text indexes, grouped members, background statistics and joins with compatible readers.
+- [x] Reduce grouped scalar assets and passages by source parent. Check projected labels across replacement and paused replay.
+- [ ] Cover multiple vector lists, multiple text indexes, unit grouping, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [ ] Verify candidate limits, allocation failures and cleanup of partially built results. Extend count-only coverage to vector and hybrid requests.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
@@ -121,7 +122,7 @@ At 074e2ac2f1 and b7e5ea0810, an explicit published request with a terms aggrega
 
 For a supported primary text statement, ranking and aggregation share the same pinned index reader, document transaction, schema, analyzer and filter bindings. The storage owner reduces an already complete set of full rows directly. When the page is full, projected or incomplete, the owner uses the same text executor to collect full matching rows within the existing aggregation candidate budget. It checks completeness before reduction and preserves the original ranked page. An exact total from the expanded scan supersedes a page-local count. These scans can still materialize all matching rows up to the budget. Retained byte accounting and streaming reduction remain open.
 
-The local response metadata takes ownership of completed buckets and nested labels. A failed or unused result releases them itself. The Lite envelope can identify a primary hit as a member or a parent. Grouped derived members, background statistics, joins, multiple vector windows and distributed merging still need distinct proofs. The legacy query lease remains available for unsupported implicit requests.
+The local response metadata takes ownership of completed buckets and nested labels. A failed or unused result releases them itself. The Lite envelope can identify a primary hit as a member or a parent. Unit-level grouping, background statistics, joins, multiple vector windows and distributed merging still need distinct proofs. The legacy query lease remains available for unsupported implicit requests.
 
 The two embedded cases use a one-hit projected page, two matching keys and an excluded third key. A writer replaces a value after ranking while the old reader is paused. The old terms bucket has count 2 and sum 5. The next statement observes sum 9. Both branches passed all 27 focused tests and 50 further iterations per engine with no reported leaks. The `antfly-api-aggregation-test` suite also passed on both branches. Its bound local API case checks one encoded hit, a two-row sum and consistency metadata for implicit and explicit published requests. The separate C API entry points still need runtime verification.
 
@@ -254,6 +255,25 @@ The statement fixture runs the embedded DB and threaded replay worker against th
 The separate published-reader fixture measures a prebound executor, a new reader per query and a concurrent writer. The writer makes 128 primary updates with a replay boundary every eight updates. It changes a stored value outside the indexed term. A reader remains pinned during this run. The earlier replacement case deletes a posting between ranking and hydration. Each sample checks the hydrated value against its pinned revision. The peak charge is a pool counter. These timings are neither baseline server measurements nor disk or RSS measurements.
 
 Production qualification must compare the same optimized build and corpus with the existing server path. Record throughput, p99, replay debt and convergence time, pinned bytes, RSS, disk usage and compaction backlog. Include cancellation, slow readers, source revocation, hybrid replacement and shard failure during acquisition. Confirm release of all previously acquired participants on failure.
+
+## Admission and execution timing
+
+The diagnostics at `ab4c3662c3` and `ee6817cef3` report independently sorted p99 values for request setup, apply admission wait, retirement checks, capture, ranking and cleanup. The earlier `p99_stages_us` tuple decomposes only the query at the total latency percentile. Neither adding percentiles nor using that one sample gives a population breakdown.
+
+Debug smoke run with `-Dstrip=true -j2`, background merging and a 200 batch/s cap. Each cell is queries per second, p99 milliseconds, actual writer batches per second, and mismatches across 4,096 queries. Other builds competed for CPU. These numbers identify areas to retest under controlled load. They cannot establish release performance.
+
+| Branch | Primary | Workload | Locked | Native |
+| --- | --- | --- | --- | --- |
+| main | LSM | read only | 5746 / 0.569 / 0 / 0 | 5618 / 0.602 / 0 / 0 |
+| main | LSM | mixed | 2836 / 3.302 / 184 / 3288 | 2939 / 1.918 / 185 / 0 |
+| main | Lite | read only | 3385 / 1.257 / 0 / 0 | 4190 / 0.629 / 0 / 0 |
+| main | Lite | mixed | 1223 / 8.779 / 86 / 3162 | 1364 / 3.708 / 81 / 0 |
+| v0.3.x | LSM | read only | 5528 / 0.518 / 0 / 0 | 3777 / 0.607 / 0 / 0 |
+| v0.3.x | LSM | mixed | 1911 / 7.526 / 165 / 3603 | 1407 / 4.090 / 161 / 0 |
+| v0.3.x | Lite | read only | 2905 / 0.704 / 0 / 0 | 3334 / 0.452 / 0 / 0 |
+| v0.3.x | Lite | mixed | 1576 / 10.449 / 115 / 3676 | 1179 / 12.623 / 122 / 0 |
+
+The v0.3.x Lite mixed reader spent 10.303 ms at the p99 of apply admission wait. The same run measured 0.166 ms for capture and 0.903 ms for ranking at their respective p99s. Investigate the admission delay before treating throughput or tail latency as qualified.
 
 ## Statement measurements with background text merging
 
