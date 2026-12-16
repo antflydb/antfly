@@ -32827,10 +32827,13 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("alpha", parsed_lookup.value.title);
             try std.testing.expectEqualStrings("hello world", parsed_lookup.value.body);
 
-            var response = (try source.source().query(alloc, "docs", .{
+            const query: db_mod.types.SearchRequest = .{
                 .query = .{ .match = .{ .field = "body", .text = "hello" } },
                 .limit = 5,
-            }, .read_index)).?;
+            };
+            try std.testing.expectError(error.NotLeader, source.source().query(alloc, "docs", query, .read_index));
+            try std.testing.expectEqual(@as(usize, 1), reads.begins);
+            var response = (try source.source().query(alloc, "docs", query, .stale)).?;
             defer response.deinit(alloc);
             var parsed = try parseJsonTestBody(metadata_openapi.QueryResponses, alloc, response.json);
             defer parsed.deinit();
