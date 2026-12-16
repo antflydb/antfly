@@ -214,6 +214,36 @@ func projectedString(raw json.RawMessage, path string) string {
 func indexedPage(raw []byte, r SearchRequest, fields *DocumentFields, memberField string) (RankedPage, error) {
 	return viewerPage(context.Background(), raw, r, fields, memberField, nil)
 }
+
+// A proof keeps only the provider identities and revisions admitted for
+// this page. Recheck before release and after each blocking model call.
+type viewerProof struct {
+	check ViewerAuthorizer
+	items []ViewerItem
+}
+
+func (p RankedPage) verifyViewers(ctx context.Context) *SearchFailure {
+	for _, proof := range p.proofs {
+		if ctx.Err() != nil {
+			return &SearchFailure{Code: "timeout"}
+		}
+		allowed, err := proof.check(ctx, proof.items)
+		if ctx.Err() != nil {
+			return &SearchFailure{Code: "timeout"}
+		}
+		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
+			return &SearchFailure{Code: "throttled", RetryAfter: max(0, min(86400, failure.RetryAfter))}
+		}
+		if err != nil || len(allowed) != len(proof.items) {
+			return &SearchFailure{Code: "unavailable"}
+		}
+		if slices.Contains(allowed, false) {
+			return &SearchFailure{Code: "access_changed"}
+		}
+	}
+	return nil
+}
+
 func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *DocumentFields, memberField string, viewer ViewerAuthorizer) (RankedPage, error) {
 	if fields == nil {
 		fields = CanonicalDocumentFields()
@@ -276,6 +306,15 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 		}
 		if err != nil || len(allowed) != len(items) || ctx.Err() != nil {
 			return RankedPage{}, &SearchFailure{Code: "unavailable"}
+		}
+		var admitted []ViewerItem
+		for i, ok := range allowed {
+			if ok {
+				admitted = append(admitted, items[i])
+			}
+		}
+		if len(admitted) > 0 {
+			page.proofs = []viewerProof{{check: viewer, items: admitted}}
 		}
 		// Native totals include denied items. Never forward them.
 		page.Truncated = false

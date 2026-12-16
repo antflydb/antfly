@@ -249,11 +249,18 @@ func TestFederationMixedNativeAndLive(t *testing.T) {
 }
 
 func TestHybridSearch(t *testing.T) {
+	var revoked atomic.Bool
 	var calls atomic.Int32
 	view := func(id string) SearchTarget {
 		return fixtureTarget("repo", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
 			calls.Add(1)
-			return RankedPage{Hits: []management.RankedHit{{ItemId: id}, {ItemId: "both"}}}, nil
+			p := RankedPage{Hits: []management.RankedHit{{ItemId: id}, {ItemId: "both"}}}
+			if id == "indexed" {
+				p.proofs = []viewerProof{{items: []ViewerItem{{FileID: id}}, check: func(context.Context, []ViewerItem) ([]bool, error) {
+					return []bool{!revoked.Load()}, nil
+				}}}
+			}
+			return p, nil
 		}))
 	}
 	a, b := view("indexed"), view("live")
@@ -279,6 +286,11 @@ func TestHybridSearch(t *testing.T) {
 	require.True(t, r.Truncated)
 	require.Equal(t, "both", r.Hits[0].ItemId)
 	require.Equal(t, int32(2), calls.Load())
+	revoked.Store(true)
+	r, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Empty(t, r.Hits)
+	require.Equal(t, "access_changed", r.Outcomes[0].Status)
 }
 
 func TestProjectedRankedEvidence(t *testing.T) {
@@ -612,24 +624,7 @@ func TestGrepafDistributedPublishedRead(t *testing.T) {
 		}
 		return []SearchTarget{target}, nil
 	}}}
-	handler := http.StripPrefix("/sources/v1", management.Handler(backend))
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+svc.token {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		handler.ServeHTTP(w, r)
-	}))
-	defer server.Close()
-	run := func(machine bool) ([]byte, error) {
-		args := []string{"--source", "drive", "--search", "protocol"}
-		if machine {
-			args = append(args, "--json")
-		}
-		cmd := exec.CommandContext(t.Context(), bin, args...)
-		cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
-		return cmd.CombinedOutput()
-	}
+	run := driveSearchCommand(t, bin, svc, backend)
 	for _, machine := range []bool{false, true} {
 		raw, err := run(machine)
 		require.NoError(t, err, "%s", raw)
@@ -661,4 +656,72 @@ func TestGrepafDistributedPublishedRead(t *testing.T) {
 		require.NotContains(t, string(raw), "catching up")
 	}
 	require.Equal(t, int32(4), calls.Load())
+}
+
+func driveSearchCommand(t *testing.T, bin string, svc *Service, backend rankedHTTPFixture) func(bool) ([]byte, error) {
+	handler := http.StripPrefix("/sources/v1", management.Handler(backend))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+svc.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return func(machine bool) ([]byte, error) {
+		args := []string{"--source", "drive", "--search", "protocol"}
+		if machine {
+			args = append(args, "--json")
+		}
+		cmd := exec.CommandContext(t.Context(), bin, args...)
+		cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
+		return cmd.CombinedOutput()
+	}
+}
+
+func TestViewerRevocationAtFederatedDelivery(t *testing.T) {
+	for _, provider := range []string{ProviderGoogleWorkspace, ProviderMicrosoft365} {
+		t.Run(provider, func(t *testing.T) {
+			var queried, revoked atomic.Bool
+			raw := []byte(`{"hits":{"hits":[{"_id":"private","_source":{"source":{"path":"private/secret","revision":"1"},"metadata":{"provider":"` + provider + `","resource":"drive","file_id":"f"}}}]}}`)
+			f := Federation{Scope: "reader", Resolve: func(context.Context) ([]SearchTarget, error) {
+				if queried.Load() {
+					revoked.Store(true)
+				}
+				drive := fixtureTarget("drive", liveFixture(func(ctx context.Context, q RankedQuery) (RankedPage, error) {
+					p, err := viewerPage(ctx, raw, SearchRequest{Limit: q.Limit}, nil, "text", func(_ context.Context, items []ViewerItem) ([]bool, error) {
+						if len(items) != 1 || items[0].FileID != "f" || items[0].Provider != provider {
+							t.Error("wrong viewer identity")
+						}
+						return []bool{!revoked.Load()}, nil
+					})
+					queried.Store(true)
+					return p, err
+				}))
+				drive.Source.Mode = "indexed"
+				drive.Source.Status = "searchable"
+				return []SearchTarget{drive}, nil
+			}}
+			catalog, err := f.RankedCatalog(t.Context(), 10, "")
+			require.NoError(t, err)
+			out, err := f.RankedSearch(t.Context(), management.RankedRequest{Revision: catalog.Revision, Text: "secret", Sources: []string{"drive"}})
+			require.True(t, revoked.Load())
+			require.Error(t, err)
+			require.Empty(t, out.Hits)
+			require.Empty(t, out.Answer)
+			if bin := os.Getenv("GREPAF_TEST_BINARY"); bin != "" {
+				svc := &Service{token: strings.Repeat("s", 32)}
+				run := driveSearchCommand(t, bin, svc, rankedHTTPFixture{localManagement{svc}, f})
+				for _, machine := range []bool{false, true} {
+					queried.Store(false)
+					revoked.Store(false)
+					response, err := run(machine)
+					require.Error(t, err)
+					require.True(t, revoked.Load(), "%s", response)
+					require.NotContains(t, string(response), "secret")
+					require.NotContains(t, string(response), "private")
+				}
+			}
+		})
+	}
 }
