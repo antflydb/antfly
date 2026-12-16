@@ -1091,15 +1091,20 @@ pub const RoaringBitmap = struct {
         return copied;
     }
 
-    /// Bounded immutable owners admit storage before evicting useful entries.
-    /// Includes worst-case alignment padding for every exact clone allocation.
-    pub fn cloneStorageBound(self: *const RoaringBitmap) usize {
-        var bytes = self.keys.items.len * @sizeOf(u16) + self.containers.items.len * @sizeOf(Container) + 32;
-        for (self.containers.items) |container| bytes += 16 + switch (container) {
+    /// Allocation sizes requested by cloneExact, excluding optional rank
+    /// accelerators and spare mutable capacity on the original bitmap.
+    pub fn cloneExactBytes(self: *const RoaringBitmap) usize {
+        var bytes = self.keys.items.len * @sizeOf(u16) + self.containers.items.len * @sizeOf(Container);
+        for (self.containers.items) |container| bytes += switch (container) {
             .array => |values| values.items.len * @sizeOf(u16),
             .bitmap => |words| words.len * @sizeOf(u64),
         };
         return bytes;
+    }
+
+    /// Includes worst-case alignment padding for every exact clone allocation.
+    pub fn cloneStorageBound(self: *const RoaringBitmap) usize {
+        return self.cloneExactBytes() + 32 + 16 * self.containers.items.len;
     }
 
     pub fn cloneExact(self: *const RoaringBitmap, alloc: Allocator) !RoaringBitmap {
