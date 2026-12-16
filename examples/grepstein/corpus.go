@@ -542,7 +542,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			execution = map[string]any{"max_output_tokens_per_item": uint32(budget)}
 			delete(reader, "max_tokens")
 		}
-		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150}, "reader": reader}
+		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
 		if profile.Name == "images" {
 			if reader["provider"] != "antfly" {
 				return nil, fmt.Errorf("images requires an Antfly LightOnOCR-3 reader")

@@ -8301,7 +8301,12 @@ pub const DB = struct {
         const alloc = std.testing.allocator;
         var directory = try TestDirectory.init("db");
         defer directory.cleanup();
+        // Drain obsolete files synchronously so their retention timer cannot
+        // become due between the idle check and the L0-only assertions.
+        var options = db_config.primary_lsm_options_default;
+        options.obsolete_retention_ns = 0;
         var db = try DB.open(alloc, directory.path(), .{
+            .primary_backend = .{ .lsm = options },
             .start_optional_runtimes = false,
             .start_index_workers = false,
             .executor = .{ .backend = .manual },
@@ -60673,6 +60678,13 @@ pub const DB = struct {
         fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
             return from(ctx).snapshot.lookupScopedVectorId(document);
         }
+        // Snapshot admission proved all documents visible at this generation.
+        // Do not reopen the live identity store after releasing apply-shared.
+        fn hitOrdinals(ctx: ?*anyopaque, alloc: Allocator, ids: []const []const u8, generation: ?u64) anyerror![]?doc_set.DocOrdinal {
+            const self = from(ctx);
+            if (generation != self.identity_generation) return error.DenseSnapshotNeedsPrimary;
+            return doc_identity.lookupOrdinalsTxnAlloc(alloc, try self.snapshot.documentReadTxn(), ids);
+        }
         fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
             return from(ctx).snapshot.lookupOrdinalMembers(alloc, ordinals);
         }
@@ -60725,7 +60737,7 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
         }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
+            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .lookup_doc_ordinals = hitOrdinals, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
 
@@ -91508,11 +91520,11 @@ test "db index catalog barrier disables published dense fast path" {
     try std.testing.expect(db.beginPublishedDenseSearch());
     db.endPublishedDenseSearch();
 
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // A competing writer must not acquire ownership or clear the first
     // writer's closed bit.
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     try std.testing.expect(!db.beginPublishedDenseSearch());
     // Native snapshot pinning holds this barrier too. Completion-only
     // publication must defer instead of retiring files under the capture.
@@ -91532,7 +91544,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
     defer db.close();
 
     try std.testing.expect(db.beginPublishedDenseSearch());
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_ms));
     try std.testing.expect(!db.indexCatalogBarrierActive());
     try std.testing.expectEqual(@as(u32, 1), db.publishedDenseSearchCount());
     try std.testing.expect(db.beginPublishedDenseSearch());
@@ -91541,7 +91553,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
 
     db.core.lockApplyExclusive();
     defer db.core.unlockApplyExclusive();
-    try std.testing.expect(!db.lockApplyUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.lockApplyUntil(db.repairPacingNowNs() + std.time.ns_per_ms));
 }
 
 test "db index catalog barrier canceled acquisition preserves reader pins and releases structural ownership" {
@@ -139803,7 +139815,7 @@ test "db online vector publication leaves foreground and posting mutation admiss
     try db.runUntilIdle();
     try std.testing.expect(!db.nativeVectorProjectionMaintenanceNeeded());
     try std.testing.expectEqual(@as(u32, 0), db.publishedDenseSearchCount());
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // Structural retirement owns the catalog now. Optional publication must
     // yield before touching an index, rather than waiting under another fence.
@@ -146054,6 +146066,7 @@ test "text merge publication handoff releases index lease before global contenti
     {
         // Force rollback after staging the new writer view, including the
         // retry path which enters with a borrowed per-index lease.
+        @import("antfly_test_error_logs").expectErrorLogs(1);
         var failure = persistent_mod.PersistentIndex.TestMergeCommit{ .fail = true };
         persistent_mod.PersistentIndex.test_merge_commit = &failure;
         defer persistent_mod.PersistentIndex.test_merge_commit = null;
@@ -163690,23 +163703,22 @@ test "document write progresses while vector writer waits for WAL capacity" {
         if (checkpoint_error) |err| return err;
         if (vector_error) |err| return err;
         if (document_error) |err| return err;
-        // The first vector attempt reserved a position before deferring
-        // payload admission. The plain writer committed while it waited.
-        // Only the retry publishes the vector, with a fresh sequence.
+        // WAL capacity forces at least one deferral. The nonblocking source
+        // lock may also defer a retry. Account for every reservation and
+        // ensure neither writer published any extra replay entries.
         const after = db.core.nextDerivedSequence();
-        // A retry can also defer on the nonblocking payload mutex. Every
-        // abandoned reservation must account for exactly one journal gap.
         const deferred_count = vector_profile.deferred_source_reservations;
         try std.testing.expect(deferred_count >= 1);
         try std.testing.expectEqual(0, document_profile.deferred_source_reservations);
+        try std.testing.expectEqual(before + deferred_count + 2, after);
         try std.testing.expectEqual(after, vector_profile.source_sequence);
         const plain = document_profile.source_sequence;
         try std.testing.expect(plain > before + 1 and plain < after);
-        try std.testing.expectEqual(deferred_count + 2, after - before);
         const prior = try PassageReplayInventory.inspect(&db, before, plain - 1, &.{});
         try std.testing.expectEqual(plain - before - 1, prior.missing);
         const report = try PassageReplayInventory.inspect(&db, plain - 1, after, &.{after});
         try std.testing.expectEqual(deferred_count, prior.missing + report.missing);
+        try std.testing.expectEqual(@as(usize, 1), report.documents);
         try std.testing.expectEqual(@as(usize, 1), report.other);
         try std.testing.expectEqual(@as(usize, 1), report.foreground);
     }
@@ -165343,7 +165355,8 @@ test "source vector migration converts legacy ANN generations in both modes" {
                 try std.testing.expectError(error.VectorStoreLifecycleUnsupported, source.startVectorMigration(request));
                 gate.permitted = true;
                 try source.startVectorMigration(request);
-                for (0..256) |_| {
+                const deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s;
+                while (platform_time.monotonicNs() < deadline) {
                     var state = (try vector_migration.load(alloc, source.core.store)).?;
                     defer state.deinit();
                     var result = try source.search(alloc, .{ .index_name = "model", .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 1 }, .limit = 1 });
