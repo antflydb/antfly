@@ -121,6 +121,7 @@ fn selectImagePage(a: A, def: c.Definition, driver: Driver, index: usize, source
     const policy = def.read.?;
     var needs_table = false;
     var compare_table = false;
+    var first_grid: ?[32]u8 = null;
     var rejected = source;
     for ([_][]const u8{ policy.reader, policy.accurate_reader.? }, 0..) |name, i| {
         const binding = try def.binding(name, .read);
@@ -130,10 +131,15 @@ fn selectImagePage(a: A, def: c.Definition, driver: Driver, index: usize, source
         defer scratch.deinit();
         const tmp = scratch.allocator();
         const candidate = driver.read_fn(driver.ptr, tmp, binding, index, null, run) catch |err| return interrupted(a, rejected, err);
-        const parsed = try tabular.transcription(tmp, candidate.text);
-        const table = candidate.tables.len != 0 or parsed.tables.len != 0;
+        var found = false;
+        var malformed = try tabular.scanTables(tmp, candidate.text, &found);
+        for (candidate.findings) |code| if (std.mem.eql(u8, code, "unresolved_table_markup")) {
+            malformed = true;
+            break;
+        };
         var result = try applyPage(a, source, candidate, binding.model, run.limits.max_regions);
-        const malformed = try invalidTable(tmp, candidate);
+        const grid = try @import("content.zig").readerGridDigest(tmp, candidate);
+        const table = grid != null or found;
         if (malformed) try ir.finding(a, &result, "unresolved_table_markup", true);
         var bad_region = false;
         for (result.regions) |region| if (regionNeedsRefinement(region, policy.min_confidence)) {
@@ -142,7 +148,7 @@ fn selectImagePage(a: A, def: c.Definition, driver: Driver, index: usize, source
         };
         if (result.status == .complete and (candidate.origin != .transcription or !meaningful(candidate.text) or malformed or
             (needs_table and !table) or
-            (compare_table and !std.mem.eql(u8, std.mem.trim(u8, rejected.text, " \t\n\r"), std.mem.trim(u8, candidate.text, " \t\n\r"))) or bad_region or (candidate.confidence orelse 1) < policy.min_confidence))
+            (compare_table and (!std.meta.eql(first_grid, grid) or !std.mem.eql(u8, std.mem.trim(u8, rejected.text, " \t\n\r"), std.mem.trim(u8, candidate.text, " \t\n\r")))) or bad_region or (candidate.confidence orelse 1) < policy.min_confidence))
             result.status = .unresolved;
         try annotate(a, &result);
         if (result.status == .complete and result.blocks.len == 0) try completeMarkup(a, &result, run.limits.max_regions);
@@ -154,6 +160,7 @@ fn selectImagePage(a: A, def: c.Definition, driver: Driver, index: usize, source
         compare_table = table and result.status == .complete;
         if (result.status == .complete) result.status = .unresolved;
         if (i == 0) {
+            first_grid = grid;
             needs_table = table or malformed;
             rejected = result;
             try run.emit(.{ .phase = .decision, .source_id = source.source_id, .page_number = source.number, .model = binding.model, .action = .accurate });
@@ -1419,6 +1426,10 @@ test "image selection retries once from scratch and never verifies a replacement
         .{ .first = .{ .text = "tail", .truncated = true }, .second = .{ .text = "" } },
         .{ .first = .{ .text = good }, .second = .{ .text = "lost table" } },
         .{ .first = .{ .text = "" }, .second = .{ .text = bad } },
+        .{
+            .first = .{ .text = "a", .tables = &.{.{ .id = 0, .rows = 1, .columns = 1, .cells = &.{.{ .row = 0, .column = 0, .text = "a" }} }} },
+            .second = .{ .text = "a", .tables = &.{.{ .id = 0, .rows = 1, .columns = 2, .cells = &.{.{ .row = 0, .column = 1, .text = "a" }} }} },
+        },
     }, 0..) |fixture, i| {
         var fake = fixture;
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

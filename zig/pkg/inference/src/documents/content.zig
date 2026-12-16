@@ -37,6 +37,14 @@ pub fn sameAccepted(page: c.Page, region: ?c.Region, candidate: executor.Candida
     const before = if (region) |r| try signature(r.children, r.tables, r.fields, .exact, null) else try signature(page.regions, page.tables, page.fields, .exact, null);
     return std.mem.eql(u8, &before, &try signature(candidate.regions, candidate.tables, candidate.fields, .exact, null));
 }
+/// Compare reader-provided grids independently of model-local IDs, boxes
+/// and duplicate projections. Markup-only readers are compared by text.
+pub fn readerGridDigest(a: A, candidate: executor.Candidate) !?[32]u8 {
+    const owners = try Ownership.init(a, candidate.regions, candidate.tables);
+    if (owners.table_count == 0) return null;
+    return try logicalTables(a, candidate.regions, candidate.tables, &owners);
+}
+
 pub fn sameEvidence(backing: A, left: executor.Candidate, right: executor.Candidate) !bool {
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();

@@ -344,11 +344,15 @@ pub fn encodePageToLimit(scratch: Allocator, output: Allocator, rgba: []const u8
     const source_dimension = @max(width, height);
     var dimension = source_dimension;
     var remaining = @max(@as(u8, 1), attempts);
+    var missed_codec = false;
     while (true) {
         return resizeAndEncodeRgba(scratch, output, rgba, width, height, dimension, byte_limit, cancellation, policy, hint) catch |err| switch (err) {
-            error.ImageTooLarge => {
+            error.ImageTooLarge, error.AdaptiveScratchExhausted => {
+                // Exhaust the dimension ladder, but only cache an oversize result
+                // if all negotiated codecs could run at every candidate size.
+                missed_codec = missed_codec or err == error.AdaptiveScratchExhausted;
                 remaining -= 1;
-                if (remaining == 0 or dimension <= minimum) return error.RenderedPageOutputTooLarge;
+                if (remaining == 0 or dimension <= minimum) return if (missed_codec) error.OutOfMemory else error.RenderedPageOutputTooLarge;
                 // A capped encoder has no complete oversized PNG length to estimate from.
                 // On the last retry, budget for incompressible RGBA scanlines.
                 // A fixed 25% reduction can exhaust the allowed attempts even
@@ -462,12 +466,16 @@ fn resizeAndEncodeRgba(
     const stride = @as(usize, target_width) * 4;
     // PNG accepts rows. Keep WebP's contiguous input only when the negotiated
     // codec needs it. Adaptive transport may fall back to PNG under pressure.
-    const pixels = if (policy == .png) null else alloc.alloc(u8, target_bytes) catch |err| if (policy == .adaptive) null else return err;
+    const adaptive_webp = policy == .adaptive and target_width <= 16384 and target_height <= 16384;
+    const pixels = if (policy == .png or (policy == .adaptive and !adaptive_webp)) null else alloc.alloc(u8, target_bytes) catch |err| if (policy == .adaptive) null else return err;
     const resized = pixels orelse try alloc.alloc(u8, stride);
     defer alloc.free(resized);
     const rows = BilinearRows{ .source = rgba, .width = width, .height = height, .target_width = target_width, .target_height = target_height, .buffer = resized, .cancel = cancellation };
     if (pixels == null) {
-        const bytes = try image.png.encodeRgbaRows(alloc, output, target_width, target_height, rows, .{ .max_output_bytes = byte_limit, .cancellation = .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn } });
+        const bytes = image.png.encodeRgbaRows(alloc, output, target_width, target_height, rows, .{ .max_output_bytes = byte_limit, .cancellation = .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn } }) catch |err| {
+            if (adaptive_webp and err == error.ImageTooLarge) return error.AdaptiveScratchExhausted;
+            return err;
+        };
         return .{ .bytes = bytes, .webp = false, .width = target_width, .height = target_height };
     }
     for (0..target_height) |y| _ = try rows.row(y);
@@ -5114,6 +5122,8 @@ test "encoded output retry streams bilinear PNG rows under a fixed scratch ceili
     for (src, 0..) |*v, i| v.* = @truncate((i / 4096) + i % 256);
     var memory: [64 * 1024]u8 = undefined;
     var limited = std.heap.FixedBufferAllocator.init(&memory);
+    try std.testing.expectError(error.AdaptiveScratchExhausted, resizeAndEncodeRgba(limited.allocator(), a, src, 1024, 1024, 512, 64, .{}, .adaptive, null));
+    limited.reset();
     const encoded = try resizeAndEncodeRgba(limited.allocator(), a, src, 1024, 1024, 512, 32000, .{}, .png, null);
     defer a.free(encoded.bytes);
     const decoded = try image.png.decodeRgba(a, encoded.bytes);
