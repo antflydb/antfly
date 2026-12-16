@@ -816,9 +816,18 @@ prompts each):
 
 | Model | Default | Planned step |
 |---|---|---|
-| Gemma 4 A4B | 91.2–91.3 tok/s | 90.3–90.5 |
-| Gemma 4 E2B | 140.0–140.4 | 137.5–138.8 |
-| Gemma 4 E4B | 77.7–77.8 | 78.8–79.0 |
+| Gemma 4 A4B | 91.0–91.3 tok/s | 90.3–90.5 |
+| Gemma 4 E2B | 143.5–144.3 | 137.6–137.9 |
+| Gemma 4 E4B | 78.5–78.8 | 78.9–79.3 |
+
+The default path now includes Gemma 4's declared parallel row norms
+(`MetalPolicy.parallel_row_norms`: the SIMD4 reduce for few-row RMS norms,
+qualified per model), which the planned step does not take yet. E2B's
+remaining gap is a one-frame stall every sixteen tokens. At a KV page
+boundary the pipelined step cannot run ahead until the next page is
+reserved. Reserving that page earlier makes every later step slower on
+Metal (E2B 129, A4B 74 tok/s), because the slot attention path does not yet
+accept reserved-but-uncommitted pages.
 
 These numbers come from a session where the machine ran a background
 indexer. The same build of e14a8caeb3 that measured 96.4–96.9 tok/s on A4B
