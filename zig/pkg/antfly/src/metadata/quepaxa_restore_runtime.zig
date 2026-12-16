@@ -119,6 +119,15 @@ pub fn Runtime(comptime Group: type) type {
             self.alloc.destroy(self);
         }
 
+        pub fn lakeResolver(self: *Self) @import("quepaxa_replication_source_worker.zig").LakeResolver {
+            return .{ .ptr = self, .resolve = resolveLake };
+        }
+
+        fn resolveLake(raw: *anyopaque, a: std.mem.Allocator, request: @import("replication_backfill.zig").ExternalStreamDestination.Request) !@import("../api/lake_source_owner.zig").Options {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            return self.api.lakeStreamOwnerOptions(.{ .allocator = a, .table = request.table, .request = .{ .deadline_ns = request.deadline_ns } });
+        }
+
         pub fn port(self: *Self) catalog_runtime.RestorePort {
             return .{ .ptr = self, .register = register, .update = update, .available = available };
         }

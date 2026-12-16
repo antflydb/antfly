@@ -762,7 +762,7 @@ fn AdapterFor(comptime Group: type) type {
                 version == control.epoch_attempt_progress_protocol_version;
         }
 
-        const NativeSourceWorker = @import("quepaxa_native_source_worker.zig").Worker(CatalogMutation);
+        const ReplicationSourceWorker = @import("quepaxa_replication_source_worker.zig").Worker(CatalogMutation);
 
         const CatalogWorkerSource = struct {
             session: CatalogMutation,
@@ -2083,6 +2083,7 @@ fn AdapterFor(comptime Group: type) type {
                     .table_topology_protocol_version = Catalog.table_topology_version,
                     .runtime_status_protocol_ready_version = runtime_status_protocol.current_record_version,
                     .runtime_status_graph_relation_drops_supported = true,
+                    .managed_iceberg_sources = self.managed_iceberg_sources,
                     .metrics = .{},
                 },
             };
@@ -2236,7 +2237,7 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
     return .{ .session = session };
 }
 
-pub const NativeSourceRound = enum { snapshot, streaming };
+pub const ReplicationSourceRound = enum { snapshot, streaming };
 
 pub fn prepareNativeSourceCheckpointTransfer(
     group: anytype,
@@ -2272,13 +2273,14 @@ pub fn prepareNativeSourceCheckpointTransfer(
     return @import("native_source_stream.zig").prepareOnlineMergeSourceCheckpoints(&session, a, merge, catalog, &delivery, action, request);
 }
 
-pub fn runNativeSourceRound(
+pub fn runReplicationSourceRound(
     group: anytype,
     owner: WorkToken,
     hosted: *@import("../api/hosted_completion.zig").Hosted,
     runner: @import("replication_backfill.zig").SnapshotBackfillRunner,
-    retained: @import("../api/source_payload_retention.zig").Store,
-    phase: NativeSourceRound,
+    retained: ?@import("../api/source_payload_retention.zig").Store,
+    lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver,
+    phase: ReplicationSourceRound,
     cursor: *@import("replication_backfill.zig").SourceRoundCursor,
     request: operation.RequestContext,
 ) !void {
@@ -2286,20 +2288,23 @@ pub fn runNativeSourceRound(
     var session = Adapter.CatalogMutation.init(group, request);
     session.catalog_worker = owner;
     var guarded_hosted = hosted.*;
-    var worker: Adapter.NativeSourceWorker = .{
+    var worker: Adapter.ReplicationSourceWorker = .{
         .session = &session,
         .metadata_group_id = owner.group,
         .alloc = runner.alloc,
         .authorizer = runner.destination_authorizer,
         .hosted = &guarded_hosted,
         .retained = retained,
+        .lake_resolver = lake_resolver,
         .request = request,
     };
     guarded_hosted.provision_policy = true;
     guarded_hosted.policy_guard = worker.policyGuard();
+    var lake_owner = worker.lakeOwner();
     var guarded_runner = runner;
+    guarded_runner.external_destination = if (lake_resolver != null) lake_owner.port() else null;
     guarded_runner.work_permit = worker.permit();
-    guarded_runner.native_bootstrap_admission = Adapter.NativeSourceWorker.native_bootstrap_admission;
+    guarded_runner.native_bootstrap_admission = Adapter.ReplicationSourceWorker.native_bootstrap_admission;
     const backfill = @import("replication_backfill.zig");
     switch (phase) {
         .snapshot => _ = try backfill.runSnapshotRound(runner.alloc, &worker, guarded_runner, backfill.default_runtime_quantum_ns, cursor),
@@ -2308,6 +2313,7 @@ pub fn runNativeSourceRound(
             .io = runner.io,
             .registry = runner.registry,
             .write_source = runner.write_source,
+            .external_destination = guarded_runner.external_destination,
             .secret_store = runner.secret_store,
             .destination_authorizer = runner.destination_authorizer,
             .work_permit = guarded_runner.work_permit,

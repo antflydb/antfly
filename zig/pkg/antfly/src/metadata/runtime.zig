@@ -1677,14 +1677,19 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     host.voter.catalog.allow_reallocation = options.profile.repair_placements;
     var cdc_payload = try @import("cdc_payload_store.zig").Binding.open(alloc, options.api, null);
     defer cdc_payload.deinit(alloc);
-    if (cdc_payload.store != null) host.voter.catalog.source_reseed_authorizer = .{
-        .manager = options.api.user_manager,
-        .auth_enabled = options.api.auth_enabled,
-    };
-
     const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
     const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api);
     defer restore.close();
+    const lake_resolver = if (options.api.node_config) |node| resolver: {
+        const artifacts = node.storage.artifacts;
+        if (artifacts.connection == null or artifacts.bucket == null) break :resolver null;
+        break :resolver restore.lakeResolver();
+    } else null;
+    host.voter.catalog.managed_iceberg_sources = lake_resolver != null;
+    if (cdc_payload.store != null or lake_resolver != null) host.voter.catalog.source_reseed_authorizer = .{
+        .manager = options.api.user_manager,
+        .auth_enabled = options.api.auth_enabled,
+    };
     var credentials = options.credentials;
     credentials.restore = restore.port();
     const server = try Runtime.start(alloc, io, host, .{ .host = options.peer.bind_host, .port = options.peer.bind_port }, .{ .host = options.admin.bind_host, .port = options.admin.bind_port }, credentials);
@@ -1692,10 +1697,10 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const admin_uri = try server.baseUri(alloc);
     defer alloc.free(admin_uri);
     std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-    return runCatalog(server, io, supervisor, signals, options, cdc_payload.store);
+    return runCatalog(server, io, supervisor, signals, options, cdc_payload.store, lake_resolver);
 }
 
-fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions, cdc_payload: ?@import("../api/source_payload_retention.zig").Store) !void {
+fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions, cdc_payload: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) !void {
     const Runtime = @TypeOf(server.*);
     var active = false;
     var relation_at_ns: u64 = 0;
@@ -1719,8 +1724,8 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
             try workers.concurrent(io, Runtime.runRelationalIndexPublication, .{ server, io });
             try workers.concurrent(io, Runtime.runLogicalPublication, .{ server, io });
-            if (cdc_payload) |store|
-                try workers.concurrent(io, Runtime.runNativeReplicationSources, .{ server, io, options.root, options.api, store });
+            if (cdc_payload != null or lake_resolver != null)
+                try workers.concurrent(io, Runtime.runReplicationSources, .{ server, io, options.root, options.api, cdc_payload, lake_resolver });
             try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
             if (server.host.profile.runsSuccessorWorker())
                 try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io });

@@ -1338,6 +1338,24 @@ pub fn cutoverAuthorityMatches(
         std.mem.eql(u8, record.publication_name, expected.publication_name);
 }
 
+pub fn cutoverRetirementMatches(
+    record: anytype,
+    expected: @TypeOf(record),
+) bool {
+    return record.retired_cutover_authority_id ==
+        expected.retired_cutover_authority_id and
+        std.mem.eql(
+            u8,
+            record.retired_slot_name,
+            expected.retired_slot_name,
+        ) and
+        std.mem.eql(
+            u8,
+            record.retired_publication_name,
+            expected.retired_publication_name,
+        );
+}
+
 /// Bind scoped admission to the exact managed slot incarnation as well as
 /// the PostgreSQL instance. A new cutover on the same instance needs a handoff.
 pub fn nativeSourceProviderBinding(status: anytype) ![32]u8 {

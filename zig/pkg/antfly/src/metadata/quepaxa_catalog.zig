@@ -223,6 +223,7 @@ pub fn Group(comptime Peer: type) type {
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
+        managed_iceberg_sources: bool = false,
         source_reseed_authorizer: ?@import("antfly_local_sources").api_stored_destination_authorization.Authorizer = null,
         allow_five_voter_shards: bool = false,
         initial_placement_backend: ?placement.Backend = null,
@@ -825,6 +826,8 @@ pub fn Group(comptime Peer: type) type {
                 .apply_schema_validation => |bytes| if (!owns_work and
                     try @import("schema_validation/ledger.zig").requiresCoordinatorAuthority(self.peer.alloc, bytes)) return error.NotLeader,
                 .publish_native_replication_bootstrap,
+                .upsert_replication_source_status,
+                .claim_replication_source_cutover,
                 .seal_native_root_producer_cohort,
                 .complete_replication_source_retirement,
                 => if (!owns_work or prefix == null) return error.NotLeader,

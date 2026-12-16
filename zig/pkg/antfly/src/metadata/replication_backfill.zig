@@ -2674,7 +2674,7 @@ pub const StreamingReplicationCoordinator = struct {
                 summary.sources_considered += 1;
                 if (comptime @hasDecl(Service, "supportsStreamingSource")) {
                     const status = findReplicationSourceStatus(statuses, table.table_id, @intCast(ordinal));
-                    if (!service.supportsStreamingSource(status)) continue;
+                    if (!service.supportsStreamingSource(table, status)) continue;
                 }
                 switch (try legacyIntake(service, self.alloc, table, @intCast(ordinal))) {
                     .allowed => {},
@@ -2868,6 +2868,23 @@ const ParsedReplicationRouteConfig = struct {
         self.* = undefined;
     }
 };
+
+pub fn requireLakeDestinationAuthority(a: Allocator, store: anytype, group: u64, request: ExternalStreamDestination.Request) !void {
+    const control = @import("source_control.zig");
+    const table = (try store.getTable(a, group, request.table.table_id)) orelse return error.CatalogGenerationChanged;
+    defer metadata_table_manager.freeTable(a, table);
+    if (table.object_storage_generation != request.table.object_storage_generation or
+        !std.mem.eql(u8, table.schema_json, request.table.schema_json) or
+        !std.mem.eql(u8, table.replication_sources_json, request.table.replication_sources_json)) return error.CatalogGenerationChanged;
+    const current = (try store.getReplicationSourceStatus(a, group, table.table_id, request.cutover.source_ordinal)) orelse return error.ReplicationCutoverAuthorityLost;
+    defer metadata_table_manager.freeReplicationSourceStatus(a, current);
+    if (!control.cutoverAuthorityMatches(current, request.cutover) or
+        (request.cutover.retired_cutover_authority_id != 0 and !control.cutoverRetirementMatches(current, request.cutover)))
+        return error.ReplicationCutoverAuthorityLost;
+    const definition = try control.definitionDigest(a, table.replication_sources_json, request.cutover.source_ordinal);
+    if (!try store.legacyReplicationSourceIntakeAllowed(a, group, table.table_id, request.cutover.source_ordinal, definition))
+        return error.SourcePendingWork;
+}
 
 /// Writable Iceberg owns one PostgreSQL cut and checkpoint per table.
 pub fn validateLakeSourceDefinition(a: Allocator, table_name: []const u8, encoded: []const u8, count: usize, authorizer: stored_destination_authorization.Authorizer) !void {
@@ -4585,7 +4602,7 @@ fn checkpointSlice(offset: usize) []const u8 {
     return std.fmt.bufPrint(&checkpoint_buf, "snapshot_offset:{d}", .{offset}) catch "snapshot_offset:0";
 }
 
-fn phaseAllowsStreaming(phase: []const u8) bool {
+pub fn phaseAllowsStreaming(phase: []const u8) bool {
     return std.mem.eql(u8, phase, "snapshot_complete") or
         std.mem.eql(u8, phase, "cutover_prepared") or
         std.mem.eql(u8, phase, "streaming") or

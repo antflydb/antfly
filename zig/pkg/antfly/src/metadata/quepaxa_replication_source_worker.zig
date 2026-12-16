@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native CDC snapshot publication through an incarnation-scoped catalog worker.
+//! CDC snapshot and stream delivery through an incarnation-scoped catalog worker.
 const std = @import("std");
 const api = @import("api.zig");
 const storage = @import("storage/mod.zig");
@@ -21,6 +21,8 @@ const manager = @import("table_manager.zig");
 const control = @import("source_control.zig");
 const native = @import("native_source_delivery.zig");
 const backfill = @import("replication_backfill.zig");
+const LakeOwner = @import("../serverless/lake_ingestion.zig").StreamOwner;
+const LakeOptions = @import("../api/lake_source_owner.zig").Options;
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
 const Hosted = @import("../api/hosted_completion.zig").Hosted;
 const Retained = @import("../api/source_payload_retention.zig").Store;
@@ -28,6 +30,11 @@ const Authorizer = @import("antfly_local_sources").api_stored_destination_author
 const A = std.mem.Allocator;
 const Table = manager.TableRecord;
 const Status = manager.ReplicationSourceStatusRecord;
+
+pub const LakeResolver = struct {
+    ptr: *anyopaque,
+    resolve: *const fn (*anyopaque, A, backfill.ExternalStreamDestination.Request) anyerror!LakeOptions,
+};
 
 pub fn Worker(comptime Session: type) type {
     return struct {
@@ -39,7 +46,8 @@ pub fn Worker(comptime Session: type) type {
         alloc: A,
         authorizer: ?Authorizer,
         hosted: *Hosted,
-        retained: Retained,
+        retained: ?Retained,
+        lake_resolver: ?LakeResolver = null,
         request: Context,
 
         pub fn permit(self: *Self) backfill.WorkPermit {
@@ -118,7 +126,31 @@ pub fn Worker(comptime Session: type) type {
             self.projectedStore().?.freeReplicationSourceStatuses(a, statuses);
         }
 
+        pub fn lakeOwner(self: *Self) LakeOwner {
+            return .{ .ptr = self, .resolve = resolveLake, .check = checkLake };
+        }
+
+        fn resolveLake(raw: *anyopaque, a: A, request: backfill.ExternalStreamDestination.Request) !LakeOptions {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const resolver = self.lake_resolver orelse return error.UnsupportedReplicationRoute;
+            return resolver.resolve(resolver.ptr, a, request);
+        }
+
+        fn checkLake(raw: *anyopaque, request: backfill.ExternalStreamDestination.Request) !void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const context = self.boundedRequest(request.deadline_ns);
+            try self.ensureLinearizableReadWithContext(context);
+            try backfill.requireLakeDestinationAuthority(self.alloc, self.projectedStore().?, self.metadata_group_id, request);
+            try context.ensureActive();
+        }
+
+        fn lakeEnabled(self: *const Self, table: Table) bool {
+            return self.lake_resolver != null and table.storage.engine == .object;
+        }
+
         pub fn supportsSnapshotSource(self: *Self, table: Table, ordinal: u32, status: ?Status) !bool {
+            if (self.lakeEnabled(table)) return true;
+            if (self.retained == null) return false;
             if (status) |record| {
                 if (control.isNativeBootstrapPhase(record.phase)) return true;
                 return false;
@@ -136,8 +168,39 @@ pub fn Worker(comptime Session: type) type {
             return self.projectedStore().?.legacyReplicationSourceIntakeAllowed(self.alloc, self.metadata_group_id, table, ordinal, definition);
         }
 
-        pub fn upsertReplicationSourceStatus(_: *Self, _: Status) !void {
-            return error.UnsupportedDurableReplicationStatusSink;
+        fn requireLakeStatusTarget(self: *Self, record: Status) !void {
+            if (self.lake_resolver == null or control.isNativeBootstrapPhase(record.phase))
+                return error.UnsupportedDurableReplicationStatusSink;
+            try self.ensureLinearizableReadWithContext(self.request);
+            const table = (try self.projectedStore().?.getTable(self.alloc, self.metadata_group_id, record.table_id)) orelse return error.ReplicationSourceConfigChanged;
+            defer manager.freeTable(self.alloc, table);
+            if (!self.lakeEnabled(table)) return error.UnsupportedDurableReplicationStatusSink;
+            const definition = try control.definitionDigest(self.alloc, table.replication_sources_json, record.source_ordinal);
+            if (!try self.projectedStore().?.legacyReplicationSourceIntakeAllowed(self.alloc, self.metadata_group_id, table.table_id, record.source_ordinal, definition))
+                return error.SourcePendingWork;
+        }
+
+        pub fn upsertReplicationSourceStatus(self: *Self, record: Status) !void {
+            const command: storage.TransitionCommand = .{ .upsert_replication_source_status = record };
+            if (record.accepted_stream_checkpoint != null)
+                try self.session.ensureCatalogDecoderActivation(self.request, @import("topology_protocol.zig").iceberg_acceptance_status_version);
+            try self.requireLakeStatusTarget(record);
+            try self.session.commitNativeSourceWorkerTransition(command, self.request);
+        }
+
+        pub fn claimReplicationSourceCutoverDurable(self: *Self, expected_config: []const u8, expected_authority: u64, record: Status) !void {
+            if (record.cutover_intent_id == 0 or record.cutover_authority_id == 0 or std.mem.allEqual(u8, &record.cutover_provider_identity, 0))
+                return error.InvalidReplicationCutoverIntent;
+            try self.requireLakeStatusTarget(record);
+            try self.session.commitNativeSourceWorkerTransition(.{ .claim_replication_source_cutover = .{
+                .expected_replication_sources_json = expected_config,
+                .expected_authority_id = expected_authority,
+                .record = record,
+            } }, self.request);
+            const applied = (try self.projectedStore().?.getReplicationSourceStatus(self.alloc, self.metadata_group_id, record.table_id, record.source_ordinal)) orelse return error.ReplicationCutoverAuthorityLost;
+            defer manager.freeReplicationSourceStatus(self.alloc, applied);
+            if (!@import("service.zig").replicationCutoverIntentApplied(applied, record))
+                return error.ReplicationCutoverAuthorityLost;
         }
 
         pub fn replicationSourceAuthorityCurrent(self: *Self, source_config: []const u8, expected: Status) !void {
@@ -190,8 +253,11 @@ pub fn Worker(comptime Session: type) type {
             return native.replayCapturedSnapshotPage(self, a, table, record, request, false);
         }
 
-        pub fn supportsStreamingSource(_: *Self, status: ?Status) bool {
+        pub fn supportsStreamingSource(self: *Self, table: Table, status: ?Status) bool {
             const record = status orelse return false;
+            if (self.lakeEnabled(table))
+                return record.cutover_authority_id != 0 and backfill.phaseAllowsStreaming(record.phase);
+            if (self.retained == null) return false;
             // The read projection overlays the actor's frontier on the
             // prepared record after the first stream commit or failure.
             if (std.mem.allEqual(u8, &record.native_bootstrap_catalog_digest, 0)) return false;

@@ -7311,23 +7311,7 @@ pub fn replicationCutoverIntentApplied(
 
 pub const replicationCutoverAuthorityMatches = @import("source_control.zig").cutoverAuthorityMatches;
 
-pub fn replicationCutoverRetirementMatches(
-    record: metadata_table_manager.ReplicationSourceStatusRecord,
-    expected: metadata_table_manager.ReplicationSourceStatusRecord,
-) bool {
-    return record.retired_cutover_authority_id ==
-        expected.retired_cutover_authority_id and
-        std.mem.eql(
-            u8,
-            record.retired_slot_name,
-            expected.retired_slot_name,
-        ) and
-        std.mem.eql(
-            u8,
-            record.retired_publication_name,
-            expected.retired_publication_name,
-        );
-}
+pub const replicationCutoverRetirementMatches = @import("source_control.zig").cutoverRetirementMatches;
 
 pub fn isExpectedCdcRoundError(err: anyerror) bool {
     return switch (err) {
@@ -10684,18 +10668,7 @@ pub const MetadataHttpService = struct {
         try ensureCdcWorkPermit(self);
         try self.ensureLinearizableReadWithContext(.{ .deadline_ns = request.deadline_ns });
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const table = (try store.getTable(self.alloc, self.metadata_group_id, request.table.table_id)) orelse return error.CatalogGenerationChanged;
-        defer metadata_table_manager.freeTable(self.alloc, table);
-        if (table.object_storage_generation != request.table.object_storage_generation or
-            !std.mem.eql(u8, table.schema_json, request.table.schema_json) or
-            !std.mem.eql(u8, table.replication_sources_json, request.table.replication_sources_json)) return error.CatalogGenerationChanged;
-        const current = (try store.getReplicationSourceStatus(self.alloc, self.metadata_group_id, table.table_id, request.cutover.source_ordinal)) orelse return error.ReplicationCutoverAuthorityLost;
-        defer metadata_table_manager.freeReplicationSourceStatus(self.alloc, current);
-        if (!replicationCutoverAuthorityMatches(current, request.cutover)) return error.ReplicationCutoverAuthorityLost;
-        if (request.cutover.retired_cutover_authority_id != 0 and
-            !replicationCutoverRetirementMatches(current, request.cutover)) return error.ReplicationCutoverAuthorityLost;
-        const definition = try @import("source_control.zig").definitionDigest(self.alloc, table.replication_sources_json, request.cutover.source_ordinal);
-        if (!try store.legacyReplicationSourceIntakeAllowed(self.alloc, self.metadata_group_id, table.table_id, request.cutover.source_ordinal, definition)) return error.SourcePendingWork;
+        try metadata_replication_backfill.requireLakeDestinationAuthority(self.alloc, store, self.metadata_group_id, request);
         try ensureCdcWorkPermit(self);
     }
 

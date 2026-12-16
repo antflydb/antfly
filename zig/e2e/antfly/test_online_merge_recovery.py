@@ -1713,6 +1713,99 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
         assert wait_until(deleted, timeout_s=80), cluster.debug_logs()
 
 
+@backups._replication_backends(shared_document_artifacts=True)
+def test_hosted_iceberg_cdc_recovers_after_cold_metadata_majority(
+    cdc_replication_spool, pg_cdc_source, three_by_three_backup_cluster, tmp_path
+):
+    cluster = three_by_three_backup_cluster
+    table = f"lake_cdc_{time.time_ns()}"
+    provider = pg_cdc_source["table_name"]
+    cdc._run_psql(f"alter table {provider} replica identity full")
+
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        base = cluster.data_api_urls[0]
+        table_url = f"{base}/tables/{table}"
+
+        def call(method, path, **kwargs):
+            response = session.request(method, path, timeout=15, **kwargs)
+            assert response.ok, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            return response.json()
+
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, cdc._writable_iceberg_table(tmp_path / "warehouse")
+        )
+        call(
+            "POST", f"{table_url}/lake/catalog", json=cdc._initialize_iceberg_catalog()
+        )
+        managed_url = f"{table_url}/sources/managed"
+        managed = call("GET", managed_url)
+        assert managed["cdc_supported"], managed
+        call(
+            "POST",
+            managed_url,
+            json={
+                "table_id": managed["table_id"],
+                "expected_sources_hash": managed["sources_hash"],
+                "replication_sources": [
+                    {
+                        "type": "postgres",
+                        "dsn": cdc._pg_dsn(),
+                        "postgres_table": provider,
+                        "key_template": "id",
+                        "slot_name": pg_cdc_source["slot_name"],
+                        "publication_name": pg_cdc_source["publication_name"],
+                    }
+                ],
+            },
+        )
+
+        def committed_rows(expected):
+            try:
+                response = session.post(
+                    f"{base}/sql",
+                    json={"statement": f"SELECT id, name FROM {table} ORDER BY id"},
+                    timeout=5,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return False
+            return response.ok and response.json().get("rows") == expected
+
+        assert wait_until(
+            lambda: committed_rows([["user-1", "Alice"]]), timeout_s=90
+        ), cluster.debug_logs()
+        capture = call("GET", f"{table_url}/lake/catalog")["metadata"]["properties"]
+        checkpoint = capture["antfly.cdc.bootstrap-cut"]
+        assert checkpoint == capture["antfly.cdc.checkpoint"]
+
+        cluster.restart_cold_majority(metadata=True, voters=(0, 1))
+        cdc._run_psql(
+            f"insert into {provider} (id, name, tier) values ('user-2', 'Bob', 'gold');"
+        )
+        assert wait_until(
+            lambda: committed_rows([["user-1", "Alice"], ["user-2", "Bob"]]),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        recovered = call("GET", f"{table_url}/lake/catalog")["metadata"]["properties"]
+        assert recovered["antfly.cdc.bootstrap-cut"] == checkpoint
+        assert recovered["antfly.cdc.checkpoint"] != checkpoint
+
+        cdc._run_psql(
+            f"begin; update {provider} set name = 'Robert' where id = 'user-2'; "
+            f"delete from {provider} where id = 'user-1'; commit;"
+        )
+        assert wait_until(
+            lambda: committed_rows([["user-2", "Robert"]]), timeout_s=90
+        ), cluster.debug_logs()
+        final = call("GET", f"{table_url}/lake/catalog")["metadata"]["properties"]
+        assert final["antfly.cdc.bootstrap-cut"] == checkpoint
+        assert final["antfly.cdc.checkpoint"] != recovered["antfly.cdc.checkpoint"]
+
+
 @backups.both_replication_backends
 def test_native_cdc_reseed_rotates_hosted_provider(
     cdc_replication_spool, pg_cdc_source, three_by_three_backup_cluster

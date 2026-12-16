@@ -261,7 +261,7 @@ pub fn Server(comptime voters: usize) type {
             return self.work_coordinator.step(&self.host.voter.catalog, now_ns);
         }
 
-        pub fn runNativeReplicationSources(self: *Self, io: std.Io, root: []const u8, config: @import("../api/http_server.zig").ApiHttpServerConfig, retained: @import("../api/source_payload_retention.zig").Store) void {
+        pub fn runReplicationSources(self: *Self, io: std.Io, root: []const u8, config: @import("../api/http_server.zig").ApiHttpServerConfig, retained: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) void {
             const backfill = @import("replication_backfill.zig");
             const foreign = @import("../foreign/mod.zig");
             const table_writes = @import("antfly_source_root").antfly_sources.table_writes;
@@ -294,7 +294,7 @@ pub fn Server(comptime voters: usize) type {
             _ = writes.withDestinationAuthorization(authorizer);
             _ = writes.withInternalServiceAuth(credentials.secret, credentials.issuer);
             var cursors = [_]backfill.SourceRoundCursor{ .{}, .{} };
-            const phases = [_]catalog_http.NativeSourceRound{ .snapshot, .streaming };
+            const phases = [_]catalog_http.ReplicationSourceRound{ .snapshot, .streaming };
             var generation: u64 = 0;
             var last_error: ?anyerror = null;
             while (true) {
@@ -306,14 +306,14 @@ pub fn Server(comptime voters: usize) type {
                     }
                     for (phases, &cursors) |phase, *cursor| {
                         const request: RequestContext = .{ .deadline_ns = time.monotonicNs() +| backfill.default_runtime_quantum_ns };
-                        if (catalog_http.runNativeSourceRound(group, owner, &delivery, .{
+                        if (catalog_http.runReplicationSourceRound(group, owner, &delivery, .{
                             .alloc = self.alloc,
                             .io = io,
                             .registry = &registry,
                             .write_source = writes.source(),
                             .secret_store = config.secret_store,
                             .destination_authorizer = authorizer,
-                        }, retained, phase, cursor, request)) {
+                        }, retained, lake_resolver, phase, cursor, request)) {
                             last_error = null;
                         } else |err| switch (err) {
                             error.Canceled, error.Cancelled => io.checkCancel() catch return,

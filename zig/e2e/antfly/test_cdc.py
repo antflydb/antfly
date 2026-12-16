@@ -2674,6 +2674,57 @@ def test_standalone_postgres_cdc_snapshot_completes_with_embeddings_index(
     )
 
 
+def _writable_iceberg_table(warehouse, *, indexes=False):
+    return {
+        "storage": {"engine": "object"},
+        **(
+            {"indexes": {"name_text": {"type": "full_text", "field": "name"}}}
+            if indexes
+            else {}
+        ),
+        "schema": {
+            "storage_mode": "relational",
+            "default_type": "row",
+            "enforce_types": True,
+            "document_schemas": {
+                "row": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            name: {"type": "string"} for name in ("id", "name", "tier")
+                        },
+                        "required": ["id", "name", "tier"],
+                        "additionalProperties": False,
+                    }
+                },
+            },
+            "base_source": {
+                "kind": "external",
+                "table_id": "cdc-iceberg",
+                "format": "iceberg",
+                "uri": warehouse.as_uri(),
+                "write_policy": "iceberg_writer",
+                "catalog": {"type": "managed"},
+                "row_identity": {"key_columns": ["id"]},
+            },
+        },
+    }
+
+
+def _initialize_iceberg_catalog():
+    return {
+        "commit_id": "initialize",
+        "schema": {
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": index, "name": name, "required": True, "type": "string"}
+                for index, name in enumerate(("id", "name", "tier"), 1)
+            ],
+        },
+    }
+
+
 @pytest.mark.parametrize(
     "deployment, extra_rows",
     [
@@ -2812,57 +2863,11 @@ def test_postgres_bootstraps_and_streams_to_writable_iceberg(
         call(
             "POST",
             table,
-            {
-                "storage": {"engine": "object"},
-                **(
-                    {"indexes": {"name_text": {"type": "full_text", "field": "name"}}}
-                    if publication_failure
-                    else {}
-                ),
-                "schema": {
-                    "storage_mode": "relational",
-                    "default_type": "row",
-                    "enforce_types": True,
-                    "document_schemas": {
-                        "row": {
-                            "schema": {
-                                "type": "object",
-                                "properties": {
-                                    name: {"type": "string"}
-                                    for name in ("id", "name", "tier")
-                                },
-                                "required": ["id", "name", "tier"],
-                                "additionalProperties": False,
-                            }
-                        },
-                    },
-                    "base_source": {
-                        "kind": "external",
-                        "table_id": "cdc-iceberg",
-                        "format": "iceberg",
-                        "uri": (tmp_path / "warehouse").as_uri(),
-                        "write_policy": "iceberg_writer",
-                        "catalog": {"type": "managed"},
-                        "row_identity": {"key_columns": ["id"]},
-                    },
-                },
-            },
+            _writable_iceberg_table(
+                tmp_path / "warehouse", indexes=publication_failure
+            ),
         )
-        call(
-            "POST",
-            table + "/lake/catalog",
-            {
-                "commit_id": "initialize",
-                "schema": {
-                    "type": "struct",
-                    "schema-id": 0,
-                    "fields": [
-                        {"id": index, "name": name, "required": True, "type": "string"}
-                        for index, name in enumerate(("id", "name", "tier"), 1)
-                    ],
-                },
-            },
-        )
+        call("POST", table + "/lake/catalog", _initialize_iceberg_catalog())
         attached = call("GET", table + "/sources/managed")
         assert attached["cdc_supported"], attached
         destination = attached["destination_contract"]
