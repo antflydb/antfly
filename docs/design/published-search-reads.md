@@ -68,6 +68,14 @@ The request checks the catalog incarnation, primary root, schema, identity, mini
 
 The standalone tests pause before scoring, acknowledge a write changing the winner, stop vector replay, check the old projection at 1/2 and require a minimum of 2 to time out. After replay the same minimum returns the new winner at 2/2. A separate scoped test checks that another tenant's closer vector remains excluded. Both branches passed 23 focused tests and 50 additional iterations of each of these three cases without reported leaks. The broader `antfly-cold-split-test` passed 58 tests on main and 59 on v0.3.x with no skips. This establishes local statement behavior for those cases. It does not establish revocation safety for a provider or quantify retained bytes.
 
+### Primary document highlights
+
+On 94e9ab221f and b66ce9ff53 an explicit published highlight request returned `UnsupportedQueryRequest` on both Lite and LSM. A primary text statement now prepares the matcher once after ranking or hybrid fusion. The matcher uses the pinned schema, analyzer and selected field. When the hit already carries the full row it supplies the highlight source directly. Otherwise the storage owner reads up to 32 original rows at a time through the statement transaction, releasing the temporary batch after attaching owned fragments. This bounds row count only. Large documents still need byte accounting. The matcher observes cancellation and deadlines. Derived asset and passage highlights remain outside this path.
+
+The regression pauses the statement after ranking, replaces the document and verifies that the first reader returns the original projected value and snippet while a second reader returns the replacement. It checks span offsets, immediate and deferred projection, omitted and full documents, cancellation and recovery. Filtered hybrid cases also check highlighted text during vector replay lag.
+
+Both branches passed 25 tests in `antfly-storage-db-text-query-test` and 30 additional iterations each of five tests covering highlights, hybrid replacement and continuous replay. The replay test drains scheduled merges after the timed interval. A canceled WAL open observed once on v0.3.x before the drain did not recur in these iterations. Three main runs reported deferred retired segment directory sync on cancellation. The cleanup code leaves retirement metadata pending when sync fails. These runs do not establish eventual cleanup after restart.
+
 ## Source-scoped scalar assets
 
 A Sources text stream can select the `text` output of a `text/plain` asset. The input may have a different field name or use a template. Both inline collection and replay use the explicit output selector. Unqualified indexes keep the input field for compatibility. This change affects newly projected data. An index that already skipped scalar values needs a rebuild or replay of the affected rows.
