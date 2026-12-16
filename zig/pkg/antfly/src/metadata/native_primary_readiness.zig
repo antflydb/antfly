@@ -351,10 +351,7 @@ pub const PrepareRequest = struct {
     }
 };
 
-pub const PreparePort = struct {
-    ptr: *anyopaque,
-    prepare: *const fn (*anyopaque, std.mem.Allocator, PrepareRequest, local.api_operation.RequestContext) anyerror!Receipt,
-};
+pub const PreparePort = local.runtime_callback_abi.RequestPort(PrepareRequest, local.api_operation.RequestContext, Receipt);
 
 pub const MountPosition = struct {
     leader_id: u64,
@@ -503,20 +500,11 @@ pub const RetirementApplied = struct {
     }
 };
 
-pub const RetirementAppliedPort = struct {
-    ptr: *anyopaque,
-    attest: *const fn (*anyopaque, std.mem.Allocator, RetirementAppliedRequest, local.api_operation.RequestContext) anyerror!Receipt,
-};
+pub const RetirementAppliedPort = local.runtime_callback_abi.RequestPort(RetirementAppliedRequest, local.api_operation.RequestContext, Receipt);
 
-pub const RetirementFencePort = struct {
-    ptr: *anyopaque,
-    submit: *const fn (*anyopaque, std.mem.Allocator, RetirementSupport, local.api_operation.RequestContext) anyerror!?RetirementFenceReceipt,
-};
+pub const RetirementFencePort = local.runtime_callback_abi.RequestPort(RetirementSupport, local.api_operation.RequestContext, ?RetirementFenceReceipt);
 
-pub const RetirementSupportPort = struct {
-    ptr: *anyopaque,
-    attest: *const fn (*anyopaque, std.mem.Allocator, RetirementSupportRequest, local.api_operation.RequestContext) anyerror!MountReceipt,
-};
+pub const RetirementSupportPort = local.runtime_callback_abi.RequestPort(RetirementSupportRequest, local.api_operation.RequestContext, MountReceipt);
 
 pub const MountRecord = struct {
     plan: Digest,

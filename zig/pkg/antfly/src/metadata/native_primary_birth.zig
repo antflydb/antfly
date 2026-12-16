@@ -629,10 +629,7 @@ pub const CanceledRestoreRange = struct {
         }
     };
 
-    pub const DrainPort = struct {
-        ptr: *anyopaque,
-        drain: *const fn (*anyopaque, std.mem.Allocator, DrainRequest, local.api_operation.RequestContext) anyerror!readiness.Receipt,
-    };
+    pub const DrainPort = local.runtime_callback_abi.RequestPort(DrainRequest, local.api_operation.RequestContext, readiness.Receipt);
 
     pub const DrainProof = struct {
         request: DrainRequest,
@@ -1098,10 +1095,7 @@ pub const Retirement = struct {
         pub const max_encoded_bytes = max_cut_bytes;
     };
 
-    pub const DrainPort = struct {
-        ptr: *anyopaque,
-        drain: *const fn (*anyopaque, std.mem.Allocator, DrainRequest, @import("antfly_local_sources").api_operation.RequestContext) anyerror!readiness.Receipt,
-    };
+    pub const DrainPort = local.runtime_callback_abi.RequestPort(DrainRequest, local.api_operation.RequestContext, readiness.Receipt);
 
     pub const Released = struct {
         publication: Publication,

@@ -5270,7 +5270,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary preparation request");
-        const receipt = port.prepare(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const receipt = port.invoke(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.StoreRootEnrollmentChanged, error.InvalidReplicaState => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.BackendRuntimeUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
@@ -5329,7 +5329,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary retirement challenge");
-        const receipt = port.attest(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const receipt = port.invoke(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
@@ -5354,7 +5354,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary drain request");
-        const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const receipt = port.invoke(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
@@ -5379,7 +5379,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore drain request");
-        const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const receipt = port.invoke(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
@@ -5404,7 +5404,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary retirement proof");
-        const receipt = port.submit(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const receipt = port.invoke(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
@@ -5437,10 +5437,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         const context = operationContext(ctx, null);
-        const response = (if (file_offer)
-            port.offer_fn(port.ptr, ctx.allocator, parsed.value, context)
-        else
-            port.attest_fn(port.ptr, ctx.allocator, parsed.value, context)) catch |err| switch (err) {
+        const response = port.invoke(ctx.allocator, parsed.value, context) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => return textResponse(ctx, 409, @errorName(err)),
             error.CatalogPublicationProofPending, error.MetadataUnavailable, error.BackendRuntimeUnavailable => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
@@ -5465,9 +5462,9 @@ pub const AntflyApiHandler = struct {
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native backup request");
         @import("../request_deadline.zig").tighten(ctx, parsed.value.timeout_ms);
         const context = operationContext(ctx, null);
-        const capture = port.capture(port.ptr, ctx.allocator, parsed.value, context) catch |err| switch (err) {
+        const capture = port.invoke(ctx.allocator, parsed.value, context) catch |err| switch (err) {
             error.UnsupportedOperation => return textResponse(ctx, 409, @errorName(err)),
-            error.StorageOwnerAdmissionPending, error.MetadataUnavailable => return textResponse(ctx, 503, @errorName(err)),
+            error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
         };
         defer capture.deinit();
@@ -5592,7 +5589,7 @@ pub const AntflyApiHandler = struct {
             else => return textResponse(ctx, 400, "invalid native point read request"),
         };
         defer parsed.deinit();
-        const document = (port.read(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const document = (port.invoke(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.UnsupportedOperation => return textResponse(ctx, 409, @errorName(err)),
             // A stale voter can lack the catalog needed to qualify its read.
             // Only a qualified owner can determine whether the row is absent.
@@ -5634,12 +5631,12 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
-        const receipt = port.write(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| {
-            if (err == error.RaftBatchWriteOutcomeUnknown) return textResponse(ctx, 504, @errorName(err));
+        const receipt = port.invoke(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| {
+            if (err == error.RaftBatchWriteOutcomeUnknown or err == error.RuntimeBoundaryFailure) return textResponse(ctx, 504, @errorName(err));
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return switch (err) {
                 error.UnsupportedOperation => textResponse(ctx, 409, @errorName(err)),
-                error.StorageOwnerAdmissionPending, error.MetadataUnavailable => textResponse(ctx, 503, @errorName(err)),
+                error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound => textResponse(ctx, 503, @errorName(err)),
                 else => managedPointFailure(ctx, err),
             };
         };
@@ -5675,7 +5672,7 @@ pub const AntflyApiHandler = struct {
             const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, context) catch |err| {
                 const outcome = switch (err) {
                     error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired, error.ManagedPrivateValueTooLarge => wire.raft_mutation_outcome_committed,
-                    error.ManagedWriteOutcomeUnknown => wire.raft_mutation_outcome_unknown,
+                    error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => wire.raft_mutation_outcome_unknown,
                     else => wire.raft_mutation_outcome_not_proposed,
                 };
                 try ctx.setHeader(wire.raft_mutation_outcome_header, outcome);
@@ -5746,7 +5743,7 @@ pub const AntflyApiHandler = struct {
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
             error.RetainedReadRestartRequired => 409,
             error.NativePrimaryRetired, error.RestoreJobFenced, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
-            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown => 504,
+            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => 504,
             else => return err,
         };
         return textResponse(ctx, status, @errorName(err));
@@ -31524,7 +31521,7 @@ test "native primary preparation requires an authenticated internal request" {
         .internal_service_secret = secret,
         .internal_service_issuer = issuer,
         .internal_service_accept_legacy_unauthenticated = true,
-        .native_primary_prepare = .{ .ptr = &fixture, .prepare = Fixture.prepare },
+        .native_primary_prepare = .{ .ptr = &fixture, .invoke_fn = Fixture.prepare },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -31595,8 +31592,8 @@ test "native primary mount proof requires a service credential and a challenge" 
         .internal_service_issuer = issuer,
         .internal_service_accept_legacy_unauthenticated = true,
         .native_primary_mount = .{ .ptr = &fixture, .attest_fn = Fixture.attest },
-        .native_primary_retirement_support = .{ .ptr = &fixture, .attest = Fixture.attestRetirement },
-        .native_primary_retirement_applied = .{ .ptr = &fixture, .attest = Fixture.attestApplied },
+        .native_primary_retirement_support = .{ .ptr = &fixture, .invoke_fn = Fixture.attestRetirement },
+        .native_primary_retirement_applied = .{ .ptr = &fixture, .invoke_fn = Fixture.attestApplied },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -31741,7 +31738,7 @@ test "native backup transfer requires service authentication and verifies its st
         .internal_service_secret = secret,
         .internal_service_issuer = issuer,
         .internal_service_accept_legacy_unauthenticated = true,
-        .native_backup = .{ .ptr = &fixture, .capture = Fixture.capture },
+        .native_backup = .{ .ptr = &fixture, .invoke_fn = Fixture.capture },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -31777,7 +31774,7 @@ test "native backup transfer requires service authentication and verifies its st
         transport.fault = fault;
         var sink = std.Io.Writer.Allocating.init(a);
         defer sink.deinit();
-        const result = client.fetch(a, "https://store.test", request, 1024, &sink.writer, .{});
+        const result = client.fetch(a, "https://store.test", request, 1024, &sink.writer, null, .{});
         if (fault == .none) {
             const receipt = try result;
             try std.testing.expectEqual(@as(u64, wire.len), receipt.artifact_size_bytes);
@@ -31814,7 +31811,7 @@ test "native primary point read requires a service credential and returns the st
         .internal_service_secret = secret,
         .internal_service_issuer = issuer,
         .internal_service_accept_legacy_unauthenticated = true,
-        .native_point_read = .{ .ptr = &fixture, .read = Fixture.read },
+        .native_point_read = .{ .ptr = &fixture, .invoke_fn = Fixture.read },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -31863,6 +31860,9 @@ test "native primary point write separates preproposal failure from ambiguous an
             return switch (request.writes[0].json[0]) {
                 'n' => error.NotLeader,
                 'u' => error.RaftBatchWriteOutcomeUnknown,
+                'b' => error.RuntimeBoundaryFailure,
+                'r' => error.NativePrimaryRetired,
+                'm' => error.MetadataUnavailable,
                 else => .{ .term = 2, .index = 6 },
             };
         }
@@ -31874,7 +31874,7 @@ test "native primary point write separates preproposal failure from ambiguous an
         .internal_service_secret = secret,
         .internal_service_issuer = issuer,
         .internal_service_accept_legacy_unauthenticated = true,
-        .native_point_write = .{ .ptr = &fixture, .write = Fixture.write },
+        .native_point_write = .{ .ptr = &fixture, .invoke_fn = Fixture.write },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -31883,6 +31883,9 @@ test "native primary point write separates preproposal failure from ambiguous an
     const scenarios = [_]struct { doc: []const u8, code: u16, outcome: ?[]const u8 }{
         .{ .doc = "{}", .code = 401, .outcome = null },
         .{ .doc = "not_leader", .code = 503, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .doc = "boundary", .code = 504, .outcome = wire.raft_mutation_outcome_unknown },
+        .{ .doc = "retired", .code = 409, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .doc = "metadata", .code = 503, .outcome = wire.raft_mutation_outcome_not_proposed },
         .{ .doc = "unknown", .code = 504, .outcome = wire.raft_mutation_outcome_unknown },
         .{ .doc = "{}", .code = 200, .outcome = wire.raft_mutation_outcome_committed },
     };
@@ -31917,7 +31920,7 @@ test "native primary point write separates preproposal failure from ambiguous an
             try std.testing.expectEqual(point.WriteReceipt{ .term = 2, .index = 6 }, receipt.value);
         }
     }
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    try std.testing.expectEqual(scenarios.len - 1, fixture.calls);
 }
 
 test "native restore replay requires a service credential and a body-bound admin grant" {
@@ -32018,7 +32021,7 @@ test "managed cohort attestation requires a service credential" {
         .internal_service_secret = secret,
         .internal_service_issuer = "managed-cohort-test",
         .internal_service_accept_legacy_unauthenticated = true,
-        .managed_cohort_attest = .{ .ptr = &fixture, .attest_fn = Fixture.attest },
+        .managed_cohort_attest = .{ .ptr = &fixture, .invoke_fn = Fixture.attest },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -32092,6 +32095,8 @@ test "managed point read requires a service credential and forwards the scoped g
             const row = rows[0];
             try std.testing.expectEqualStrings("\xff", row.key);
             if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
+            if (std.mem.eql(u8, input.grant, "boundary")) return error.RuntimeBoundaryFailure;
+            if (std.mem.eql(u8, input.grant, "oversized")) return error.ManagedPrivateValueTooLarge;
             if (std.mem.eql(u8, input.grant, "catalog-timeout")) return error.Timeout;
             if (!std.mem.eql(u8, input.grant, "writer")) return error.Forbidden;
             if (row.condition) |condition| {
@@ -32172,15 +32177,21 @@ test "managed point read requires a service credential and forwards the scoped g
     const wire = metadata_http_routes.Routes;
     try std.testing.expectEqual(.reject, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.write_path).?.disposition);
     var write_input: operations.WriteRequest = .{ .lookup = .{ .target = .{ .table = "records" }, .key_hex = "ff" }, .expected = input.expected, .grant = @constCast("writer"), .row = .{ .json = @constCast("{}"), .private_base64 = @constCast("AP8=") } };
-    for ([_]u16{ 401, 403, 504, 504, 200, 200, 400 }, 0..) |status, i| {
-        write_input.grant = @constCast(switch (i) {
-            1 => "reader",
-            2 => "unknown",
-            3 => "catalog-timeout",
-            else => "writer",
-        });
-        if (i == 5) write_input.row = null;
-        if (i == 6) write_input.row = .{ .json = @constCast("{}"), .private_base64 = @constCast("===") };
+    const cases = [_]struct { grant: []const u8, status: u16, outcome: ?[]const u8 }{
+        .{ .grant = "writer", .status = 401, .outcome = null },
+        .{ .grant = "reader", .status = 403, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .grant = "unknown", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
+        .{ .grant = "boundary", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
+        .{ .grant = "oversized", .status = 413, .outcome = wire.raft_mutation_outcome_committed },
+        .{ .grant = "catalog-timeout", .status = 504, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .grant = "writer", .status = 200, .outcome = wire.raft_mutation_outcome_committed },
+        .{ .grant = "writer", .status = 200, .outcome = wire.raft_mutation_outcome_committed },
+        .{ .grant = "writer", .status = 400, .outcome = wire.raft_mutation_outcome_not_proposed },
+    };
+    for (cases, 0..) |case, i| {
+        write_input.grant = @constCast(case.grant);
+        if (i == cases.len - 2) write_input.row = null;
+        if (i == cases.len - 1) write_input.row = .{ .json = @constCast("{}"), .private_base64 = @constCast("===") };
         const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
         defer a.free(body);
         var request = try httpx.Request.init(a, .POST, "http://localhost" ++ operations.write_path);
@@ -32191,20 +32202,17 @@ test "managed point read requires a service credential and forwards the scoped g
         defer ctx.deinit();
         var response = try handler.internalManagedPointWrite(&ctx);
         defer response.deinit();
-        try std.testing.expectEqual(status, response.status.code);
-        switch (status) {
-            200 => {
-                const receipt = try std.json.parseFromSlice(operations.WriteReceipt, a, response.body.?, .{});
-                defer receipt.deinit();
-                try std.testing.expectEqual(@as(u64, 21), receipt.value.index);
-                try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, response.headers.get(wire.raft_mutation_outcome_header).?);
-            },
-            403, 400 => try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?),
-            504 => try std.testing.expectEqualStrings(if (i == 2) wire.raft_mutation_outcome_unknown else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?),
-            else => {},
+        try std.testing.expectEqual(case.status, response.status.code);
+        if (case.status == 200) {
+            const receipt = try std.json.parseFromSlice(operations.WriteReceipt, a, response.body.?, .{});
+            defer receipt.deinit();
+            try std.testing.expectEqual(@as(u64, 21), receipt.value.index);
         }
+        if (case.outcome) |expected| {
+            try std.testing.expectEqualStrings(expected, response.headers.get(wire.raft_mutation_outcome_header).?);
+        } else try std.testing.expect(response.headers.get(wire.raft_mutation_outcome_header) == null);
     }
-    try std.testing.expectEqual(@as(usize, 5), fixture.writes);
+    try std.testing.expectEqual(cases.len - 2, fixture.writes);
 
     const mutations: []const operations.DocumentMutation = &.{
         .{ .key_hex = "ff", .json = @constCast("{}") },
@@ -32229,7 +32237,7 @@ test "managed point read requires a service credential and forwards the scoped g
         try std.testing.expectEqual(status, response.status.code);
         try std.testing.expectEqualStrings(if (status == 200) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?);
     }
-    try std.testing.expectEqual(@as(usize, 6), fixture.writes);
+    try std.testing.expectEqual(cases.len - 1, fixture.writes);
     write_input.rows = null;
     write_input.condition = .{ .preserve_private = 41 };
     for ([_]u16{ 400, 409 }, 0..) |status, i| {
@@ -32247,7 +32255,7 @@ test "managed point read requires a service credential and forwards the scoped g
         try std.testing.expectEqual(status, response.status.code);
         try std.testing.expectEqualStrings(if (status == 409) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?);
     }
-    try std.testing.expectEqual(@as(usize, 7), fixture.writes);
+    try std.testing.expectEqual(cases.len, fixture.writes);
     const omitted_mutation = try std.json.Stringify.valueAlloc(a, .{ .lookup = write_input.lookup, .expected = write_input.expected, .grant = "writer" }, .{});
     defer a.free(omitted_mutation);
     try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .{}));

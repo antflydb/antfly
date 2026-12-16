@@ -930,6 +930,8 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             assert not (repository / "refs" / "stale-signer-config").exists()
 
             if coordinator == "metadata":
+                # The publication policy change must leave the source writable.
+                write_and_confirm(table, 10)
                 # The new publication floor must not silently replace the
                 # independently pinned verifier for a retained generation.
                 current_policy = tmp_path / "current-verifier.json"
@@ -969,7 +971,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 try:
                     cluster.cold_restart_metadata_voters()
                     cluster.cold_restart_data_voters()
-                    assert wait_until(lambda: read() == {"value": 8}, timeout_s=45)
+                    assert wait_until(lambda: read() == {"value": 10}, timeout_s=45)
                     for name, expected in (
                         (historical, 7),
                         (destination_name, 7),
@@ -986,7 +988,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     assert wait_until(
                         lambda: read(recovered) == {"value": 9}, timeout_s=45
                     )
-                    assert wait_until(lambda: read() == {"value": 8}, timeout_s=45)
+                    assert wait_until(lambda: read() == {"value": 10}, timeout_s=45)
                     assert wait_until(
                         lambda: read(destination) == {"value": 7}, timeout_s=45
                     )

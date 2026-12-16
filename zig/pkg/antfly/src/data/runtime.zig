@@ -14368,7 +14368,7 @@ pub const DataServer = struct {
         api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
         api_server_cfg.native_primary_prepare = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .prepare = nativePrimaryPrepareOperation }
+            .{ .ptr = self, .invoke_fn = nativePrimaryPrepareOperation }
         else
             null;
         api_server_cfg.native_primary_mount = if (self.data_raft != null and self.primary_key_registry.directory != null)
@@ -14376,39 +14376,39 @@ pub const DataServer = struct {
         else
             null;
         api_server_cfg.native_primary_retirement_fence = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .submit = nativePrimaryRetirementFenceOperation }
+            .{ .ptr = self, .invoke_fn = nativePrimaryRetirementFenceOperation }
         else
             null;
         api_server_cfg.native_primary_retirement_drain = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .drain = nativePrimaryRetirementDrainOperation }
+            .{ .ptr = self, .invoke_fn = nativePrimaryRetirementDrainOperation }
         else
             null;
         api_server_cfg.native_primary_canceled_restore_drain = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .drain = nativeCanceledRestoreDrainOperation }
+            .{ .ptr = self, .invoke_fn = nativeCanceledRestoreDrainOperation }
         else
             null;
         api_server_cfg.native_primary_retirement_applied = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .attest = nativePrimaryRetirementAppliedOperation }
+            .{ .ptr = self, .invoke_fn = nativePrimaryRetirementAppliedOperation }
         else
             null;
         api_server_cfg.native_primary_retirement_support = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .attest = nativePrimaryRetirementSupportOperation }
+            .{ .ptr = self, .invoke_fn = nativePrimaryRetirementSupportOperation }
         else
             null;
         api_server_cfg.managed_file_offer = if (self.data_raft != null and (self.managed_range_keys != null or self.managed_file_provisioning != null))
-            .{ .ptr = self, .offer_fn = managedFileOfferOperation }
+            .{ .ptr = self, .invoke_fn = managedFileOfferOperation }
         else
             null;
         api_server_cfg.managed_cohort_attest = if (self.data_raft != null and (self.managed_range_keys != null or self.managed_file_provisioning != null))
-            .{ .ptr = self, .attest_fn = managedCohortAttestOperation }
+            .{ .ptr = self, .invoke_fn = managedCohortAttestOperation }
         else
             null;
         api_server_cfg.native_point_read = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .read = nativePointReadOperation }
+            .{ .ptr = self, .invoke_fn = nativePointReadOperation }
         else
             null;
         api_server_cfg.native_point_write = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .write = nativePointWriteOperation }
+            .{ .ptr = self, .invoke_fn = nativePointWriteOperation }
         else
             null;
         api_server_cfg.native_restore_replay = if (self.data_raft != null and self.primary_key_registry.directory != null)
@@ -14424,7 +14424,7 @@ pub const DataServer = struct {
         else
             null;
         api_server_cfg.native_backup = if (self.data_raft != null and self.primary_key_registry.directory != null and self.native_backup_keyring_file != null)
-            .{ .ptr = self, .capture = captureNativePrimaryBackup }
+            .{ .ptr = self, .invoke_fn = captureNativePrimaryBackup }
         else
             null;
         if (api_server_cfg.native_backup != null) {

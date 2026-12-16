@@ -310,10 +310,7 @@ pub const ReservationWork = struct {
 
 pub const ReservationProgress = struct { reserved: usize, pending: usize };
 
-pub const OfferPort = struct {
-    ptr: *anyopaque,
-    offer_fn: *const fn (*anyopaque, std.mem.Allocator, OfferRequest, local.api_operation.RequestContext) anyerror!ReservationOffer,
-};
+pub const OfferPort = local.runtime_callback_abi.RequestPort(OfferRequest, local.api_operation.RequestContext, ReservationOffer);
 
 // Read proofs are never journaled. Their classical digest already binds
 // the endpoint, enrolled identity, reporter and all pagination/rotation fields.

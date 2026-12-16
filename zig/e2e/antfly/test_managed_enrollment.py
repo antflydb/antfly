@@ -1624,6 +1624,109 @@ def _install_native_archive_signatures(
     return policy_path
 
 
+def test_native_point_write_after_leader_replacement(managed_enrollment_cluster):
+    """Exercise the packaged API/data callback boundary with a stale leader hint."""
+    cluster = managed_enrollment_cluster
+    cluster._enroll_store_roots(prepare_pq=True)
+    policy = secrets.token_hex(16)
+    _write_keyring(cluster.primary_keyrings / f"{policy}.json")
+    name = "encrypted_leader_replacement"
+    path = f"/databases/default/namespaces/public/tables/{name}"
+    auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def create():
+        response = requests.post(
+            cluster.data_api_urls[0] + path,
+            auth=auth,
+            json={"storage": {"primary_key_policy_id": policy}, "num_shards": 1},
+            timeout=22,
+        )
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    assert wait_until(create, timeout_s=90), cluster.debug_logs()
+    lookup = {"table": name, "key_hex": b"row".hex()}
+    route = wait_until(
+        lambda: cluster.catalog_read({"native_primary_point_route": lookup}),
+        timeout_s=30,
+    )
+    assert route is not None, cluster.debug_logs()
+    hint = route["mounted"]["leader_id"]
+    index = int(hint) - 4
+    assert 0 <= index < len(cluster.data_procs)
+    base = cluster.data_api_urls[(index + 1) % len(cluster.data_procs)] + path
+
+    def write(value):
+        response = requests.post(
+            base + "/batch", auth=auth, json={"inserts": {"row": value}}, timeout=12
+        )
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+
+    def read():
+        response = requests.get(base + "/documents/row", auth=auth, timeout=5)
+        if response.status_code in (404, 503, 504):
+            return None
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    initial = {"value": secrets.token_hex(16)}
+    write(initial)
+    assert wait_until(read, timeout_s=30) == initial
+    # Force election without the certified leader. Rejoin it as a follower
+    # so a misclassified NotLeader cannot be masked by connection refusal.
+    cluster.data_procs[index].kill()
+    cluster.data_procs[index].wait(timeout=10)
+    try:
+        assert wait_until(read, timeout_s=45) == initial, cluster.debug_logs()
+    finally:
+        cluster.restart_crashed_node(metadata=False, index=index)
+
+    owner = next(
+        item for item in route["endpoints"] if item["target"]["node_id"] == hint
+    )
+    expected = {
+        k: route[k]
+        for k in ("publication", "authority", "group_id", "range_id", "plan")
+    }
+    point = owner["api_url"].rstrip("/") + "/internal/v1/native-primary/"
+
+    # Wait for the owner to qualify reads as a follower before issuing a
+    # single direct mutation. An ambiguous outcome must never be replayed.
+    def follower_ready():
+        response = requests.post(
+            point + "point-read-v1",
+            headers=internal_service_headers(),
+            json={"lookup": lookup, "expected": expected},
+            timeout=5,
+        )
+        if response.status_code == 503:
+            return response.text == "NotLeader"
+        assert response.status_code == 200, response.text
+        return False
+
+    assert wait_until(follower_ready, timeout_s=45), cluster.debug_logs()
+    refused = requests.post(
+        point + "point-write-v1",
+        headers=internal_service_headers(),
+        json={
+            "lookup": lookup,
+            "expected": expected,
+            "writes": [{"key": "row", "json": '{"unexpected":true}'}],
+        },
+        timeout=5,
+    )
+    assert refused.status_code == 503, refused.text
+    assert refused.text == "NotLeader"
+    assert refused.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
+    assert read() == initial
+    successor = {"value": secrets.token_hex(16)}
+    write(successor)
+    cluster.cold_restart_data_voters()
+    assert wait_until(read, timeout_s=45) == successor, cluster.debug_logs()
+
+
 @pytest.mark.parametrize(
     "signed_manifest",
     [

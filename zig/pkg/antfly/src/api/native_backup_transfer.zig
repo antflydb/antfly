@@ -102,10 +102,7 @@ pub fn removeScratch(io: std.Io, directory: []const u8) void {
         std.log.warn("native backup scratch cleanup failed err={s}", .{@errorName(err)});
 }
 
-pub const Port = struct {
-    ptr: *anyopaque,
-    capture: *const fn (*anyopaque, std.mem.Allocator, Request, Context) anyerror!Capture,
-};
+pub const Port = local.runtime_callback_abi.RequestPort(Request, local.api_operation.RequestContext, Capture);
 
 pub fn validateReceipt(request: Request, receipt: birth.BackupReceipt) !void {
     var attempt: [32]u8 = undefined;

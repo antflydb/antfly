@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const birth = @import("../metadata/native_primary_birth.zig");
-const operation = @import("antfly_local_sources").api_operation;
+const local = @import("antfly_local_sources");
 
 pub const timeout_ms: u32 = 1_000;
 pub const max_request_bytes = 8 * 1024;
@@ -34,10 +34,7 @@ pub const Row = struct {
     version: u64,
 };
 
-pub const Port = struct {
-    ptr: *anyopaque,
-    read: *const fn (*anyopaque, std.mem.Allocator, Request, operation.RequestContext) anyerror!?Row,
-};
+pub const Port = local.runtime_callback_abi.RequestPort(Request, local.api_operation.RequestContext, ?Row);
 
 pub const write_path = @import("../internal/routes.zig").native_primary_point_write;
 pub const max_write_request_bytes = 8 * 1024 * 1024;
@@ -59,7 +56,4 @@ pub const WriteReceipt = struct {
     index: u64,
 };
 
-pub const WritePort = struct {
-    ptr: *anyopaque,
-    write: *const fn (*anyopaque, std.mem.Allocator, WriteRequest, operation.RequestContext) anyerror!WriteReceipt,
-};
+pub const WritePort = local.runtime_callback_abi.RequestPort(WriteRequest, local.api_operation.RequestContext, WriteReceipt);

@@ -9835,6 +9835,35 @@ voter only after the transport confirms the request was unsent or the
 peer confirms it was never proposed. A lost or invalid receipt is an
 unknown outcome and returns HTTP 409 for reconciliation.
 
+The packaged API and data owners compile separately. Their Zig error
+numbers can differ. [RequestPort](lib/runtime/src/runtime_callback_abi.zig)
+translates callback results through the shared status ABI for native
+point operations, backup capture, preparation, retirement and managed
+replica setup. The callback runs in the owner that registered it. A
+follower that rejects a write before proposal returns HTTP 503 with
+`X-Antfly-Raft-Mutation-Outcome: not-proposed-v1`. An unclassified callback
+failure leaves the outcome unknown. Never replay a write on the strength
+of HTTP 503 alone.
+
+The [leader replacement test](e2e/antfly/test_managed_enrollment.py)
+stops the certified leader, waits for a quorum read, then restarts that
+voter. It verifies the follower's refusal and checks a single public
+batch after a second cold restart. Run this test with the packaged binary.
+A test linking both owners in one Zig unit can miss a callback that passes
+raw error numbers. The [CI check](../scripts/test_storage_callback_abi.py)
+also checks the registered storage callbacks for direct calls that skip
+translation.
+
+On macOS arm64 the leader replacement test reproduced HTTP 500 from
+the rejoined follower with stripped Debug CLI `fe7d33b1ec79`. With
+`6a465ad1fa81` the same follower returned `NotLeader` with the
+not-proposed outcome. The subsequent public write survived cold restart.
+Both signed backup coordinator cases, both native lifecycle cases and
+offline signature verification passed with this binary. The metadata
+case also wrote a new source revision after the writer-policy restart
+and confirmed that the live table and both backup revisions remained
+distinct after recovery. These checks used disposable loopback clusters.
+
 Public CREATE in `default.public` accepts an operator-configured
 `storage.primary_key_policy_id` for a local document table with empty or
 omitted indexes. The gateway authorizes table administration before

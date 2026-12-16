@@ -57,6 +57,62 @@ pub const CallbackDispatch = *const fn (
     output: ?*anyopaque,
 ) callconv(.c) error_abi.Status;
 
+/// A single request/reply callback shared by separately compiled owners.
+/// Instantiate the dispatch pointer where the owner registers the callback,
+/// so the owner's Zig error numbers never reach the caller.
+pub fn RequestPort(comptime Request: type, comptime Context: type, comptime Reply: type) type {
+    return struct {
+        ptr: *anyopaque,
+        invoke_fn: *const fn (*anyopaque, std.mem.Allocator, Request, Context) anyerror!Reply,
+        boundary_dispatch: Bridge.Dispatch = Bridge.local_dispatch,
+
+        const Self = @This();
+        const Bridge = Boundary(struct { invoke: @FieldType(Self, "invoke_fn") });
+
+        pub fn invoke(self: Self, a: std.mem.Allocator, request: Request, context: Context) !Reply {
+            return Bridge.call("invoke", self.boundary_dispatch, self.invoke_fn, .{ self.ptr, a, request, context });
+        }
+    };
+}
+
+test "request port preserves owner admission and mutation outcomes across compiled units" {
+    const Port = RequestPort(u64, u64, u64);
+    const Owner = struct {
+        failure: ?anyerror = null,
+
+        fn invoke(raw: *anyopaque, _: std.mem.Allocator, request: u64, context: u64) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.failure) |err| return err;
+            return request + context;
+        }
+
+        fn foreignDispatch(
+            contract: *const native_abi.CallContract,
+            callback: *const anyopaque,
+            args: *const anyopaque,
+            output: ?*anyopaque,
+        ) callconv(.c) error_abi.Status {
+            return Port.Bridge.local_dispatch(contract, callback, args, output);
+        }
+    };
+    var owner = Owner{};
+    const port: Port = .{ .ptr = &owner, .invoke_fn = Owner.invoke, .boundary_dispatch = Owner.foreignDispatch };
+    try std.testing.expectEqual(@as(u64, 42), try port.invoke(std.testing.allocator, 39, 3));
+    for ([_]anyerror{
+        error.NotLeader,
+        error.StorageOwnerAdmissionPending,
+        error.MetadataUnavailable,
+        error.NativePrimaryRetired,
+        error.InvalidNativePrimaryReadiness,
+        error.RaftBatchWriteOutcomeUnknown,
+        error.ManagedWriteOutcomeUnknown,
+        error.ManagedPrivateValueTooLarge,
+    }) |err| {
+        owner.failure = err;
+        try std.testing.expectError(err, port.invoke(std.testing.allocator, 39, 3));
+    }
+}
+
 pub fn Boundary(comptime VTable: type) type {
     return BoundaryImpl(VTable);
 }

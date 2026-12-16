@@ -27,10 +27,7 @@ const proofs = @import("hybrid_proof.zig").detached;
 
 pub const max_attestation_bytes = 10 * 1024;
 
-pub const AttestationPort = struct {
-    ptr: *anyopaque,
-    attest_fn: *const fn (*anyopaque, A, Scope, local.api_operation.RequestContext) anyerror!Replica,
-};
+pub const AttestationPort = local.runtime_callback_abi.RequestPort(Scope, local.api_operation.RequestContext, Replica);
 
 pub const max_bytes = 2 * 1024 * 1024;
 const max_replicas = 255;
