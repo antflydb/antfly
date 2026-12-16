@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from vdb_compare import ARMS, MATCH, compare, source_progress
+from vdb_compare import ARMS, MATCH, compare, paired_effort, source_progress
 
 
 def fixture(arm):
@@ -63,6 +63,27 @@ class CompareTests(unittest.TestCase):
                 inputs["candidate"][0][k] = None
                 with self.assertRaisesRegex(ValueError, k):
                     compare(inputs)
+
+    def test_resample_paired_questions(self):
+        raw = {
+            "0.50": [[5, 3, 60], [9, 7, 80]],
+            "0.55": [[7, 4, 62], [10, 8, 82]],
+            "0.60": [[6, 5, 61], [8, 7, 83]],
+        }
+        result = paired_effort(raw)
+        same = result["0.55_minus_0.50"]
+        self.assertEqual(same["recall_at_10"]["ci95_pp"], [10, 10])
+        self.assertEqual(same["recall_at_100"]["ci95_pp"], [2, 2])
+        mixed = result["0.60_minus_0.55"]["recall_at_100"]
+        self.assertEqual(mixed["delta_pp"], 0)
+        self.assertEqual(mixed["improved"], 1)
+        self.assertEqual(mixed["regressed"], 1)
+        self.assertEqual(mixed["ci95_pp"], [-1, 1])
+
+    def test_partial_effort_sweep(self):
+        self.inputs["candidate"][1]["effort_sweep"] = {}
+        with self.assertRaisesRegex(ValueError, "unmatched effort"):
+            compare(self.inputs)
 
     def test_threshold(self):
         m = self.inputs["incremental"][1]

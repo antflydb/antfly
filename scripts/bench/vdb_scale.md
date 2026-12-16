@@ -132,6 +132,34 @@ even if all slots are occupied. An on-time tick with eight outstanding
 requests counts as a client-limit skip. Arrival latency includes dispatch
 delay. Request time starts in the worker and includes client processing.
 
+### Compare search effort on the recovered index
+
+When a prefix oracle or full ground truth is available, the driver runs
+three additional passes after checking restart availability, document
+contents and serving rankings. Use `--skip-effort-sweep` on every arm to
+omit them. The load, drain, warm and original recall phases keep their
+original settings. The last shutdown and full server log include the sweep.
+
+Each pass sends the same 1,000 replacement queries serially, rotating
+`search_effort` among 0.50, 0.55 and 0.60 by query ordinal and pass. Each
+query sees every setting once, with 999 intervening requests. This balances
+which setting encounters cold pages first across nearby queries. Cache
+state still evolves across the three passes.
+
+`effort.json` stores elapsed HTTP milliseconds, top-10 overlap and top-100
+overlap in query order for each setting. Each request returns 100 hits,
+so recall@10 uses the first ten results of that request. The comparator
+recomputes recall, latency percentiles, serial throughput and the number
+of queries gaining or losing hits at depth 100 relative to 0.50.
+For each pair, `paired_effort` reports percentage-point changes and
+percentile intervals from 10,000 paired bootstrap draws of whole queries
+(seed 104729). These intervals describe query sampling variability on
+one recovered index. They do not measure run-to-run variability or adjust
+for multiple comparisons. The pre-restart default recall and the post-restart explicit 0.50 result
+are separate measurements. Compare effort on the same index before
+comparing storage configurations. These three arms leave the experimental
+row-manifest split reuse disabled.
+
 ### Compare staged trials
 
 Run the comparison on the benchmark host after all three trials finish.

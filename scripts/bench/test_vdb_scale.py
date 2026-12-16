@@ -22,6 +22,49 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_effort_balances_query_order_and_pairs_by_query(self):
+        from vdb_scale import effort_sweep
+
+        calls = []
+        truth = list(range(100))
+
+        def search(table, vec, *, effort):
+            self.assertEqual(table, "replacement")
+            calls.append((vec, effort))
+            if effort == 0.55 and vec == 1:
+                return [101] + truth[1:]
+            if effort == 0.50 and vec == 2:
+                return truth[:99] + [100]
+            return truth
+
+        result = effort_sweep(
+            [(i, truth) for i in range(3)], search, iter(range(18)).__next__
+        )
+        for i in range(3):
+            self.assertEqual({e for _, e in calls[i * 3 : i * 3 + 3]}, {0.5, 0.55, 0.6})
+            self.assertEqual({v for v, _ in calls[i * 3 : i * 3 + 3]}, {0, 1, 2})
+        self.assertEqual(result["0.55"]["better_at_100"], 1)
+        self.assertEqual(result["0.55"]["worse_at_100"], 1)
+        self.assertEqual(result["0.55"]["recall_at_10"], 29 / 30)
+        self.assertEqual(result["0.50"]["recall_at_100"], 299 / 300)
+        self.assertEqual(result["0.60"]["recall_at_100"], 1)
+        self.assertEqual(result["0.60"]["query_ms"]["p95"], 1000)
+
+    def test_effort_receipt_integrity(self):
+        from vdb_scale import EFFORTS, effort_summary
+
+        samples = {e: [[2, 8, 92]] for e in EFFORTS}
+        self.assertEqual(effort_summary(samples, 1)["0.55"]["query_per_s"], 500)
+        for bad in [[], [[float("nan"), 8, 92]], [[2, 10, 9]], [[2, 9, 101]]]:
+            with self.assertRaises(ValueError):
+                effort_summary({**samples, 0.55: bad}, 1)
+
+    def test_effort_rejects_duplicate_results(self):
+        from vdb_scale import effort_sweep
+
+        with self.assertRaisesRegex(ValueError, "invalid effort probe"):
+            effort_sweep([(0, list(range(100)))], lambda *a, **kw: [1] * 100)
+
     def records(self, *values):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
