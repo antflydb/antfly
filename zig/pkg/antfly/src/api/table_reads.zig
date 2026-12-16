@@ -9798,6 +9798,8 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
         results[i] = page.result;
         used += 1;
         if (results[i].read_revision != pin.revision() or results[i].target_revision != pin.revision()) return error.CatalogGenerationChanged;
+        if (!std.mem.eql(u8, results[0].read_projection orelse "", results[i].read_projection orelse ""))
+            return error.CatalogGenerationChanged;
         if (aggregate) {
             try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
             total +|= results[i].hits.len;
@@ -9812,6 +9814,9 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
         try applyAggregationResults(alloc, req, merged, .{}, meta);
         try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
         try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
+    }
+    if (results.len != 0 and merged.read_projection == null) {
+        if (results[0].read_projection) |projection| merged.read_projection = try alloc.dupe(u8, projection);
     }
     try attachDistributedIdentityGenerations(alloc, &merged, group_ids, identities);
     const reads = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, group_ids.len);

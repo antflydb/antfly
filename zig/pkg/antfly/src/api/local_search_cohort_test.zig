@@ -34,7 +34,7 @@ pub fn rankedAggregation() !void {
         try db.setSchemaJson(alloc,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
-        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
     }
     // Identical terms on shards with different document frequencies have
     // different shard-local BM25 scores, but the same global score.
@@ -89,6 +89,7 @@ pub fn rankedAggregation() !void {
     var result = try @import("table_reads.zig").executeRankedCohort(alloc, &ids, req, &ranked, &meta);
     defer result.deinit();
     try std.testing.expectEqual(2, meta.shard_reads.len);
+    try std.testing.expectEqualStrings("{\"type\":\"full_text\",\"field\":\"body\"}", result.read_projection orelse return error.MissingReadProjection);
     try std.testing.expectEqual(@as(u64, 1), meta.shard_reads[0].read_revision);
     try std.testing.expectEqual(@as(u64, 2), meta.shard_reads[1].read_revision);
     try std.testing.expectEqual(ids[0], meta.shard_reads[0].group_id);

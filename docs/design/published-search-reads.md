@@ -23,6 +23,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Encode per-shard observations. Main `e541cfbc3d` and v0.3.x `755ed582b4` passed schema regeneration and the published consistency contract suites. The checks cover duplicate owners, revisions above target, contradictory scalar observations and unsupported minimum revisions.
 - [x] Verify a single fenced statement across statistics, scoring, hydration and metrics on two writable resident owners. Main `cf4dbcb198` and v0.3.x `d0608b629f` passed the focused two-DB test and ten additional repetitions each. The test captures unequal sequences, releases all fences, deletes one hit and updates another before scoring. It verifies equal global scores, per-shard revisions and the sum before and after paging. Both aggregation suites passed 21 cases during implementation.
 - [x] Qualify restricted document statistics, projected pages and count-only aggregation in the same two-owner test. Each branch passed the focused build and 20 repetitions. The test excludes a second match before statistics and scoring, projects away the metric input and checks that count-only and projected responses retain the same sum.
+- [x] Check agreement on the indexed field across two resident owners and include the projection and explicit index name in each group observation. Main and v0.3.x passed the two query contract cases and the two-owner test in `antfly-api-ranked-cohort-test`.
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
@@ -89,6 +90,25 @@ Distributed reduction of significant terms remains outside this test.
 - [ ] Once storage evidence holds, remove normal Sources index probes, generation comparisons and consistency retries. Verify compatibility with older servers.
 - [ ] Keep publication and authorization in Colony. Verify JobsAF scheduling, progress, partial import recovery and provider permission renewal.
 - [ ] Verify grepaf and Nectar use public search and freshness diagnostics. Test Engineering, private Drive, Gmail, Calendar and delegated Slack across users. Separate confirmed production findings from local reproductions.
+
+### Distributed publication evidence
+
+The coordinator compares participant projections before releasing their
+results. A conflict fails the statement. The merged response owns the copied
+descriptor, parsed once into the response arena and shared by the per-group
+observations. Omit scalar freshness for distributed reads. The encoder
+requires one observation per participant, unique nonzero IDs and a read
+revision no greater than that group's target.
+
+The federated Sources client on main accepts the shard evidence on its
+explicitly enabled published path. Each projection must bind the requested
+stream. A partial status, contradictory freshness, mixed scalar and vector
+evidence, or missing projection rejects the response without a retry. Sources
+passes the separate observations as `shard_freshness` to clients. Nectar
+`21f83cb` displays the number of lagging shards and rejects other sources'
+outcomes. All 23 hosted tests passed, as did TypeScript checking.
+The v0.3.x branch has no corresponding federated client. These local proofs
+do not enable negotiation for unsupported deployments.
 
 ### Statement ownership across shards (under qualification)
 
