@@ -7669,3 +7669,22 @@ A failed last-write rank check records whether the response was empty or
 returned a different ID. Follow-up ID-only, unfiltered and repeated probes
 in the same process are diagnostic. Even if all three succeed, the original
 failure still fails the trial.
+
+### Checking retained row manifests
+
+On the incremental arm at 68dca20dc9, the six slowest completed delta
+appends sampled during ingestion and early catch-up spent 133–292 s each
+inside scan rebuilding. These intervals include foreground yielding.
+The 344 s append spent 284 s rebuilding, inspected 2,160 pending leaves
+and emitted 262 classic scan rows. Opening all row chunks to decide which
+leaves need a classic directory can populate the reader cache unnecessarily.
+
+Compare retained_manifests, pending_checked, changed_leaves, written_rows,
+rebuild_ns, build_pause_ns, device reads and applied rows/s. Retained
+manifests count only unchanged leaves excluded from optional scan discovery
+on ordinary deltas. Suffix folds and changed leaves keep full checks. A
+manifest is never proof of document visibility or chunk integrity. The
+focused native posting row integration test requires a no-op delta to skip
+retained manifests without growing the row cache, then exercises mutation,
+deletion, publication and reopen. The counter measures avoided discovery
+work, not elapsed time saved.
