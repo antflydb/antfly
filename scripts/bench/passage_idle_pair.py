@@ -22,8 +22,59 @@ import json
 import os
 from pathlib import Path
 import shutil
+import time
 
 import passage_write_stall as bench
+
+
+def pressure(root=Path("/sys/fs/cgroup")):
+    """Read only the running container's aggregate cgroup v2 counters."""
+
+    def values(name):
+        return {
+            key: int(value)
+            for key, value in (
+                line.split() for line in (root / name).read_text().splitlines()
+            )
+        }
+
+    try:
+        stats = values("memory.stat")
+        events = values("memory.events")
+        counters = {
+            k: stats[k] for k in ("pgmajfault", "workingset_refault_file", "pgscan")
+        }
+        counters.update(
+            {"memory_" + k: events[k] for k in ("high", "max", "oom", "oom_kill")}
+        )
+        for kind in ("cpu", "io", "memory"):
+            for line in (root / (kind + ".pressure")).read_text().splitlines():
+                level, *fields = line.split()
+                counters[kind + "_" + level + "_us"] = int(
+                    dict(field.split("=") for field in fields)["total"]
+                )
+        return dict(
+            at=time.monotonic_ns(),
+            anon=stats["anon"],
+            file=stats["file"],
+            counters=counters,
+        )
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def pressure_change(before, after):
+    if not before or not after or before["counters"].keys() != after["counters"].keys():
+        return None
+    delta = {k: v - before["counters"][k] for k, v in after["counters"].items()}
+    if after["at"] <= before["at"] or any(v < 0 for v in delta.values()):
+        return None
+    return dict(
+        duration_ns=after["at"] - before["at"],
+        anon_bytes=[before["anon"], after["anon"]],
+        file_bytes=[before["file"], after["file"]],
+        delta=delta,
+    )
 
 
 def compare(args):
@@ -78,6 +129,9 @@ def compare(args):
         # Reverse reclamation order in the second pair. The persisted
         # source, benchmark requests and frozen ordered hits span both.
         plans.extend([("window_reclaim", "1", "1"), ("window_control", "0", "1")])
+    if args.reverse:
+        plans.reverse()
+    result["execution_order"] = [name for name, _, _ in plans]
     result["settings"] = original["experiment_settings"]
     result["seconds"] = args.seconds
     result["rounds"] = args.rounds
@@ -118,6 +172,7 @@ def compare(args):
                     server.ready("build_vec", rows)
                 sample = arm[phase] = {"witness": {}}
                 bench.verify_replacement(server, seed, last, 0, rows, sample["witness"])
+                before = pressure()
                 expected = bench.replacement_wave(
                     server,
                     probes,
@@ -125,6 +180,7 @@ def compare(args):
                     sample,
                     expected,
                 )
+                sample["pressure"] = pressure_change(before, pressure())
                 print(name, phase, sample["warm_by_width"], flush=True)
         finally:
             server.stop()
@@ -164,6 +220,9 @@ if __name__ == "__main__":
         "--scan-windows",
         action="store_true",
         help="Repeat both arms with scan windows on the same stopped database",
+    )
+    parser.add_argument(
+        "--reverse", action="store_true", help="Run the same arms in reverse order"
     )
     options = parser.parse_args()
     if min(options.seconds, options.rounds, options.timeout) < 1:
