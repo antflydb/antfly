@@ -1272,10 +1272,11 @@ def test_version_three_rechecks_inventories_after_reconciliation(
         return result
 
     monkeypatch.setattr(evidence, "fleet_status", mutate)
-    assert evidence.main([str(path)]) == 2
+    assert evidence.main(["--dependency-manifest", str(path)]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == evidence.UNVERIFIED
     assert "fleet" not in result
+    assert "dependency_manifest" not in result
 
 
 @pytest.mark.parametrize(
@@ -4121,12 +4122,22 @@ def test_raft_transfer_keys_across_independent_wal_encryption(
             copies=[row],
         )
 
-    result = evidence.reconcile(write(), lambda: now)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if result["status"] == evidence.UNVERIFIED:
+        assert "dependency_manifest" not in result
     assert result["status"] == expected
     fleet = result["fleet"]
     assert fleet["unverified_scopes"] == (
         ["sender", "receiver"] if expected == evidence.UNVERIFIED else []
     )
+    if expected != evidence.UNVERIFIED:
+        scopes = manifest_scopes(result)
+        for ordinal, name in enumerate(("sender", "receiver"), 1):
+            (resource,) = scopes[name]["resources"]
+            roles = {c["role"]: c["key_reference"] for c in resource["components"]}
+            assert roles["wal"] == f"wal-{ordinal}"
+            assert roles["payload"] == reports[name]["copies"][0]["payload_key_id"]
+            assert set(roles) == {"wal", "payload", "witness", "primary", "frozen"}
     if change.get("payload_key_id") == "previous":
         key = next(row for row in fleet["keys"] if row["key"] == "previous")
         assert key["status"] == expected
@@ -4291,8 +4302,8 @@ def lake_cache_plan(backup_plan, tmp_path):
         plan["scopes"].append(entry)
         return row
 
-    def reconcile():
-        return evidence.reconcile(publish(), lambda: now)
+    def reconcile(**options):
+        return evidence.reconcile(publish(), lambda: now, **options)
 
     return add_node, reconcile
 
@@ -4515,7 +4526,8 @@ def test_artifact_recovery_preserves_every_dependency(artifact_plan):
 def test_artifact_recovery_gaps_block_all_keys(artifact_plan, change):
     _, report, write, now = artifact_plan
     change(report)
-    result = evidence.reconcile(write(), lambda: now)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert "dependency_manifest" not in result
     assert result["status"] == evidence.UNVERIFIED
     fleet = result["fleet"]
     assert fleet["artifact_recovery"]["status"] == evidence.UNVERIFIED
@@ -4620,8 +4632,8 @@ def make_rolling_plan(voter_plan, cloud):
     )
     document = dict(version=2, voters=voters, final={"cluster-1": final})
 
-    def reconcile():
-        return evidence.reconcile(publish(document), lambda: now)
+    def reconcile(**options):
+        return evidence.reconcile(publish(document), lambda: now, **options)
 
     return plan, reports, document, reconcile
 
@@ -4943,6 +4955,16 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
             assert repin() == evidence.DEPENDENCY
             table[role + "_wrapping_key_id"] = record["key_reference"] = original
         assert repin() == evidence.CLEAR
+        resources = manifest_scopes(reconcile(dependency_manifest=True))["gcs"]
+        assert resources["provider_only"] is False
+        applications = [r for r in resources["resources"] if "sha256" in r]
+        assert len(applications) == 1
+        assert applications[0]["sha256"] == archive["sha256"]
+        assert applications[0]["components"][0]["envelope"] == descriptor
+        assert (
+            applications[0]["components"][1]["envelope"]
+            == tables[0]["key_dependencies"]["file"]
+        )
         entry["retiring_archive_ciphers"] = ["xchacha20-poly1305"]
         assert repin() == evidence.DEPENDENCY
         return
@@ -4964,7 +4986,8 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
     descriptor["key_reference"] = "substituted"
     assert repin() == evidence.UNVERIFIED
     receipt.write_text("{}")
-    result = reconcile()
+    result = reconcile(dependency_manifest=True)
+    assert "dependency_manifest" not in result
     assert (
         result["status"]
         == result["fleet"]["backup_recovery"]["status"]
@@ -5394,3 +5417,102 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
     assert verify(report)["status"] == evidence.CLEAR
     path.write_bytes(b"{}")
     assert reconcile()["status"] == evidence.UNVERIFIED
+
+
+def manifest_scopes(result):
+    manifest = result["dependency_manifest"]
+    assert manifest["version"] == 1
+    assert manifest["plan_sha256"] == result["plan_sha256"]
+    scopes = {row["id"]: row for row in manifest["scopes"]}
+    assert len(scopes) == len(result["scopes"])
+    for entry in result["scopes"]:
+        for field in ("audit", "report_sha256", "inventory_sha256"):
+            assert scopes[entry["id"]][field] == entry[field]
+    return scopes
+
+
+def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
+    _, reports, write, now = inventories
+    plan = write()
+    plain = evidence.reconcile(plan, lambda: now)
+    assert "dependency_manifest" not in plain
+    assert evidence.main(["--dependency-manifest", str(plan)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    scopes = manifest_scopes(result)
+    del result["dependency_manifest"]
+    assert result == plain
+    assert scopes["gcs"]["provider_only"] is True
+    (local,) = scopes["local"]["resources"]
+    assert local["resource"] == dict(ref="generation", format="directory_key")
+    assert local["sha256"] == reports["local"]["copies"][0]["expected_sha256"]
+    assert local["cipher_scope_complete"] is None
+    assert local["components"][0]["role"] == "directory"
+    assert scopes["view"]["resources"][0]["components"] == []
+    assert scopes["ebs"]["resources"][0]["components"][0]["role"] == "kms"
+    assert scopes["vaults"]["resources"][1]["resource"]["recovery_point_arn"]
+    default, archive = scopes["s3"]["resources"]
+    assert default["components"][0]["role"] == "default"
+    assert archive["resource"] == dict(object_key="vault/backup", version_id="pinned")
+    assert archive["sha256"] == reports["s3"]["copies"][0]["sha256"]
+    components = archive["components"]
+    assert [(row["role"], row["member"]) for row in components] == [
+        ("archive", None),
+        ("file", "documents"),
+        ("field", "documents"),
+        ("file", "relations"),
+        ("field", "relations"),
+        ("s3_kms", "pinned"),
+    ]
+    assert all(row["key_version"] is None for row in components)
+    assert all(row["key_reference"] == "current" for row in components[:-1])
+    assert components[0]["recovery_checks"] == sorted(evidence.BACKUP_RECOVERY_CHECKS)
+    assert components[0]["ciphers"] == ["xchacha20-poly1305"]
+    reports["s3"]["copies"][0]["managed_tables"].pop()
+    assert evidence.main(["--dependency-manifest", str(write())]) == 2
+    assert "dependency_manifest" not in json.loads(capsys.readouterr().out)
+
+
+def test_manifest_requires_independent_inventories(retirement, capsys):
+    _, _, write, _ = fleet_plan(retirement)
+    assert evidence.main(["--dependency-manifest", str(write())]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert "dependency_manifest" not in result
+    assert "version 3" in result["reason"]
+
+
+def test_manifest_tracks_compute_key_versions_separately(compute_plan):
+    _, reports, _, _, publish, now = compute_plan
+    family = reports["gcs"]["retiring_keys"][0]
+    snapshot = reports["compute"]["copies"][-1]
+    snapshot["kms_key_name"] = family + "/cryptoKeyVersions/17"
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    scope = manifest_scopes(result)["compute"]
+    assert scope["provider_only"]
+    resource = scope["resources"][-1]
+    assert resource["resource"]["id"] == snapshot["id"]
+    (key,) = resource["components"]
+    assert key["key_reference"] == family and key["key_version"] == "17"
+
+
+def test_manifest_preserves_distinct_root_dependencies(artifact_plan):
+    _, _, write, now = artifact_plan
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    resources = manifest_scopes(result)["roots"]["resources"]
+    uses = {r["resource"]["ref"]: r["components"] for r in resources}
+    for ref in ("lake", "mirror", "cdc"):
+        assert [c["role"] for c in uses[ref]] == ["root_envelope", "root_data"]
+
+
+def test_manifest_separates_disposable_cache_from_retained_archives(lake_cache_plan):
+    add_node, reconcile = lake_cache_plan
+    node = add_node("cache")
+    scopes = manifest_scopes(reconcile(dependency_manifest=True))
+    (cache,) = scopes["cache"]["resources"]
+    (key,) = cache["components"]
+    assert key["role"] == "cache_envelope"
+    assert key["member"] == node["owner"]
+    assert key["recovery"] == "disposable"
+    assert key["recovery_checks"] == []
+    assert key["ciphers"] == ["aes256-gcm", "xchacha20-poly1305"]

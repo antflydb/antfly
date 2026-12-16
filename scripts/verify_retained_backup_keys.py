@@ -1168,7 +1168,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     return RetainedDependencies(tuple(components), complete, directory_ciphers)
 
 
-def local_dependencies(copy, check_ciphers):
+def local_components(copy, check_ciphers):
     dependencies = retained_dependencies(copy, check_ciphers)
     if (
         check_ciphers
@@ -1176,6 +1176,11 @@ def local_dependencies(copy, check_ciphers):
         and copy.get("cipher_scope_complete") is not dependencies.cipher_scope_complete
     ):
         raise ValueError("inconsistent native cipher coverage")
+    return dependencies
+
+
+def local_dependencies(copy, check_ciphers):
+    dependencies = local_components(copy, check_ciphers)
     return (
         dependencies.keys,
         dependencies.ciphers if check_ciphers else set(),

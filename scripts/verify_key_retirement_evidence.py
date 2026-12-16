@@ -41,12 +41,14 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
 from recovery.key_dependency import (
     EnvelopeDependency,
+    KeyDependency,
     descriptor_fields,
     require_descriptors,
     native_archive_descriptors,
@@ -71,6 +73,7 @@ from verify_gcs_retirement import (
     identity as gcs_identity,
     inventory_copies as gcs_inventory,
     key_dependencies as gcs_key_dependencies,
+    kms_dependency,
 )
 from verify_retained_backup_keys import (
     MANAGED_CIPHERS,
@@ -99,6 +102,7 @@ from verify_retained_backup_keys import (
     inventory as local_inventory,
     load_destruction_records,
     local_dependencies,
+    local_components,
     managed_table_inventory,
     match_history_pin,
     match_raft_snapshot,
@@ -461,13 +465,50 @@ def application_dependencies(references, targets, kms_targets):
 class FleetEvidence:
     """Collect matches while independently validating one report's components."""
 
-    def __init__(self, targets):
+    def __init__(self, targets, *, manifest=False):
+        self.resources = [] if manifest else None
         self.targets = targets
         self.gcs_targets = {key for key in targets if GCS_KMS_KEY.fullmatch(key)}
         self.matches = []
         self.unresolved = []
         self.envelope_bindings = []
         self.directory_paths = {}
+
+    def components(self, dependencies, *, digest, **resource):
+        if self.resources is not None:
+            self.resources.append(
+                {
+                    "resource": resource,
+                    "sha256": digest,
+                    "components": [
+                        c.manifest_record() for c in dependencies.components
+                    ],
+                    "directory_ciphers": sorted(dependencies.directory_ciphers),
+                    "cipher_scope_complete": dependencies.cipher_scope_complete,
+                }
+            )
+        self.record(dependencies.keys, **resource)
+
+    def provider(self, mode, references, **resource):
+        if self.resources is not None:
+            components = []
+            for index, key in enumerate(references):
+                if key is None:
+                    continue
+                role = "associated" if index else "kms"
+                if "default" in resource:
+                    role = "default"
+                version = None
+                if mode in (GCP_DISK, GCS):
+                    provider = kms_dependency(key, bucket_default=role == "default")
+                    key, version = provider.key_reference, provider.key_version
+                dep = KeyDependency(mode, role, key, key_version=version)
+                components.append(dep.manifest_record())
+            self.resources.append({"resource": resource, "components": components})
+        if mode == GCS:
+            self.gcs(references[0], bucket_default="default" in resource, **resource)
+        else:
+            self.record(references, **resource)
 
     def record(self, references, **resource):
         if any(
@@ -945,9 +986,16 @@ def local_status(report, scope, keys, ciphers, fleet):
             ):
                 raise ValueError("invalid destruction evidence")
             continue
-        references, suites, complete = local_dependencies(copy, bool(ciphers))
+        dependencies = local_components(copy, bool(ciphers))
+        references, suites = dependencies.keys, dependencies.ciphers
+        complete = dependencies.cipher_scope_complete is not False
         if fleet:
-            fleet.record(references, ref=copy["ref"], format=copy["format"])
+            fleet.components(
+                dependencies,
+                digest=copy.get("expected_sha256"),
+                ref=copy["ref"],
+                format=copy["format"],
+            )
         matched = ciphers & suites
         if ("matched_archive_ciphers" in copy) != bool(ciphers) or string_set(
             copy.get("matched_archive_ciphers", [])
@@ -969,9 +1017,12 @@ def local_status(report, scope, keys, ciphers, fleet):
 
 
 def cloud_status(mode, report, keys, ciphers, fleet):
-    def selected(row, references, **resource):
+    def selected(row, references, *, dependencies=None, **resource):
         if fleet:
-            fleet.record(references, **resource)
+            if dependencies is None:
+                fleet.provider(mode, references, **resource)
+            else:
+                fleet.components(dependencies, digest=row.get("sha256"), **resource)
         expected = keys.intersection(
             reference for reference in references if reference is not None
         )
@@ -987,13 +1038,16 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             matches.extend(
                 selected(
                     row,
-                    [row["kms_key_arn"], *string_set(row["associated_kms_key_arns"])],
+                    [
+                        row["kms_key_arn"],
+                        *sorted(string_set(row["associated_kms_key_arns"])),
+                    ],
                     **{id_field: row[id_field]},
                 )
                 for row in rows
             )
         if fleet:
-            fleet.record([report["ebs_default_kms_key_arn"]], default="ebs")
+            fleet.provider(mode, [report["ebs_default_kms_key_arn"]], default="ebs")
         matches.append(report["ebs_default_kms_key_arn"] in keys)
     elif mode == VAULTS:
         vaults = evidence_rows(report["vaults"])
@@ -1056,7 +1110,9 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             ):
                 raise ValueError("inconsistent Compute Engine key evidence")
             matches.append(bool(matched))
-            fleet.record([key], project=report["project"], resource=path, id=copy["id"])
+            fleet.provider(
+                mode, [key], project=report["project"], resource=path, id=copy["id"]
+            )
     elif mode == GCS:
         if report["incomplete_reasons"] != []:
             raise ValueError("GCS generation coverage is incomplete")
@@ -1085,9 +1141,9 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             raise ValueError("GCS bucket default key evidence is inconsistent")
         matches.append(bool(matched))
         if fleet:
-            fleet.gcs(
-                report["bucket_default_kms_key_name"],
-                bucket_default=True,
+            fleet.provider(
+                mode,
+                [report["bucket_default_kms_key_name"]],
                 default="bucket",
             )
         for copy in copies:
@@ -1100,8 +1156,9 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             ):
                 raise ValueError("invalid GCS generation metadata")
             if fleet:
-                fleet.gcs(
-                    copy["kms_key_name"],
+                fleet.provider(
+                    mode,
+                    [copy["kms_key_name"]],
                     name=copy["name"],
                     generation=copy["generation"],
                     state=copy["state"],
@@ -1121,7 +1178,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             raise ValueError("duplicate S3 version evidence")
         if fleet:
             string_set([report["bucket_key_arn"]])
-            fleet.record([report["bucket_key_arn"]], default="bucket")
+            fleet.provider(mode, [report["bucket_key_arn"]], default="bucket")
         matches.append(report["bucket_key_arn"] in keys)
         for copy in copies:
             dependencies = s3_dependencies(copy, bool(ciphers))
@@ -1140,6 +1197,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                     selected(
                         copy,
                         dependencies.keys,
+                        dependencies=dependencies,
                         object_key=copy["object_key"],
                         version_id=copy["version_id"],
                     ),
@@ -2111,7 +2169,8 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
                 pinned = "key_dependency_version" in entry
                 EnvelopeDependency.read(archive, "afe", required=pinned)
                 EnvelopeDependency.read(lite, "aflite", required=pinned)
-            keys, suites, _ = local_dependencies(retained, True)
+            components = local_components(retained, True)
+            suites = components.ciphers
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append(str(error))
             continue
@@ -2125,8 +2184,9 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
                     "cipher": suite,
                 }
             )
-        scan.record(
-            keys,
+        scan.components(
+            components,
+            digest=archive["sha256"],
             name=copy["name"],
             generation=copy["generation"],
             state=copy["state"],
@@ -2443,10 +2503,16 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
     return {"status": "verified", "copy_count": len(copies)}
 
 
-def reconcile(plan_path, clock):
+def reconcile(plan_path, clock, *, dependency_manifest=False):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
     entries, start, end, targets, recoveries = read_plan(raw, plan_path.parent)
+    if dependency_manifest and (
+        not targets or any("inventory" not in entry for entry in entries)
+    ):
+        raise ValueError(
+            "dependency manifest requires a version 3 or newer fleet inventory"
+        )
     now = clock()
     if not start <= now <= end:
         raise ValueError("retirement plan is outside its evidence window")
@@ -2465,7 +2531,11 @@ def reconcile(plan_path, clock):
             ):
                 raise ValueError("audit digest differs from plan")
             report = json.loads(evidence, object_pairs_hook=unique_fields)
-            fleet = FleetEvidence(targets) if targets else None
+            fleet = (
+                FleetEvidence(targets, manifest=dependency_manifest)
+                if targets
+                else None
+            )
             status = match_report(entry, report, start, end, clock(), fleet)
             sources = [source]
             if "inventory" in entry:
@@ -2492,7 +2562,7 @@ def reconcile(plan_path, clock):
             reports[identity] = (entry, report, fleet)
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
-            result["reason"] = str(error)
+            result.update(status=UNVERIFIED, reason=str(error))
     for identity, sources in observed.items():
         try:
             if current_generations(sources):
@@ -2607,12 +2677,6 @@ def reconcile(plan_path, clock):
             for row in fleet_result["keys"]:
                 row["status"] = UNVERIFIED
         fleet_result[name] = {**outcome, "sha256": recovery["sha256"]}
-    if targets and not current_generations(
-        [source for key in reports for source in observed[key]] + recovery_sources
-    ):
-        raise ValueError("retirement evidence changed during fleet reconciliation")
-    if not current_generations([plan_source]) or clock() > end:
-        raise ValueError("retirement plan changed or its evidence window expired")
     statuses = {result["status"] for result in results.values()}
     if any(fleet_result[name]["status"] == UNVERIFIED for name in recoveries):
         statuses.add(UNVERIFIED)
@@ -2623,23 +2687,59 @@ def reconcile(plan_path, clock):
         if DEPENDENCY in statuses
         else CLEAR
     )
+    plan_digest = hashlib.sha256(raw).hexdigest()
+    manifest = None
+    if dependency_manifest and status != UNVERIFIED:
+        manifest = {
+            "version": 1,
+            "plan_sha256": plan_digest,
+            "scopes": [
+                {
+                    "id": identity,
+                    "audit": entry["audit"],
+                    "inventory_sha256": results[identity]["inventory_sha256"],
+                    "report_sha256": results[identity]["report_sha256"],
+                    "resources": scan.resources,
+                    "provider_only": entry["audit"] in (EBS, VAULTS, GCP_DISK)
+                    or (entry["audit"] == GCS and "archive_recoveries" not in entry),
+                }
+                for identity, (entry, _, scan) in reports.items()
+            ],
+        }
+    if targets and not current_generations(
+        [source for key in reports for source in observed[key]] + recovery_sources
+    ):
+        raise ValueError("retirement evidence changed during fleet reconciliation")
+    if not current_generations([plan_source]) or clock() > end:
+        raise ValueError("retirement plan changed or its evidence window expired")
     return {
         "status": status,
-        "plan_sha256": hashlib.sha256(raw).hexdigest(),
+        "plan_sha256": plan_digest,
         "scopes": list(results.values()),
         **({"fleet": fleet_result} if fleet_result else {}),
+        **({"dependency_manifest": manifest} if manifest else {}),
     }
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
+    parser.add_argument(
+        "--dependency-manifest",
+        action="store_true",
+        help="include observed component keys for reconciled v3+ inventories",
+    )
     args = parser.parse_args(argv)
     try:
-        report = reconcile(args.plan, lambda: datetime.now(UTC))
+        report = reconcile(
+            args.plan,
+            lambda: datetime.now(UTC),
+            dependency_manifest=args.dependency_manifest,
+        )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}
-    print(json.dumps(report, sort_keys=True))
+    json.dump(report, sys.stdout, sort_keys=True)
+    print()
     return {CLEAR: 0, DEPENDENCY: 1, UNVERIFIED: 2}[report["status"]]
 
 

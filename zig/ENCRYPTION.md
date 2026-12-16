@@ -25,6 +25,15 @@ and test the bytes on disk, including abandoned staging files. For durable
 formats, reopen after restart, reject a wrong key and a modified file, and
 verify recovery from a retained copy after rotation.
 
+For a machine-readable inventory, pass `--dependency-manifest` to the
+[fleet verifier](../scripts/verify_key_retirement_evidence.py) with a
+version 3 or newer plan. The [manifest contract](../docs/reference/s3-storage.md#fleet-dependency-manifest)
+preserves distinct component roles before matching retirement targets.
+The packaged CLI test collects a Lite file and an encrypted backup sharing
+a wrapping key and compares both envelope descriptors to the reconciled
+manifest. Keep the retirement verdict and recovery receipts with the
+inventory.
+
 ### Inheritance checks before merge
 
 - **Storage.** New LSM adapters default to no host scratch directory.

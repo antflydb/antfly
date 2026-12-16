@@ -912,6 +912,47 @@ responsible for the actual cloud restore, the provenance of each mounted
 copy, and the read result. The verifier checks the supplied evidence
 offline and never disables keys.
 
+#### Fleet dependency manifest
+
+To inventory observed keys across a fleet, use a plan of version 3 or
+later and request the version 1 dependency manifest. Each scope must pin
+an independent inventory. Keep the JSON with the approved plan and reports
+because it contains resource names and key identifiers.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --dependency-manifest "$TRUSTED_RETIREMENT_PLAN"
+```
+
+Read the top-level `status` before using `dependency_manifest`. Both
+`verified_clear` (exit 0) and `retirement_dependency` (exit 1) include the
+manifest. An `unverified` result (exit 2) withholds it. A dependency
+blocks retirement even when its inventory is complete.
+
+- Match `plan_sha256` to the approved plan. Each element of `scopes`
+  carries its ID, audit type, inventory digest, report digest and resources.
+  Use the scope ID to look up the original account, bucket or repository.
+- Each resource lists observed `components`, including keys outside the
+  retirement list. Preserve repeated key references across roles and
+  members. A single S3 object version can require the provider key, an
+  archive key and separate file and field keys for each managed table.
+  An empty component list indicates no named key was observed.
+- Cloud KMS components separate the key family and version. Application
+  key references retain their exact spelling. An object generation, Raft
+  index or envelope revision never supplies a missing key version.
+  `envelope` contains the authenticated descriptor when available. Pin
+  `key_dependency_version` to 1 on eligible scopes to require descriptors.
+- `provider_only` marks scopes without an application audit. For GCS,
+  include generation restore receipts to collect application keys. For
+  volume snapshots, consult the corresponding restored directory audits.
+  Temporary restore destinations do not count as retained copies.
+- A null `cipher_scope_complete` means the audit selected keys only.
+  `directory_ciphers` lists aggregate suites without assigning them to
+  individual keys. Component `recovery_checks` describe required backup
+  checks. Consult the fleet recovery results for evidence they passed.
+
+The manifest covers the plan's observed resources. A missing scope or
+unlisted copy cannot be ruled out from the manifest alone.
+
 #### Recovering filesystem artifacts and replication spools
 
 Use **version 7** when the fleet also retains encrypted filesystem

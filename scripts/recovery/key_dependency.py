@@ -17,7 +17,7 @@
 
 import hashlib
 import re
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
@@ -357,6 +357,22 @@ class KeyDependency:
             raise ValueError("invalid key role")
         if not isinstance(self.key_reference, str) or not self.key_reference.strip():
             raise ValueError("invalid wrapping key evidence")
+
+    def manifest_record(self):
+        """Preserve per-member uses even when several roles share one key."""
+        return {
+            "scope": self.scope,
+            "role": self.role,
+            "member": self.member,
+            "key_reference": self.key_reference,
+            "key_version": self.key_version,
+            "ciphers": sorted(self.ciphers),
+            "envelope": asdict(self.envelope) if self.envelope else None,
+            "recovery": self.envelope.recovery
+            if self.envelope
+            else ("disposable" if self.scope == "lake_cache_key" else None),
+            "recovery_checks": sorted(self.recovery_checks),
+        }
 
     @property
     def recovery_checks(self):

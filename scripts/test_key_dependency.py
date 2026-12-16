@@ -19,12 +19,14 @@ import os
 import re
 import secrets
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 import backup_recovery_drill as recovery
 import verify_retained_backup_keys as local
+import verify_key_retirement_evidence as retirement
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     EnvelopeDependency,
@@ -247,7 +249,7 @@ def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
 )
-def test_packaged_archive_descriptor_or_legacy_projection(tmp_path):
+def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
     cli = Path(os.environ["ANTFLY_BIN"]).resolve()
     db = tmp_path / "source.aflite"
     output = tmp_path / "backup.afe"
@@ -323,6 +325,82 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path):
         print("packaged archive verified with native descriptor v1")
     else:
         print("packaged archive verified with legacy flat fields")
+
+    if os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1":
+        check_packaged_manifest(tmp_path, cli, ring, db, output, capsys)
+
+
+def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
+    inventory = tmp_path / "inventory.json"
+    copies = [
+        dict(
+            ref=fmt,
+            format=fmt,
+            path=path.name,
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        for fmt, path in (("aflite", db), ("afe", output))
+    ]
+    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
+    report = tmp_path / "report.json"
+    start = datetime.now(UTC) - timedelta(minutes=1)
+    capsys.readouterr()
+    code = local.main(
+        [
+            str(inventory),
+            "--antfly",
+            str(cli),
+            "--staging-dir",
+            str(tmp_path),
+            "--file-keyring",
+            str(ring),
+            "--archive-keyring",
+            str(ring),
+            "--require-key-descriptors",
+            "--retiring-key",
+            "test",
+        ]
+    )
+    audit = capsys.readouterr().out
+    assert code == 1, audit
+    report.write_text(audit)
+    scope = dict(
+        id="local",
+        audit=retirement.LOCAL,
+        scope=dict(repository_roots=[], directory_envelope_roots=[]),
+        inventory=inventory.name,
+        report=report.name,
+        key_dependency_version=1,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+        retiring_keys=["test"],
+        retiring_archive_ciphers=[],
+    )
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        json.dumps(
+            dict(
+                version=3,
+                not_before=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                valid_until=(datetime.now(UTC) + timedelta(minutes=1)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                fleet_retiring_keys=["test"],
+                scopes=[scope],
+            )
+        )
+    )
+    code = retirement.main(["--dependency-manifest", str(plan)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result["status"] == retirement.DEPENDENCY, result
+    resources = result["dependency_manifest"]["scopes"][0]["resources"]
+    assert len(resources) == 2
+    by_ref = {r["resource"]["ref"]: r for r in resources}
+    for row in json.loads(audit)["copies"]:
+        resource = by_ref[row["ref"]]
+        assert resource["sha256"] == row["expected_sha256"]
+        (component,) = resource["components"]
+        assert component["key_reference"] == "test"
+        assert component["envelope"] == row["key_dependency"]
 
 
 def cohort_snapshot():
