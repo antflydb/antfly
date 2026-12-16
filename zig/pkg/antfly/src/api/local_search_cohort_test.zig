@@ -227,6 +227,8 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
     // This raises only the right-hand sequence. Local sequence numbers
     // are incomparable, even for an instantaneously captured statement.
     try right.batch(.{ .writes = &.{.{ .key = "w", .value = "{\"body\":\"other\",\"n\":92}" }}, .sync_level = .full_index });
+    try left.updateRange(.{ .start = "", .end = "m" });
+    try right.updateRange(.{ .start = "m", .end = "" });
     // An immutable root has no writer from which to borrow a reader.
     // Its durable primary and index must prove the same local frontier.
     if (reopen) {
@@ -503,6 +505,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             try std.testing.expect(budget.peak > 0 and budget.peak <= budget.limit);
         }
 
+        try left.updateRange(.{ .start = "", .end = "" });
         // Model overlapping range placement during replacement. An owner
         // must never resolve a duplicate key by score or arrival order.
         try left.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":12}" }}, .sync_level = .full_index });

@@ -180,6 +180,7 @@ pub const Client = struct {
             self.proof.read_revision = revision.read_revision;
             self.proof.target_revision = revision.target_revision;
             self.proof.identity_generation = revision.identity_generation;
+            self.proof.range_digest = revision.range_digest;
             self.pinned = true;
         }
 

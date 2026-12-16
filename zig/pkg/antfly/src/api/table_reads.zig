@@ -3676,6 +3676,7 @@ pub const ProvisionedTableReadSource = struct {
                 .target_revision = native.target_revision,
                 .schema_version = native.schema_version,
                 .identity_generation = native.identity_generation,
+                .range_digest = native.range_digest,
             } };
         }
     };
@@ -5772,11 +5773,26 @@ pub const ProvisionedTableReadSource = struct {
     // The hosted route snapshot and provisioned admission are both
     // borrowed for one synchronous query. Nothing referring to the stack
     // adapter can outlive the pins, including their final validation RPC.
+    /// A complete route does not imply that a split has reached every
+    /// physical owner. Check all readers, even those with no matches,
+    /// while the session still owns the authoritative boundaries.
+    fn requireRankedRanges(pins: anytype, ranges: []const *const metadata_table_manager.RangeRecord) !void {
+        if (pins.readers.len != ranges.len) return error.CatalogGenerationChanged;
+        for (pins.readers, ranges) |*entry, range| {
+            const proof = entry.proof;
+            if (proof.group_id != range.group_id or proof.table_id != range.table_id) return error.CatalogGenerationChanged;
+            const actual = proof.range_digest orelse return error.CatalogGenerationChanged;
+            const expected = RoutedRankedPin.Native.rangeDigest(range.start_key, range.end_key orelse "");
+            if (!std.mem.eql(u8, &actual, &expected)) return error.CatalogGenerationChanged;
+        }
+    }
+
     fn executeOwnerRankedQuery(
         origin: anytype,
         alloc: std.mem.Allocator,
         table: []const u8,
         span: anytype,
+        ranges: []const *const metadata_table_manager.RangeRecord,
         req: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
         start_ns: u64,
@@ -5813,6 +5829,7 @@ pub const ProvisionedTableReadSource = struct {
         const coordinator = if (comptime hosted) &adapter else origin;
         var pins = try coordinator.acquireOwnerRankedCohort(alloc, table, if (comptime hosted) &borrowed else span, shard, consistency);
         defer pins.deinit();
+        try requireRankedRanges(&pins, ranges);
         // Local hydration and remote encoding already projected each row.
         var output = req;
         output.defer_stored_projection = false;
@@ -5927,7 +5944,7 @@ pub const ProvisionedTableReadSource = struct {
         if (prepared.full_ranked_span and req.native_query_cut == null and queryNeedsDistributedTextStats(req))
             try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
         if (group_ids.len > 1 and prepared.full_ranked_span) {
-            if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, req, consistency, start_ns, delivery)) |page| return page;
+            if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
                 if (routed.local_read_source == null and routed.distributed_router == null) {
                     if (try rankedShardRequest(alloc, req)) |shard| capture: {
@@ -5936,6 +5953,7 @@ pub const ProvisionedTableReadSource = struct {
                             else => return err,
                         };
                         defer ranked.deinit();
+                        try requireRankedRanges(&ranked.pins, routing_session.tableRanges(prepared.table_id));
                         return try routed.finishRankedQuery(alloc, table_name, req, group_ids, &ranked.pins, start_ns, delivery);
                     }
                 }
@@ -8812,7 +8830,7 @@ pub const HostedProvisionedTableReadSource = struct {
         try rejectPreRerankHitGraph(req);
         if (!isDocumentLookupBatch(req) and req.native_query_cut == null and queryNeedsDistributedTextStats(req))
             try routing_session.requireFullRoute(table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
-        if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, req, consistency, start_ns, delivery)) |page| return page;
+        if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), req, consistency, start_ns, delivery)) |page| return page;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -33871,6 +33889,9 @@ fn implementationTests() type {
                     var ids = [_]u64{ 21, 34 };
                     var routes: [2]table_catalog.CatalogGroupRoute = undefined;
                     for (&routes, ids) |*route, id| route.* = .{ .group_id = id, .range_id = id, .identity_namespace = .{ .table_id = 7, .shard_id = id, .range_id = id } };
+                    const first = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = 21, .start_key = "", .end_key = "m" };
+                    var second = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = 34, .start_key = "m" };
+                    const bounds = [_]*const metadata_table_manager.RangeRecord{ &first, &second };
                     var snapshot = table_catalog.RoutedSpanSnapshot{ .group_ids = &ids, .routes = &routes, .metadata_group_id = 1, .metadata_incarnation = null, .table_id = 7, .catalog_revision = 1, .topology_epoch = 5 };
                     var span = ProvisionedTableReadSource.PreparedSpanRead{ .alloc = a, .group_ids = &ids, .routes = &routes, .metadata_group_id = 1, .metadata_incarnation = null, .table_id = 7, .catalog_revision = 1, .topology_epoch = 5, .activity = null, .full_ranked_span = true };
                     var req = request;
@@ -33888,8 +33909,12 @@ fn implementationTests() type {
                             }
                         };
                         var started = false;
+                        second.start_key = "n";
+                        try std.testing.expectError(error.CatalogGenerationChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
+                        try std.testing.expect(!started);
+                        second.start_key = "m";
                         revoke.* = true;
-                        try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
+                        try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                         try std.testing.expect(!started);
                         revoke.* = false;
                         if (req.aggregations_json.len != 0) {
@@ -33908,7 +33933,7 @@ fn implementationTests() type {
                             try std.testing.expectEqual(0, workspace.live);
                             try std.testing.expect(recovered.json.len > 0);
                         }
-                        var reply = (try ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, req, .stale, reader.monotonicNs(), null)) orelse return error.MissingRankedPage;
+                        var reply = (try ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, req, .stale, reader.monotonicNs(), null)) orelse return error.MissingRankedPage;
                         defer reply.deinit(a);
                         var body = try std.json.parseFromSlice(std.json.Value, a, reply.json, .{});
                         defer body.deinit();

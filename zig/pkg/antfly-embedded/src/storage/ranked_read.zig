@@ -29,6 +29,20 @@ pub const Read = struct {
     target_revision: u64,
     schema_version: ?u32,
     identity_generation: u64,
+    range_digest: [32]u8,
+
+    /// Bind both byte strings without exporting document keys in the RPC.
+    pub fn rangeDigest(start: []const u8, end: []const u8) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, @intCast(start.len), .big);
+        hash.update(&length);
+        hash.update(start);
+        hash.update(end);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
+    }
 
     pub const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
     pub const VTable = struct {
@@ -105,6 +119,7 @@ pub const Read = struct {
             .target_revision = target,
             .schema_version = schema,
             .identity_generation = owner.pin.identity(),
+            .range_digest = rangeDigest(owner.pin.owner_range.start, owner.pin.owner_range.end),
         };
     }
 };

@@ -29,8 +29,9 @@ The session verifies adjacency and both unbounded ends when indexing
 a table. The coordinator checks this proof, table ID, topology epoch,
 ordered owner list and document identity namespaces. It uses the original
 range records because compact routes omit key boundaries. No additional
-catalog read is required. This proves catalog coverage. It does not prove
-that every physical row was placed correctly during range movement. Lagging multi-owner cuts remain
+catalog read is required. The embedded ownership mask excludes residual
+rows during movement. Check the captured interval against this plan before
+using the readers. Lagging multi-owner cuts remain
 unavailable pending a shared transaction frontier.
 
 The native ranked read callback requires rebuilding the storage engine,
@@ -66,7 +67,7 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [x] Route full-text ranking through local and remote pins. Check projection, per-shard identity, candidate counts and duplicate returned keys. Bound reduction allocations and release remote statistics before advancing to the next owner.
 - [x] Certify catalog coverage across the full domain before ranked fanout. Both branches passed six focused cases. The routing regression checks adjacency, gaps, overlaps, empty intervals, missing owners, changed shard identity and deadline expiry.
 - [x] Exclude moved rows before ranking and aggregation. Exercise a transfer with both physical copies still present and hybrid readers retained across a range change on Lite and LSM.
-- [ ] Compare each captured physical range with the pinned catalog boundaries, including empty shards.
+- [x] Compare the physical interval in every ranked pin with the catalog before collecting statistics. This runs on the reader set, independently of hit count. Check that a mismatched peer cannot start the response sink.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
@@ -1572,3 +1573,29 @@ branch after full-row hydration was enabled. In the hybrid regression a
 reader acquired before narrowing sums 112 across the text and vector
 union. Another acquired while the interval was [b,d) sums 10. Both
 execute after the range has returned to unbounded.
+
+### Physical owner and catalog agreement
+
+A successful capture returns a digest of the copied lower and upper
+boundaries. BLAKE3 covers the big-endian u64 lower-bound length followed
+by the two byte strings. An empty end means unbounded. The owner sends
+only the digest in its internal retained-read reply. The coordinator
+checks every participant against the ordered range records from the
+pinned catalog, before statistics or scoring and after releasing the
+short capture fences. This catches a stale owner even when no document
+matches. A changed table, group, missing proof or mismatched digest
+invalidates the whole cut. This check supplements the existing route,
+generation, schema and permission checks.
+
+Rebuild the physical engine and consumers together. The storage descriptor
+is 90 on main and 48 on v0.3.x. A peer that omits the new required field
+cannot participate in a ranked read. The response format for public
+queries is unchanged.
+
+Both branches passed six ranked cases and seven separately compiled
+client cases. Main passed 11 retained reader tests and v0.3.x passed
+14. The client verifies the [a,z) digest across the storage boundary.
+The in-process peer regression changes the remote interval before
+delivery on both provisioned and hosted paths. Neither starts the sink
+on disagreement. Darwin reported duplicate sanitizer symbols at link
+time. Both clients completed with zero leaks.
