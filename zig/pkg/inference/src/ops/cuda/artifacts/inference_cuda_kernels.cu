@@ -12263,19 +12263,17 @@ __device__ __forceinline__ void antfly_q4_0_pair_q8_1_tile4_impl(
 }
 
 template<unsigned int Warps, bool Pair>
-__device__ __forceinline__ void antfly_q4_0_q8_1_row_impl(
+__device__ __forceinline__ void antfly_q4_0_q8_1_row_at(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
     const unsigned char* weight_up,
-    unsigned int rows,
+    unsigned int row,
+    unsigned int col,
     unsigned int in_dim,
     unsigned int out_dim,
     unsigned int activation
 ) {
-    unsigned int col = blockIdx.x;
-    unsigned int row = blockIdx.y;
-    if (col >= out_dim || row >= rows) return;
     unsigned int tid = threadIdx.x;
     unsigned int lane = tid & 31u;
     unsigned int warp = tid >> 5;
@@ -12318,6 +12316,23 @@ __device__ __forceinline__ void antfly_q4_0_q8_1_row_impl(
         }
         dst[row * out_dim + col] = Pair ? antfly_decoder_activation_precise_f32(gate_y, activation) * up_y : gate_y;
     }
+}
+
+template<unsigned int Warps, bool Pair>
+__device__ __forceinline__ void antfly_q4_0_q8_1_row_impl(
+    float* dst,
+    const unsigned char* q8_input,
+    const unsigned char* weight_gate,
+    const unsigned char* weight_up,
+    unsigned int rows,
+    unsigned int in_dim,
+    unsigned int out_dim,
+    unsigned int activation
+) {
+    unsigned int col = blockIdx.x;
+    unsigned int row = blockIdx.y;
+    if (col >= out_dim || row >= rows) return;
+    antfly_q4_0_q8_1_row_at<Warps, Pair>(dst, q8_input, weight_gate, weight_up, row, col, in_dim, out_dim, activation);
 }
 
 extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_row_w4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
@@ -15100,6 +15115,7 @@ extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_f32_tile4_w4(ANTFLY_CUD
 }
 // tile-codegen:end projection.direct.18 family
 
+// tile-codegen:begin quant_cuda.qkv_q8_1.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template<unsigned int Columns>
 __device__ __forceinline__ void antfly_packed_qkv_projection_impl(    float* dst_q,      float* dst_k,      float* dst_v,      const unsigned char* q8_input,      const unsigned char* weight_q,      const unsigned char* weight_k,      const unsigned char* weight_v,      unsigned int rows,      unsigned int in_dim,      unsigned int q_out_dim,      unsigned int kv_out_dim
 ){
@@ -15168,10 +15184,25 @@ __device__ __forceinline__ void antfly_packed_qkv_projection_impl(    float* dst
     }
     antfly_store_q4_0_cols_warp_sum_warps<Columns, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
-
-// tile-codegen:begin quant_cuda.qkv_q8_1.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
     antfly_packed_qkv_projection_impl<4u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+}
+
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_row_w4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+    unsigned int col = blockIdx.x;
+    unsigned int row = blockIdx.y;
+    if (row >= rows) return;
+    if (col < q_out_dim) {
+        antfly_q4_0_q8_1_row_at<4u, false>(dst_q, q8_input, weight_q, weight_q, row, col, in_dim, q_out_dim, 0u);
+        return;
+    }
+    col -= q_out_dim;
+    if (col < kv_out_dim) {
+        antfly_q4_0_q8_1_row_at<4u, false>(dst_k, q8_input, weight_k, weight_k, row, col, in_dim, kv_out_dim, 0u);
+        return;
+    }
+    col -= kv_out_dim;
+    if (col < kv_out_dim) antfly_q4_0_q8_1_row_at<4u, false>(dst_v, q8_input, weight_v, weight_v, row, col, in_dim, kv_out_dim, 0u);
 }
 // tile-codegen:end quant_cuda.qkv_q8_1.0 family
 

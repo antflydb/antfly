@@ -3130,6 +3130,7 @@ pub const KernelModule = struct {
     linear_q4_0_qkv_nobias_f32_tile4_w4: driver_mod.CUfunction = null,
     linear_q4_0_qkv_nobias_q8_1_f32_tile4: driver_mod.CUfunction = null,
     linear_q4_0_qkv_nobias_q8_1_f32_tile8: driver_mod.CUfunction = null,
+    linear_q4_0_qkv_nobias_q8_1_f32_row_w4: driver_mod.CUfunction = null,
     linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4: driver_mod.CUfunction = null,
     linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8: driver_mod.CUfunction = null,
     linear_q4_0_qkv_nobias_f32_tile8: driver_mod.CUfunction = null,
@@ -15657,6 +15658,12 @@ pub const KernelModule = struct {
     ) driver_mod.Error!void {
         if (rows == 1 and in_dim == 2816 and q_out_dim == 4096 and kv_out_dim == 2048 and self.linear_q4_0_qkv_q8_1_f32_tile2_w4 != null) {
             return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_q8_1_f32_tile2_w4", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = 2, .threads = 128, .packed_input = true }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+        }
+        // One output per workgroup with tile8's four warps: the same bits.
+        if (rows == 1 and self.linear_q4_0_qkv_nobias_q8_1_f32_row_w4 != null and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_ROW", true))
+        {
+            return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_row_w4", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = 1, .threads = 128, .packed_input = true }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
         }
         return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile8", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = row_schedules.qkv4.columns, .threads = row_schedules.qkv4.threads(), .packed_input = true, .rows4_schedule = row_schedules.qkv4 }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
     }

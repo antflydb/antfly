@@ -57,6 +57,8 @@ pub const Projection = struct {
     warps: u32,
     /// One weight shape's row length in Q4_0 blocks; null reads `in_dim`.
     row_blocks: ?u32 = null,
+    /// Declare the column count as a `cols` constant (the tile8 entry's text).
+    named_columns: bool = false,
 };
 
 /// The plain projections: one output per column, f32 result.
@@ -67,6 +69,7 @@ pub const plain = [_]Projection{
     .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w8", .warps = 8 },
     .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down", .warps = 8, .row_blocks = 320 },
     .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down", .warps = 10, .row_blocks = 320 },
+    .{ .name = "antfly_linear_q4_0_q8_1_f32_tile8", .columns = 8, .warps = 4, .named_columns = true },
 };
 
 pub fn find(comptime name: []const u8) Projection {
@@ -100,7 +103,7 @@ pub fn renderCuda(comptime p: Projection) []const u8 {
     , .{ .name = p.name, .columns = columns, .warps = warps, .row_blocks = fmt("{d}", .{row_blocks}) });
     return template.render(
         \\extern "C" __global__ void {{name}}(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
-        \\    unsigned int col_tile = blockIdx.x * {{columns}}u;
+        \\{{col_tile}}
         \\    unsigned int row = blockIdx.y;
         \\    if (row >= rows) return;
         \\    unsigned int tid = threadIdx.x;
@@ -114,7 +117,16 @@ pub fn renderCuda(comptime p: Projection) []const u8 {
         \\    antfly_store_q4_0_cols_warp_sum_warps<{{columns}}u, {{warps}}u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
         \\}
         \\
-    , .{ .name = p.name, .columns = columns, .warps = warps, .last = fmt("{d}", .{p.columns - 1}) });
+    , .{
+        .name = p.name,
+        .columns = columns,
+        .warps = warps,
+        .last = fmt("{d}", .{p.columns - 1}),
+        .col_tile = if (p.named_columns)
+            fmt("    const unsigned int cols = {d}u;\n    unsigned int col_tile = blockIdx.x * cols;", .{p.columns})
+        else
+            fmt("    unsigned int col_tile = blockIdx.x * {d}u;", .{p.columns}),
+    });
 }
 
 // The column walk every Q4_0 x q8_1 projection shares: `count` adjacent
@@ -581,19 +593,17 @@ pub const row_entries = [_]Row{
 
 const row_impl =
     \\template<unsigned int Warps, bool Pair>
-    \\__device__ __forceinline__ void antfly_q4_0_q8_1_row_impl(
+    \\__device__ __forceinline__ void antfly_q4_0_q8_1_row_at(
     \\    float* dst,
     \\    const unsigned char* q8_input,
     \\    const unsigned char* weight_gate,
     \\    const unsigned char* weight_up,
-    \\    unsigned int rows,
+    \\    unsigned int row,
+    \\    unsigned int col,
     \\    unsigned int in_dim,
     \\    unsigned int out_dim,
     \\    unsigned int activation
     \\) {
-    \\    unsigned int col = blockIdx.x;
-    \\    unsigned int row = blockIdx.y;
-    \\    if (col >= out_dim || row >= rows) return;
     \\    unsigned int tid = threadIdx.x;
     \\    unsigned int lane = tid & 31u;
     \\    unsigned int warp = tid >> 5;
@@ -638,6 +648,23 @@ const row_impl =
     \\    }
     \\}
     \\
+    \\template<unsigned int Warps, bool Pair>
+    \\__device__ __forceinline__ void antfly_q4_0_q8_1_row_impl(
+    \\    float* dst,
+    \\    const unsigned char* q8_input,
+    \\    const unsigned char* weight_gate,
+    \\    const unsigned char* weight_up,
+    \\    unsigned int rows,
+    \\    unsigned int in_dim,
+    \\    unsigned int out_dim,
+    \\    unsigned int activation
+    \\) {
+    \\    unsigned int col = blockIdx.x;
+    \\    unsigned int row = blockIdx.y;
+    \\    if (col >= out_dim || row >= rows) return;
+    \\    antfly_q4_0_q8_1_row_at<Warps, Pair>(dst, q8_input, weight_gate, weight_up, row, col, in_dim, out_dim, activation);
+    \\}
+    \\
 ;
 
 fn renderRowCuda(comptime r: Row) []const u8 {
@@ -664,6 +691,102 @@ pub const cuda_rows_prefetch: []const u8 = blk: {
     for (row_entries) |r| out = out ++ renderRowCuda(r);
     break :blk out;
 };
+
+/// The packed Q/K/V projection: `Columns` adjacent outputs of the Q, K or V
+/// plane a workgroup's tile index selects, four warps over the row's blocks.
+pub const cuda_packed_qkv_impl =
+    \\template<unsigned int Columns>
+    \\__device__ __forceinline__ void antfly_packed_qkv_projection_impl(    float* dst_q,      float* dst_k,      float* dst_v,      const unsigned char* q8_input,      const unsigned char* weight_q,      const unsigned char* weight_k,      const unsigned char* weight_v,      unsigned int rows,      unsigned int in_dim,      unsigned int q_out_dim,      unsigned int kv_out_dim
+    \\){
+    \\    const unsigned int cols = Columns;
+    \\    unsigned int q_tiles = (q_out_dim + cols - 1u) / cols;
+    \\    unsigned int kv_tiles = (kv_out_dim + cols - 1u) / cols;
+    \\    unsigned int tiles_per_row = q_tiles + kv_tiles * 2u;
+    \\    unsigned int global = blockIdx.x;
+    \\    unsigned int row = global / tiles_per_row;
+    \\    if (row >= rows) return;
+    \\    unsigned int tile = global - row * tiles_per_row;
+    \\
+    \\    const unsigned char* weight;
+    \\    float* dst;
+    \\    unsigned int out_dim;
+    \\    unsigned int col_tile;
+    \\    if (tile < q_tiles) {
+    \\        weight = weight_q;
+    \\        dst = dst_q;
+    \\        out_dim = q_out_dim;
+    \\        col_tile = tile * cols;
+    \\    } else if (tile < q_tiles + kv_tiles) {
+    \\        weight = weight_k;
+    \\        dst = dst_k;
+    \\        out_dim = kv_out_dim;
+    \\        col_tile = (tile - q_tiles) * cols;
+    \\    } else {
+    \\        weight = weight_v;
+    \\        dst = dst_v;
+    \\        out_dim = kv_out_dim;
+    \\        col_tile = (tile - q_tiles - kv_tiles) * cols;
+    \\    }
+    \\
+    \\    unsigned int tid = threadIdx.x;
+    \\    unsigned int lane = tid & 31u;
+    \\    unsigned int warp = tid >> 5;
+    \\    unsigned int row_blocks = in_dim / 32u;
+    \\    __shared__ float warp_partial[Columns][4];
+    \\    float acc[Columns];
+    \\    bool full_tile = col_tile + Columns - 1u < out_dim;
+    \\    #pragma unroll
+    \\    for (unsigned int c = 0; c < cols; ++c) acc[c] = 0.0f;
+    \\
+    \\    unsigned int iqs = (tid & 1u) * 2u;
+    \\    for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
+    \\        const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
+    \\#include "../kernels/q4_q8_half_block_load.cuh"
+    \\
+    \\        if (Columns == 8u && full_tile) {
+    \\            #pragma unroll
+    \\            for (unsigned int c = 0u; c < cols; ++c) {
+    \\                unsigned int col = col_tile + c;
+    \\                const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
+    \\                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+    \\            }
+    \\        } else {
+    \\            #pragma unroll
+    \\            for (unsigned int c = 0u; c < cols; ++c) {
+    \\                unsigned int col = col_tile + c;
+    \\                if (col < out_dim) {
+    \\                    const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
+    \\                    acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+    \\                }
+    \\            }
+    \\        }
+    \\    }
+    \\    antfly_store_q4_0_cols_warp_sum_warps<Columns, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    \\}
+;
+
+/// Q/K/V as three single-row projections in one launch: one output per
+/// workgroup, the grid's first axis running over Q, then K, then V. Four
+/// warps, as the packed tile8 entry has, so the bits are the same.
+pub const cuda_qkv_row_w4 =
+    \\extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_row_w4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+    \\    unsigned int col = blockIdx.x;
+    \\    unsigned int row = blockIdx.y;
+    \\    if (row >= rows) return;
+    \\    if (col < q_out_dim) {
+    \\        antfly_q4_0_q8_1_row_at<4u, false>(dst_q, q8_input, weight_q, weight_q, row, col, in_dim, q_out_dim, 0u);
+    \\        return;
+    \\    }
+    \\    col -= q_out_dim;
+    \\    if (col < kv_out_dim) {
+    \\        antfly_q4_0_q8_1_row_at<4u, false>(dst_k, q8_input, weight_k, weight_k, row, col, in_dim, kv_out_dim, 0u);
+    \\        return;
+    \\    }
+    \\    col -= kv_out_dim;
+    \\    if (col < kv_out_dim) antfly_q4_0_q8_1_row_at<4u, false>(dst_v, q8_input, weight_v, weight_v, row, col, in_dim, kv_out_dim, 0u);
+    \\}
+    \\
+;
 
 /// Threads per workgroup for `p`.
 pub fn threads(comptime p: Projection) u32 {

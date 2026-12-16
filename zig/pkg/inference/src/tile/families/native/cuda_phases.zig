@@ -188,6 +188,7 @@ pub const projection = .{
     .pair_projection_tile = q4_q8.pair_tile,
     .q4_q8_pair_dot = q4_q8.checked_column_dot,
     .qkv_projection_tile = q4_q8.qkv_tile,
+    .q4q8_linear_tile8 = @import("std").mem.trimEnd(u8, q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile8")), "\n"),
     .q4k_biased_dot =
     \\    unsigned int row_blocks = in_dim / 256u;
     \\    float acc = bias[col];

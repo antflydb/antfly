@@ -17,13 +17,14 @@
 
 const program = @import("../../native_program.zig");
 const cuda_phases = @import("cuda_phases.zig");
+const q4_q8 = @import("antfly_tile").q4_q8_projection;
 
-pub const source_0 =
+pub const source_0 = q4_q8.cuda_packed_qkv_impl ++ "\n" ++
     \\extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
     \\    antfly_packed_qkv_projection_impl<4u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
     \\}
     \\
-;
+++ "\n" ++ q4_q8.cuda_qkv_row_w4;
 
 pub const source_1 =
     program.render(
