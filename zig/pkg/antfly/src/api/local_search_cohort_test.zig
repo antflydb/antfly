@@ -539,11 +539,16 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     }
     if (reduce_units) {
         const limit = resources.sliceStats(.search_aggregation_working_set).hard_limit_bytes;
-        var occupied = try resources.reserve(.search_aggregation_working_set, limit);
-        defer occupied.release();
-        try std.testing.expectError(error.ResourceBudgetExceeded, routes.executeRankedCohort(a, &ids, req, &pins, &meta));
-        try std.testing.expectEqual(0, meta.aggregation_results.len);
-        try std.testing.expectEqual(0, meta.shard_reads.len);
+        // Deny both initial admission and a later allocation while
+        // resolving the member. A retry reuses the original envelopes.
+        for ([_]u64{ 0, 1024 }) |available| {
+            var occupied = try resources.reserve(.search_aggregation_working_set, limit - available);
+            defer occupied.release();
+            try std.testing.expectError(error.ResourceBudgetExceeded, routes.executeRankedCohort(a, &ids, req, &pins, &meta));
+            try std.testing.expectEqual(limit - available, resources.sliceStats(.search_aggregation_working_set).used_bytes);
+            try std.testing.expectEqual(0, meta.aggregation_results.len);
+            try std.testing.expectEqual(0, meta.shard_reads.len);
+        }
     }
     var result = try routes.executeRankedCohort(a, &ids, req, &pins, &meta);
     defer result.deinit();

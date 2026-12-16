@@ -61,6 +61,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [x] Bound numeric reduction body batches on primary, vector and composed statement paths. Verify page output, metrics-only requests, cancellation and missing values.
 - [x] Qualify resident numeric reduction without collecting every stored body. Verify projected highlights, offset, count-only and full-domain totals.
+- [x] Validate each unit body once per hydration. Reuse its parsed fields for public projection. Check cleanup with only 1 KiB of working memory left.
 - [x] Charge unit rows and numeric scratch to the aggregation working set. Exercise rejection and retry on the same captured readers.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
@@ -1226,3 +1227,13 @@ that rejection returns neither metrics nor shard metadata, then frees
 the reservation and repeats the request without recapturing readers.
 The scoped sum of the two unit end offsets is 600. Each local statement
 sees 300. The remaining aggregation charge after success is zero.
+
+Reduction borrows the selected unit ID and score, leaving the original
+ranked hit and revision envelope untouched. Each owner verifies the
+payload fingerprint on its pinned transaction before serializing the
+public fields from the same parsed object. Numeric reductions use no
+additional hit array. The pressure test also allows 1 KiB of scratch
+and checks that all charges from the failed attempt are returned.
+The same captured readers succeed after both failures. On each branch,
+the stripped ranked cohort suite passed five cases, then two cases
+repeated twelve times. The storage text suite passed 47 cases.
