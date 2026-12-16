@@ -4239,12 +4239,20 @@ credential validity before releasing the result to the producer. A failed
 check discards the result. This check covers statement execution only.
 Publication and later reads of a generated artifact need their own checks.
 
-On stripped Debug CLI `cd321c8acd56`, the one- and three-shard tests
-registered SQL and Cypher producers with a key restricted to one organization.
+On stripped Debug CLI `b0fd38e7d4e9`, the one- and three-shard tests ran
+on ordinary directories and encrypted APFS volumes. They registered SQL and
+Cypher producers with a key restricted to one organization.
 The owner's tier filter changed between writes. After restart both producers
 sent only rows matching the key and the updated tier to the generator.
 The user-manager tests separately covered a revision change during admission
 and key deletion before delivery.
+
+On the same CLI the Cypher write tests checked transaction receipts before
+checking dependent artifacts. A relationship creation populated both the live
+traversal and the Cypher snapshot. A node update and a second relationship
+creation each rebuilt the live traversal on one and three shards. These tests
+cover graph transaction routing on an encrypted volume. They do not establish
+application-level encryption of the graph index.
 
 Background SQL and Cypher context reads run with managed-field decryption
 disabled. Managed SQL rejects a protected projection during binding, and

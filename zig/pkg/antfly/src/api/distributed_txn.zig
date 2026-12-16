@@ -2794,7 +2794,6 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         for (groups.values()) |index| {
             const participant = &participants.items[index];
             if (participant.topology_epoch != topology_epoch) return error.TopologyChanged;
-            participant.graph_preparation = table.graph_preparation;
             if (participant.row_policy_principal_proof.len != 0 and
                 (!std.mem.eql(u8, participant.row_policy_principal_proof, table.row_policy_principal_proof) or
                     !std.mem.eql(u8, participant.row_policy_database, table.row_policy_database) or
@@ -2861,6 +2860,10 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                         participant.trigger_receipts = captured;
                     }
                     if (participant.trigger_receipts.len != 0) {
+                        // A rowless statement receipt can belong to a different
+                        // range than its edges. Bind the witness to every receipt
+                        // owner, never to unrelated predicate-only ranges.
+                        participant.graph_preparation = table.graph_preparation;
                         var minter = table.trigger_minter orelse return error.SqlTriggerContextRequired;
                         // Only this trusted fanout can narrow the already
                         // prepared receipt set to this exact owner range.

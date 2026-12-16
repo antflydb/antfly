@@ -551,7 +551,10 @@ def test_distributed_context_source_admission(stateful_api, echo_generator):
     }, registered
 
 
-def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_generator):
+@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
+def test_cypher_writes_rebuild_and_cypher_sources_resolve(
+    stateful_api, echo_generator, num_shards
+):
     """Graph statements are both writers and readers of context.
 
     A Cypher `SET` on a row a live traversal reached, and a relationship
@@ -564,8 +567,8 @@ def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_gen
     docs = f"ctx_docs_{suffix}"
     notes = f"ctx_notes_{suffix}"
     graph = f"ctx_graph_{suffix}"
-    stateful_api.create_table(docs, num_shards=NUM_SHARDS)
-    stateful_api.create_table(notes, num_shards=NUM_SHARDS)
+    stateful_api.create_table(docs, num_shards=num_shards)
+    stateful_api.create_table(notes, num_shards=num_shards)
     stateful_api.post(
         f"/tables/{docs}/indexes/links",
         {"type": "graph", "edge_types": [{"name": "cites"}]},
@@ -606,6 +609,10 @@ def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_gen
 
         result = wait_until(run, timeout_s=30, interval_s=0.2)
         assert result is not None, statement
+        # A successful HTTP response may still carry an unknown transaction
+        # outcome. Check the write before waiting for a dependent rebuild.
+        assert result["complete"] is True, (result, stateful_api.debug_logs())
+        assert result["commit"]["status"] in ("committed", "committed_pending"), result
         return result
 
     cypher(

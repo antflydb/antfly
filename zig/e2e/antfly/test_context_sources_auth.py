@@ -1786,10 +1786,10 @@ def test_artifact_vector_search_requires_source_access(
 @pytest.mark.parametrize("shards", [1, NUM_SHARDS])
 def test_statement_producer_uses_current_owner_and_api_key_filters(
     shards,
-    stateful_auth_api: AuthApi,  # noqa: F811
+    derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811
 ):
-    api = stateful_auth_api
+    api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for table in ("orgs", "people"):
         api.create_table(table, {"num_shards": shards})
