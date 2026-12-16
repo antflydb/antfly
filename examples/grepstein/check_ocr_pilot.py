@@ -320,6 +320,17 @@ def audit(response):
     )
     for position, item in enumerate(items):
         try:
+            if isinstance(item, dict) and (
+                item.get("status") == "truncated" or item.get("truncated")
+            ):
+                text = item.get("text")
+                tail = text[-512:].encode()[-512:] if isinstance(text, str) else b""
+                if len(tail) == 512 and any(
+                    tail[n:] == tail[:-n] for n in range(1, 65)
+                ):
+                    raise InvalidEvidence(
+                        "truncated with repeating suffix, review orientation and crops"
+                    )
             text = page({"data": [item]})["text"]
             markdown_tables(text)
             flat_grid(text)

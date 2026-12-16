@@ -3093,6 +3093,7 @@ fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
         error.DocumentExtractionChunkRangeMissing,
         error.DocumentExtractionWorkingSetTooLarge,
         error.InvalidDocumentExtractionManifest,
+        error.OcrResumeRequiresFullReprocess,
         error.InvalidDocumentExtractionState,
         error.InvalidGraphAssetState,
         error.ResourceLimitExceeded,
@@ -21777,6 +21778,9 @@ fn processDocumentExtractionAsset(
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
     const force_reprocess = reprocess.pending;
+    // Incomplete-only repair must never replace a partial publication with a
+    // failure manifest, or implicitly turn a recipe change into a full rerun.
+    const protect_ocr = reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0;
 
     // A prior owner may have crashed after spilling finalized units. Scavenge
     // under the current lease epoch before either fingerprint fast path so an
@@ -21844,6 +21848,7 @@ fn processDocumentExtractionAsset(
         if (!isEnrichmentControlError(err) and isRetryableEnrichmentError(err))
             noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, err, null);
         if (try scope.shouldYield(runtime, err)) return err;
+        if (protect_ocr) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -21880,6 +21885,7 @@ fn processDocumentExtractionAsset(
             }
             const message = try std.fmt.allocPrint(runtime.alloc, "{s}: HTTP {d}", .{ http_error.message, http_error.status });
             defer runtime.alloc.free(message);
+            if (protect_ocr) return error.RemoteDocumentFetchFailed;
             try writeDocumentExtractionFailureManifest(
                 runtime,
                 request.doc_key,
@@ -21917,6 +21923,7 @@ fn processDocumentExtractionAsset(
     // here, not keep stale output alive under a digest that no longer
     // matches what is actually at the source.
     document_extraction_mod.verifyChecksumDigest(config, &prepared_source.content_sha256) catch |raw_err| {
+        if (protect_ocr) return raw_err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -22012,6 +22019,7 @@ fn processDocumentExtractionAsset(
         ) catch |raw_err| {
             const err = providerInvocationFailure(runtime, raw_err);
             if (try scope.shouldYield(runtime, err)) return err;
+            if (protect_ocr) return err;
             try writeDocumentExtractionFailureManifest(
                 runtime,
                 request.doc_key,
@@ -22117,7 +22125,10 @@ fn processDocumentExtractionAsset(
         documentExtractionStateHasChunkUnitFingerprints(runtime.alloc, existing_state.?) and
         try @import("document_extraction_completion.zig").canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint);
     if (resume_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
+    if (protect_ocr and (!resume_pdf or previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
+        return error.OcrResumeRequiresFullReprocess;
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
+        .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .resume_units = if (previous_state.recovered_from_store_scan) &.{} else previous_state.unit_descriptors,
         .runtime = runtime,
         .alloc = collection_alloc,
@@ -22196,6 +22207,7 @@ fn processDocumentExtractionAsset(
             }) catch unreachable
         else
             "document extraction failed";
+        if (protect_ocr) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -22432,6 +22444,7 @@ fn processDocumentExtractionAsset(
         else
             raw_err;
         if (try scope.shouldYield(runtime, err)) return err;
+        if (protect_ocr) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -24623,7 +24636,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
     if (pdf_coordinator) |coordinator| if (config.max_ocr_recovery_regions) |limit| {
         for (units) |*unit| {
             if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
-                !std.mem.eql(u8, extraction_completion.unitFailureCode(unit.extraction_warning orelse ""), "ReadOutputTruncated")) continue;
+                !extraction_completion.permitsRegionRecovery(unit.extraction_warning orelse "")) continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
             var calls: u8 = 0;
             const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (unit.page_bbox == null or (unit.page_rotation orelse 0) != 0) .unsupported_geometry else if (!document_extraction_mod.hasMeaningfulOcrContent(unit.text)) .missing_reference else outcome: {
@@ -28324,6 +28337,8 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
     };
     const hint = if (kind == .ocr and std.mem.eql(u8, error_name, "ReadOutputTruncated"))
         "; OCR reached max_tokens before completing the page; increase artifact execution.max_output_tokens_per_item within reader, model and deployment limits, or inspect the output for repetition if already at the limit"
+    else if (kind == .ocr and std.mem.eql(u8, error_name, "DocumentUnresolved"))
+        "; inspect for an empty transcript or invalid table markup and review the page orientation and crops"
     else if (kind == .ocr and std.mem.eql(u8, error_name, "RenderedPageOutputTooLarge"))
         "; rendered page exceeds the encoded attachment allowance; inspect execution.max_encoded_bytes_per_attachment, reader limits, and ocr.render resolution"
     else if (std.mem.eql(u8, error_name, "EncodedAttachmentTooLarge"))
@@ -28988,6 +29003,8 @@ test "OCR resume retains successful blank and embedded pages but rejects inconsi
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {
+    expected_resumed: u64 = 0,
+    resumed: u64 = 0,
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
     runtime: *EnrichmentRuntime,
     /// Owns every retained collection allocation and charges its actual
@@ -29068,31 +29085,52 @@ const RuntimeDocumentExtractionCollectContext = struct {
     fn onUnit(ptr: *anyopaque, unit: *document_extraction_mod.Unit) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const generated_kind = runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
-        if (generated_kind == .ocr and self.resume_units.len != 0 and try self.resumePage(unit)) return;
+        // A new native layout classifier can omit OCR for a previously
+        // transcribed page. Check the published page before accepting that change.
+        if (self.resume_units.len != 0 and (generated_kind == .ocr or (self.expected_resumed != 0 and unit.extraction_status == null)) and
+            try self.resumePage(unit)) return;
         return self.acceptUnit(unit, generated_kind);
     }
 
     // Load one page at a time. Never trust ordinal alone or carry forward
     // missing, damaged, incomplete, or ambiguous output.
     fn resumePage(self: *@This(), unit: *document_extraction_mod.Unit) !bool {
-        const number = unit.page_number orelse return false;
-        if (number == 0 or number > self.resume_units.len) return false;
+        const number = unit.page_number orelse return self.unverifiedPage();
+        if (number == 0 or number > self.resume_units.len) return self.unverifiedPage();
         const descriptor = self.resume_units[number - 1];
         const a = self.alloc;
-        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return false;
+        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return self.unverifiedPage();
         defer ref.deinit(a);
         if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, self.doc_key) or !std.mem.eql(u8, ref.name, self.artifact_name) or
-            !std.mem.eql(u8, ref.unit_id orelse return false, unit.unit_id)) return false;
-        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return false;
+            !std.mem.eql(u8, ref.unit_id orelse return false, unit.unit_id)) return self.unverifiedPage();
+        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return self.unverifiedPage();
         defer a.free(bytes);
         var saved = @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = self.doc_key, .producer = self.artifact_name, .unit = unit.unit_id, .fingerprint = descriptor.fingerprint }) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => return false,
+            else => return self.unverifiedPage(),
         };
         defer saved.deinit();
-        if (saved.unit.page_number != number or !try resumableOcrPage(a, saved.unit)) return false;
+        if (saved.unit.page_number != number) return self.unverifiedPage();
+        if (!saved.unit.ocr_attempted or std.mem.eql(u8, saved.unit.extraction_status orelse "", "failed_ocr")) return false;
+        if (!try resumableOcrPage(a, saved.unit)) return self.unverifiedPage();
+        self.resumed += 1;
         try self.acceptUnit(&saved.unit, null);
         return true;
+    }
+
+    test "OCR resume refuses implicit full retries and missing retained pages" {
+        var ctx: @This() = undefined;
+        ctx.expected_resumed = 0;
+        try std.testing.expect(!try ctx.unverifiedPage());
+        ctx.expected_resumed = 2;
+        ctx.resumed = 1;
+        try std.testing.expectError(error.OcrResumeRequiresFullReprocess, ctx.unverifiedPage());
+        try std.testing.expectError(error.OcrResumeRequiresFullReprocess, onEnd(&ctx));
+    }
+
+    fn unverifiedPage(self: *const @This()) !bool {
+        if (self.expected_resumed != 0) return error.OcrResumeRequiresFullReprocess;
+        return false;
     }
 
     fn acceptUnit(self: *@This(), unit: *document_extraction_mod.Unit, generated_kind: ?RuntimeGeneratedUnitTextKind) !void {
@@ -29162,6 +29200,8 @@ const RuntimeDocumentExtractionCollectContext = struct {
 
     fn onEnd(ptr: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (self.expected_resumed != 0 and self.resumed != self.expected_resumed)
+            return error.OcrResumeRequiresFullReprocess;
         try self.flushPendingGeneratedText();
         // The coordinator borrows the prepared document's immutable metadata.
         self.releasePdfCoordinator();
