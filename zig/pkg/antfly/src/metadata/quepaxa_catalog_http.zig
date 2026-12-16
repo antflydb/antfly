@@ -1651,6 +1651,9 @@ fn AdapterFor(comptime Group: type) type {
             try queued.table_contract.validateForSplit();
             session.group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len) catch |err| switch (err) {
                 error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                // Enrollment raced a catalog append before split admission.
+                // Retry the split from a fresh catalog cut.
+                error.PrefixChanged => return error.MetadataMutationNotApplied,
                 else => return err,
             };
             _ = try transition_commit.apply(session, session.request, .{ .admit_split_transition = .{
