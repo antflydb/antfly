@@ -353,10 +353,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         # back to owned JSON after a typed or streaming sink was requested.
         self.assertEqual(body.count("delivery"), 1)
         self.assertIn("tryself.requireContextIndexQueryRead(", flow)
+        self.assertIn(
+            "constroot=LiveRootRead.init(&graph_binding.identity,table_name,graph_binding.context);",
+            flow,
+        )
+        self.assertIn("if(root!=nullorsource_grant!=nullortracked!=null)", flow)
+        self.assertIn(".root=root,", flow)
         self.assertIn("constguarded_delivery=release.wrap(delivery);", flow)
         self.assertIn("lake_request,guarded_delivery,resolver.lake_scope", flow)
         self.assertIn("constnative_delivery=if(guarded_delivery)", flow)
         self.assertEqual(flow.count("returnrelease.finish(alloc,result);"), 2)
+
+    def test_owned_join_and_foreign_results_recheck_the_bound_inputs(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("fn executePublicTableQueryDispatchWithIdentity(")
+        end = source.index("fn encodeForeignPublicTableQueryResponseAlloc(", start)
+        flow = "".join(t.value for t in tokens(source[start:end]))
+        self.assertEqual(flow.count("LiveRootRead.finishJson("), 3)
+        self.assertEqual(flow.count("&parsed_join.join,json)"), 2)
+        self.assertIn("table_name,context,null,json)", flow)
+        start = source.index("const LiveRootRead = struct")
+        end = source.index("const DerivedRead = struct", start)
+        guard = "".join(t.value for t in tokens(source[start:end]))
+        self.assertIn("errdefera.free(json);", guard)
+        self.assertIn("next=right.nested_join", guard)
+        self.assertIn("input.table=right.right_table;tryinput.revalidate(a);", guard)
 
     def test_graph_grants_reach_delivery_with_fresh_catalog_resolution(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
@@ -371,6 +392,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("consttracked=foreign.authorizer();", execution)
         self.assertIn("query_req.req.graph_table_read_authorizer=auth;", execution)
         self.assertIn(".foreign=&foreign,", execution)
+        self.assertIn("if(self.root)|root|tryroot.revalidate(self.alloc);", guard)
         self.assertIn("fresh.resolver=&resolver;", guard)
         self.assertIn(".revision=admitted.resolver.revision", guard)
         self.assertIn(

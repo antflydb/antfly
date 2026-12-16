@@ -365,7 +365,7 @@ pub fn Release(comptime Grant: type) type {
     return struct {
         grant: ?Grant,
         original: ?response.Delivery = null,
-        started: bool = false,
+        stream: enum { idle, started, failed } = .idle,
 
         const Self = @This();
 
@@ -383,21 +383,28 @@ pub fn Release(comptime Grant: type) type {
 
         fn start(ctx: *anyopaque, size: usize) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.stream != .idle) return error.Forbidden;
+            errdefer self.stream = .failed;
             try self.grant.?.revalidate();
             const sink = self.original.?;
             try sink.start_fn(sink.ptr, size);
-            self.started = true;
+            self.stream = .started;
         }
 
         fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (!self.started) return error.Forbidden;
+            if (self.stream != .started) return error.Forbidden;
+            // start may block on the transport. Recheck after it and after
+            // every subsequent pause before releasing more result bytes.
+            errdefer self.stream = .failed;
+            if (bytes.len != 0) try self.grant.?.revalidate();
             const sink = self.original.?;
             try sink.write_fn(sink.ptr, bytes);
         }
 
         fn typed(ctx: *anyopaque, view: response.ResultView) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.stream == .failed) return error.Forbidden;
             try self.grant.?.revalidate();
             const sink = self.original.?.typed_result.?;
             try sink.consume(sink.ptr, view);
@@ -405,6 +412,7 @@ pub fn Release(comptime Grant: type) type {
 
         fn graph(ctx: *anyopaque, results: []const types.GraphSearchResult) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.stream == .failed) return error.Forbidden;
             try self.grant.?.revalidate();
             const sink = self.original.?.native_graph_result.?;
             try sink.consume(sink.ptr, results);
@@ -413,6 +421,7 @@ pub fn Release(comptime Grant: type) type {
         pub fn finish(self: *const Self, alloc: std.mem.Allocator, value: response.QueryResponse) !response.QueryResponse {
             var result = value;
             errdefer result.deinit(alloc);
+            if (self.stream == .failed) return error.Forbidden;
             if (result.delivered_bytes == null) {
                 if (self.grant) |grant| try grant.revalidate();
             }
@@ -467,17 +476,29 @@ test "artifact graph expansion checks release before every owned or synchronous 
     const relation = sink.native_graph_result.?;
     const view: response.ResultView = .{ .result = .{ .took = 0, .status = 200 } };
     allowed = false;
-    try std.testing.expectError(error.Forbidden, sink.start_fn(sink.ptr, 2));
+    var denied = Release(Access){ .grant = gate.grant };
+    const refused = denied.wrap(gate.original).?;
+    try std.testing.expectError(error.Forbidden, refused.start_fn(refused.ptr, 2));
     try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "{}"));
     try std.testing.expectError(error.Forbidden, row.consume(row.ptr, view));
     try std.testing.expectError(error.Forbidden, relation.consume(relation.ptr, &.{}));
     try std.testing.expectError(error.Forbidden, gate.finish(a, .{ .json = try a.dupe(u8, "{}") }));
     try std.testing.expectEqual(0, wire.calls + typed.calls + graph.calls);
     allowed = true;
+    try std.testing.expectError(error.Forbidden, refused.start_fn(refused.ptr, 2));
     try sink.start_fn(sink.ptr, 2);
-    try sink.write_fn(sink.ptr, "{}");
+    try sink.write_fn(sink.ptr, "{");
     try row.consume(row.ptr, view);
     try relation.consume(relation.ptr, &.{});
+    allowed = false;
+    try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "}"));
+    // A new admission must start a new result, even if access is restored.
+    allowed = true;
+    try std.testing.expectError(error.Forbidden, sink.start_fn(sink.ptr, 2));
+    try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "}"));
+    try std.testing.expectError(error.Forbidden, row.consume(row.ptr, view));
+    try std.testing.expectError(error.Forbidden, relation.consume(relation.ptr, &.{}));
+    try std.testing.expectError(error.Forbidden, gate.finish(a, .{ .json = try a.dupe(u8, "{}") }));
     try std.testing.expectEqual(2, wire.calls);
     try std.testing.expectEqual(1, typed.calls);
     try std.testing.expectEqual(1, graph.calls);

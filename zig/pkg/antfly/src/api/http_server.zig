@@ -19489,7 +19489,8 @@ pub const ApiHttpServer = struct {
             var execution = CatalogJoinExecution{ .server = self, .resolver = resolver, .identity = authenticated_identity };
             var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation).withResponseLabel(response_label);
             join_ctx.query_execution = execution.context();
-            return .{ .json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources) };
+            const json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources);
+            return .{ .json = try LiveRootRead.finishJson(alloc, &authenticated_identity, table_name, .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none }, &parsed_join.join, json) };
         }
 
         const result = self.executePlainPublicTableQueryWithDelivery(
@@ -19673,13 +19674,14 @@ pub const ApiHttpServer = struct {
         const foreign_source = foreign_sources.get(table_name) orelse return null;
         try foreign_sources_api.validateSupportedPublicQuery(alloc, body, request.*);
 
+        const context: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
         if (request.join != null) {
             var parsed_join = if (bound_join) |value| value.* else (try distributed_join.parseBoundJoinRequestWithSecrets(alloc, body, self.cfg.secret_store)) orelse return error.InvalidQueryRequest;
             defer if (bound_join == null) parsed_join.deinit(alloc);
             if (bound_join == null) if (authenticated_identity) |identity| {
                 try applyAuthenticatedIdentityToJoinRequest(alloc, identity, &parsed_join.join);
             };
-            return try self.executeSupportedJoinedForeignPublicTableQueryRequest(
+            const json = try self.executeSupportedJoinedForeignPublicTableQueryRequest(
                 alloc,
                 source,
                 table_name,
@@ -19692,9 +19694,11 @@ pub const ApiHttpServer = struct {
                 cancellation,
                 query_execution,
             );
+            return try LiveRootRead.finishJson(alloc, &authenticated_identity, table_name, context, &parsed_join.join, json);
         }
 
-        return try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, body, request.*, foreign_source, request_deadline_ns, cancellation);
+        const json = try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, body, request.*, foreign_source, request_deadline_ns, cancellation);
+        return try LiveRootRead.finishJson(alloc, &authenticated_identity, table_name, context, null, json);
     }
 
     fn encodeForeignPublicTableQueryResponseAlloc(
@@ -20146,14 +20150,60 @@ pub const ApiHttpServer = struct {
         }
     }
 
+    /// The root table can contribute rows, scores and counts even without
+    /// a recorded producer or a foreign traversal. Reuse the identity that
+    /// supplied the query predicate, including its physical catalog aliases.
+    const LiveRootRead = struct {
+        identity: *const AuthenticatedIdentity,
+        table: []const u8,
+        request: api_operation.RequestContext,
+
+        fn init(identity: *const ?AuthenticatedIdentity, table: []const u8, request: api_operation.RequestContext) ?LiveRootRead {
+            const caller = if (identity.*) |*value| value else return null;
+            if (caller.live_user_manager == null) return null;
+            return .{ .identity = caller, .table = table, .request = request };
+        }
+
+        fn revalidate(self: LiveRootRead, a: std.mem.Allocator) !void {
+            try self.request.ensureActive();
+            var current = try authorizeDerivedRead(a, self.identity.*, self.table);
+            defer current.deinit(a);
+            if (!current.allowed) return error.Forbidden;
+        }
+
+        /// An earlier input may have been read before a long join or foreign
+        /// fetch. Recheck the complete bound chain before releasing its JSON.
+        fn finishJson(a: std.mem.Allocator, identity: *const ?AuthenticatedIdentity, table: []const u8, request: api_operation.RequestContext, join: ?*const distributed_join.SupportedJoinRequest, json: []u8) ![]u8 {
+            errdefer a.free(json);
+            var input = LiveRootRead.init(identity, table, request) orelse return json;
+            try input.revalidate(a);
+            var next = join;
+            while (next) |right| : (next = right.nested_join) {
+                input.table = right.right_table;
+                try input.revalidate(a);
+            }
+            return json;
+        }
+    };
+
     const DerivedRead = struct {
         alloc: std.mem.Allocator,
+        root: ?LiveRootRead,
         source: ?ArtifactRead,
         foreign: *const @import("query_authorization.zig").ForeignReads,
         catalog: ?*const CatalogGraphReadContext,
 
         pub fn revalidate(self: *const DerivedRead) !void {
-            if (self.source) |source| try source.revalidate();
+            if (self.root) |root| try root.revalidate(self.alloc);
+            if (self.source) |source| {
+                // Stream writes may repeat this lookup after backpressure.
+                // Do not retain each reverse catalog lookup in the query arena.
+                var scratch = std.heap.ArenaAllocator.init(self.alloc);
+                defer scratch.deinit();
+                var fresh_source = source;
+                fresh_source.alloc = scratch.allocator();
+                try fresh_source.revalidate();
+            }
             if (self.foreign.empty()) return;
             const admitted = self.catalog orelse return self.foreign.revalidate(self.alloc);
             try admitted.context.ensureActive();
@@ -20307,9 +20357,11 @@ pub const ApiHttpServer = struct {
         defer foreign.deinit();
         const tracked = foreign.authorizer();
         if (tracked) |auth| query_req.req.graph_table_read_authorizer = auth;
+        const root = LiveRootRead.init(&graph_binding.identity, table_name, graph_binding.context);
         var release = qa.Release(DerivedRead){
-            .grant = if (source_grant != null or tracked != null) .{
+            .grant = if (root != null or source_grant != null or tracked != null) .{
                 .alloc = alloc,
+                .root = root,
                 .source = source_grant,
                 .foreign = &foreign,
                 .catalog = if (catalog_graph) &graph_binding else null,
@@ -73569,7 +73621,7 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     var attempt = qa.ForeignReads.init(a, foreign.authorizer());
     defer attempt.deinit();
     const release = qa.Release(ApiHttpServer.DerivedRead){
-        .grant = .{ .alloc = a, .source = null, .foreign = &foreign, .catalog = &context },
+        .grant = .{ .alloc = a, .root = null, .source = null, .foreign = &foreign, .catalog = &context },
     };
     var allowed = try attempt.authorizer().?.authorize(a, "table:entities");
     defer allowed.deinit(a);
@@ -75055,8 +75107,10 @@ test "artifact graph expansion rejects changed live row policy for users and res
     defer auth.store.deinit();
     var permission = try usermgr.Permission.initOwned(a, .table, "targets", .read);
     defer permission.deinit(a);
+    var primary = try usermgr.Permission.initOwned(a, .table, "primary", .read);
+    defer primary.deinit(a);
     const metadata = "{\"tenant\":\"a\"}";
-    var user = try auth.manager.createUserWithMetadata("reader", "password", &.{permission}, metadata);
+    var user = try auth.manager.createUserWithMetadata("reader", "password", &.{ permission, primary }, metadata);
     defer user.deinit(a);
     const policy = "{\"term\":{\"tenant\":{\"$auth\":\"metadata.tenant\"}}}";
     var restriction = try usermgr.RowFilterEntry.initOwned(a, "targets", policy);
@@ -75065,7 +75119,7 @@ test "artifact graph expansion rejects changed live row policy for users and res
     defer key.deinit(a);
     const principal = try std.fmt.allocPrint(a, "api-key:{s}", .{key.key.key_id});
     defer a.free(principal);
-    var permissions = [_]usermgr.Permission{permission};
+    var permissions = [_]usermgr.Permission{ permission, primary };
     var filters = [_]usermgr.RowFilterEntry{restriction};
     var identity = AuthenticatedIdentity{
         .username = user.username,
@@ -75075,12 +75129,53 @@ test "artifact graph expansion rejects changed live row policy for users and res
         .user_instance_id = user.instance_id,
         .live_user_manager = &auth.manager,
     };
+    const qa = @import("query_authorization.zig");
+    var root_identity = try cloneCatalogIdentity(a, identity);
+    defer root_identity.?.deinit(a);
+    try projectCatalogIdentity(a, &root_identity.?, "targets", "physical-targets");
+    const root = ApiHttpServer.LiveRootRead.init(&root_identity, "physical-targets", .{}).?;
+    var empty = qa.ForeignReads.init(a, null);
+    defer empty.deinit();
+    var gate = qa.Release(ApiHttpServer.DerivedRead){ .grant = .{
+        .alloc = a,
+        .root = root,
+        .source = null,
+        .foreign = &empty,
+        .catalog = null,
+    } };
+    const Wire = struct {
+        bytes: usize = 0,
+
+        fn start(_: *anyopaque, _: usize) !void {}
+
+        fn write(raw: *anyopaque, data: []const u8) !void {
+            const wire: *@This() = @ptrCast(@alignCast(raw));
+            wire.bytes += data.len;
+        }
+    };
+    var wire = Wire{};
+    const delivery = gate.wrap(.{ .ptr = &wire, .start_fn = Wire.start, .write_fn = Wire.write }).?;
+    try delivery.start_fn(delivery.ptr, 2);
+    try delivery.write_fn(delivery.ptr, "{");
     var reads = @import("query_authorization.zig").ForeignReads.init(a, .{ .ctx = &identity, .authorize_table = ApiHttpServer.authorizeGraphTargetTableRead });
     defer reads.deinit();
     var first = try reads.authorizer().?.authorize(a, "targets");
     defer first.deinit(a);
     try std.testing.expect(first.allowed and first.filter_query_json == null);
+    var nested = distributed_join.SupportedJoinRequest{
+        .right_table = @constCast("physical-targets"),
+        .left_field = @constCast("k"),
+        .right_field = @constCast("k"),
+    };
+    var join = nested;
+    join.right_table = @constCast("primary");
+    join.nested_join = &nested;
+    const accepted = try ApiHttpServer.LiveRootRead.finishJson(a, &root_identity, "primary", .{}, &join, try a.dupe(u8, "{}"));
+    defer a.free(accepted);
     try auth.manager.setRowFilter("reader", "targets", policy);
+    try std.testing.expectError(error.Forbidden, delivery.write_fn(delivery.ptr, "}"));
+    try std.testing.expectEqual(1, wire.bytes);
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.LiveRootRead.finishJson(a, &root_identity, "primary", .{}, &join, try a.dupe(u8, "{}")));
     try std.testing.expectError(error.Forbidden, reads.revalidate(a));
     try auth.manager.removeRowFilter("reader", "targets");
     try reads.revalidate(a);
@@ -75088,6 +75183,9 @@ test "artifact graph expansion rejects changed live row policy for users and res
     identity.credential_principal = principal;
     try std.testing.expectError(error.Forbidden, authorizeDerivedRead(a, identity, "targets"));
     identity.row_filter = &filters;
+    const restricted_identity: ?AuthenticatedIdentity = identity;
+    const restricted_root = ApiHttpServer.LiveRootRead.init(&restricted_identity, "targets", .{}).?;
+    try restricted_root.revalidate(a);
     var restricted = try authorizeDerivedRead(a, identity, "targets");
     defer restricted.deinit(a);
     try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"a\"}}", restricted.filter_query_json.?);

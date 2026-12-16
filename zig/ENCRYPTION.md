@@ -58,8 +58,16 @@ inventory.
   source names through execution. Preserve foreign target grants and
   projection audiences across graph retries. Recheck those grants, audiences,
   physical-to-logical mappings and unrestricted producer grants before returning
-  owned JSON, starting a stream or handing off a typed or native graph result.
-  Revocation cannot retract bytes already delivered.
+  owned JSON, starting a stream, writing each nonempty chunk or handing off
+  a typed or native graph result. Plain public searches with a live user
+  manager also recheck the root table permission and, for instance-bound
+  identities, the resolved row predicate. This applies even when no foreign
+  traversal or recorded producer contributed. Before returning owned JSON,
+  the public distributed join and foreign query paths recheck the root and
+  each nested right table. A failed stream cannot resume after a regrant.
+  Revocation cannot retract bytes already delivered or interrupt an in-flight
+  sink call. Rechecking between writes adds policy lookups and can repeat
+  catalog reads for artifact and graph sources.
 - **Proofs.** The [shared policy](pkg/antfly/src/metadata/hybrid_proof.zig)
   negotiates managed file, initial foreign key retirement, SQL binding and
   relational index proof versions. A durable hybrid requirement blocks
