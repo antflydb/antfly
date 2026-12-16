@@ -960,6 +960,13 @@ JUnit report records the elapsed time from issuing each process kill to
 receiving the first committed batch response.
 [Shared recovery suite](../../e2e/antfly/test_replication_recovery.py)
 
+All five shared recovery cases passed in 90.89 seconds on macOS arm64
+with stripped ReleaseFast data, metadata and CLI binaries from
+`739c32ab75`. The windowed-key case issued the key through a non-voter,
+withheld the original committed reply, and recovered that receipt through
+the same gateway and both surviving voters after cold catalog and data
+restarts. The retry preserved the later update and deletion.
+
 #### A full disk on a QuePaxa metadata voter
 
 On macOS, use the production metadata binary built with `-Dstrip=true`. The
