@@ -1619,3 +1619,93 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try std.testing.expect((try pending.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
     try std.testing.expectError(error.InvalidApplicationResult, rotated.outcome(5, 10, try log.prefixHash(5)));
 }
+
+test "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log" {
+    const qp = @import("quepaxa");
+    const Log = qp.ReplicaLog(3, qp.testing.MemoryWal);
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const base = Log.retry_window_slots - 1;
+    const cut = base + 3;
+    const config: Log.Config = .{
+        .node = 1,
+        .group = 7,
+        .epoch = 1,
+        .application = 8,
+        .members = .{ 1, 2, 3 },
+        .ordered_membership = true,
+        .incarnation = @splat(41),
+        .snapshot_base = .{ .index = base, .hash = @splat(42) },
+    };
+    var journal: qp.testing.MemoryWal = .{ .allocator = a };
+    defer journal.deinit();
+    var source = try Log.create(a, &journal, config);
+    defer source.deinit();
+
+    const expired = Log.windowedRequest(0, 11);
+    const live = Log.windowedRequest(base, 12);
+    const expired_value = Log.windowedDigest(expired, "expired");
+    const live_value = Log.windowedDigest(live, "live");
+    const opaque_value = Log.digest(expired, "opaque");
+    try source.catchUp(2, try source.slot(base + 1), expired_value, expired, "expired");
+    try source.catchUp(2, try source.slot(base + 2), live_value, live, "live");
+    try source.catchUp(2, try source.slot(cut), opaque_value, expired, "opaque");
+
+    const snapshot: Log.Compaction = .{
+        .snapshot = .{ .index = cut, .hash = try source.prefixHash(cut) },
+        .key = @splat(43),
+    };
+    var rewritten: qp.testing.MemoryWal = .{ .allocator = a };
+    defer rewritten.deinit();
+    const anchor = try source.writeCompactedVoter(a, &rewritten, snapshot);
+    var cold = try Log.recoverCompactedVoter(a, &rewritten, config, anchor, snapshot);
+    defer cold.deinit();
+
+    const ObserverStub = struct {
+        fn apply(_: *anyopaque, _: raft.runtime.storage_iface.StateMachine, _: u64, _: raft.core.Entry) anyerror!Observation {
+            unreachable;
+        }
+        fn rejection(tag: []const u8) anyerror {
+            return if (std.mem.eql(u8, tag, "Conflict")) error.Conflict else error.UnsupportedApplicationResult;
+        }
+    };
+    var context: u8 = 0;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const source_file = try dir.dir.createFile(io, Results.filenameFor(.compact), .{ .read = true });
+    defer source_file.close(io);
+    const original: Results = .{
+        .io = io,
+        .file = source_file,
+        .observer = .{ .ptr = &context, .apply = ObserverStub.apply, .rejection = ObserverStub.rejection, .compact_tags = TagCodec.fromEnum(enum { Conflict }) },
+        .group = config.group,
+        .application = config.application,
+        .base_index = base,
+        .format = .compact,
+    };
+    try original.append(base + 1, expired_value, try source.prefixHash(base + 1), .{ .rejection = "Conflict" });
+    try original.append(base + 2, live_value, try source.prefixHash(base + 2), .{ .rejection = "Conflict", .primary_effect_absent = true });
+    try original.append(cut, opaque_value, snapshot.snapshot.hash, .{ .rejection = "Conflict" });
+    const pin = try original.pinSnapshotPrefix(a, dir.dir, &source, cut);
+    defer pin.deinit();
+    const prefix = try pin.validateWithExpiry(Results.SnapshotExpiry.fromLog(&cold));
+    var buffer: [21]u8 = undefined;
+    var output = std.Io.Writer.fixed(&buffer);
+    try prefix.writePackedTo(&output);
+    try std.testing.expectEqual(buffer.len, prefix.packed_len);
+    try std.testing.expectEqual(Results.expired_marker, output.buffered()[0]);
+
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    var restored = original;
+    restored.file = try target.dir.createFile(io, Results.filenameFor(.compact), .{ .read = true });
+    defer restored.close();
+    try restored.installSnapshotArchive(target.dir, &cold, cut, output.buffered(), .outcomes);
+    try std.testing.expect(!try restored.recover(&cold, cut, snapshot.snapshot.hash));
+    try std.testing.expectEqual(8, restored.archive.?.sparse_tail_bytes);
+    try std.testing.expectError(error.RequestExpired, restored.outcome(base + 1, expired_value, try cold.prefixHash(base + 1)));
+    const live_result = try restored.outcome(base + 2, live_value, try cold.prefixHash(base + 2));
+    try std.testing.expectEqual(error.Conflict, live_result.rejection.?);
+    try std.testing.expect(live_result.primary_effect_absent);
+    try std.testing.expectEqual(error.Conflict, (try restored.outcome(cut, opaque_value, snapshot.snapshot.hash)).rejection.?);
+}
