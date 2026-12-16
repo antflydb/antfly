@@ -63,6 +63,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Qualify resident numeric reduction without collecting every stored body. Verify projected highlights, offset, count-only and full-domain totals.
 - [x] Validate each unit body once per hydration. Reuse its parsed fields for public projection. Check cleanup with only 1 KiB of working memory left.
 - [x] Charge unit rows and numeric scratch to the aggregation working set. Exercise rejection and retry on the same captured readers.
+- [x] Include bucket construction and owned result labels in the embedded reduction budget. Verify parent and unit pressure recovery on two local owners.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
 ### Scoped background regression
@@ -1218,9 +1219,13 @@ Background terms and joins require their own compatible domains.
 Numeric unit metrics fold one verified body at a time. The coordinator
 uses the first pinned owner's resource manager when the request lacks
 an enclosing budget. Other reducers keep their bounded input rows until
-bucket construction. The working set covers the hydrated inputs and
-numeric scratch. The result allocator owns response objects and bucket
-construction. This test does not measure total process memory.
+bucket construction. The working set covers hydrated unit inputs, numeric scratch,
+bucket construction and owned labels during reduction. A transparent
+budget wrapper charges the caller's allocations while the reducer runs.
+The result contains only slices backed by the original allocator. After
+the wrapper releases the temporary reservation, the caller owns those
+slices until response cleanup. This test does not measure process memory,
+candidate collection, coordinator page state or retained response bytes.
 
 The pressure regression reserves the entire aggregation slice, checks
 that rejection returns neither metrics nor shard metadata, then frees
@@ -1237,3 +1242,10 @@ and checks that all charges from the failed attempt are returned.
 The same captured readers succeed after both failures. On each branch,
 the stripped ranked cohort suite passed five cases, then two cases
 repeated twelve times. The storage text suite passed 47 cases.
+
+Parent reductions now use the same working-set admission as units.
+Reserving the entire slice rejects both a significant-terms request
+and a sum before publishing any shard reads or buckets. A retry on the
+same pinned readers returns the expected pre-update data. The five
+ranked API cases, twelve repeats of the two global cases and 47 storage
+text cases passed per branch with the stripped single-job builds.
