@@ -37,7 +37,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Rank source groups across locally routed shards. Expand scalar assets and passages for global winners on the captured reader. Verify scoped population counts and numeric sums after concurrent deletes and updates.
 - [x] Select document-extraction unit groups across local owners and merge their pinned child evidence. Cover exact counts, lower bounds, overlapping owners, stale fingerprints and local hydration.
 - [x] Verify unit-only rows and identity-only results, including omission of internal metadata, and split posting versus payload placement on local databases.
-- [ ] Qualify disjoint primary placement and unit aggregations. Cover joins and remote readers.
+- [x] Aggregate complete unit populations on one owner and across local owners. Verify split payloads, overlapping inputs and candidate rejection.
+- [ ] Qualify disjoint primary placement, unit background statistics, joins and remote readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
@@ -1193,3 +1194,21 @@ placement in two local databases without a network or topology change.
 For unit-only queries, readers skip passage expansion. An ID-only
 response also consumes the internal revision envelope without fetching
 the unit body.
+
+### Unit aggregation domain
+
+An aggregation over extracted units counts each unit once, regardless of
+the number of passages or owners. Before reduction, every shard proves
+it returned its full match set. The global candidate budget charges all
+input rows including duplicates, up to the smaller of the configured
+aggregation limit and 1,000. The distinct merge can prove exhaustion
+when the last input fills the final slot. An incomplete input still
+prevents a claim of completeness.
+
+Readers retain the original revision envelopes for page expansion.
+Only the reduction reads the full unit fields. The projected response
+can omit the aggregation field. The regression groups by unit ID while
+returning only text and checks two distinct units behind one visible
+row, one for overlapping owners and two for disjoint payload owners.
+A one-candidate budget rejects both input rows before exposing metrics.
+Background terms and joins require their own compatible domains.

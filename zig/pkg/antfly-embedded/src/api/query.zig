@@ -468,7 +468,12 @@ fn mergeHierarchyUnitSearchResults(
     }
 
     const observed_total: u32 = @intCast(candidates.items.len);
-    const exact_union_observed = exhausted and every_shard_complete;
+    // Filling the last slot can also consume the final input. Check
+    // the cursors before classifying that exact boundary as partial.
+    const consumed = for (results, cursors) |shard, cursor| {
+        if (cursor != shard.hits.len) break false;
+    } else true;
+    const exact_union_observed = (exhausted or consumed) and every_shard_complete;
     const total_hits = if (exact_union_observed)
         observed_total
     else

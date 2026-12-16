@@ -87,6 +87,7 @@ pub fn rankedAggregation() !void {
     try groupedParents(true, .all_units);
     try groupedParents(true, .overlap);
     try groupedParents(true, .split);
+    try groupedParents(true, .unit_total);
     try groupedParents(true, .unit_rows);
     try groupedParents(true, .unit_keys);
     try checkOwnerPair(false);
@@ -427,13 +428,14 @@ fn namedTextLists() !void {
     try std.testing.expectEqualStrings("5", no_page.aggregation_results[0].value_json.?);
 }
 
-const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_rows, unit_keys };
+const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_total, unit_rows, unit_keys };
 
 fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     errdefer std.debug.print("groupedParents chunks={} mode={s}\n", .{ chunks, @tagName(mode) });
     const aggregate = mode == .labels or mode == .sum;
     const bare = mode == .unit_rows or mode == .unit_keys;
-    const unit = mode == .split or bare or mode == .unit or mode == .all_units or mode == .overlap;
+    const reduce_units = mode == .unit_total or mode == .overlap or mode == .split;
+    const unit = reduce_units or bare or mode == .unit or mode == .all_units or mode == .overlap;
     const last = if (mode == .overlap) @as([]const u8, "a") else "z";
     const a = std.testing.allocator;
     var left_dir = try TestDirectory.init("grouped-left");
@@ -495,6 +497,9 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     defer parsed.deinit(a);
     var req = parsed.req;
     if (mode == .split or mode == .all_units or mode == .overlap) req.limit = 3;
+    if (reduce_units) req.aggregations_json =
+        \\{"units":{"type":"terms","field":"unit_id"}}
+    ;
     if (mode == .sum) req.aggregations_json =
         \\{"total":{"type":"sum","field":"n"}}
     ;
@@ -518,6 +523,10 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     }
     var meta: query_api.QueryResponseMeta = .{};
     defer meta.deinit(a);
+    if (reduce_units) {
+        try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &ids, req, &pins, &meta, 1));
+        try std.testing.expectEqual(0, meta.aggregation_results.len);
+    }
     if (aggregate) {
         try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &ids, req, &pins, &meta, 2));
         try std.testing.expectEqual(0, meta.shard_reads.len);
@@ -525,11 +534,16 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     }
     var result = try routes.executeRankedCohort(a, &ids, req, &pins, &meta);
     defer result.deinit();
+    if (reduce_units) {
+        const buckets = meta.aggregation_results[0].buckets;
+        try std.testing.expectEqual(1, buckets.len);
+        try std.testing.expectEqual(if (mode == .overlap) @as(i64, 1) else 2, buckets[0].count);
+    }
     if (unit) {
         // The bounded distinct merge only proves an exact count after
         // exhausting the union. The one-row page proves a lower bound.
         try std.testing.expectEqual(if (mode == .unit) @as(db_mod.types.TotalHitsRelation, .gte) else .exact, result.total_hits_relation);
-        try std.testing.expectEqual(if (bare or mode == .split or mode == .all_units) @as(u32, 2) else 1, result.total_hits);
+        try std.testing.expectEqual(if (mode == .unit or mode == .overlap) @as(u32, 1) else 2, result.total_hits);
     } else try std.testing.expectEqual(if (aggregate) @as(usize, 3) else 2, result.total_hits);
     if (mode == .sum) try std.testing.expectEqualStrings("9", meta.aggregation_results[0].value_json.?);
     if (mode == .labels) {
@@ -574,6 +588,11 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
             var local = try entry.value.search(a, &.{});
             defer local.result.deinit();
             try std.testing.expectEqual(1, local.result.hits.len);
+            if (reduce_units) {
+                const buckets = local.result.statement_aggregations[0].buckets;
+                try std.testing.expectEqual(1, buckets.len);
+                try std.testing.expectEqual(@as(i64, 1), buckets[0].count);
+            }
             const row = local.result.hits[0];
             try std.testing.expectEqual(2, row.chunk_hits.len);
             try std.testing.expect(std.mem.indexOf(u8, row.stored_data.?, "launch") != null);
