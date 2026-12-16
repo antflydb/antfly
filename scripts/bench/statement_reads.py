@@ -63,6 +63,9 @@ def parse(log, rate, buckets=False):
                 "peak_lag",
                 "wait_p99_us",
                 "gate_p99_us",
+                "setup_p99_us",
+                "capture_p99_us",
+                "cleanup_p99_us",
                 "rank_p99_us",
             )
         }
@@ -84,6 +87,19 @@ def parse(log, rate, buckets=False):
     return cases
 
 
+def schedule(rounds, paired):
+    """Alternate execution order to reduce bias from machine load."""
+    for index in range(1, rounds + 1):
+        if not paired:
+            yield index, "candidate"
+        elif index % 2:
+            yield index, "baseline"
+            yield index, "candidate"
+        else:
+            yield index, "candidate"
+            yield index, "baseline"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="built storage test executable")
@@ -96,6 +112,11 @@ def main():
         "--buckets",
         action="store_true",
         help="verify a payload terms bucket on every read",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="alternate this previous executable with the candidate",
     )
     args = parser.parse_args()
     if args.rounds < 1 or args.rate < 0:
@@ -110,14 +131,18 @@ def main():
         env["ANTFLY_STATEMENT_BUCKETS"] = "1"
     else:
         env.pop("ANTFLY_STATEMENT_BUCKETS", None)
-    datasets = []
-    for index in range(args.rounds):
-        path = args.directory / f"round-{index + 1}.log"
+    datasets = {"candidate": []}
+    if args.baseline:
+        datasets["baseline"] = []
+    for index, name in schedule(args.rounds, args.baseline is not None):
+        binary = args.binary if name == "candidate" else args.baseline
+        prefix = f"{name}-" if args.baseline else ""
+        path = args.directory / f"{prefix}round-{index}.log"
         print(path, file=sys.stderr, flush=True)
         with path.open("w") as log:
             subprocess.run(
                 [
-                    args.binary.resolve(),
+                    binary.resolve(),
                     "--suite-filter",
                     "published text query pins one document generation",
                 ],
@@ -126,12 +151,19 @@ def main():
                 stderr=subprocess.STDOUT,
                 check=True,
             )
-        datasets.append(parse(path.read_text(), args.rate, args.buckets))
+        datasets[name].append(parse(path.read_text(), args.rate, args.buckets))
+    for name, runs in datasets.items():
+        if args.baseline:
+            print(name)
+        report(runs)
 
+
+def report(datasets):
     print(
         "engine workload executor qps p99_ms actual_wps wait_p99_us "
         "rank_p99_us max_lag max_catchup_us total_mismatches",
         *(f"{name}_peak_bytes" for name in RESOURCES),
+        "setup_p99_us gate_p99_us capture_p99_us cleanup_p99_us",
     )
     for key in sorted(datasets[0]):
         lite, mixed, locked = key
@@ -150,6 +182,10 @@ def main():
             max(r["catchup_us"] for r in rows),
             sum(r["mismatches"] for r in rows),
             *(max(r[name] for r in rows) for name in RESOURCES),
+            values["setup_p99_us"],
+            values["gate_p99_us"],
+            values["capture_p99_us"],
+            values["cleanup_p99_us"],
         )
 
 
