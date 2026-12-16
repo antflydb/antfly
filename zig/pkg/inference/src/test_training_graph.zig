@@ -39,6 +39,13 @@ test {
     _ = @import("plan/layout.zig");
 }
 
+test "plan compute CUDA collective probe compiles against the training optimizer" {
+    // The host partition tests never instantiate main. Check it here without
+    // requiring a distributed launcher or loading NCCL during unit tests.
+    if (comptime @import("build_options").enable_cuda)
+        std.testing.refAllDecls(@import("cuda_collective_smoke.zig"));
+}
+
 test "plan compute graph differentiates a named runtime operand and a reused weight" {
     const a = std.testing.allocator;
     const shape = ml.Shape.init(.f32, &.{3});
