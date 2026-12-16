@@ -462,6 +462,12 @@ const RetiredSegmentFileDeleter = struct {
     const retry_attempts_per_boundary: usize = 8;
     const retry_inspections_per_boundary: usize = 64;
     const ready_capacity = 256;
+    const Page = struct {
+        ids: [ready_capacity]u64 = undefined,
+        next: ?*Page = null,
+        start: usize = 0,
+        end: usize = 0,
+    };
     const ready_per_boundary = 8;
     const completed_markers_per_boundary: usize = 64;
     const retry_base_delay_ns: u64 = 10 * std.time.ns_per_ms;
@@ -476,11 +482,15 @@ const RetiredSegmentFileDeleter = struct {
     // ownership to the existing maintenance lane without allocating or
     // contending on the I/O lock. Only final releases enter this FIFO.
     ready_mu: std.atomic.Mutex = .unlocked,
-    ready: [ready_capacity]u64 = undefined,
-    ready_head: usize = 0,
+    ready_head: ?*Page = null,
+    ready_tail: ?*Page = null,
+    spare: ?*Page = null,
+    // Available counts unused tail slots and spare pages. Reserved counts
+    // both prepared retirements and outstanding physical segment pins.
+    available: usize = 0,
+    reserved: usize = 0,
     ready_len: std.atomic.Value(usize) = .init(0),
     ready_state: enum { accepting, closed, disarmed } = .accepting,
-    deferred_until_reopen: usize = 0,
     drain_mu: std.atomic.Mutex = .unlocked,
     delete_mu: std.atomic.Mutex = .unlocked,
     delete_enabled: bool = true,
@@ -516,6 +526,8 @@ const RetiredSegmentFileDeleter = struct {
     fn release(self: *RetiredSegmentFileDeleter) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const allocator = self.allocator;
+        freePages(allocator, self.ready_head);
+        freePages(allocator, self.spare);
         self.completed_ids.deinit(allocator);
         self.completed_positions.deinit(allocator);
         self.retry_entries.deinit(allocator);
@@ -718,6 +730,8 @@ const RetiredSegmentFileDeleter = struct {
         return .{
             .ptr = self,
             .delete = delete,
+            .reserve = reserve,
+            .cancel = cancel,
             .retain_context = retain,
             .release_context = releaseContext,
         };
@@ -727,20 +741,91 @@ const RetiredSegmentFileDeleter = struct {
         return try std.fmt.allocPrint(self.allocator, "{s}/{d}.seg", .{ self.root_dir, seg_id });
     }
 
+    fn freePages(a: Allocator, head: ?*Page) void {
+        var next = head;
+        while (next) |page| {
+            next = page.next;
+            a.destroy(page);
+        }
+    }
+
+    fn reserve(ptr: *anyopaque, count: usize) !void {
+        const self: *RetiredSegmentFileDeleter = @ptrCast(@alignCast(ptr));
+        // Grow outside the producer mutex. A concurrent admission can move
+        // the target, so recheck capacity after every allocation.
+        var pages: ?*Page = null;
+        var last: ?*Page = null;
+        var added: usize = 0;
+        errdefer freePages(self.allocator, pages);
+        while (true) {
+            platform_sync.lockYielding(&self.ready_mu);
+            if (self.ready_state != .accepting) {
+                self.ready_mu.unlock();
+                return error.IndexClosed;
+            }
+            const deficit = count -| (self.available - self.reserved);
+            if (deficit <= added) {
+                if (last) |end| {
+                    end.next = self.spare;
+                    self.spare = pages;
+                    self.available += added;
+                }
+                self.reserved += count;
+                self.ready_mu.unlock();
+                return;
+            }
+            self.ready_mu.unlock();
+            while (added < deficit) {
+                const page = try self.allocator.create(Page);
+                page.* = .{ .next = pages };
+                if (last == null) last = page;
+                pages = page;
+                added += ready_capacity;
+            }
+        }
+    }
+
+    fn cancel(ptr: *anyopaque, count: usize) void {
+        const self: *RetiredSegmentFileDeleter = @ptrCast(@alignCast(ptr));
+        platform_sync.lockYielding(&self.ready_mu);
+        self.reserved -= count;
+        self.ready_mu.unlock();
+        self.trimSpare();
+    }
+
+    fn trimSpare(self: *RetiredSegmentFileDeleter) void {
+        while (true) {
+            platform_sync.lockYielding(&self.ready_mu);
+            if (self.spare == null or self.available - self.reserved < 2 * ready_capacity) {
+                self.ready_mu.unlock();
+                return;
+            }
+            const page = self.spare.?;
+            self.spare = page.next;
+            self.available -= ready_capacity;
+            self.ready_mu.unlock();
+            self.allocator.destroy(page);
+        }
+    }
+
     fn delete(ptr: *anyopaque, seg_id: u64) void {
         const self: *RetiredSegmentFileDeleter = @ptrCast(@alignCast(ptr));
         platform_sync.lockYielding(&self.ready_mu);
+        self.reserved -= 1;
         switch (self.ready_state) {
             .accepting => {
-                const count = self.ready_len.load(.monotonic);
-                if (count < ready_capacity) {
-                    self.ready[(self.ready_head + count) % ready_capacity] = seg_id;
-                    self.ready_len.store(count + 1, .release);
-                } else {
-                    // The durable marker survives until a writable reopen.
-                    // Do not rescan live markers here: some still have pins.
-                    self.deferred_until_reopen +|= 1;
+                if (self.ready_tail == null or self.ready_tail.?.end == ready_capacity) {
+                    const page = self.spare.?;
+                    self.spare = page.next;
+                    page.next = null;
+                    if (self.ready_tail) |tail| tail.next = page else self.ready_head = page;
+                    self.ready_tail = page;
                 }
+                const tail = self.ready_tail.?;
+                tail.ids[tail.end] = seg_id;
+                tail.end += 1;
+                self.available -= 1;
+                _ = self.ready_len.fetchAdd(1, .release);
                 self.ready_mu.unlock();
             },
             .closed => {
@@ -757,8 +842,18 @@ const RetiredSegmentFileDeleter = struct {
         defer self.ready_mu.unlock();
         const count = self.ready_len.load(.monotonic);
         if (count == 0) return null;
-        const id = self.ready[self.ready_head];
-        self.ready_head = (self.ready_head + 1) % ready_capacity;
+        const page = self.ready_head.?;
+        const id = page.ids[page.start];
+        page.start += 1;
+        if (page.start == page.end) {
+            self.ready_head = page.next;
+            if (self.ready_head == null) self.ready_tail = null;
+            self.available += page.end;
+            page.start = 0;
+            page.end = 0;
+            page.next = self.spare;
+            self.spare = page;
+        }
         self.ready_len.store(count - 1, .release);
         return id;
     }
@@ -769,6 +864,7 @@ const RetiredSegmentFileDeleter = struct {
             const id = self.takeReady() orelse break;
             self.unlinkRetired(id);
         }
+        self.trimSpare();
         return drained;
     }
 
@@ -778,7 +874,7 @@ const RetiredSegmentFileDeleter = struct {
         self.ready_mu.unlock();
         platform_sync.lockYielding(&self.drain_mu);
         defer self.drain_mu.unlock();
-        _ = self.drainReady(ready_capacity);
+        _ = self.drainReady(self.ready_len.load(.acquire));
     }
 
     fn unlinkRetired(self: *RetiredSegmentFileDeleter, seg_id: u64) void {
@@ -7381,7 +7477,7 @@ test "retired segment cleanup keeps release and publication independent of block
     try std.testing.expectEqual(@as(u32, 1), pi.snapshot().liveDocCount());
 }
 
-test "retired segment cleanup bounds the final release queue and fences disarmed work" {
+test "retired segment cleanup bounds each drain and fences disarmed work" {
     const a = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
     const path = persistTmpPath(&path_buf);
@@ -7390,47 +7486,80 @@ test "retired segment cleanup bounds the final release queue and fences disarmed
     defer pi.close();
     const deleter = pi.retired_segment_file_deleter orelse return error.SkipZigTest;
     const cap = RetiredSegmentFileDeleter.ready_capacity;
+    try RetiredSegmentFileDeleter.reserve(deleter, cap + 2);
     for (0..cap + 1) |i| RetiredSegmentFileDeleter.delete(deleter, 1000 + i);
-    try std.testing.expectEqual(@as(usize, cap), pi.readyRetirements());
-    try std.testing.expectEqual(@as(usize, 1), deleter.deferred_until_reopen);
+    try std.testing.expectEqual(@as(usize, cap + 1), pi.readyRetirements());
     try std.testing.expect(pi.runRetirementStep());
-    try std.testing.expectEqual(@as(usize, cap - RetiredSegmentFileDeleter.ready_per_boundary), pi.readyRetirements());
+    try std.testing.expectEqual(@as(usize, cap + 1 - RetiredSegmentFileDeleter.ready_per_boundary), pi.readyRetirements());
     deleter.disarm();
     RetiredSegmentFileDeleter.delete(deleter, 99);
     try std.testing.expectEqual(@as(usize, 0), pi.readyRetirements());
     try std.testing.expect(!pi.runRetirementStep());
 }
 
-test "retired segment cleanup defers reset until final pin and recovers FIFO overflow on writable open" {
+test "retired segment cleanup returns reservations on allocation failure and abort" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try PersistentIndex.open(a, .{ .path = path });
+    defer pi.close();
+    const deleter = pi.retired_segment_file_deleter orelse return error.SkipZigTest;
+    const bytes = try buildSimpleSegment(a, "doc:a", "alpha");
+    defer a.free(bytes);
+    try pi.indexSegment(bytes);
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        deleter.allocator = failing.allocator();
+        defer deleter.allocator = a;
+        try std.testing.expectError(error.OutOfMemory, pi.writer.prepareSegmentsManyData(&.{1}, &.{}));
+    }
+    try std.testing.expectEqual(@as(usize, 0), deleter.reserved);
+    var prepared = try pi.writer.prepareSegmentsManyData(&.{1}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), deleter.reserved);
+    prepared.abort();
+    try std.testing.expectEqual(@as(usize, 0), deleter.reserved);
+    try std.testing.expectEqual(@as(usize, 0), pi.readyRetirements());
+    try std.testing.expectEqual(@as(u32, 1), pi.snapshot().liveDocCount());
+}
+
+test "retired segment cleanup drains multi-page reset while a slow reader retains an unrelated pin" {
     if (builtin.os.tag == .freestanding or builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const a = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
     const path = persistTmpPath(&path_buf);
     defer cleanupPersistDir(path);
     var pi = try PersistentIndex.open(a, .{ .path = path });
-    var opened = true;
-    defer if (opened) pi.close();
+    defer pi.close();
     const bytes = try buildSimpleSegment(a, "doc:a", "alpha");
     defer a.free(bytes);
     try pi.indexSegment(bytes);
     const old = try pi.segment_files.?.pathAlloc(1);
     defer a.free(old);
+    const cap = RetiredSegmentFileDeleter.ready_capacity;
+    const last = try pi.segment_files.?.pathAlloc(cap + 2);
+    defer a.free(last);
     const deleter = pi.retired_segment_file_deleter.?;
     {
         const held = try pi.writer.acquireStatementSnapshot();
         defer held.release();
+        for (0..cap + 1) |_| try pi.indexSegment(bytes);
         try pi.resetAllForRebuild();
-        try std.testing.expectEqual(@as(usize, 0), pi.readyRetirements());
+        try std.testing.expectEqual(@as(usize, 1), deleter.reserved);
+        try std.testing.expectEqual(@as(usize, cap + 1), pi.readyRetirements());
+        _ = try deleter.storage.fileSize(last);
+        while (pi.runRetirementStep()) {}
+        try std.testing.expectError(error.FileNotFound, deleter.storage.fileSize(last));
         try std.testing.expectEqual(@as(u32, 1), held.liveDocCount());
         _ = try deleter.storage.fileSize(old);
-        for (0..RetiredSegmentFileDeleter.ready_capacity) |i| RetiredSegmentFileDeleter.delete(deleter, 1000 + i);
     }
-    try std.testing.expectEqual(@as(usize, 1), deleter.deferred_until_reopen);
-    pi.close();
-    opened = false;
-    pi = try PersistentIndex.open(a, .{ .path = path });
-    opened = true;
-    try std.testing.expectError(error.FileNotFound, pi.segment_files.?.storage.fileSize(old));
+    try std.testing.expectEqual(@as(usize, 0), deleter.reserved);
+    try std.testing.expect(pi.runRetirementStep());
+    try std.testing.expectEqual(@as(usize, cap), deleter.available);
+    try std.testing.expectError(error.FileNotFound, deleter.storage.fileSize(old));
+    pi.lockStorage();
+    defer pi.unlockStorage();
+    for (0..(cap + 2) / RetiredSegmentFileDeleter.completed_markers_per_boundary + 1) |_| pi.flushCompletedRetirementMarkersLocked();
     var txn = try pi.beginReadMainTxn();
     defer txn.abort();
     const marker = retiredSegmentMetaKey(1);
