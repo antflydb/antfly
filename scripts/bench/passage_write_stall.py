@@ -520,7 +520,8 @@ def prepare(root, name, rows, dims, batch, seed, filtered=False, distribution="u
 
 
 class Server:
-    def __init__(self, args):
+    def __init__(self, args, *, env=None):
+        self.env = env
         self.args = args
         self.base = f"http://127.0.0.1:{args.port}/db/v1/tables"
         self.lock = threading.Lock()
@@ -625,7 +626,7 @@ class Server:
             text=True,
             errors="replace",
             env=dict(
-                os.environ,
+                os.environ if self.env is None else self.env,
                 ANTFLY_BENCH_WRITE_STALL_TRACE="1",
                 ANTFLY_BENCH_BATCH_PROFILE="1",
             ),
@@ -737,8 +738,8 @@ def check_serving_response(result, body):
     return True
 
 
-def serving_query(server, body):
-    result = server.request("/serve_vec/query", body)
+def serving_query(server, body, *, table="serve_vec"):
+    result = server.request(f"/{table}/query", body)
     check_serving_response(result, body)
     hits = result.get("responses", [result])[0]["hits"]["hits"]
     ids = [hit["_id"] for hit in hits]
@@ -1237,7 +1238,44 @@ def copy_preload(source, dest, contract):
     return observed
 
 
-def measure_warm(server, queries, expected, rounds, receipt):
+def replacement_queries(paths, filtered):
+    """Sample evenly across the preload and new batches, including the last."""
+    if len(paths) < 8:
+        raise ValueError("replacement waves require at least eight batches")
+    count = min(32, len(paths))
+    queries = []
+    for i in range(count):
+        path = paths[i * (len(paths) - 1) // (count - 1)]
+        rows = list(json.loads(path.read_bytes())["inserts"].values())
+        row = rows[i % len(rows)]
+        body = dict(embeddings=row["_embeddings"], indexes=["build_vec"], limit=10)
+        if filtered:
+            body["filter_query"] = dict(term=row["cohort"], field="cohort")
+        queries.append(encoded(body))
+    return queries
+
+
+def replacement_wave(server, queries, rounds, receipt, expected=None):
+    """Freeze each completed replacement's own order before consolidation."""
+
+    def lookup(body):
+        return serving_query(server, body, table="build_vec")
+
+    if expected is None:
+        expected = [lookup(body) for body in queries]
+        if any(
+            len(hit["members"]) != json.loads(body)["limit"]
+            for body, hit in zip(queries, expected)
+        ):
+            raise ValueError("incomplete replacement baseline")
+    receipt["query_sha256"] = hashlib.sha256(
+        encoded([json.loads(q) for q in queries])
+    ).hexdigest()
+    measure_warm(server, queries, expected, rounds, receipt, lookup=lookup)
+    return expected
+
+
+def measure_warm(server, queries, expected, rounds, receipt, *, lookup=None):
     """Use a separate diagnostic so warming cannot change the write schedule."""
     from passage_throughput import distribution, wave
 
@@ -1246,14 +1284,20 @@ def measure_warm(server, queries, expected, rounds, receipt):
             "warm comparison requires a complete preload and at least eight queries"
         )
 
+    profile = json.loads(queries[0]).get("profile", False)
+    stage_samples = {1: [], 8: []}
+    counters_by_query = [None] * len(queries)
+
     def search(i):
-        observed = serving_query(server, queries[i])
+        observed = lookup(queries[i]) if lookup else serving_query(server, queries[i])
         reference = expected[i]
         if (
             observed["ordered"] != reference["ordered"]
             or len(observed["members"]) != json.loads(queries[i])["limit"]
         ):
             raise ValueError("incomplete or divergent warm ranking")
+        if profile:
+            counters_by_query[i] = observed["counters"]
         return observed["ordered"]
 
     def counters():
@@ -1272,6 +1316,19 @@ def measure_warm(server, queries, expected, rounds, receipt):
             if measurement["ordered"] != receipt["first_pass"]["ordered"]:
                 raise ValueError("warm order changed")
             receipt["warm"].append(measurement)
+            if profile:
+                stage_samples[width].extend(counters_by_query)
+    if profile:
+        # Counters can nest. Report distributions independently and never
+        # substitute a zero for a missing stage.
+        receipt["profile_by_width"] = {}
+        for width, values in stage_samples.items():
+            common = set.intersection(*(set(row) for row in values))
+            receipt["profile_by_width"][str(width)] = {
+                key: distribution(row[key] for row in values)
+                for key in sorted(common)
+                if key.endswith("_ns") and all(type(row[key]) is int for row in values)
+            }
     receipt["warm_by_width"] = {}
     for width, times in samples.items():
         elapsed = sum(m["seconds"] for m in receipt["warm"] if m["width"] == width)
@@ -1391,6 +1448,7 @@ def run(args):
             "SMALL_POSTING_WRITEBACK",
             "PHASE_ADMISSION",
             "SCAN_ROTATION",
+            "SCAN_WINDOWS",
             "POSTING_ROW_DELTAS",
             "DENSE_CHECKPOINT_YIELD",
             "CHECKPOINT_DURING_CAPTURE",
@@ -1698,6 +1756,13 @@ def run(args):
             and final["total_nodes"] > initial["total_nodes"]
             and initial["root_node"] == final["root_node"]
         )
+        replacement_rounds = getattr(args, "replacement_warm", 0)
+        if replacement_rounds:
+            probes = replacement_queries(build, args.filtered)
+            waves = receipt["replacement_waves"] = {"before_idle": {}}
+            frozen = replacement_wave(
+                server, probes, replacement_rounds, waves["before_idle"]
+            )
         if seconds := getattr(args, "idle_seconds", 0):
             receipt["idle_after_catchup"] = observe_idle(server, seconds)
             # Recheck the final vector and its scope after optional publication.
@@ -1710,6 +1775,11 @@ def run(args):
                 args.preload + args.rows,
                 receipt["after_idle_replacement"],
             )
+            if replacement_rounds:
+                waves["after_idle"] = {}
+                replacement_wave(
+                    server, probes, replacement_rounds, waves["after_idle"], frozen
+                )
         server.stop()
         receipt["storage_at_shutdown"] = stopped_storage(root / "db")
         restart_offset = None
@@ -1725,6 +1795,9 @@ def run(args):
             server, next(reversed(last_batch)), queries[0], receipt["restart_probes"]
         )
         verify_rows(server, build, serve, args, receipt)
+        if replacement_rounds:
+            waves["after_restart"] = {}
+            replacement_wave(server, probes, 1, waves["after_restart"], frozen)
         if not (
             receipt["nonroot_splits"]
             or (
@@ -1924,12 +1997,24 @@ if __name__ == "__main__":
         help="Measure repeated single and eight-caller waves from a verified preload without ingesting",
     )
     parser.add_argument(
+        "--replacement-warm",
+        type=int,
+        metavar="ROUNDS",
+        help="Check ranked replacement queries before and after idle and across restart",
+    )
+    parser.add_argument(
         "--idle-seconds",
         type=int,
         default=0,
         help="Observe background consolidation after the timed schedule and before shutdown",
     )
     args = parser.parse_args()
+    if args.replacement_warm is not None and (
+        args.replacement_warm < 1 or not args.idle_seconds or args.stop_after_ack
+    ):
+        parser.error(
+            "replacement warm waves require positive rounds and an idle interval"
+        )
     if args.idle_seconds < 0 or (
         args.idle_seconds and (not args.verify_replacement or args.prepare_only)
     ):

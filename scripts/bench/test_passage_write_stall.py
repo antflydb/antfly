@@ -39,6 +39,8 @@ from passage_write_stall import (
     await_ack,
     check_budgets,
     measure_warm,
+    replacement_queries,
+    replacement_wave,
     checkpoint_profile,
     stopped_storage,
     observe_idle,
@@ -264,6 +266,93 @@ class SourceProfileTest(unittest.TestCase):
 
 
 class WarmTest(unittest.TestCase):
+    def test_idle_requires_publication_during_the_quiet_window(self):
+        from passage_idle_pair import check_rewrite
+
+        empty = checkpoint_profile([])["posting"]
+        check_rewrite(empty, 0)
+        with self.assertRaisesRegex(ValueError, "count"):
+            check_rewrite(empty, 1)
+        lines = [
+            "dense posting checkpoint build started generation=6 wal_prefix_bytes=0 trigger=row_space",
+            "dense posting checkpoint published generation=6 bytes=123 kind=full",
+        ]
+        published = checkpoint_profile(lines)["posting"]
+        check_rewrite(published, 1)
+        for broken in (
+            lines[:1],
+            lines[1:],
+            lines * 2,
+            lines + ["dense posting checkpoint background build failed err=Canceled"],
+        ):
+            with self.assertRaises(ValueError):
+                check_rewrite(checkpoint_profile(broken)["posting"], 1)
+
+    def test_warm_profile_requires_complete_stage_samples(self):
+        queries = [json.dumps({"limit": 1, "id": i, "profile": True}) for i in range(8)]
+        expected = [dict(ordered=str(i), members=[i]) for i in range(8)]
+
+        def lookup(body):
+            i = json.loads(body)["id"]
+            counters = {"hbc_search_ns": i + 1}
+            if i:
+                counters["partial_ns"] = 123
+            return dict(**expected[i], counters=counters)
+
+        receipt = {}
+        measure_warm(Mock(), queries, expected, 2, receipt, lookup=lookup)
+        for width in ("1", "8"):
+            stages = receipt["profile_by_width"][width]
+            self.assertEqual(stages["hbc_search_ns"]["p95"], 8)
+            self.assertNotIn("partial_ns", stages)
+
+    def test_replacement_waves_pin_order_and_check_scopes(self):
+        with TemporaryDirectory() as tmp:
+            batches = prepare(Path(tmp), "build_vec", 72, 4, 2, 721, True)
+            probes = replacement_queries(batches, True)
+            self.assertEqual(len(probes), 32)
+            with self.assertRaises(ValueError):
+                replacement_queries(batches[:7], True)
+            for path, query in ((batches[0], probes[0]), (batches[-1], probes[-1])):
+                rows = json.loads(path.read_bytes())["inserts"].values()
+                self.assertIn(
+                    json.loads(query)["embeddings"], [r["_embeddings"] for r in rows]
+                )
+
+        class Client:
+            process = None
+            mode = "ok"
+
+            def request(inner, endpoint, body):
+                self.assertEqual(endpoint, "/build_vec/query")
+                query = json.loads(body)
+                self.assertEqual(query["indexes"], ["build_vec"])
+                parity = int(query["filter_query"]["term"] == "odd")
+                hits = [{"_id": f"build_vec-{2 * n + parity}"} for n in range(10)]
+                if inner.mode == "reverse":
+                    hits.reverse()
+                elif inner.mode == "foreign":
+                    hits[0]["_id"] = f"build_vec-{1 - parity}"
+                elif inner.mode == "short":
+                    hits.pop()
+                return {"hits": {"hits": hits}}
+
+        server = Client()
+        before, after = {}, {}
+        frozen = replacement_wave(server, probes, 1, before)
+        replacement_wave(server, probes, 1, after, frozen)
+        self.assertEqual(before["query_sha256"], after["query_sha256"])
+        self.assertEqual(after["warm_by_width"]["8"]["count"], 32)
+        server.mode = "reverse"
+        with self.assertRaisesRegex(ValueError, "divergent"):
+            replacement_wave(server, probes, 1, {}, frozen)
+        server.mode = "foreign"
+        with self.assertRaisesRegex(RuntimeError, "another cohort"):
+            replacement_wave(server, probes, 1, {}, frozen)
+        server.mode = "short"
+        with self.assertRaisesRegex(ValueError, "incomplete replacement"):
+            replacement_wave(server, probes, 1, {})
+
     def test_first_pass_separate_and_all_hits_required(self):
         queries = [json.dumps({"limit": 1, "id": i}) for i in range(8)]
         expected = [dict(ordered=str(i), members=[i]) for i in range(8)]

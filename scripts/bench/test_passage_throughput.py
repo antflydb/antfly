@@ -20,10 +20,88 @@ from pathlib import Path
 import hashlib
 from types import SimpleNamespace
 
-from passage_throughput import checked_search, distribution, wave, diagnostic_prefix
+from passage_throughput import (
+    compare_idle,
+    checked_search,
+    distribution,
+    wave,
+    diagnostic_prefix,
+)
 
 
 class Throughput(unittest.TestCase):
+    def test_idle_pair_rejects_wrong_order_overwrites_and_absent_reclamation(self):
+        def arm(enabled):
+            def wave():
+                def sample(width):
+                    return dict(width=width, count=8, ordered="a")
+
+                return dict(
+                    query_sha256="x",
+                    first_pass=sample(1),
+                    warm=[sample(1), sample(8)],
+                    warm_by_width={
+                        w: dict(count=8, qps=11, p95_ms=33) for w in ("1", "8")
+                    },
+                )
+
+            scheduled = dict(arrivals=32, errors=0, skipped=0)
+            return dict(
+                complete=True,
+                binary_sha256="b",
+                preload_sha256="p",
+                rankings_sha256="r",
+                rows=8,
+                preload_per_table=8,
+                verified_rows=24,
+                read_burst=1,
+                read_rate_hz=2,
+                payload_distribution="unique",
+                runtime_wire_failures={"refresh": 0, "catch_up": 0},
+                experiment_settings=dict(IDLE_ROW_GC="1" if enabled else None),
+                serving_only=scheduled,
+                during_build=scheduled,
+                continued_read_replacement=dict(last_ack_rank=1),
+                after_idle_replacement=dict(last_ack_rank=1),
+                checkpoint_profile=dict(
+                    posting=dict(
+                        starts={"row_space": 1} if enabled else {},
+                        full_rewrites=int(enabled),
+                        incomplete=0,
+                        failures=0,
+                        canceled=0,
+                        published_bytes=300,
+                    )
+                ),
+                storage_after_restart=dict(posting_segments=dict(allocated_bytes=50)),
+                ingest_rows_per_s=200,
+                write_ms={"p95": 27},
+                idle_after_catchup=dict(process_io={}),
+                replacement_waves=dict(
+                    before_idle=wave(), after_idle=wave(), after_restart=wave()
+                ),
+            )
+
+        left, right = arm(False), arm(True)
+        self.assertEqual(compare_idle(left, right)["candidate"]["retained_bytes"], 50)
+        with self.assertRaises(ValueError):
+            compare_idle(left, left)
+        right["replacement_waves"]["after_idle"]["warm"][1]["ordered"] = "bad"
+        with self.assertRaisesRegex(ValueError, "order"):
+            compare_idle(left, right)
+        right = arm(True)
+        right["checkpoint_profile"]["posting"]["full_rewrites"] = 0
+        with self.assertRaisesRegex(ValueError, "rewrite"):
+            compare_idle(left, right)
+        right = arm(True)
+        right["replacement_waves"]["before_idle"]["warm"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            compare_idle(left, right)
+        right = arm(True)
+        right["during_build"]["skipped"] = 1
+        with self.assertRaisesRegex(ValueError, "scheduled"):
+            compare_idle(left, right)
+
     def test_equal_prefix_reports_skips_and_rejects_incomplete_windows(self):
         with tempfile.TemporaryDirectory() as directory:
 

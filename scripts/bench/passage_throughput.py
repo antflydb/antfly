@@ -370,6 +370,99 @@ def diagnostic_prefix(root, rows):
     )
 
 
+def compare_idle(control, candidate):
+    """Compare matched synthetic replacements. One pair cannot qualify defaults."""
+    for field in (
+        "binary_sha256",
+        "preload_sha256",
+        "rankings_sha256",
+        "rows",
+        "preload_per_table",
+        "read_burst",
+        "read_rate_hz",
+        "payload_distribution",
+    ):
+        if not control[field] or control[field] != candidate[field]:
+            raise ValueError(f"unmatched {field}")
+    settings = dict(control["experiment_settings"])
+    if settings["IDLE_ROW_GC"] not in (None, "0"):
+        raise ValueError("expected control without reclamation")
+    settings["IDLE_ROW_GC"] = "1"
+    if settings != candidate["experiment_settings"]:
+        raise ValueError("expected only idle reclamation to change")
+    reference = control["replacement_waves"]["before_idle"]
+    result = {}
+    for label, arm in (("control", control), ("candidate", candidate)):
+        if (
+            not arm["complete"]
+            or arm.get("error")
+            or any(arm["runtime_wire_failures"].values())
+        ):
+            raise ValueError("incomplete replacement run")
+        if arm["verified_rows"] != arm["rows"] + 2 * arm["preload_per_table"]:
+            raise ValueError("incomplete restart verification")
+        for phase in ("serving_only", "during_build"):
+            if (
+                not arm[phase]["arrivals"]
+                or arm[phase]["errors"]
+                or arm[phase]["skipped"]
+            ):
+                raise ValueError("invalid scheduled reads")
+        for phase in ("continued_read_replacement", "after_idle_replacement"):
+            if arm[phase]["last_ack_rank"] != 1:
+                raise ValueError("missing replacement witness")
+        posting = arm["checkpoint_profile"]["posting"]
+        if posting["incomplete"] or posting["failures"] or posting["canceled"]:
+            raise ValueError("unreliable checkpoint profile")
+        if label == "candidate":
+            if posting["starts"].get("row_space") != 1 or posting["full_rewrites"] != 1:
+                raise ValueError("expected one idle full rewrite")
+        elif posting["full_rewrites"] or posting["starts"].get("row_space"):
+            raise ValueError("unexpected control rewrite")
+        metrics = result[label] = dict(
+            retained_bytes=arm["storage_after_restart"]["posting_segments"][
+                "allocated_bytes"
+            ],
+            published_bytes=posting["published_bytes"],
+            ingest_rows_s=arm["ingest_rows_per_s"],
+            write_p95_ms=arm["write_ms"]["p95"],
+            idle_io=arm["idle_after_catchup"]["process_io"],
+        )
+        for phase in ("before_idle", "after_idle", "after_restart"):
+            sample = arm["replacement_waves"][phase]
+            if (
+                not sample["query_sha256"]
+                or sample["query_sha256"] != reference["query_sha256"]
+            ):
+                raise ValueError("replacement queries differ")
+            count = reference["first_pass"]["count"]
+            order = reference["first_pass"]["ordered"]
+            rounds = 1 if phase == "after_restart" else len(reference["warm"]) // 2
+            if (
+                count < 8
+                or not order
+                or not rounds
+                or len(sample["warm"]) != rounds * 2
+            ):
+                raise ValueError("incomplete replacement waves")
+            if any(
+                w["count"] != count or w["ordered"] != order
+                for w in [sample["first_pass"], *sample["warm"]]
+            ):
+                raise ValueError("replacement order or coverage changed")
+            for width in (1, 8):
+                m = sample["warm_by_width"][str(width)]
+                if (
+                    sum(w["width"] == width for w in sample["warm"]) != rounds
+                    or m["count"] != rounds * count
+                ):
+                    raise ValueError("missing wave")
+                if not all(math.isfinite(m[k]) and m[k] > 0 for k in ("qps", "p95_ms")):
+                    raise ValueError("invalid warm metric")
+            metrics[phase] = sample["warm_by_width"]
+    return result
+
+
 def main():
     import argparse
 
@@ -378,13 +471,26 @@ def main():
     )
     args.add_argument("control", type=Path)
     args.add_argument("incremental", type=Path)
-    args.add_argument(
+    modes = args.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--idle-reclamation",
+        action="store_true",
+        help="Compare control and candidate synthetic summary JSON files",
+    )
+    modes.add_argument(
         "--diagnostic-prefix",
         type=int,
         metavar="ROWS",
         help="compare an equal row prefix without qualifying either run",
     )
     paths = args.parse_args()
+    if paths.idle_reclamation:
+        result = compare_idle(
+            json.loads(paths.control.read_text()),
+            json.loads(paths.incremental.read_text()),
+        )
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
     if paths.diagnostic_prefix is not None:
         print(
             json.dumps(
