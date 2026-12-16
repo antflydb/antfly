@@ -159,6 +159,43 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     assert cold["volumes"][0]["persistentVolumeClaim"]["claimName"] == "voter-4"
 
 
+def test_kind_data_waits_for_live_reports_before_create(monkeypatch):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    stores = [dict(store_id=node, live=True, status_generation=1) for node in data.DATA]
+    seen = []
+
+    def snapshot(api, node, method, path, body):
+        assert (node, method, path, body) == (
+            1,
+            "POST",
+            "/internal/v1/catalog/linearizable-snapshot",
+            {},
+        )
+        seen.append(node)
+        if len(seen) == 1:
+            raise TimeoutError
+        if len(seen) == 2:
+            return 503, b""
+        rows = [dict(row) for row in stores]
+        if len(seen) == 3:
+            rows.pop()
+        if len(seen) == 4:
+            rows[0]["live"] = False
+        if len(seen) == 5:
+            rows[0]["status_generation"] = 0
+        return 200, json.dumps({"stores": rows})
+
+    monkeypatch.setattr(data, "request", snapshot)
+    monkeypatch.setattr(data.time, "sleep", lambda seconds: None)
+    drill.wait_for_registration()
+    assert len(seen) == 6
+    monkeypatch.setattr(data, "request", lambda *args: (403, b""))
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        drill.wait_for_registration()
+
+
 def test_isolated_read_requires_shard_local_result(monkeypatch):
     import kind_encrypted_data as data
 

@@ -1294,6 +1294,16 @@ package with SHA-256 prefix `7abef20537fa`.
 
 ### Exercise failover with an encrypted data volume offline
 
+After merging main at `513b450f49`, the stripped Debug macOS arm64
+binary with SHA-256 prefix `fe7d33b1ec79` passed all seven disposable
+encrypted APFS cases. These covered SQL spill through HTTP and pgwire,
+all four combinations of portable or native restore and rewrap or rekey,
+and both distributed offline-leader recovery cases. The same build passed
+all five backup inspection tests with OpenSSL 3.5.9, including offline
+ML-DSA-87 and SLH-DSA-SHA2-256s repository manifest verification.
+These are local correctness results. They do not measure production
+throughput or qualify a cloud storage class.
+
 Run the recovery drill from the repository root with the built CLI and Python
 end-to-end test environment. macOS uses disposable AES-256 encrypted APFS
 images. Linux uses LUKS2 on private sparse files under `/tmp`, with ext4 inside
@@ -10350,6 +10360,22 @@ uv run --no-project --python 3.12 python scripts/kind_encrypted_data.py --cluste
 uv run --no-project --python 3.12 --with cryptography python scripts/kind_encrypted_volumes.py \
   --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 ```
+
+The stripped Debug Linux arm64 binary with SHA-256 prefix
+`ac7a6f05c90b` passed the Lite drill on a three-node kind cluster with
+Kubernetes v1.37.0. The drill checked the binary digest against the build
+and verified the restored file and document after the replacement
+archive key was removed from the cluster.
+
+The first six-volume run timed out on table creation. The data and volume
+drills now wait for a linearizable catalog snapshot with live status reports
+from all three data voters before submitting that write. A fresh run with
+the same pinned package verified rotation of 15 data stores and six catalog
+stores. Each data voter reopened independently and read all seven rows.
+After a new quorum write, the drill archived all six PVCs, replaced them
+with six distinct claims and backing volumes, and restored them. All data
+voters read the nine rows after the final write. This local drill used
+synthetic encrypted archives and the kind storage provisioner.
 
 The [Lite drill](../scripts/kind_encrypted_recovery.py) writes an encrypted
 archive, removes the writer pod and key, and rotates the archive data key

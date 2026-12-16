@@ -22,6 +22,7 @@ import json
 import secrets
 import sys
 import time
+from urllib.error import URLError
 from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
@@ -155,6 +156,35 @@ class DataDrill(Drill):
             self.launch(node, 1)
         for node in DATA:
             self.connect(node)
+        self.wait_for_registration()
+
+    def wait_for_registration(self):
+        # A ready pod and its forwarding socket can precede admission of the
+        # store report. Retry only the read, leaving table creation single-shot.
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            try:
+                status, body = request(
+                    self.api,
+                    NODES[0],
+                    "POST",
+                    "/internal/v1/catalog/linearizable-snapshot",
+                    {},
+                )
+            except (TimeoutError, URLError, ConnectionError):
+                status = 503
+            if status == 200:
+                live = {
+                    int(store["store_id"])
+                    for store in json.loads(body)["stores"]
+                    if store["live"] is True and store["status_generation"]
+                }
+                if live == set(DATA):
+                    return
+            elif status not in (409, 503):
+                raise RuntimeError(f"data registration check failed with HTTP {status}")
+            time.sleep(0.5)
+        raise TimeoutError("waiting for live data store reports")
 
     def call(self, node, suffix, body=None):
         password = self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
