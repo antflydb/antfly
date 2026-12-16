@@ -3478,6 +3478,33 @@ const QuePaxaWorkHandoff = struct {
             }
         }
 
+        successor.server.kernel_owner_source = voters[1].bound.owner;
+        defer successor.server.kernel_owner_source = null;
+        receiver.server.kernel_owner_source = destinations[1].bound.owner;
+        defer receiver.server.kernel_owner_source = null;
+        const receiver_ops = receiver.server.localShardOperationAdapter();
+        const topology_read: @import("raft/shard_ops.zig").TopologyReadRequest = .{
+            .transition_id = record.transition_id,
+            .attempt_epoch = record.attempt_epoch,
+            .mode = .status,
+        };
+        const source_status = try recovered.topologyRead(a, group, binding.table, topology_read, .none);
+        defer a.free(source_status);
+        const target_status = try receiver_ops.topologyRead(a, split.destination_group, binding.table, topology_read, .none);
+        defer a.free(target_status);
+        const Topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
+        for ([_][]const u8{ source_status, target_status }) |bytes| {
+            const decoded = try std.json.parseFromSlice(Topology.Status, a, bytes, .{});
+            defer decoded.deinit();
+            try std.testing.expect(decoded.value.fence == null);
+        }
+        var wrong_attempt = topology_read;
+        wrong_attempt.attempt_epoch += 1;
+        try std.testing.expectError(error.TopologyChanged, receiver_ops.topologyRead(a, split.destination_group, binding.table, wrong_attempt, .none));
+        network.isolated.store(members[1].node_id, .release);
+        try std.testing.expectError(error.ReadUnavailable, receiver_ops.topologyRead(a, split.destination_group, binding.table, topology_read, .none));
+        network.isolated.store(members[0].node_id, .release);
+
         const source_read = voters[1].table_host.readSafetyBarrier();
         try std.testing.expectError(error.TopologyChanged, source_read.waitReadSafe(group, "old split range"));
         {

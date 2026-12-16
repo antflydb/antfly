@@ -363,6 +363,7 @@ pub const TableHost = struct {
         generation_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
         private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
         split_destination: *const fn (*anyopaque, std.mem.Allocator, types.BatchRequest, operation.RequestContext, WorkToken) anyerror!u64,
+        split_topology_read_barrier: *const fn (*anyopaque, placement.SplitReservation, types.CancellationToken) anyerror!void,
         split_median_key: *const fn (*anyopaque, std.mem.Allocator, u64) anyerror!?[]u8,
         attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, operation.RequestContext) anyerror!split_cutover.Observation,
         restore_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, ?RestoreMutation, OwnerDescriptor, operation.RequestContext) anyerror!u64,
@@ -501,6 +502,7 @@ pub const TableHost = struct {
             .generation_control = @TypeOf(table.*).generationControl,
             .private_child = @TypeOf(table.*).privateChild,
             .split_destination = @TypeOf(table.*).writeSplitDestination,
+            .split_topology_read_barrier = @TypeOf(table.*).waitForSplitTopologyRead,
             .split_median_key = @TypeOf(table.*).splitMedianKey,
             .attest_split_cutover = @TypeOf(table.*).attestSplitCutover,
             .restore_control = @TypeOf(table.*).restoreControl,
@@ -770,6 +772,13 @@ pub const TableHost = struct {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
         return entry.split_destination(entry.work.ptr, a, batch, context, token);
+    }
+
+    /// Establish a quorum cut after the caller admits the exact catalog split.
+    pub fn waitSplitTopologyRead(self: *TableHost, group: u64, reservation: placement.SplitReservation, cancellation: types.CancellationToken) !void {
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        try entry.split_topology_read_barrier(entry.work.ptr, reservation, cancellation);
     }
 
     pub fn restore(self: *TableHost, a: std.mem.Allocator, group: u64, table: []const u8, mutation: ?RestoreMutation, owner: OwnerDescriptor, context: operation.RequestContext) !u64 {
@@ -1621,6 +1630,36 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 error.PrefixChanged => error.GenerationAdmissionPending,
                 else => err,
             };
+        }
+
+        fn waitForSplitTopologyRead(ptr: *anyopaque, reservation: placement.SplitReservation, cancellation: types.CancellationToken) !void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const group = self.peer.log.config.group;
+            if (group == reservation.source_group_id) {
+                if (!self.publicServing()) return error.TopologyChanged;
+            } else {
+                const binding = self.binding.split_binding orelse return error.TopologyChanged;
+                if (!std.meta.eql(reservation, binding.reservation) or binding.destination_group != group)
+                    return error.TopologyChanged;
+            }
+            if (self.peer.log.config.application != try self.binding.applicationId()) return error.TopologyChanged;
+            try cancellation.check();
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const quorum = self.workWait(cancellation);
+            while (true) {
+                _ = quorum.run(.admission, Peer.readBarrier, .{
+                    self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds,
+                }) catch |err| switch (err) {
+                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                        _ = try quorum.nextWait();
+                        try self.peer.io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.ReadUnavailable,
+                    else => return replicaStorageAvailabilityError(err),
+                };
+                return;
+            }
         }
 
         fn writeSplitDestination(ptr: *anyopaque, a: std.mem.Allocator, batch: types.BatchRequest, context: operation.RequestContext, token: WorkToken) !u64 {

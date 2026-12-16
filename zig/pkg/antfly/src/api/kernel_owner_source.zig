@@ -5706,6 +5706,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         contract: @import("../metadata/domain.zig").TransitionTableContract,
         table_storage: @import("antfly_local_sources").common_table_storage.Settings,
     ) !LoadedDescriptor {
+        return self.loadTransitionDescriptor(alloc, group_id, contract, contract.target_identity, table_storage);
+    }
+
+    pub fn loadTransitionDescriptor(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        contract: @import("../metadata/domain.zig").TransitionTableContract,
+        identity: @FieldType(@import("../metadata/domain.zig").TransitionTableContract, "target_identity"),
+        table_storage: @import("antfly_local_sources").common_table_storage.Settings,
+    ) !LoadedDescriptor {
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         errdefer alloc.free(path);
         const schema = try alloc.dupe(u8, contract.schema_json);
@@ -5717,7 +5728,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .indexes_json = indexes,
             .table_storage = table_storage,
             .generation = self.visibleRootGeneration(group_id),
-            .identity = .{ .table_id = contract.table_id, .shard_id = contract.target_identity.shard_id, .range_id = contract.target_identity.range_id },
+            .identity = .{ .table_id = contract.table_id, .shard_id = identity.shard_id, .range_id = identity.range_id },
         };
     }
 

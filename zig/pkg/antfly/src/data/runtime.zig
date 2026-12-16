@@ -26876,10 +26876,41 @@ pub const DataServer = struct {
         const resolved = try resolveTransitionTopologyRead(snapshot, group_id, table_name, request);
         // A quorum/apply barrier precedes the managed-owner lease: holding a
         // writer/transition activity while waiting for apply could deadlock.
-        if (self.data_raft != null) {
-            try self.waitDataReadSafeWithCancellation(group_id, "transition-topology", 5_000, cancellation);
+        const host = self.quepaxa_shards;
+        switch (if (host) |active| active.route(group_id) else .raft) {
+            .mounted => |mounted| {
+                try checkTransitionReadCatalog(snapshot, mounted);
+                if (resolved.split_reservation) |reservation|
+                    try mounted.waitSplitTopologyRead(group_id, reservation, cancellation)
+                else
+                    try mounted.readSafetyBarrier().waitReadSafeControlled(group_id, "transition-topology", .{
+                        .timeout_ms = 5_000,
+                        .cancellation = cancellation,
+                    });
+            },
+            .unavailable => {
+                const reservation = resolved.split_reservation orelse return error.GroupLeaderUnavailable;
+                if (resolved.role != .target) return error.GroupLeaderUnavailable;
+                const mounted = try host.?.splitDestination(group_id, table_name);
+                try checkTransitionReadCatalog(snapshot, mounted);
+                try mounted.waitSplitTopologyRead(group_id, reservation, cancellation);
+            },
+            .raft => if (self.data_raft != null)
+                try self.waitDataReadSafeWithCancellation(group_id, "transition-topology", 5_000, cancellation),
         }
         try cancellation.check();
+        if (comptime linked_storage) if (host) |active| {
+            if (resolved.split_reservation != null and active.route(group_id) != .raft) {
+                const table = findTableById(snapshot.tables, resolved.contract.table_id) orelse return error.TopologyChanged;
+                const source = try self.ensureKernelOwnerSource();
+                const identity = if (resolved.role == .source) resolved.contract.source_identity else resolved.contract.target_identity;
+                var descriptor = try source.loadTransitionDescriptor(alloc, group_id, resolved.contract, identity, table.storage);
+                defer descriptor.deinit(alloc);
+                var owner = try source.leaseTransitionOwner(group_id, table_name, descriptor.view());
+                defer owner.deinit();
+                return owner.readRelationalTopologyJson(alloc, @tagName(request.mode));
+            }
+        };
         var owner = self.leaseReplicatedTransitionOwner(group_id, resolved.contract, resolved.role, .exact) catch |err| {
             std.log.debug("transition topology owner unavailable group_id={} mode={s} err={s}", .{ group_id, @tagName(request.mode), @errorName(err) });
             return err;
@@ -26888,13 +26919,26 @@ pub const DataServer = struct {
         return owner.readRelationalTopologyJson(alloc, @tagName(request.mode));
     }
 
-    fn resolveTransitionTopologyRead(snapshot: antfly.metadata_api.AdminSnapshot, group_id: u64, table_name: []const u8, request: @import("../raft/shard_ops.zig").TopologyReadRequest) !struct { contract: antfly.metadata.TransitionTableContract, role: TransitionIdentityRole } {
+    fn checkTransitionReadCatalog(snapshot: antfly.metadata_api.AdminSnapshot, host: *@import("quepaxa_table.zig").TableHost) !void {
+        if (snapshot.peer_view or snapshot.planning_view or snapshot.status.metadata_group_id != host.metadata_group or
+            !std.meta.eql(snapshot.status.metadata_incarnation, @as(?[32]u8, host.metadata_incarnation))) return error.TopologyChanged;
+    }
+
+    fn resolveTransitionTopologyRead(snapshot: antfly.metadata_api.AdminSnapshot, group_id: u64, table_name: []const u8, request: @import("../raft/shard_ops.zig").TopologyReadRequest) !struct {
+        contract: antfly.metadata.TransitionTableContract,
+        role: TransitionIdentityRole,
+        split_reservation: ?@import("../metadata/initial_placement.zig").SplitReservation = null,
+    } {
         for (snapshot.split_transitions) |record| {
             if (record.transition_id != request.transition_id) continue;
             if (record.attempt_epoch != request.attempt_epoch or !std.mem.eql(u8, table_name, record.table_contract.table_name)) return error.TopologyChanged;
             try record.table_contract.validateForSplit();
             const role: TransitionIdentityRole = if (group_id == record.source_group_id) .source else if (group_id == record.destination_group_id) .target else return error.TopologyChanged;
-            return .{ .contract = record.table_contract, .role = role };
+            return .{
+                .contract = record.table_contract,
+                .role = role,
+                .split_reservation = @import("../metadata/initial_placement.zig").SplitReservation.fromRecord(record),
+            };
         }
         for (snapshot.merge_transitions) |record| {
             if (record.transition_id != request.transition_id) continue;
