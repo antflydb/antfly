@@ -18,13 +18,14 @@
 const std = @import("std");
 const BackupCipher = @import("antfly_local_sources").storage_encrypted_backup.Cipher;
 
-const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+const MLDSA87 = signing.MLDSA87;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha512 = std.crypto.hash.sha2.Sha512;
 
 const format = "AFMS\x01";
 pub const signature_context = "antfly-backup-manifest-v1";
-pub const mldsa_signature_bytes = MLDSA87.Signature.encoded_length;
+pub const mldsa_signature_bytes = @sizeOf(signing.PqSignature);
 pub const slhdsa_signature_bytes = 29_792;
 pub const signature_set_bytes = format.len + mldsa_signature_bytes + slhdsa_signature_bytes;
 pub const statement_bytes = format.len + 32 + 8 + 32 + 32 + Sha512.digest_length;
@@ -41,7 +42,7 @@ pub const Policy = struct {
     /// Stable identity provisioned independently of the repository contents.
     repository_id: [32]u8,
     generation: u64,
-    mldsa_public_key: [MLDSA87.PublicKey.encoded_length]u8,
+    mldsa_public_key: signing.PqPublicKey,
     slhdsa_public_key: [64]u8,
 
     pub fn pin(policy: *const Policy) PolicyPin {
@@ -136,7 +137,7 @@ pub const RecoveryPolicy = struct {
     }
 
     fn verifiedEntry(provider: *OpenSslVerifier, policy: Policy) !RetainedEntry {
-        _ = MLDSA87.PublicKey.fromBytes(policy.mldsa_public_key) catch return error.InvalidBackupAttestationPolicy;
+        _ = try manifestVerifier(&policy);
         try provider.requirePublicKey(&policy.slhdsa_public_key);
         return .{ .policy = policy, .pin = policy.pin() };
     }
@@ -215,7 +216,7 @@ const PolicyDocument = struct {
         return .{
             .repository_id = repository_id,
             .generation = document.generation,
-            .mldsa_public_key = try decodePolicyHex(MLDSA87.PublicKey.encoded_length, document.mldsa_public_key),
+            .mldsa_public_key = try decodePolicyHex(@sizeOf(signing.PqPublicKey), document.mldsa_public_key),
             .slhdsa_public_key = try decodePolicyHex(64, document.slhdsa_public_key),
         };
     }
@@ -273,7 +274,7 @@ pub const PublicationPolicy = struct {
 test "version two publication policy requires a supported cipher and preserves the recovery identity" {
     const a = std.testing.allocator;
     const repository_id = std.fmt.bytesToHex(@as([32]u8, @splat(1)), .lower);
-    const mldsa = std.fmt.bytesToHex(@as([MLDSA87.PublicKey.encoded_length]u8, @splat(2)), .lower);
+    const mldsa = std.fmt.bytesToHex(@as(signing.PqPublicKey, @splat(2)), .lower);
     const slhdsa = std.fmt.bytesToHex(@as([64]u8, @splat(3)), .lower);
     var document: PolicyDocument = .{
         .version = 1,
@@ -428,6 +429,13 @@ pub fn verify(
     return verifyStatement(policy, &(try policy.statement(canonical_manifest)), encoded, slhdsa);
 }
 
+// The repository policy pins both independent signers. Reuse only the
+// signature codec, without any root enrollment or classical fallback.
+fn manifestVerifier(policy: *const Policy) !signing.PqVerifier {
+    return signing.PqVerifier.init(&policy.mldsa_public_key, signature_context) catch
+        return error.InvalidBackupAttestationPolicy;
+}
+
 pub fn verifyStatement(
     policy: *const Policy,
     statement: *const [statement_bytes]u8,
@@ -436,11 +444,8 @@ pub fn verifyStatement(
 ) !void {
     if (encoded.len != signature_set_bytes or !std.mem.startsWith(u8, encoded, format))
         return error.InvalidBackupAttestation;
-    const mldsa_public_key = MLDSA87.PublicKey.fromBytes(policy.mldsa_public_key) catch
-        return error.InvalidBackupAttestationPolicy;
-    const mldsa = MLDSA87.Signature.fromBytes(encoded[format.len..][0..mldsa_signature_bytes].*) catch
-        return error.InvalidBackupAttestation;
-    mldsa.verifyWithContext(statement, mldsa_public_key, signature_context) catch
+    const verifier = try manifestVerifier(policy);
+    verifier.verify(statement, encoded[format.len..][0..mldsa_signature_bytes]) catch
         return error.InvalidBackupAttestation;
     switch (slhdsa.verify(
         slhdsa.context,
@@ -516,6 +521,20 @@ test "backup attestation binds both signers to the repository, policy and manife
     var stub: Stub = .{};
     const verifier: SlhDsaSha2_256sVerifier = .{ .context = &stub, .verify = Stub.verifySlh };
     try verify(&policy, manifest, &encoded, verifier);
+    try std.testing.expectEqual(1, stub.calls);
+
+    // Deliberately reuse the fixture key to isolate domain separation.
+    const root: signing.PqIdentity = .{
+        .root_incarnation = 1,
+        .seed = @splat(7),
+        .key_id = signing.pqKeyId(&policy.mldsa_public_key),
+    };
+    const family = @import("../metadata/detached_proof.zig").Family.source_apply;
+    const wrong_context = try family.signRaw(&root, &statement);
+    try family.verifyRaw(&policy.mldsa_public_key, &statement, &wrong_context);
+    try std.testing.expectError(error.Forbidden, family.verifyRaw(&policy.mldsa_public_key, &statement, &signature.toBytes()));
+    const wrong_set = encodeSignatureSet(&wrong_context, &slhdsa);
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&policy, manifest, &wrong_set, verifier));
     try std.testing.expectEqual(1, stub.calls);
 
     try std.testing.expectError(error.InvalidBackupAttestation, verify(&policy, "other manifest", &encoded, verifier));

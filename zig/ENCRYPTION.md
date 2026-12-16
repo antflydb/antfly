@@ -1861,7 +1861,11 @@ The repository implementation can enforce a locally supplied manifest
 policy on ref publication, snapshot resolution and incremental-base
 reuse. The detached v1 signature set contains one ML-DSA-87 signature
 and one SLH-DSA-SHA2-256s signature. Both sign the same fixed statement
-with the context `antfly-backup-manifest-v1`. The statement binds the
+with the context `antfly-backup-manifest-v1`. The ML-DSA verifier shares
+key and signature decoding with store-root proofs. It takes the key from
+the repository policy. A source-apply proof over identical bytes cannot
+replace the manifest signature, even with the same public key.
+The statement binds the
 repository ID, the exact enrolled policy generation, SHA-256
 fingerprints of both raw public keys and the SHA-512 digest of the
 canonical manifest bytes. The manifest commits to the complete

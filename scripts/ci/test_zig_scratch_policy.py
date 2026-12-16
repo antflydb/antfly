@@ -213,7 +213,7 @@ def fresh_search_requests(source):
 
 def primitive_proof_operations(source):
     """Track primitive verifier references, including imports renamed in the file."""
-    if "verify" not in source and "Signature" not in source:
+    if not any(token in source for token in ("verify", "Signature", "PqVerifier")):
         return
     aliases = {
         "storage_db_root_signing_identity": "root",
@@ -221,6 +221,7 @@ def primitive_proof_operations(source):
         "MLDSA44": "mldsa44",
         "MLDSA65": "mldsa65",
         "MLDSA87": "mldsa87",
+        "PqVerifier": "pq_verifier",
     }
     if not any(name in source for name in aliases):
         return
@@ -242,7 +243,11 @@ def primitive_proof_operations(source):
             continue
         if token.value == "fn":
             owner = ts[i + 1].value
-        if token.value in {"verify", "Signature"} and i >= 2 and ts[i - 1].value == ".":
+        if (
+            token.value in {"verify", "Signature", "init"}
+            and i >= 2
+            and ts[i - 1].value == "."
+        ):
             # Size declarations in wire formats do not construct a verifier.
             if (
                 token.value == "Signature"
@@ -269,9 +274,10 @@ def primitive_proof_operations(source):
                 aliases.setdefault(alias, aliases[target])
         if len(aliases) == before:
             break
+    operations_by_kind = {"root": "verify", "pq_verifier": "init"}
     for owner, name, operation in references:
         kind = aliases.get(name)
-        if kind and operation == ("verify" if kind == "root" else "Signature"):
+        if kind and operation == operations_by_kind.get(kind, "Signature"):
             yield owner, kind
 
 
@@ -418,8 +424,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("replication/return_readiness.zig", "verify", "root"),
                 (
                     "storage/backup_manifest_attestation.zig",
-                    "verifyStatement",
-                    "mldsa87",
+                    "manifestVerifier",
+                    "pq_verifier",
                 ),
             ],
         )
@@ -449,6 +455,8 @@ class HybridProofPolicy(unittest.TestCase):
             const size = pq.Signature.encoded_length;
             test "fixture" { _ = pq.Signature.fromBytes(sig); }
             fn accept() !void {
+                const Codec = signing.PqVerifier;
+                _ = Codec.init;
                 const Sig = pq.Signature;
                 try Sig.fromBytes(sig).verify(message, key);
                 const other = std.crypto.sign.mldsa.MLDSA65;
@@ -458,7 +466,12 @@ class HybridProofPolicy(unittest.TestCase):
         """
         self.assertEqual(
             list(primitive_proof_operations(source)),
-            [("accept", "mldsa87"), ("accept", "mldsa65"), ("accept", "mldsa44")],
+            [
+                ("accept", "pq_verifier"),
+                ("accept", "mldsa87"),
+                ("accept", "mldsa65"),
+                ("accept", "mldsa44"),
+            ],
         )
 
     def test_embedded_pq_primitives_stay_in_root_signing_identity(self):
@@ -468,11 +481,11 @@ class HybridProofPolicy(unittest.TestCase):
             name = path.relative_to(root).as_posix()
             source = path.read_text()
             direct.extend((name, op) for op in raw_proof_operations(source))
-            if "MLDSA" in source:
+            if "MLDSA" in source or "PqVerifier" in source:
                 direct.extend(
                     (name, kind)
                     for _, kind in primitive_proof_operations(source)
-                    if kind.startswith("mldsa")
+                    if kind.startswith("mldsa") or kind == "pq_verifier"
                 )
         self.assertCountEqual(
             direct,
@@ -480,6 +493,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/db/root_signing_identity.zig", "signWithContext"),
                 ("storage/db/root_signing_identity.zig", "verifyWithContext"),
                 ("storage/db/root_signing_identity.zig", "mldsa87"),
+                ("storage/db/root_signing_identity.zig", "pq_verifier"),
             ],
         )
 
@@ -492,8 +506,7 @@ class HybridProofPolicy(unittest.TestCase):
                 continue
             direct.extend((name, op) for op in raw_proof_operations(path.read_text()))
         # Enrollment authenticates the verifier itself. Raft wire proofs
-        # use their own negotiated transport contexts. Manifest verification
-        # pairs ML-DSA with SLH-DSA under a separate backup trust policy.
+        # use their own negotiated transport contexts.
         self.assertEqual(
             sorted(direct),
             [
@@ -501,7 +514,6 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/store_root_enrollment.zig", "verifyPq"),
                 ("raft/transport/managed_checkpoint_activation.zig", "verifyPq"),
                 ("raft/transport/managed_checkpoint_proof.zig", "verifyPq"),
-                ("storage/backup_manifest_attestation.zig", "verifyWithContext"),
             ],
         )
 
