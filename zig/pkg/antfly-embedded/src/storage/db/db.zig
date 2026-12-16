@@ -60835,6 +60835,22 @@ pub const DB = struct {
             return try a.dupe(u8, raw);
         }
 
+        fn textExecutor(reader: *TextStatement) db_query_search.SearchTextQueryExecutor {
+            return .{
+                .ctx = reader,
+                .acquire_text_source = TextStatement.acquire,
+                .resolve_indexed_filter = TextStatement.predicate,
+                .text_index_entry = DenseSnapshotExecutor.text,
+                .text_index_is_chunk_backed = TextStatement.chunk,
+                .search_match_all = TextStatement.matchAll,
+                .project_stored_search = TextStatement.project,
+                .load_stored = DenseSnapshotExecutor.stored,
+                .load_projected_documents = TextStatement.many,
+                .postprocess = TextStatement.finish,
+                .all_docs_visible = TextStatement.all,
+            };
+        }
+
         fn expandPassages(self: *@This(), a: Allocator, hit: *types.SearchHit, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor) !void {
             if (hit.stored_data == null or hit.chunk_hits.len != 0) return error.IndexRebuilding;
             const ordinal = hit.doc_ordinal orelse return error.UnsupportedQueryRequest;
@@ -61026,7 +61042,7 @@ pub const DB = struct {
         fn aggregate(self: *TextStatement, requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor, window: ?*const VectorAggregationWindow, result: *types.SearchResult) !void {
             const plan = @import("../../api/aggregation_plan.zig");
             const a = result.alloc;
-            const numeric = self.asset == null and aggregations_mod.NumericMetric.supports(requests);
+            const numeric = aggregations_mod.NumericMetric.supports(requests);
             const complete = self.asset == null and result.hits.len < scoped.limit and plan.aggregationCanUseCurrentResult(scoped, result.*) and scoped.include_stored and (scoped.include_all_fields or scoped.defer_stored_projection);
             var collected: ?types.SearchResult = null;
             defer if (collected) |*rows| rows.deinit();
@@ -61486,7 +61502,7 @@ pub const DB = struct {
 
         pub fn foldNumericPage(statement: *@This(), req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, shard: *types.SearchResult, page: *NumericPage) !void {
             const reader = &statement.reader;
-            if (reader.asset != null or reader.revision != shard.read_revision or requests.len != page.metrics.len) return error.CatalogGenerationChanged;
+            if (reader.revision != shard.read_revision or requests.len != page.metrics.len) return error.CatalogGenerationChanged;
             page.selected.clearRetainingCapacity();
             try TextStatement.foldNumeric(reader.db, .{ .txn = &reader.txn, .schema = reader.schema }, req, requests, shard.hits, shard, page);
             if (req.highlight == null or page.selected.items.len == 0) return;
@@ -61521,7 +61537,36 @@ pub const DB = struct {
             const db = statement.reader.db;
             try db.enforcePortableRuntimeGate();
             if (statement.reader.peers.len != 0 and term_stats.len != 0) return error.UnsupportedQueryRequest;
-            return db.executeRankedStatement(a, statement, term_stats, &.{});
+            return db.executeRankedStatement(a, statement, term_stats, &.{}, false);
+        }
+
+        /// Only the winning page should pay for expansion. The coordinator
+        /// retains these pins through the merge and returns each winner to
+        /// the reader that selected its ordinal.
+        pub fn searchShard(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
+            const reader = &statement.reader;
+            if (!reader.request.hierarchy_grouped_matches) return statement.searchComponents(a, per_list);
+            if (per_list.len != 1 or reader.peers.len != 0) return error.UnsupportedQueryRequest;
+            try db_query_search.checkSearchRequestDeadline(reader.request);
+            try reader.db.enforcePortableRuntimeGate();
+            return reader.db.executeRankedStatement(a, statement, per_list[0], &.{}, true);
+        }
+
+        pub fn expandShardWinner(statement: *@This(), a: Allocator, winner: *types.SearchHit, per_list: ListStats) !void {
+            const reader = &statement.reader;
+            const name = reader.asset orelse return;
+            if (per_list.len != 1) return error.CatalogGenerationChanged;
+            try db_query_search.checkSearchRequestDeadline(reader.request);
+            if (reader.passages) {
+                var scoped = try statement.scopedRequest(false);
+                scoped.index_name = reader.source.name;
+                scoped.full_text_queries = &.{};
+                if (!statement.direct) scoped.full_text = statement.term;
+                scoped.distributed_text_stats = per_list[0];
+                if (builtin.is_test) if (test_before_passage_expansion) |hook| hook.pause(hook.ctx);
+                try reader.expandPassages(a, winner, scoped, statement.term, reader.textExecutor());
+            } else try reader.attachAsset(a, winner, name);
+            try db_query_result_shape.externalizeSearchHitIdentity(a, winner);
         }
 
         pub fn searchComponents(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
@@ -61529,7 +61574,7 @@ pub const DB = struct {
             if (per_list.len == 1) return statement.search(a, per_list[0]);
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             try statement.reader.db.enforcePortableRuntimeGate();
-            return statement.reader.db.executeRankedStatement(a, statement, &.{}, per_list);
+            return statement.reader.db.executeRankedStatement(a, statement, &.{}, per_list, false);
         }
     };
 
@@ -61875,7 +61920,7 @@ pub const DB = struct {
         return .{ .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
-    fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats) !SearchWithCapturedRequestResult {
+    fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const reader = &statement.reader;
@@ -61887,7 +61932,8 @@ pub const DB = struct {
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         var request = reader.request;
         request.distributed_text_stats = term_stats;
-        const aggregates = statement.aggregates;
+        const collect_parents = defer_matches and statement.aggregates.len != 0;
+        const aggregates: []const aggregations_mod.SearchAggregationRequest = if (defer_matches) &.{} else statement.aggregates;
         const background = !aggregations_mod.supportsStatementRows(aggregates);
         if (background) {
             if (term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)) return error.UnsupportedQueryRequest;
@@ -61916,31 +61962,22 @@ pub const DB = struct {
         scoped.full_text_queries = &.{};
         if (!statement.direct) scoped.full_text = term;
         db_query_search.resetLastSortRejectionDiagnostic();
-        const execution: db_query_search.SearchTextQueryExecutor = .{
-            .ctx = reader,
-            .acquire_text_source = TextStatement.acquire,
-            .resolve_indexed_filter = TextStatement.predicate,
-            .text_index_entry = DenseSnapshotExecutor.text,
-            .text_index_is_chunk_backed = TextStatement.chunk,
-            .search_match_all = TextStatement.matchAll,
-            .project_stored_search = TextStatement.project,
-            .load_stored = DenseSnapshotExecutor.stored,
-            .load_projected_documents = TextStatement.many,
-            .postprocess = TextStatement.finish,
-            .all_docs_visible = TextStatement.all,
-        };
+        const execution = reader.textExecutor();
         const vector_window = @import("query/control_contract.zig").composedVectorComponentWindow(request);
         if (hybrid and aggregates.len != 0 and vector_window > @import("../../api/aggregation_plan.zig").aggregationFullResultBudget())
             return error.QueryCandidateBudgetExceeded;
         const zero_vector_window = hybrid and vector_window == 0;
         const metrics_only = aggregates.len != 0 and (!hybrid or zero_vector_window) and (request.count_only or request.limit == 0);
         var selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
-        if (metrics_only) {
+        if (collect_parents or metrics_only) {
             const plan = @import("../../api/aggregation_plan.zig");
             selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
             selection.dense_queries = &.{};
             selection.merge_config = null;
-            selection.include_stored = reader.asset != null or !aggregations_mod.NumericMetric.supports(aggregates);
+            selection.include_stored = !aggregations_mod.NumericMetric.supports(statement.aggregates);
+            // Report the actual shard payload to the reducer. The original
+            // reader request still owns the final evidence projection.
+            if (collect_parents) request.include_stored = selection.include_stored;
             selection.include_all_fields = selection.include_stored;
             selection.fields = &.{};
             selection.defer_stored_projection = false;
@@ -62011,11 +62048,13 @@ pub const DB = struct {
         };
         result.read_revision = reader.revision;
         result.target_revision = reader.target;
-        if (builtin.is_test and reader.passages) if (test_before_passage_expansion) |hook| hook.pause(hook.ctx);
+        if (builtin.is_test and reader.passages and !defer_matches) if (test_before_passage_expansion) |hook| hook.pause(hook.ctx);
         if (reader.asset) |name| {
-            for (result.hits) |*hit| {
-                try db_query_search.checkSearchRequestDeadline(request);
-                if (reader.passages) try reader.expandPassages(a, hit, scoped, term, execution) else try reader.attachAsset(a, hit, name);
+            if (!defer_matches) {
+                for (result.hits) |*hit| {
+                    try db_query_search.checkSearchRequestDeadline(request);
+                    if (reader.passages) try reader.expandPassages(a, hit, scoped, term, execution) else try reader.attachAsset(a, hit, name);
+                }
             }
             result.read_projection = if (reader.passages) try std.json.Stringify.valueAlloc(result.alloc, .{
                 .type = "full_text",

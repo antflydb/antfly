@@ -79,6 +79,10 @@ pub fn rankedAggregation() !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
+    for ([_]ParentReduction{ .none, .labels, .sum }) |mode| {
+        try groupedParents(false, mode);
+        try groupedParents(true, mode);
+    }
     try checkOwnerPair(false);
     try checkOwnerPair(true);
 }
@@ -415,4 +419,86 @@ fn namedTextLists() !void {
     try std.testing.expectEqual(0, count.hits.len);
     try std.testing.expectEqual(2, count.total_hits);
     try std.testing.expectEqualStrings("5", no_page.aggregation_results[0].value_json.?);
+}
+
+const ParentReduction = enum { none, labels, sum };
+
+fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
+    const aggregate = mode != .none;
+    const a = std.testing.allocator;
+    var left_dir = try TestDirectory.init("grouped-left");
+    defer left_dir.cleanup();
+    var right_dir = try TestDirectory.init("grouped-right");
+    defer right_dir.cleanup();
+    const options = db_mod.OpenOptions{ .enrichment = .{ .owner_id = "worker", .enable_without_producers = true } };
+    var left = try db_mod.DB.open(a, left_dir.path(), options);
+    defer left.close();
+    var right = try db_mod.DB.open(a, right_dir.path(), options);
+    defer right.close();
+    for ([_]*db_mod.DB{ &left, &right }, [_][]const u8{ "a", "z" }) |db, key| {
+        try db.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+        );
+        try db.addIndex(.{ .name = "parents", .kind = .full_text, .config_json = "{}" });
+        try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+        if (chunks) try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "units", .field = "text", .chunk_size = 32, .chunk_overlap = 0 });
+        try db.addIndex(.{ .name = "unit_text", .kind = .full_text, .config_json = if (chunks) "{\"sources\":[{\"artifact\":\"passages\",\"field\":\"text\"}]}" else "{\"sources\":[{\"artifact\":\"units\",\"field\":\"text\"}]}" });
+        try db.batch(.{ .writes = &.{
+            .{ .key = key, .value = "{\"body\":\"archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch archive launch \",\"source_id\":\"wanted\",\"n\":3,\"label\":\"amber\"}" },
+        }, .sync_level = .enrichments });
+        if (aggregate and db == &left) try db.batch(.{ .writes = &.{
+            .{ .key = "b", .value = "{\"body\":\"archive launch archive launch archive launch archive launch \",\"source_id\":\"wanted\",\"n\":3,\"label\":\"amber\"}" },
+        }, .sync_level = .enrichments });
+        try db.runUntilIdle();
+    }
+    const routes = @import("table_reads.zig");
+    const contract = @import("antfly_local_sources").api_query_contract;
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["label"],"filter_query":{"term":{"path":"/source_id","value":"wanted"}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":2,"fields":["text"]}}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    if (mode == .sum) req.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    if (mode == .labels) req.aggregations_json =
+        \\{"labels":{"type":"significant_terms","field":"label"}}
+    ;
+    const shard = (try routes.rankedShardRequest(a, req)) orelse return error.MissingParentPlan;
+    const ids = [_]u64{ 21, 34 };
+    var l = Group{ .db = &left, .request = &shard, .group_id = 21, .table_id = 7, .topology_epoch = 5 };
+    var r = Group{ .db = &right, .request = &shard, .group_id = 34, .table_id = 7, .topology_epoch = 5 };
+    var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
+    defer pins.deinit();
+    try left.batch(.{ .deletes = &.{"a"}, .sync_level = .enrichments });
+    try right.batch(.{ .writes = &.{.{ .key = "z", .value = "{\"body\":\"archive changed\",\"source_id\":\"wanted\",\"label\":\"cobalt\"}" }}, .sync_level = .enrichments });
+    try left.runUntilIdle();
+    try right.runUntilIdle();
+    var meta: query_api.QueryResponseMeta = .{};
+    defer meta.deinit(a);
+    if (aggregate) {
+        try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &ids, req, &pins, &meta, 2));
+        try std.testing.expectEqual(0, meta.shard_reads.len);
+        try std.testing.expectEqual(0, meta.aggregation_results.len);
+    }
+    var result = try routes.executeRankedCohort(a, &ids, req, &pins, &meta);
+    defer result.deinit();
+    try std.testing.expectEqual(if (aggregate) @as(usize, 3) else 2, result.total_hits);
+    if (mode == .sum) try std.testing.expectEqualStrings("9", meta.aggregation_results[0].value_json.?);
+    if (mode == .labels) {
+        try std.testing.expectEqual(1, meta.aggregation_results.len);
+        const metric = meta.aggregation_results[0];
+        const metadata = try std.json.parseFromSlice(std.json.Value, a, metric.metadata_json.?, .{});
+        defer metadata.deinit();
+        try std.testing.expectEqual(@as(i64, 3), metadata.value.object.get("fg_doc_count").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), metadata.value.object.get("bg_doc_count").?.integer);
+    }
+    try std.testing.expectEqual(1, result.hits.len);
+    const winner = result.hits[0];
+    try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, "amber") != null);
+    try std.testing.expectEqual(if (chunks) @as(usize, 2) else 1, winner.chunk_hits.len);
+    for (winner.chunk_hits) |child| {
+        try std.testing.expectEqualStrings(winner.id, child.artifact_ref.?.document_id);
+        try std.testing.expect(std.mem.indexOf(u8, child.stored_data.?, "launch") != null);
+    }
 }

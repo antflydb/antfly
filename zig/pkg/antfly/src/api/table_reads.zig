@@ -10569,7 +10569,9 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
-        req.hierarchy_grouped_matches or req.hierarchy_children != null or req.fusion_union or
+        (req.hierarchy_grouped_matches and (req.hierarchy_group_level != .source or req.return_mode != .parent_with_chunks or
+            req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
+        req.hierarchy_children != null or req.fusion_union or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
         req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense_queries.len != 0 or req.dense != null)
         return null;
@@ -10582,20 +10584,24 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
     var shard = req;
     shard.offset = 0;
     shard.limit = try std.math.add(u32, req.limit, req.offset);
+    if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(shard)) return null;
     shard.defer_stored_projection = false;
     if (req.aggregations_json.len != 0) {
         if (!db_mod.DB.RankedStatement.supportsReductionPage(req)) return null;
         const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
         defer query_api.freeAggregationRequests(alloc, requests);
         if (!db_mod.aggregations.supportsStatementDomain(requests, db_mod.DB.RankedStatement.hasBackgroundAnchor(req))) return null;
-        shard.limit = aggregationFullResultBudget();
-        const numeric = db_mod.aggregations.NumericMetric.supports(requests);
+        // Keep the original group budget through admission. Only the
+        // parent collection inside the pinned reader may widen it. The
+        // aggregate plan identifies any required primary background.
+        if (!req.hierarchy_grouped_matches) shard.limit = aggregationFullResultBudget();
+        const numeric = !req.hierarchy_grouped_matches and db_mod.aggregations.NumericMetric.supports(requests);
         shard.include_stored = !numeric;
         shard.include_all_fields = !numeric;
         if (numeric) shard.highlight = null;
         shard.fields = &.{};
         shard.count_only = false;
-        shard.aggregations_json = "";
+        if (!req.hierarchy_grouped_matches) shard.aggregations_json = "";
     }
     return shard;
 }
@@ -10608,7 +10614,11 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
 
 /// A coordinator may admit a smaller aggregate domain than the shard
 /// collection window. Charge every owner before reducing any rows.
-pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, meta: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
+pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
+    // Winner expansion, projection and cancellation can still fail after
+    // reduction. Publish the owned metadata only with a complete page.
+    var meta = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
+    errdefer meta.deinit(alloc);
     const candidate_limit = @min(requested_limit, aggregationFullResultBudget());
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
@@ -10653,7 +10663,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         try checkQueryDeadline(req);
         const pin = &entry.value;
         identities[i] = pin.identity();
-        const page = try pin.searchComponents(alloc, terms);
+        const page = try pin.searchShard(alloc, terms);
         results[i] = page.result;
         used += 1;
         const keys_only = aggregate and !page.request.include_stored;
@@ -10708,6 +10718,32 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
         try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
         try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
     }
+    if (req.hierarchy_grouped_matches) {
+        // The merger owns the winning rows. Bind each row to exactly
+        // one shard before expansion changes any borrowed hit keys.
+        const Match = struct { index: usize, owner: ?usize = null };
+        var winners: std.StringHashMapUnmanaged(Match) = .empty;
+        defer winners.deinit(alloc);
+        for (merged.hits, 0..) |hit, i| {
+            const slot = try winners.getOrPut(alloc, hit.id);
+            if (slot.found_existing) return error.CatalogGenerationChanged;
+            slot.value_ptr.* = .{ .index = i };
+        }
+        for (results, 0..) |shard, i| {
+            for (shard.hits) |hit| {
+                try checkQueryDeadline(req);
+                const winner = winners.getPtr(hit.id) orelse continue;
+                if (winner.owner != null) return error.CatalogGenerationChanged;
+                winner.owner = i;
+                merged.hits[winner.index].doc_ordinal = hit.doc_ordinal;
+            }
+        }
+        var selected = winners.valueIterator();
+        while (selected.next()) |winner| {
+            const i = winner.owner orelse return error.CatalogGenerationChanged;
+            try readers[i].value.expandShardWinner(alloc, &merged.hits[winner.index], terms);
+        }
+    }
     if (results.len != 0 and merged.read_projection == null) {
         if (results[0].read_projection) |projection| merged.read_projection = try alloc.dupe(u8, projection);
     }
@@ -10716,9 +10752,12 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     for (reads, group_ids, results) |*observation, id, result| {
         observation.* = .{ .group_id = id, .read_revision = result.read_revision.?, .target_revision = result.target_revision.? };
     }
-    meta.shard_count = @intCast(reads.len);
     meta.shard_reads = reads;
     try checkQueryDeadline(req);
+    out.shard_count = @intCast(reads.len);
+    out.shard_reads = reads;
+    out.aggregation_execution = meta.aggregation_execution;
+    out.aggregation_results = meta.aggregation_results;
     return merged;
 }
 
