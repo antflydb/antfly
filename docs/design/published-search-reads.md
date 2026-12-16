@@ -22,7 +22,7 @@ The pair shares the dense generation pin budget. Text retention sweeps, hard pre
 
 Replay can seed the first view without a query. After a worker advances its watermark, the primary text owner checks a native transaction against that exact journal sequence under the text writer fence. It reads visibility from the same transaction. An outstanding requested boundary takes precedence. With an existing compatible view, idle sampling skips the next 63 revisions to avoid pinning every commit. The second worker to finish can pair the default primary text reader with native vector blocks and HBC postings, whichever component finishes first.
 
-This is one retained pairing per dense index. A different text partner may displace it. Publication is best effort. Contended admission or a primary already ahead of replay can leave a cold query without a view. Nondefault text partners, Lite hybrid execution, index replacement, multi-vector plans, permission revocation and distributed execution still need separate coverage.
+This is one retained pairing per dense index. A different text partner may displace it. Publication is best effort. Contended admission or a primary already ahead of replay can leave a cold query without a view. Nondefault text partners, index replacement, multi-vector plans, permission revocation and distributed execution still need separate coverage.
 
 The embedded regression `published text query pins hybrid ranking and hydration during replacement` starts with distinct text and vector winners. It suspends readers after capture while a fully indexed batch changes the vector winner and replaces projected fields. The filtered reader must exclude the nearest vector outside its scope. After release, the next search must see the replacement. Before wiring the executor, the explicit published request failed with UnsupportedQueryRequest on main at `e1496dde03` and v0.3.x at `b332a192a1`.
 
@@ -34,7 +34,7 @@ On each branch, `zig build antfly-storage-db-text-query-test -Dstrip=true -j2` p
 
 Before the replay hook, `abaf6a10e9` and `825c3c9150` failed with NoAutomaticHybridPublication. The test observes a pair directly at the storage owner without issuing any queries, pauses vector replay, writes a replacement and advances text replay. The first hybrid query must return the original page and report the newer target. A query after convergence must return the replacement. The 19-test suite passed on each branch without reported leaks. The new regression passed another 100 times per branch.
 
-A separate Debug text benchmark ran 4,096 reads per case with a 200 writes/s ceiling. Each cell gives reads/s and p99 in microseconds. The mixed cases achieved 111–192 writes/s. Native mixed queries saw zero mismatches and at most two revisions of lag. The locked baseline returned 2,089–3,035 mismatches per mixed case. One retired segment directory sync was deferred on cancellation on v0.3.x. These figures measure the text workload with the publication hook installed. Hybrid latency remains unmeasured.
+A separate Debug text benchmark ran 4,096 reads per case with a 200 writes/s ceiling. Each cell gives reads/s and p99 in microseconds. The mixed cases achieved 111–192 writes/s. Native mixed queries saw zero mismatches and at most two revisions of lag. The locked baseline returned 2,089–3,035 mismatches per mixed case. One retired segment directory sync was deferred on cancellation on v0.3.x. These figures measure the text workload with the publication hook installed.
 
 | Branch and engine | Locked read-only | Native read-only | Locked mixed | Native mixed |
 |---|---|---|---|---|
@@ -42,6 +42,23 @@ A separate Debug text benchmark ran 4,096 reads per case with a 200 writes/s cei
 | main Lite | 10610 / 173 | 9828 / 223 | 2695 / 955 | 3410 / 559 |
 | v0.3.x LSM | 11622 / 122 | 11738 / 115 | 4319 / 1606 | 6981 / 654 |
 | v0.3.x Lite | 10153 / 133 | 10349 / 157 | 2790 / 2219 | 5755 / 1249 |
+
+### Single-file Lite hybrid reads
+
+Lite pins the native posting transaction at the compatible checkpoint. The retained pair owns that root. After admission each reader forks private transactions from the root and uses the generation's lazily initialized HBC scoring runtime. The last reference closes the runtime before releasing the root. The node cache is capped at 64 entries. This caps one cache, leaving total retained bytes and obsolete file pressure to be measured.
+
+The embedded suite passed 21 tests per branch. Both single-file cases passed 50 more times per branch, covering the first query during replay lag and document replacement between ranking and hydration. Index replacement is still a separate test requirement.
+
+Set `ANTFLY_BENCH_HYBRID=1` on the storage DB text query suite to run 1,024 reads per path after convergence. The Debug run below uses one row, the locked executor with a prebound request first and the ordinary native search entry point second. Values are reads/s and p99 in microseconds. The difference includes request binding and admission. This comparison does not isolate runtime reuse.
+
+| Branch and engine | Locked read-only | Native read-only |
+|---|---|---|
+| main LSM | 5179 / 306 | 4432 / 343 |
+| main Lite | 4882 / 258 | 4314 / 304 |
+| v0.3.x LSM | 5333 / 316 | 4380 / 275 |
+| v0.3.x Lite | 4500 / 283 | 3195 / 565 |
+
+All native cases lost throughput in this run. Profile transaction acquisition on v0.3.x Lite and repeat with matched binding costs, concurrent writes and larger datasets before qualification.
 
 ## Source-scoped scalar assets
 

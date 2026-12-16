@@ -2714,25 +2714,60 @@ pub const IndexManager = struct {
     // One last compatible pair per dense owner. Keep only immutable
     // references here. Sessions, thread bindings and cursors are per query.
     // DenseIndex can move with the catalog, so never cache its address.
+    pub const DenseGeneration = union(enum) {
+        postings: hbc_mod.HBCIndex.QuerySnapshot,
+        lite: *hbc_mod.HBCIndex.LiteRead,
+
+        pub fn sourceSequence(self: *const @This()) u64 {
+            return switch (self.*) {
+                .postings => |*pin| pin.sourceSequence(),
+                .lite => |pin| pin.revision,
+            };
+        }
+        fn owner(self: *const @This()) *hbc_mod.HBCIndex {
+            return switch (self.*) {
+                .postings => |pin| pin.index,
+                .lite => |pin| pin.owner,
+            };
+        }
+        fn forkStatement(self: *const @This()) @This() {
+            return switch (self.*) {
+                .postings => |*pin| .{ .postings = pin.forkStatement() },
+                .lite => |pin| .{ .lite = pin.retain() },
+            };
+        }
+        fn deinit(self: *@This()) void {
+            switch (self.*) {
+                .postings => |*pin| pin.deinit(),
+                .lite => |pin| pin.release(),
+            }
+        }
+        fn retainBlocks(self: *const @This(), entry: *DenseIndex, blocks: ?*SharedVectorBlockGeneration) ?usize {
+            if (self.* == .lite) return null;
+            const slot = entry.snapshot_pins.acquire(blocks.?, self.postings) orelse unreachable;
+            blocks.?.retain();
+            return slot;
+        }
+    };
+
     pub const HybridCut = struct {
         text: *TextCut,
-        blocks: *SharedVectorBlockGeneration,
-        ann: hbc_mod.HBCIndex.QuerySnapshot,
-        slot: usize,
+        blocks: ?*SharedVectorBlockGeneration,
+        ann: DenseGeneration,
+        slot: ?usize,
         incarnation: u64,
 
-        fn retain(entry: *DenseIndex, text: *TextCut, blocks: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot) HybridCut {
+        fn retain(entry: *DenseIndex, text: *TextCut, blocks: ?*SharedVectorBlockGeneration, ann: DenseGeneration) HybridCut {
             // The caller owns a pin on this exact pair.
-            const slot = entry.snapshot_pins.acquire(blocks, ann) orelse unreachable;
-            blocks.retain();
+            const slot = ann.retainBlocks(entry, blocks);
             _ = text.refs.fetchAdd(1, .monotonic);
             return .{ .text = text, .blocks = blocks, .ann = ann.forkStatement(), .slot = slot, .incarnation = entry.capture_incarnation };
         }
 
         pub fn release(self: *@This(), entry: *DenseIndex) void {
-            entry.snapshot_pins.release(self.slot);
+            if (self.slot) |slot| entry.snapshot_pins.release(slot);
             self.ann.deinit();
-            self.blocks.release();
+            if (self.blocks) |blocks| blocks.release();
             self.text.release();
             self.* = undefined;
         }
@@ -2740,15 +2775,14 @@ pub const IndexManager = struct {
         pub fn forkDense(self: *const @This(), entry: *DenseIndex) !DenseReadSnapshot {
             const context = entry.vector_loader_context orelse return error.IndexRebuilding;
             const txn = try self.text.primary.forkStatementRead();
-            const slot = entry.snapshot_pins.acquire(self.blocks, self.ann) orelse unreachable;
-            self.blocks.retain();
+            const slot = self.ann.retainBlocks(entry, self.blocks);
             const manager = context.manager;
             return .{ .entry = entry, .pin_slot = slot, .ann = self.ann.forkStatement(), .source = .{
                 .context = context,
                 .read_txn = txn,
                 .read_txn_kind = .snapshot,
                 .snapshot_generation = self.blocks,
-                .snapshot_native_only = if (manager.resource_manager) |rm| rm.dense_query_snapshot_native_only else false,
+                .snapshot_native_only = self.ann == .postings and (if (manager.resource_manager) |rm| rm.dense_query_snapshot_native_only else false),
                 .working_slice = .dense_search_working_set,
                 .recycle_raw_reads = false,
                 .cache_raw_values = false,
@@ -2845,13 +2879,13 @@ pub const IndexManager = struct {
             while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.hybrid_mutex.unlock();
             const pair = self.hybrid_cut orelse return null;
-            if (pair.text.binding.instance != instance or pair.incarnation != self.capture_incarnation or pair.ann.index != self.index) return null;
+            if (pair.text.binding.instance != instance or pair.incarnation != self.capture_incarnation or pair.ann.owner() != self.index) return null;
             return HybridCut.retain(self, pair.text, pair.blocks, pair.ann);
         }
 
         pub fn publishHybrid(self: *DenseIndex, text: *TextCut, dense: *const DenseReadSnapshot) void {
             if (text.revision != dense.ann.sourceSequence()) return;
-            const blocks = dense.source.snapshot_generation orelse return;
+            const blocks = dense.source.snapshot_generation;
             while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
             var old = self.hybrid_cut;
             const install = old == null or old.?.text.revision < text.revision or
@@ -21095,28 +21129,63 @@ pub const IndexManager = struct {
     /// helper tasks only borrow immutable read requests and never this scope.
     pub const DenseReadSnapshot = struct {
         entry: *DenseIndex,
-        pin_slot: usize,
-        ann: hbc_mod.HBCIndex.QuerySnapshot,
+        pin_slot: ?usize,
+        ann: DenseGeneration,
+        lite_entry: ?*DenseIndex = null,
         source: DenseVectorLoadSession,
         previous: ?*DenseVectorLoadSession = null,
         active: bool = false,
+
+        /// Build the scoring runtime outside apply. The catalog lease
+        /// protects the descriptor and loader while this statement runs.
+        pub fn prepareReader(self: *@This()) !void {
+            if (self.ann != .lite) return;
+            const manager = self.source.context.manager;
+            const a = manager.alloc;
+            const view = try a.create(DenseIndex);
+            errdefer a.destroy(view);
+            // The immutable posting root owns one read-only runtime. Never
+            // wait on a builder under apply or publish partially bound loaders.
+            const root = self.ann.lite;
+            const index = root.runtime.load(.acquire) orelse blk: {
+                const built = try root.owner.alloc.create(hbc_mod.HBCIndex);
+                errdefer root.owner.alloc.destroy(built);
+                built.* = try root.reader();
+                built.setIo(manager.io);
+                if (manager.resource_manager) |rm| built.attachResourceManagerWithSharedCacheBinding(rm, false);
+                bindDenseLoaders(built, self.source.context);
+                if (root.runtime.cmpxchgStrong(null, built, .acq_rel, .acquire)) |winner| {
+                    built.close();
+                    root.owner.alloc.destroy(built);
+                    break :blk winner.?;
+                }
+                break :blk built;
+            };
+            const entry = self.entry;
+            view.* = .{ .config = entry.config, .field_name = entry.field_name, .dims = entry.dims, .metric = entry.metric, .external = entry.external, .managed_direct_field = entry.managed_direct_field, .chunk_name = null, .embedding_name = entry.embedding_name, .index = index, .apply_mutex = entry.apply_mutex, .vector_loader_context = self.source.context };
+            self.lite_entry = view;
+        }
 
         pub fn activate(self: *@This()) void {
             std.debug.assert(!self.active);
             self.previous = active_dense_vector_load_session;
             active_dense_vector_load_session = &self.source;
-            self.ann.activate();
+            if (self.ann == .postings) self.ann.postings.activate();
             self.active = true;
         }
         pub fn deactivate(self: *@This()) void {
             std.debug.assert(self.active and active_dense_vector_load_session == &self.source);
-            self.ann.deactivate();
+            if (self.ann == .postings) self.ann.postings.deactivate();
             active_dense_vector_load_session = self.previous;
             self.active = false;
         }
         pub fn deinit(self: *@This()) void {
             std.debug.assert(!self.active);
-            self.entry.snapshot_pins.release(self.pin_slot);
+            if (self.pin_slot) |slot| self.entry.snapshot_pins.release(slot);
+            if (self.lite_entry) |view| {
+                const a = self.source.context.manager.alloc;
+                a.destroy(view);
+            }
             self.source.deinit();
             self.ann.deinit();
             self.* = undefined;
@@ -21136,7 +21205,15 @@ pub const IndexManager = struct {
             const id = (try manager.lookupDenseVectorIdTxn(txn, name, document)) orelse return error.DenseSnapshotNeedsPrimary;
             const key = (try manager.lookupDenseDocKeyByVectorIdTxn(txn, name, id)) orelse return error.DenseSnapshotNeedsPrimary;
             defer manager.alloc.free(key);
-            if (!std.mem.eql(u8, key, document) or !try self.ann.memberMatches(manager.alloc, id, document)) return error.DenseSnapshotNeedsPrimary;
+            if (!std.mem.eql(u8, key, document)) return error.DenseSnapshotNeedsPrimary;
+            switch (self.ann) {
+                .postings => |*pin| if (!try pin.memberMatches(manager.alloc, id, document)) return error.DenseSnapshotNeedsPrimary,
+                .lite => {
+                    const metadata = try self.lite_entry.?.index.getMetadata(id) orelse return error.DenseSnapshotNeedsPrimary;
+                    defer manager.alloc.free(metadata);
+                    if (!std.mem.eql(u8, metadata, document)) return error.DenseSnapshotNeedsPrimary;
+                },
+            }
             return id;
         }
         pub fn lookupOrdinalMembers(self: *@This(), alloc: Allocator, ordinals: []const u32) ![]u64 {
@@ -21232,6 +21309,34 @@ pub const IndexManager = struct {
         return self.captureDenseReadSnapshotWithPrimary(entry, sequence, false);
     }
 
+    /// Pin the Lite posting tree and a primary transaction at exactly the
+    /// same replay sequence. The caller owns a catalog lease.
+    pub fn captureLiteDense(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
+        if (active_dense_vector_load_session != null or !entry.apply_mutex.tryLock()) return null;
+        defer entry.apply_mutex.unlock();
+        const context = entry.vector_loader_context orelse return null;
+        const store = self.primary_store orelse return null;
+        const checkpoint = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
+        if (checkpoint.applied_sequence != sequence or checkpoint.status != .clean) return null;
+        const root = try entry.index.captureLiteRead(sequence) orelse return null;
+        var owned = true;
+        defer if (owned) root.release();
+        var primary = try store.beginReadTxn();
+        defer if (owned) primary.abort();
+        if (try store.lastReplaySequenceFromTxn(&primary, 0) != sequence) return null;
+        owned = false;
+        return .{ .entry = entry, .pin_slot = null, .ann = .{ .lite = root }, .source = .{
+            .context = context,
+            .read_txn = primary,
+            .read_txn_kind = .snapshot,
+            .working_slice = .dense_search_working_set,
+            .recycle_raw_reads = false,
+            .cache_raw_values = false,
+            .cache_vectors = false,
+            .cache_decoded_vectors = false,
+        } };
+    }
+
     /// Candidate authority requires the committed primary snapshot as part of
     /// the generation bundle even when native vector reads need no primary IO.
     pub fn captureDenseReadSnapshotWithPrimary(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool) !?DenseReadSnapshot {
@@ -21281,7 +21386,7 @@ pub const IndexManager = struct {
         return .{
             .entry = entry,
             .pin_slot = pin_slot,
-            .ann = ann,
+            .ann = .{ .postings = ann },
             .source = .{
                 .context = context,
                 .read_txn = if (retain_primary) txn else null,
@@ -57767,7 +57872,7 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                     return err;
                 };
                 defer third_owner.release();
-                try std.testing.expect(entry.snapshot_pins.acquire(third_owner, second_pin.ann) == null);
+                try std.testing.expect(entry.snapshot_pins.acquire(third_owner, second_pin.ann.postings) == null);
                 var other = tenant;
                 other.filter_query_json = "{\"term\":{\"tenant\":\"beta\"}}";
                 var second = try db.searchDenseProfiledWithCapturedRequest(alloc, other, dense);

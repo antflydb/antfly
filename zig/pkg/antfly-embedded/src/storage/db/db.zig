@@ -6206,6 +6206,7 @@ pub const DB = struct {
         const async_resources = self.core.asyncResources();
         self.async_context.* = .{
             .publication_root_generation = self.core.root_generation,
+            .lite_publication = self.lite_query_snapshot != null,
             .alloc = self.runtime_alloc,
             .resource_manager = resource_manager,
             .store = async_resources.store,
@@ -6409,7 +6410,7 @@ pub const DB = struct {
         defer manager.releaseCatalogRead();
         if (!manager.catalog_mutex.tryLockShared()) return;
         defer manager.catalog_mutex.unlockShared();
-        if (!manager.table_owns_embedding_artifacts or manager.dense_indexes.items.len == 0) return;
+        if ((!ctx.lite_publication and !manager.table_owns_embedding_artifacts) or manager.dense_indexes.items.len == 0) return;
         const text = manager.textIndexEntry(null) orelse return;
         const cut = text.acquireCut() orelse return;
         defer cut.release();
@@ -6418,8 +6419,8 @@ pub const DB = struct {
         for (manager.dense_indexes.items) |*entry| {
             if (!text_finished and !std.mem.eql(u8, entry.config.name, name)) continue;
             if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or
-                !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name)) continue;
-            var dense = (manager.captureDenseReadSnapshot(entry, revision) catch continue) orelse continue;
+                (!ctx.lite_publication and !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name))) continue;
+            var dense = (if (ctx.lite_publication) manager.captureLiteDense(entry, revision) catch continue else manager.captureDenseReadSnapshot(entry, revision) catch continue) orelse continue;
             defer dense.deinit();
             entry.publishHybrid(cut, &dense);
         }
@@ -60898,12 +60899,23 @@ pub const DB = struct {
             const name = req.dense_queries[0].index_name;
             const entry = (try denseIndexCallback(self, name)) orelse return error.IndexNotFound;
             if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or reader.asset != null or
-                self.local_execution.table_storage.dense_embeddings != .vector_store or
-                !self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(name)) return error.UnsupportedQueryRequest;
+                (self.lite_query_snapshot == null and (self.local_execution.table_storage.dense_embeddings != .vector_store or
+                    !self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(name)))) return error.UnsupportedQueryRequest;
             try self.proveVectorSearchAccessPath(name, .dense_vector, req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0);
             const text_entry = self.core.textIndexEntry(selected) orelse return error.IndexRebuilding;
-            if (reader.revision == reader.target)
+            if (self.lite_query_snapshot != null) {
+                if (entry.acquireHybrid(text_entry.instance_id)) |held_pair| {
+                    var pair = held_pair;
+                    defer pair.release(entry);
+                    if (pair.ann == .lite and pair.text.revision == reader.revision and
+                        pair.text.snapshot == reader.source.snapshot and pair.text.identity == reader.generation)
+                        vector_snapshot = try pair.forkDense(entry);
+                }
+                if (vector_snapshot == null and reader.revision == reader.target)
+                    vector_snapshot = try self.core.index_manager.captureLiteDense(entry, reader.revision);
+            } else if (reader.revision == reader.target) {
                 vector_snapshot = try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, reader.revision, true);
+            }
             if (vector_snapshot) |*pin| {
                 if (!self.core.index_manager.textCutPressure()) {
                     if (text_entry.acquireCut()) |cut| {
@@ -60971,6 +60983,7 @@ pub const DB = struct {
         };
         const selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
         var result = if (vector_snapshot) |*dense_pin| blk: {
+            try dense_pin.prepareReader();
             dense_pin.activate();
             defer dense_pin.deactivate();
             var composition: HybridStatement = .{ .text_execution = execution, .vector_execution = .{ .db = self, .schema_view = reader.schema, .snapshot = dense_pin, .identity_generation = reader.generation } };
@@ -61223,7 +61236,8 @@ pub const DB = struct {
             return null;
         }
         fn index(ctx: ?*anyopaque, _: ?[]const u8) anyerror!?*index_manager_mod.IndexManager.DenseIndex {
-            return from(ctx).snapshot.entry;
+            const pin = from(ctx).snapshot;
+            return pin.lite_entry orelse pin.entry;
         }
         fn key(ctx: ?*anyopaque, _: []const u8, id: u64) anyerror!?[]u8 {
             return from(ctx).snapshot.lookupDocKey(id);
@@ -137642,12 +137656,25 @@ test "published text query pins primary while a writer replaces it" {
 }
 
 test "published text query pins hybrid before the first query during replay lag" {
+    try checkColdHybrid(false);
+}
+
+test "published text query pins Lite hybrid before the first query during replay lag" {
+    try checkColdHybrid(true);
+}
+
+fn checkColdHybrid(comptime lite: bool) !void {
     const a = std.testing.allocator;
-    var tmp = try TestDirectory.init("hybrid-cold");
+    var tmp = try TestDirectory.init(if (lite) "hybrid-cold.aflite" else "hybrid-cold");
     defer tmp.cleanup();
     var resources = resource_manager_mod.ResourceManager.init(.{});
     defer resources.deinit(a);
-    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .resource_manager = &resources, .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts) else opts.table_storage = .{ .dense_embeddings = .vector_store };
+    var db = try DB.open(a, path, opts);
     defer db.close();
     try db.setSchemaJson(a,
         \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
@@ -137674,6 +137701,13 @@ test "published text query pins hybrid before the first query during replay lag"
             const published = text.acquireCut() orelse return error.NoAutomaticTextPublication;
             defer published.release();
             try std.testing.expectEqual(seed, published.revision);
+            if (lite) {
+                const checkpoint = manager.denseProjectionCheckpointMetadata("vec") orelse return error.NoLiteCheckpoint;
+                try std.testing.expectEqual(seed, checkpoint.applied_sequence);
+                try std.testing.expectEqual(.clean, checkpoint.status);
+                return error.NoLiteHybridPair;
+            }
+            if (!vec.index.experimentalPostingWalAuthoritative()) return error.NoNativePostingGeneration;
             if (!manager.table_owns_embedding_artifacts) return error.NoVectorOwner;
             var native = try manager.captureDenseReadSnapshot(vec, seed) orelse return error.NoPublishedVectorGeneration;
             defer native.deinit();
@@ -137710,15 +137744,49 @@ test "published text query pins hybrid before the first query during replay lag"
     defer result.deinit();
     try std.testing.expectEqual(db.core.nextDerivedSequence(), result.read_revision.?);
     try std.testing.expectEqualStrings("{\"page\":\"latest\"}", result.hits[0].stored_data.?);
+    if (platform.env.getenv("ANTFLY_BENCH_HYBRID") != null) {
+        const bound = try db.searchRequestAtCurrentIdentityGeneration(req);
+        for ([_]bool{ true, false }) |locked| {
+            var samples: [1024]u64 = undefined;
+            const start = platform_time.monotonicNs();
+            for (&samples) |*sample| {
+                const before = platform_time.monotonicNs();
+                var page = if (locked) blk: {
+                    try db.lockApplySharedForPortableRuntime();
+                    defer db.core.unlockApplyShared();
+                    break :blk try db.searchLockedWithExecutionContext(a, bound, .{});
+                } else try db.search(a, req);
+                defer page.deinit();
+                try std.testing.expectEqualStrings("{\"page\":\"latest\"}", page.hits[0].stored_data.?);
+                sample.* = platform_time.monotonicNs() -| before;
+            }
+            const elapsed = platform_time.monotonicNs() -| start;
+            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            std.debug.print("hybrid lite={} locked={} qps={d} p99_ns={d}\n", .{ lite, locked, samples.len * std.time.ns_per_s / @max(1, elapsed), samples[1013] });
+        }
+    }
 }
 
 test "published text query pins hybrid ranking and hydration during replacement" {
+    try checkReplacingHybrid(false);
+}
+
+test "published text query pins Lite hybrid ranking and hydration during replacement" {
+    try checkReplacingHybrid(true);
+}
+
+fn checkReplacingHybrid(comptime lite: bool) !void {
     const a = std.testing.allocator;
-    var tmp = try TestDirectory.init("hybrid-statement");
+    var tmp = try TestDirectory.init(if (lite) "hybrid-statement.aflite" else "hybrid-statement");
     defer tmp.cleanup();
     var resources = resource_manager_mod.ResourceManager.init(.{});
     defer resources.deinit(a);
-    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .resource_manager = &resources, .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts) else opts.table_storage = .{ .dense_embeddings = .vector_store };
+    var db = try DB.open(a, path, opts);
     defer db.close();
     try db.setSchemaJson(a,
         \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
@@ -137782,6 +137850,17 @@ test "published text query pins hybrid ranking and hydration during replacement"
         .{ .key = "ready", .value = "{\"page\":\"ready\",\"tenant\":\"other\",\"_embeddings\":{\"vec\":[0,1]}}" },
     }, .sync_level = .full_index });
     try scoped.check(&db, "ready", true, false, null);
+    if (lite) {
+        const vec = db.core.index_manager.denseIndex("vec").?;
+        const instance = db.core.textIndexEntry("text").?.instance_id;
+        var pair = vec.acquireHybrid(instance) orelse return error.MissingLiteCut;
+        defer pair.release(vec);
+        const runtime = pair.ann.lite.runtime.load(.acquire) orelse return error.MissingLiteRuntime;
+        try scoped.check(&db, "ready", true, true, null);
+        var next = vec.acquireHybrid(instance) orelse return error.MissingLiteCut;
+        defer next.release(vec);
+        try std.testing.expectEqual(runtime, next.ann.lite.runtime.load(.acquire).?);
+    }
     var reader: scoped = .{ .db = &db, .filtered = true };
     var unfiltered: scoped = .{ .db = &db, .filtered = false };
     {
