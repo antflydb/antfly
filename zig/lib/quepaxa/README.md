@@ -967,6 +967,12 @@ leader offline in the Raft case. The recovered quorum serves the replayed edge
 and rejects a new cycle.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
+Stripped ReleaseFast data and metadata servers from `e038941a8e` passed
+the donor-owned QuePaxa DAG snapshot recovery case and the QuePaxa
+foreign-key snapshot-owner recovery case with the opt-in backend enabled.
+The same server builds passed the Raft foreign-key snapshot-owner case.
+[Distributed merge scenarios](../../e2e/antfly/test_online_merge_recovery.py)
+
 The DAG authority handoff storage protocol seals a quiescent donor domain
 against its catalog incarnation, transition, owner epoch, and accepted
 revision. The ordered donor command requires a published snapshot, an
