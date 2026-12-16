@@ -1570,7 +1570,16 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         .request = @TypeOf(replica.log.*).windowedRequest(before, 41),
                     };
                     const batch: app.db.types.BatchRequest = .{ .deletes = &.{"z-windowed-absent"}, .sync_level = .write };
-                    try host.batchWindowed(alloc, route, "docs", batch, .none, request);
+                    try host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
+                        .group = request.group,
+                        .id = request.request,
+                        .windowed_incarnation = request.incarnation,
+                    });
+                    try std.testing.expectError(error.TopologyChanged, host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
+                        .group = request.group + 1,
+                        .id = request.request,
+                        .windowed_incarnation = request.incarnation,
+                    }));
                     const fence_json = try std.json.Stringify.valueAlloc(alloc, route, .{});
                     defer alloc.free(fence_json);
                     const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, batch);

@@ -20493,15 +20493,23 @@ pub const DataServer = struct {
         table_name: []const u8,
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
-        id: u128,
+        identity: antfly.public_api.operation.ShardWriteIdentity,
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (fence.route.execution != .replicated) return error.IdentifiedBatchUnsupported;
+        if (identity.group != fence.route.group_id) return error.TopologyChanged;
+        const transport_identity: antfly.public_api.internal_batch_forwarding.RequestIdentity = .{
+            .id = identity.id,
+            .windowed_scope = if (identity.windowed_incarnation) |incarnation| .{
+                .group = identity.group,
+                .incarnation = incarnation,
+            } else null,
+        };
         if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
             .mounted => |table_host| {
-                table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id) catch |err| switch (err) {
+                table_host.batchRoutedIdentity(alloc, fence, table_name, req, cancellation, identity) catch |err| switch (err) {
                     error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.PreDispatchDecisionAdmissionUnavailable => {
-                        if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, id)) return;
+                        if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity)) return;
                         return err;
                     },
                     else => return err,
@@ -20509,12 +20517,13 @@ pub const DataServer = struct {
                 return;
             },
             .unavailable => {
-                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, id)) return;
+                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity)) return;
                 return error.PreDispatchDecisionAdmissionUnavailable;
             },
             .raft => {},
         };
-        return self.commitNativeReturnBatch(alloc, fence, table_name, req, cancellation, id);
+        if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
+        return self.commitNativeReturnBatch(alloc, fence, table_name, req, cancellation, identity.id);
     }
 
     pub fn commitNativeReturnBatch(
@@ -24420,7 +24429,7 @@ pub const DataServer = struct {
         table_name: []const u8,
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
-        id: ?u128,
+        identity: ?antfly.public_api.internal_batch_forwarding.RequestIdentity,
     ) !bool {
         if (self.api_server_cfg.internal_service_secret == null or
             fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or
@@ -24435,7 +24444,7 @@ pub const DataServer = struct {
             // A SQL gateway can need to activate read guards on a remote
             // shard before staging its first mutation. Permit only the
             // standalone marker under the exact captured catalog route.
-            if (id != null or fence.route.execution != .replicated or req.sync_level != .write) return false;
+            if (identity != null or fence.route.execution != .replicated or req.sync_level != .write) return false;
             try @import("antfly_local_sources").storage_range_protection.validateRequest(req);
         } else if (!rows.hasOnlyOrdinaryDocumentEffects()) return false;
 
@@ -24455,7 +24464,7 @@ pub const DataServer = struct {
             .cancellation = &signal,
             .write_route_fence = fence,
         };
-        return self.forwardQuePaxaPlacementRequest(alloc, fence.route.group_id, table_name, req, cancellation, deadline, route, id);
+        return self.forwardQuePaxaPlacementRequest(alloc, fence.route.group_id, table_name, req, cancellation, deadline, route, identity);
     }
 
     fn forwardQuePaxaPlacementRequest(
@@ -24467,7 +24476,7 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
         deadline: u64,
         route: DataRaftBatchRoute,
-        id: ?u128,
+        identity: ?antfly.public_api.internal_batch_forwarding.RequestIdentity,
     ) !bool {
         if (self.api_server_cfg.internal_service_secret == null) return false;
         const remote = self.remote_metadata orelse return false;
@@ -24500,7 +24509,7 @@ pub const DataServer = struct {
                         deadline,
                         route,
                         false,
-                        id,
+                        identity,
                     ) catch |err| switch (err) {
                         // A typed refusal proves that no proposal was dispatched.
                         error.StorageReadTemporarilyUnavailable => continue,
@@ -24551,7 +24560,7 @@ pub const DataServer = struct {
             deadline_ns,
             route,
             request_campaign_consumed,
-            if (route.write_identity) |identity| identity.id else null,
+            if (route.write_identity) |identity| .{ .id = identity.id } else null,
         );
     }
 
@@ -24567,7 +24576,7 @@ pub const DataServer = struct {
         deadline_ns: u64,
         route: DataRaftBatchRoute,
         request_campaign_consumed: bool,
-        id: ?u128,
+        identity: ?antfly.public_api.internal_batch_forwarding.RequestIdentity,
     ) !bool {
         if (self.read_endpoint_backoff.coolingDown(base_uri, self.dataRaftMonotonicNs())) return false;
 
@@ -24598,7 +24607,7 @@ pub const DataServer = struct {
             .target_node_id = target_node_id,
             .table_name = table_name,
         });
-        var response = client.fetchGroupBatchForwarded(
+        var response = client.fetchGroupBatchWithIdentity(
             base_uri,
             group_id,
             table_name,
@@ -24607,7 +24616,7 @@ pub const DataServer = struct {
             forwarding,
             route.cancellation,
             encoded_route_fence,
-            id,
+            identity,
         ) catch |err| {
             switch (classifyDataRaftForwardError(err)) {
                 .safe_to_retry => {

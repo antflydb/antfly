@@ -6191,7 +6191,7 @@ pub const ReplicatedBatcher = struct {
             []const u8,
             db_mod.types.BatchRequest,
             db_mod.types.CancellationToken,
-            u128,
+            @import("antfly_local_sources").api_operation.ShardWriteIdentity,
         ) anyerror!void = null,
         /// Deliver ordered transaction evidence to a participant, including
         /// across disjoint voter sets. Unknown outcomes return to the caller
@@ -6250,12 +6250,13 @@ pub const ReplicatedBatcher = struct {
         table_name: []const u8,
         req: db_mod.types.BatchRequest,
         cancellation: db_mod.types.CancellationToken,
-        id: u128,
+        identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !void {
         const fn_ptr = self.vtable.batch_group_identified orelse return error.IdentifiedBatchUnsupported;
         try fence.validate();
+        if (identity.group != fence.route.group_id) return error.TopologyChanged;
         return BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
-            self.ptr, alloc, fence, table_name, req, cancellation, id,
+            self.ptr, alloc, fence, table_name, req, cancellation, identity,
         });
     }
 
@@ -23594,10 +23595,10 @@ pub const ProvisionedTableWriteSource = struct {
         const batcher = self.replicated_batcher orelse return null;
         const req = routedDocumentBatch(table_req, sync_level);
         const fence = routing.fenceForRoute(route);
-        const result = if (identity) |identified| blk: {
-            if (identified.group != route.group_id) return error.TopologyChanged;
-            break :blk batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified.id);
-        } else batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
+        const result = if (identity) |identified|
+            batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified)
+        else
+            batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
         result catch |err| switch (err) {
             error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
             else => return err,

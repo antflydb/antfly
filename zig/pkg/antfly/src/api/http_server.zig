@@ -17375,6 +17375,10 @@ pub const ApiHttpServer = struct {
         const credential: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         const user = if (credential) |value| value.* else null;
         if (request.batch_identity) |identity| {
+            // A windowed key authorizes one shard history. The graph
+            // coordinator's opaque reservation cannot replace that proof.
+            if (identity.windowed_incarnation != null)
+                return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity);
             if (source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity)) |outcome| {
                 return outcome;
             } else |err| switch (err) {

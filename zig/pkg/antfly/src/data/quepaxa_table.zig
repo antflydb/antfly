@@ -818,9 +818,19 @@ pub const TableHost = struct {
         } };
     }
 
-    fn routedIdentified(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
+    fn routedIdentified(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, identity: operation.ShardWriteIdentity) anyerror!void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
-        return self.batchIdentified(alloc, fence, table, req, cancellation, id);
+        return self.batchRoutedIdentity(alloc, fence, table, req, cancellation, identity);
+    }
+
+    pub fn batchRoutedIdentity(self: *TableHost, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, identity: operation.ShardWriteIdentity) !void {
+        if (identity.group != fence.route.group_id) return error.TopologyChanged;
+        if (identity.windowed_incarnation) |incarnation| return self.batchWindowed(alloc, fence, table, req, cancellation, .{
+            .group = identity.group,
+            .incarnation = incarnation,
+            .request = identity.id,
+        });
+        return self.batchIdentified(alloc, fence, table, req, cancellation, identity.id);
     }
 
     /// Receiver for Antfly's authenticated group batch transport. Any mounted
@@ -847,12 +857,7 @@ pub const TableHost = struct {
         fence.admission_deadline_io = null;
         const batch = if (request.batch_identity) |identity| result: {
             if (identity.group != group) return error.TopologyChanged;
-            if (identity.windowed_incarnation) |incarnation| break :result self.batchWindowed(a, fence, table, req, context.cancellation, .{
-                .group = group,
-                .incarnation = incarnation,
-                .request = identity.id,
-            });
-            break :result self.batchIdentified(a, fence, table, req, context.cancellation, identity.id);
+            break :result self.batchRoutedIdentity(a, fence, table, req, context.cancellation, identity);
         } else self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, context.cancellation);
         batch catch |err| return switch (err) {
             // Read repair and profile activation precede the caller's row.
