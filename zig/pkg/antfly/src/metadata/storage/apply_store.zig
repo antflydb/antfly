@@ -26035,6 +26035,41 @@ pub const ApplyStore = struct {
         return try std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .published_restore = publication, .record = value, .registration_current = current, .initialized = initialized, .uninitialized = uninitialized, .report_digest = report_digest, .empty_target = empty_target, .attempt = if (effective_attempt) |attempt| .{ .number = attempt.number, .digest = attempt.digest } else null, .image_attempt = image_attempt, .native_restore_pq_key_id = native_restore_pq_key_id }, .{});
     }
 
+    const hidden_fk = @import("../sql/relation_lifecycle/initial_child.zig");
+
+    fn hiddenFkJobTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table: u64, scope: @import("../sql/relation_lifecycle/attestation.zig").CreationScope) !?*fk_generation_publication.InitialPublication {
+        var key: [160]u8 = undefined;
+        const raw = (try stagingGet(txn, try fk_generation_publication.initialKey(&key, group, table))) orelse return null;
+        const job = try a.create(fk_generation_publication.InitialPublication);
+        job.* = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, raw, .{ .allocate = .alloc_always });
+        if (!std.meta.eql(scope, hidden_fk.scopeFor(job.plan.id, job.plan_digest))) return null;
+        if (job.plan.retirement_scope != .hosted_store or job.plan.child.table_id != table) return error.SqlRelationOwnerChanged;
+        return job;
+    }
+
+    fn stageHiddenFkBindingTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding) !bool {
+        const scope = proof.creation_scope orelse return false;
+        const table = proof.binding.table_id;
+        const job = (try hiddenFkJobTxn(a, txn, group, table, scope)) orelse return false;
+        _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
+        const expected = try hidden_fk.validateJob(a, txn, group, table, scope, if (proof.kind == .initialized and job.native_initialized == null) .initialize else .recover, job.*);
+        try expected.requireBinding(group, proof);
+        if (job.native_initialized) |prior| {
+            try prior.verifyRetainedPq(txn, group);
+            if (std.mem.eql(u8, &try prior.digest(), &try proof.digest())) return true;
+            if (proof.kind != .adopted) return error.SqlRelationOwnerChanged;
+            try sql_relation_lifetimes.requireAdoption(prior, proof);
+        } else if (proof.kind != .initialized) return error.SqlRelationRecoveryIncomplete;
+        const first_binding = job.native_initialized == null;
+        job.native_initialized = proof;
+        if (first_binding) try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").stageInitial(txn, group, job.*);
+        const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
+        if (encoded.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication;
+        var key: [160]u8 = undefined;
+        try txn.put(try fk_generation_publication.initialKey(&key, group, table), encoded);
+        return true;
+    }
+
     fn sqlRelationUninitializedAdmissionTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, query: sql_relation_boots.Query, boot: sql_relation_boots.Record) !?@import("antfly_local_sources").common_topology_records.RelationPersistence.UninitializedAdmission {
         const table_id = query.binding_table orelse return null;
         if (query.node == null or query.node.? != boot.node_id or (boot.phase != .ready and boot.phase != .recovering)) return null;
@@ -26052,6 +26087,15 @@ pub const ApplyStore = struct {
                 break :source .{ .table = table, .range = range };
             }
             const scope = query.creation_scope orelse return null;
+            if (try hiddenFkJobTxn(a, txn, group, table_id, scope)) |job| {
+                if (job.native_initialized != null) return null;
+                _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
+                const expected = try hidden_fk.validateJob(a, txn, group, table_id, scope, .initialize, job.*);
+                const native = expected.table.sql_persistence.?;
+                if (native.owner_node_id != boot.node_id or native.owner_store_id != boot.identity.store_id) return error.SqlRelationOwnerChanged;
+                try requireNativeTableStorageShape(a, expected.table);
+                return .{ .metadata_group_id = group, .boot_generation = boot.generation, .table_id = table_id, .shard_id = metadata_table_manager.rangeDocIdentityShardId(expected.range), .range_id = metadata_table_manager.rangeDocIdentityRangeId(expected.range), .descriptor_fingerprint = try native.fingerprint(), .schema_digest = expected.schema_digest };
+            }
             if (try stagingGet(txn, try restore_staging.nativeBindingKey(&key, group, scope.plan_id, table_id)) != null) return null;
             const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, scope.plan_id))) orelse return null;
             const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
@@ -26088,6 +26132,16 @@ pub const ApplyStore = struct {
             if (query.creation_scope == null) return null;
         }
         const proof = if (query.creation_scope) |scope| hidden: {
+            var private_arena = std.heap.ArenaAllocator.init(a);
+            defer private_arena.deinit();
+            const scratch = private_arena.allocator();
+            if (try hiddenFkJobTxn(scratch, txn, group, table, scope)) |job| {
+                const initialized = job.native_initialized orelse return null;
+                const reservation = try hidden_fk.validateJob(scratch, txn, group, table, scope, .recover, job.*);
+                try reservation.requireBinding(group, initialized);
+                try initialized.verifyRetainedPq(txn, group);
+                break :hidden initialized;
+            }
             break :hidden (try @import("../sql/relation_lifecycle/target_images.zig").effectiveInitialized(a, txn, group, scope, table)) orelse return null;
         } else active: {
             const entry = (try sql_relation_lifetimes.read(a, txn, group, table)) orelse return null;
@@ -26179,6 +26233,7 @@ pub const ApplyStore = struct {
             return;
         };
         if (proof.creation_scope) |scope| {
+            if (try self.stageHiddenFkBindingTxn(a, txn, group, proof)) return;
             var key: [256]u8 = undefined;
             const reservation = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .table, proof.binding.table_id))) orelse return error.SqlRelationOwnerChanged;
             if (!std.mem.eql(u8, reservation, &scope.plan_id)) return error.SqlRelationOwnerChanged;
@@ -26252,6 +26307,7 @@ pub const ApplyStore = struct {
             return;
         }
         if (proof.creation_scope) |scope| {
+            if (try self.stageHiddenFkBindingTxn(a, txn, group, proof)) return;
             if (try @import("../sql/relation_lifecycle/target_images.zig").stageAdopted(a, txn, group, scope, proof)) return;
             const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, scope.plan_id))) orelse return error.SqlRelationOwnerChanged;
             const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
@@ -30964,6 +31020,39 @@ pub const ApplyStore = struct {
         return self.groupFloorRequiredTxn(txn, group, .initial_child);
     }
 
+    fn requireHiddenFkBindingTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, use: hidden_fk.Use) !@import("../sql/relation_lifecycle/attestation.zig").SignedBinding {
+        _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
+        const scope = hidden_fk.scopeFor(job.plan.id, job.plan_digest);
+        const reservation = try hidden_fk.validateJob(a, txn, group, job.plan.child.table_id, scope, use, job);
+        const initialized = job.native_initialized orelse return error.SqlRelationRecoveryIncomplete;
+        try reservation.requireBinding(group, initialized);
+        try initialized.verifyRetainedPq(txn, group);
+        const boot = self.requireReadySqlRelationTxn(txn, group, initialized.binding.descriptor) catch |err| switch (err) {
+            error.SqlRelationOwnerChanged, error.SqlRelationOwnerUnavailable, error.SqlRelationRecoveryIncomplete => return error.InitialChildRootReceiptChanged,
+            else => return err,
+        };
+        if (initialized.boot_generation != boot.generation or initialized.reporter_incarnation != boot.reporter_incarnation or
+            !std.meta.eql(initialized.identity, boot.identity) or !std.mem.eql(u8, &initialized.binding.native_instance, &boot.instance))
+            return error.InitialChildRootReceiptChanged;
+        return initialized;
+    }
+
+    fn requireHiddenFkReceiptTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
+        const contract = @import("../../api/relational_fk_generation_publication.zig");
+        const initialized = try self.requireHiddenFkBindingTxn(a, txn, group, job, .attest);
+        try contract.requireCapturedPosition(receipt, initialized.binding.descriptor, receipt.namespace);
+        const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
+        const signed_boot = receipt.native_boot orelse return error.InvalidGenerationPublication;
+        const pin = try @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.fromBinding(initialized.binding);
+        const authority = try @import("../sql/relation_lifecycle/attestation.zig").nativeAuthorityDigest(initialized.identity, pin);
+        if (proof.native_pin == null or !proof.native_pin.?.eql(pin) or !std.meta.eql(proof.identity, initialized.identity) or
+            proof.authority != .native or !std.mem.eql(u8, &proof.authority.native, &authority) or
+            proof.reporter_incarnation != initialized.reporter_incarnation or signed_boot.generation != initialized.boot_generation or
+            !std.mem.eql(u8, &signed_boot.instance, &initialized.binding.native_instance)) return error.InvalidGenerationPublication;
+        const verifier = try self.negotiatedRootVerifierTxn(txn, group, proof.identity, ProofPolicy.native_initial_child);
+        try contract.verifyNativePq(receipt, verifier);
+    }
+
     fn requireInitialChildRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
         const proof = receipt.root_attestation orelse return error.InitialChildRootReceiptChanged;
         const enrolled = (self.storeRootEnrollmentTxn(txn, group_id, proof.identity) catch |err| switch (err) {
@@ -31030,6 +31119,16 @@ pub const ApplyStore = struct {
             const plan = command.plan.?;
             if (!try metadataIncarnationMatchesTxn(txn, group_id, plan.expected_incarnation)) return error.GenerationPublicationChanged;
             if (prior != null) return error.GenerationPublicationChanged;
+            // Check new work before proposing. Replay of earlier reservations
+            // must never depend on a later registration's capabilities.
+            if (!committed and plan.retirement_scope == .hosted_store) if (plan.child.sql_persistence) |native| {
+                _ = try self.requireTopologyActivationTxn(txn, group_id, ProofPolicy.native_initial_child.version());
+                if (native.kind != .unlogged or plan.child_ranges.len != 1) return error.InvalidSqlRelationPersistence;
+                _ = try self.requireReadySqlRelationTxn(txn, group_id, native);
+                const registered = (try self.loadStoreHeaderTxn(txn, group_id, native.owner_store_id)) orelse return error.SqlRelationOwnerUnavailable;
+                defer metadata_table_manager.freeStore(self.alloc, registered);
+                if (registered.native_generation_restore_version < metadata_table_manager.native_initial_child_protocol_version) return error.TableTopologyProtocolUpgradeRequired;
+            };
             if (plan.command_fence) |fence| {
                 _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_initial_create_version);
                 @import("../../system_catalog/command_fence.zig").check(a, txn, group_id, try catalogIncarnationTxn(txn, group_id), fence) catch |err| switch (err) {
@@ -31221,21 +31320,28 @@ pub const ApplyStore = struct {
                     try @import("antfly_local_sources").common_topology_records.RelationPersistence.requireForeignKeyClasses(sealed.child.sql_persistence, parent.table.sql_persistence);
                 }
             }
+            // A competing proposer may already have committed this revision.
+            // This check precedes all writes; committed Raft replay can skip
+            // only that stale command while preserving all other validation.
+            if (command.expected_revision != previous.revision)
+                return error.StaleInitialFkCreateCommand;
+            const native_publication = previous.plan.retirement_scope == .hosted_store and previous.plan.child.sql_persistence != null;
+            const transfer = if (native_publication and command.action == .publish_child)
+                try self.requireHiddenFkBindingTxn(a, txn, group_id, previous, .publish)
+            else
+                null;
             const hybrid_child = command.hasHybridChildProof();
             if (command.child_receipt) |receipt| {
                 // Logical cancellation does not retire a physical replica:
                 // every historical placement still needs its unlink ACK.
                 // Public visibility, in contrast, requires an enrolled live
                 // root with the exact current placement generation.
-                if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
+                if (native_publication) {
+                    try self.requireHiddenFkReceiptTxn(a, txn, group_id, previous, receipt);
+                } else if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
                     try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
                 } else if (hybrid_child) return error.InitialChildRootReceiptChanged;
             }
-            // A competing proposer may already have committed this revision.
-            // This check precedes all writes; committed Raft replay can skip
-            // only that stale command while preserving all other validation.
-            if (command.expected_revision != previous.revision)
-                return error.StaleInitialFkCreateCommand;
             if (command.parent_receipt) |receipt| try self.requireNativeFkPlanReceiptTxn(txn, group_id, previous.plan, receipt);
             publication = if (command.action == .partition_reconcile) reconcile: {
                 const lookup = previous.partition_journal orelse return error.GenerationPublicationChanged;
@@ -31248,6 +31354,10 @@ pub const ApplyStore = struct {
             } else try previous.apply(a, command);
             if (hybrid_child and !try self.initialChildMldsa87RequiredTxn(txn, group_id)) {
                 try txn.put(try initial_child_floor.key(&key_buf, group_id), initial_child_floor.marker);
+            }
+            if (previous.native_initialized != null and (publication.phase == .published or publication.phase == .canceled)) {
+                try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").removeInitial(txn, group_id, previous);
+                publication.native_initialized = null;
             }
             if (command.action == .seal_support or publication.phase == .canceled) {
                 // The support-seal changes the immutable plan digest before
@@ -31283,6 +31393,7 @@ pub const ApplyStore = struct {
                 const overlay = try creationSequenceOverlay(a, sealed_counters);
                 var prepared_child = (try self.prepareTableRecordWithSequenceOverlayTxnMode(txn, group_id, try tableKeyForGroup(&table_key_buf, group_id, publication.plan.child.table_id), publication.plan.child, true, overlay)) orelse return error.GenerationPublicationChanged;
                 defer prepared_child.deinit(self.alloc);
+                if (transfer) |binding| prepared_child.native_initialized = binding;
                 if (sealed_counters) |counters| {
                     var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group_id);
                     for (counters.sequences) |item| {
@@ -44302,7 +44413,7 @@ pub const ApplyStore = struct {
             .apply_scope_retirement => metadataSnapshotProjectionBit(.system_catalog) |
                 metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) |
                 metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.catalog_revision),
-            .apply_sql_relation_boot => metadataSnapshotProjectionBit(.system_catalog),
+            .apply_sql_relation_boot => metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.fk_initial_create),
             .apply_table_retirement => metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.fk_generation_table_lock) |
                 metadataSnapshotProjectionBit(.sql_sequence_counters) | metadataSnapshotProjectionBit(.sql_column_identities) |
                 metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations) |
@@ -72632,6 +72743,7 @@ fn validateRelationSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []
         }
     }
     var expected = managed_count;
+    var initial_records: usize = 0;
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (try system_catalog_storage.tableIdFromRecordKey(row.key, group_id)) |id| {
@@ -72645,10 +72757,10 @@ fn validateRelationSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []
         const count = if (std.mem.startsWith(u8, row.key, prefix)) blk: {
             const id = (try ApplyStore.capturedRelationTableId(row.key, group_id)) orelse return error.InvalidMetadataSnapshot;
             break :blk try verifyRelationWriterTableCut(alloc, &reader, group_id, id, &restores, &restored, &registry);
-        } else if (try ApplyStore.relationInitialWorkTableId(row.key, group_id)) |id|
-            try verifyRelationInitialCut(alloc, &reader, group_id, id, &registry)
-        else
-            continue;
+        } else if (try ApplyStore.relationInitialWorkTableId(row.key, group_id)) |id| blk: {
+            initial_records += try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").initialIndexRecords(alloc, &reader, group_id, id);
+            break :blk try verifyRelationInitialCut(alloc, &reader, group_id, id, &registry);
+        } else continue;
         expected = std.math.add(usize, expected, count) catch return error.InvalidMetadataSnapshot;
     }
     expected = std.math.add(usize, expected, try verifyRelationRestoreRemainder(alloc, &reader, group_id, &restores, &restored, cancelled, &registry)) catch return error.InvalidMetadataSnapshot;
@@ -72659,7 +72771,7 @@ fn validateRelationSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []
         if (!try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").indexedRecord(group_id, row.key, row.value)) return error.InvalidMetadataSnapshot;
         hidden_records += 1;
     };
-    if (hidden_records != restores.nativeIndexRecords()) return error.InvalidMetadataSnapshot;
+    if (hidden_records != restores.nativeIndexRecords() + initial_records) return error.InvalidMetadataSnapshot;
     if (expected != received) return error.InvalidMetadataSnapshot;
 }
 
@@ -72923,6 +73035,7 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
             expected = std.math.add(usize, expected, try verifyRelationRestoreTarget(alloc, txn, group_id, proof.plan_id, proof.target, &restored, &registry)) catch return error.InvalidCatalogRecord;
         } else expected = std.math.add(usize, expected, try verifyRelationTableCut(scratch.allocator(), txn, group_id, id, &registry)) catch return error.InvalidCatalogRecord;
     }
+    var initial_records: usize = 0;
     const initial = try fk_generation_publication.initialWorkPrefixForGroup(&buf, group_id);
     entry = try cursor.seekAtOrAfter(initial);
     while (entry) |row| : (entry = try cursor.next()) {
@@ -72932,6 +73045,7 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
         defer scratch.deinit();
         // A hidden work row may never double-count a public table. Its exact
         // reservation pointers and absence of public identity are dependencies.
+        initial_records += try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").initialIndexRecords(scratch.allocator(), txn, group_id, id);
         expected = std.math.add(usize, expected, try verifyRelationInitialCut(scratch.allocator(), txn, group_id, id, &registry)) catch return error.InvalidCatalogRecord;
     }
     const managed = try managed_birth.prefix(&buf, group_id);
@@ -72992,7 +73106,7 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
         if (!try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").indexedRecord(group_id, row.key, row.value)) return error.InvalidCatalogRecord;
         hidden_records += 1;
     }
-    if (hidden_records != restores.nativeIndexRecords()) return error.InvalidCatalogRecord;
+    if (hidden_records != restores.nativeIndexRecords() + initial_records) return error.InvalidCatalogRecord;
     if (expected != received) return error.InvalidCatalogRecord;
 }
 

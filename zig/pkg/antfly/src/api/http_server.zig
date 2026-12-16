@@ -7869,6 +7869,7 @@ pub const ApiHttpServer = struct {
             },
             .child => |child| {
                 const request: control.InitialChildRequest = .{
+                    .native_owner = value.native_owner,
                     .plan_id = value.plan_id,
                     .child_table_id = value.child_table_id,
                     .child_table_name = value.child_table_name,
@@ -7876,7 +7877,10 @@ pub const ApiHttpServer = struct {
                     .action = child.action,
                     .request_mldsa87 = child.action != .cancel and (value.request_mldsa87 or self.cfg.require_initial_child_mldsa87),
                 };
-                const receipt = try self.executeFkInitialChild(alloc, value.child_table_name, child.group_id, request, context);
+                const receipt = self.executeFkInitialChild(alloc, value.child_table_name, child.group_id, request, context) catch |err| {
+                    if (builtin.mode == .debug) std.log.debug("initial FK child deferred action={s} err={s}", .{ @tagName(child.action), @errorName(err) });
+                    return err;
+                };
                 try receipt.validate(request);
                 command.action = switch (child.action) {
                     .provision => .child_provisioned,
@@ -7894,7 +7898,7 @@ pub const ApiHttpServer = struct {
                     .child_table_name = value.child_table_name,
                     .action = parent.action,
                 };
-                const receipt = try self.executeFkGenerationParent(alloc, parent.table_name, parent.group_id, request, context);
+                const receipt = try self.routeFkGenerationParent(alloc, parent.table_name, parent.group_id, request, value.native_owner, context);
                 try receipt.validate(request);
                 command.action = switch (parent.action) {
                     .stage => .parent_staged,
@@ -7912,7 +7916,7 @@ pub const ApiHttpServer = struct {
         }
         if (builtin.is_test and fault == .before_metadata_mutate) return error.InjectedPublicationReplyLoss;
         submitting = true;
-        _ = try self.source.systemCatalog(alloc, context, .{ .fk_initial_create_mutate = command });
+        _ = try self.source.systemCatalog(alloc, context, .{ .fk_initial_create_mutate = &command });
         if (builtin.is_test and fault == .after_metadata_mutate) return error.InjectedPublicationReplyLoss;
     }
 
@@ -27544,10 +27548,12 @@ pub const ApiHttpServer = struct {
 
     // Placement selects delivery only. Each receiving owner independently
     // fetches the sealed decision before executing a physical operation.
-    fn capturedNativeFkDelivery(self: *ApiHttpServer, alloc: std.mem.Allocator, captured: @import("table_retirement_preparation.zig").Selection, has_local_port: bool, context: api_operation.RequestContext) !table_router.GroupRoute {
-        const descriptor = captured.table.sql_persistence orelse return error.InvalidSqlRelationPersistence;
+    const NativeFkOwner = @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor;
+
+    fn capturedNativeFkDelivery(self: *ApiHttpServer, alloc: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: NativeFkOwner, has_local_port: bool, context: api_operation.RequestContext) !table_router.GroupRoute {
+        if (!context.setting_admin or !context.fk_generation_publication_authority) return error.Forbidden;
         try descriptor.validate();
-        if (has_local_port and try @import("group_work_ownership.zig").mayCoordinate(self.cfg.relational_maintenance_leadership, alloc, captured.table.table_id, captured.range.group_id, descriptor, .retirement, context)) return .local;
+        if (has_local_port and try @import("group_work_ownership.zig").mayCoordinate(self.cfg.relational_maintenance_leadership, alloc, table_id, group_id, descriptor, .retirement, context)) return .local;
         // Native groups have no Raft placement. Select the exact data store;
         // another store or a metadata endpoint on this node is not a fallback.
         const uri = (try self.source.nativeOwnerDataUri(alloc, descriptor.owner_node_id, descriptor.owner_store_id, context)) orelse return error.SqlRelationOwnerUnavailable;
@@ -27572,7 +27578,7 @@ pub const ApiHttpServer = struct {
             return (self.cfg.fk_generation_parent orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context);
         }
         const descriptor = captured.table.sql_persistence orelse return self.executeFkGenerationParent(alloc, captured.table.name, captured.range.group_id, request, context);
-        var delivery = try self.capturedNativeFkDelivery(alloc, captured, self.cfg.fk_generation_parent != null, context);
+        var delivery = try self.capturedNativeFkDelivery(alloc, captured.table.table_id, captured.range.group_id, descriptor, self.cfg.fk_generation_parent != null, context);
         defer delivery.deinit(alloc);
         const receipt = switch (delivery) {
             .local => try (self.cfg.fk_generation_parent orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context),
@@ -27605,7 +27611,7 @@ pub const ApiHttpServer = struct {
             return (self.cfg.fk_generation_source orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context);
         }
         const descriptor = captured.table.sql_persistence orelse return self.executeFkGenerationSource(alloc, captured.table.name, captured.range.group_id, request, context);
-        var delivery = try self.capturedNativeFkDelivery(alloc, captured, self.cfg.fk_generation_source != null, context);
+        var delivery = try self.capturedNativeFkDelivery(alloc, captured.table.table_id, captured.range.group_id, descriptor, self.cfg.fk_generation_source != null, context);
         defer delivery.deinit(alloc);
         const receipt = switch (delivery) {
             .local => try (self.cfg.fk_generation_source orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context),
@@ -27620,13 +27626,20 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn executeFkGenerationParent(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("relational_fk_generation_publication.zig").Request, context: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").Receipt {
+        return self.routeFkGenerationParent(alloc, table_name, group_id, request, null, context);
+    }
+
+    fn routeFkGenerationParent(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("relational_fk_generation_publication.zig").Request, native_owner: ?NativeFkOwner, context: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").Receipt {
         try context.ensureActive();
         try request.validate(group_id);
         if (self.cfg.deployment_mode == .standalone)
             return (self.cfg.fk_generation_parent orelse return error.UnsupportedOperation).execute(alloc, table_name, group_id, request, context);
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
+        var route = if (native_owner) |descriptor|
+            try self.capturedNativeFkDelivery(alloc, request.parent_table_id, group_id, descriptor, self.cfg.fk_generation_parent != null, context)
+        else
+            (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
         defer route.deinit(alloc);
         switch (route) {
             .local => return (self.cfg.fk_generation_parent orelse return error.GenerationAdmissionPending).execute(alloc, table_name, group_id, request, context),
@@ -27660,6 +27673,7 @@ pub const ApiHttpServer = struct {
     pub fn executeFkInitialChild(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("relational_fk_generation_publication.zig").InitialChildRequest, context: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").InitialChildReceipt {
         try context.ensureActive();
         try request.validate(group_id);
+        if (!std.mem.eql(u8, request.child_table_name, table_name)) return error.InvalidGenerationPublication;
         // A standalone initial child is not publicly routable until the
         // release receipt and metadata CAS complete. Route only to this
         // process's private owner port; it re-reads the durable decision and
@@ -27668,7 +27682,10 @@ pub const ApiHttpServer = struct {
             return (self.cfg.fk_initial_child orelse return error.GenerationAdmissionPending).execute(alloc, table_name, group_id, request, context);
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
+        var route = if (request.native_owner) |descriptor|
+            try self.capturedNativeFkDelivery(alloc, request.child_table_id, group_id, descriptor, self.cfg.fk_initial_child != null, context)
+        else
+            (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
         defer route.deinit(alloc);
         switch (route) {
             .local => return (self.cfg.fk_initial_child orelse return error.GenerationAdmissionPending).execute(alloc, table_name, group_id, request, context),
@@ -73560,6 +73577,7 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
     };
     const source_request: fk.SourceRequest = .{ .plan_id = @splat(1), .child_table_id = 7, .child_table_name = "rows", .child_group_id = 72, .action = .fence };
     const parent_request: fk.Request = .{ .plan_id = @splat(1), .parent_table_id = 7, .parent_group_id = 72, .child_table_id = 17, .child_table_name = "child", .action = .stage };
+    const child_request: fk.InitialChildRequest = .{ .plan_id = @splat(1), .child_table_id = 7, .child_table_name = "rows", .child_group_id = 72, .action = .provision, .native_owner = descriptor };
     const Fixture = struct {
         stores: [3]metadata_table_manager.StoreRecord = .{
             .{ .store_id = 1, .node_id = 9, .role = "metadata", .api_url = "http://metadata" },
@@ -73626,6 +73644,15 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
             // Selection proof only; no fabricated physical receipt.
             return error.TestCapturedLocalDelivery;
         }
+        fn child(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, group: u64, request: fk.InitialChildRequest, context: api_operation.RequestContext) !fk.InitialChildReceipt {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.local_calls += 1;
+            try std.testing.expectEqualStrings("rows", table);
+            try std.testing.expectEqual(@as(u64, 72), group);
+            try std.testing.expectEqualDeep(child_request, request);
+            try std.testing.expect(context.sql_relation_owner == null);
+            return error.TestCapturedLocalDelivery;
+        }
         fn parent(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, group: u64, request: fk.Request, context: api_operation.RequestContext) !fk.Receipt {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.local_calls += 1;
@@ -73645,6 +73672,10 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
                 var parsed = try std.json.parseFromSlice(fk.SourceRequest, alloc, request.body, .{});
                 defer parsed.deinit();
                 try std.testing.expectEqualDeep(source_request, parsed.value);
+            } else if (std.mem.endsWith(u8, request.uri, routes.Routes.fk_initial_child_suffix)) {
+                var parsed = try std.json.parseFromSlice(fk.InitialChildRequest, alloc, request.body, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqualDeep(child_request, parsed.value);
             } else {
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.fk_generation_parent_suffix));
                 var parsed = try std.json.parseFromSlice(fk.Request, alloc, request.body, .{});
@@ -73699,11 +73730,30 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
     try std.testing.expectEqual(@as(usize, 3), fixture.http_calls);
     try std.testing.expectEqual(@as(usize, 0), fixture.raft_calls);
     try std.testing.expectEqual(fixture.snapshots, fixture.releases);
+    // Before publication the hidden child has no public routing entry.
+    server.cfg.fk_initial_child = .{ .ptr = &fixture, .execute_fn = Fixture.child };
+    try std.testing.expectError(error.TestCapturedLocalDelivery, server.executeFkInitialChild(a, "rows", 72, child_request, context));
+    server.cfg.deployment_mode = .distributed;
+    try std.testing.expectError(error.Forbidden, server.executeFkInitialChild(a, "rows", 72, child_request, .{}));
+    try std.testing.expectError(error.InvalidGenerationPublication, server.executeFkInitialChild(a, "wrong", 72, child_request, context));
+    fixture.stores[2].store_id = 12;
+    try std.testing.expectError(error.SqlRelationOwnerUnavailable, server.executeFkInitialChild(a, "rows", 72, child_request, context));
+    fixture.stores[2].store_id = 11;
+    try std.testing.expectError(error.GenerationAdmissionPending, server.executeFkInitialChild(a, "rows", 72, child_request, context));
+    try std.testing.expectError(error.GenerationAdmissionPending, server.routeFkGenerationParent(a, "rows", 72, parent_request, descriptor, context));
+    try std.testing.expectEqual(@as(usize, 5), fixture.http_calls);
+    fixture.local_owner = true;
+    try std.testing.expectError(error.TestCapturedLocalDelivery, server.executeFkInitialChild(a, "rows", 72, child_request, context));
+    try std.testing.expectError(error.TestCapturedLocalDelivery, server.routeFkGenerationParent(a, "rows", 72, parent_request, descriptor, context));
+    try std.testing.expectEqual(@as(usize, 5), fixture.local_calls);
+    try std.testing.expectEqual(@as(usize, 0), fixture.raft_calls);
     // Ordinary document/Raft delivery retains its original path.
     wrong = captured;
     wrong.table.sql_persistence = null;
-    server.cfg.deployment_mode = .distributed;
     fixture.ordinary_expected = true;
+    var replicated = child_request;
+    replicated.native_owner = null;
+    try std.testing.expectError(error.TestExpectedOrdinaryRaftRouting, server.executeFkInitialChild(a, "rows", 72, replicated, context));
     try std.testing.expectError(error.TestExpectedOrdinaryRaftRouting, server.executeCapturedFkGenerationSource(a, wrong, source_request, context));
     try std.testing.expect(fixture.raft_calls > 0);
 }

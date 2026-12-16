@@ -98,6 +98,20 @@ fn hashNativePosition(hash: *std.crypto.hash.Blake3, native: receipt_position.Na
     hash.update(&bytes);
 }
 
+fn hashNativeEvidence(hash: *std.crypto.hash.Blake3, receipt: anytype) void {
+    if (receipt.native_position) |native| {
+        hash.update("native-fk-position/v1\x00");
+        hashNativePosition(hash, native);
+        if (receipt.native_descriptor_fingerprint) |fingerprint| hash.update(&fingerprint);
+        if (receipt.native_boot) |boot| {
+            var generation: [8]u8 = undefined;
+            std.mem.writeInt(u64, &generation, boot.generation, .little);
+            hash.update(&generation);
+            hash.update(&boot.instance);
+        }
+    }
+}
+
 pub fn requireCapturedPosition(receipt: anytype, descriptor: ?persistence.Descriptor, namespace: identity.Namespace) !void {
     const stamp = try receiptPosition(receipt);
     try stamp.requireNamespace(namespace);
@@ -130,9 +144,11 @@ pub const InitialChildRequest = struct {
     child_group_id: u64,
     action: InitialChildAction,
     request_mldsa87: bool = false,
+    native_owner: ?persistence.Descriptor = null,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "request_mldsa87") and !self.request_mldsa87;
+        return (std.mem.eql(u8, field, "request_mldsa87") and !self.request_mldsa87) or
+            (std.mem.eql(u8, field, "native_owner") and self.native_owner == null);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
@@ -140,6 +156,10 @@ pub const InitialChildRequest = struct {
     }
 
     pub fn validate(self: InitialChildRequest, group_id: u64) !void {
+        if (self.native_owner) |descriptor| {
+            try descriptor.validate();
+            if (descriptor.kind != .unlogged) return error.InvalidGenerationPublication;
+        }
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.child_table_id == 0 or
             self.child_group_id == 0 or self.child_group_id != group_id or
             self.child_table_name.len == 0 or self.child_table_name.len > 256 or
@@ -164,8 +184,33 @@ pub const InitialChildReceipt = struct {
     applied_term: u64,
     applied_index: u64,
 
+    native_position: ?receipt_position.Native = null,
+    native_proof: ?NativeProof = null,
+    fk_generation_mldsa87: ?detached.EncodedSignature = null,
+    native_descriptor_fingerprint: ?[32]u8 = null,
+    native_boot: ?NativeBoot = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return (std.mem.eql(u8, field, "native_position") and self.native_position == null) or
+            (std.mem.eql(u8, field, "fk_generation_mldsa87") and self.fk_generation_mldsa87 == null) or
+            (std.mem.eql(u8, field, "native_proof") and self.native_proof == null) or
+            (std.mem.eql(u8, field, "native_descriptor_fingerprint") and self.native_descriptor_fingerprint == null) or
+            (std.mem.eql(u8, field, "native_boot") and self.native_boot == null);
+    }
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writeReceipt(self, writer);
+    }
+
+    pub fn position(self: @This()) !receipt_position.Position {
+        if (self.native_position != null and self.root_attestation != null) return error.InvalidGenerationPublication;
+        return receiptPosition(self);
+    }
+
     pub fn validate(self: InitialChildReceipt, request: InitialChildRequest) !void {
-        if (request.request_mldsa87 and (self.root_attestation == null or self.root_attestation.?.mldsa87 == null))
+        try request.validate(self.child_group_id);
+        _ = try self.position();
+        try requireCapturedPosition(self, request.native_owner, self.namespace);
+        if (request.request_mldsa87 and (if (request.native_owner != null) self.fk_generation_mldsa87 == null else self.root_attestation == null or self.root_attestation.?.mldsa87 == null))
             return error.InvalidGenerationPublication;
         if (self.root_attestation) |proof| try proof.verify(self.digest());
         if (!std.mem.eql(u8, &self.plan_id, &request.plan_id) or
@@ -175,7 +220,6 @@ pub const InitialChildReceipt = struct {
             self.namespace.table_id != request.child_table_id or
             self.namespace.shard_id == 0 or self.namespace.range_id == 0 or
             self.row_count != 0 or
-            self.applied_term == 0 or self.applied_index == 0 or
             std.mem.allEqual(u8, &self.plan_digest, 0) or
             std.mem.allEqual(u8, &self.schema_digest, 0) or
             std.mem.allEqual(u8, &self.public_schema_json_digest, 0) or
@@ -198,6 +242,7 @@ pub const InitialChildReceipt = struct {
         hash.update(&self.schema_digest);
         hash.update(&self.public_schema_json_digest);
         hash.update(&self.catalog_digest);
+        hashNativeEvidence(&hash, self);
         var result: integrity.Digest = undefined;
         hash.final(&result);
         return result;
@@ -301,17 +346,7 @@ pub const SourceReceipt = struct {
         hash.update(&self.after_catalog_digest);
         if (self.document_source) hash.update("document-retirement-source/v1");
         if (self.reference_coverage_ready) hash.update("reference-coverage-ready/v1");
-        if (self.native_position) |native| {
-            hash.update("native-fk-position/v1\x00");
-            hashNativePosition(&hash, native);
-            if (self.native_descriptor_fingerprint) |fingerprint| hash.update(&fingerprint);
-            if (self.native_boot) |boot| {
-                var generation: [8]u8 = undefined;
-                std.mem.writeInt(u64, &generation, boot.generation, .little);
-                hash.update(&generation);
-                hash.update(&boot.instance);
-            }
-        }
+        hashNativeEvidence(&hash, self);
         var result: integrity.Digest = undefined;
         hash.final(&result);
         return result;
@@ -393,17 +428,7 @@ pub const Receipt = struct {
         hash.update(&self.transitions_digest);
         hash.update(&self.decision_digest);
         if (self.reference_coverage_ready) hash.update("reference-coverage-ready/v1");
-        if (self.native_position) |native| {
-            hash.update("native-fk-position/v1\x00");
-            hashNativePosition(&hash, native);
-            if (self.native_descriptor_fingerprint) |fingerprint| hash.update(&fingerprint);
-            if (self.native_boot) |boot| {
-                var generation: [8]u8 = undefined;
-                std.mem.writeInt(u64, &generation, boot.generation, .little);
-                hash.update(&generation);
-                hash.update(&boot.instance);
-            }
-        }
+        hashNativeEvidence(&hash, self);
         var result: integrity.Digest = undefined;
         hash.final(&result);
         return result;
@@ -621,6 +646,41 @@ test "SQL relation lifetime FK receipts bind actual native position descriptor a
     try std.testing.expectError(error.InvalidGenerationPublication, countersignNative(&hybrid, &pq));
     pq.root_incarnation -= 1;
     try countersignNative(&hybrid, &pq);
+    const initial_request: InitialChildRequest = .{ .child_table_id = 7, .child_group_id = 17, .child_table_name = "native", .plan_id = request.plan_id, .action = .provision, .request_mldsa87 = true, .native_owner = native };
+    var child: InitialChildReceipt = .{
+        .plan_id = request.plan_id,
+        .child_table_id = 7,
+        .child_group_id = 17,
+        .action = .provision,
+        .namespace = receipt.native_position.?.namespace,
+        .plan_digest = receipt.plan_digest,
+        .schema_version = 1,
+        .schema_digest = @splat(6),
+        .public_schema_json_digest = @splat(7),
+        .catalog_digest = @splat(8),
+        .row_count = 0,
+        .applied_term = 0,
+        .applied_index = 0,
+        .native_position = receipt.native_position,
+        .native_descriptor_fingerprint = receipt.native_descriptor_fingerprint,
+        .native_boot = receipt.native_boot,
+    };
+    child.native_proof = try template.sign(root, child.digest());
+    try std.testing.expectError(error.InvalidGenerationPublication, child.validate(initial_request));
+    try countersignNative(&child, &pq);
+    const child_bytes = try std.json.Stringify.valueAlloc(a, child, .{});
+    defer a.free(child_bytes);
+    var decoded_child = try std.json.parseFromSlice(InitialChildReceipt, a, child_bytes, .{});
+    defer decoded_child.deinit();
+    try decoded_child.value.validate(initial_request);
+    try verifyNativePq(decoded_child.value, &public);
+    var wrong = initial_request;
+    wrong.native_owner.?.data_generation += 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, child.validate(wrong));
+    wrong.native_owner = null;
+    try std.testing.expectError(error.InvalidGenerationPublication, child.validate(wrong));
+    child.native_boot.?.generation += 1;
+    if (child.validate(initial_request)) |_| return error.ExpectedInvalidReceipt else |_| {}
     try std.testing.expectEqual(receipt.digest(), hybrid.digest());
     try std.testing.expectError(error.InvalidGenerationPublication, verifyNativePq(hybrid, null));
     const wire = try std.json.Stringify.valueAlloc(a, hybrid, .{});

@@ -9752,7 +9752,7 @@ pub const DB = struct {
         });
     }
 
-    /// A hidden initial child in native standalone has no data-Raft log. The
+    /// A native hidden initial child has no data-Raft log. The
     /// metadata decision names one immutable plan and owner, while the
     /// hidden Record commits the operation receipt with the schema/phase.
     /// Keep this distinct from the generic Raft path: native source roots
@@ -9814,15 +9814,21 @@ pub const DB = struct {
             },
             else => unreachable,
         }
-        var authority = try self.core.store.beginReadTxn();
-        defer authority.abort();
-        _ = try @import("../source_authority.zig").require(&authority, .native, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
-        return self.batchInternal(req, null, .{
-            .validate_range_ownership = false,
-            .wait_for_sync_level = false,
-            .bypass_replication_write_gate = true,
-            .native_initial_child_entry = receipt,
-        });
+        {
+            var authority = try self.core.store.beginReadTxn();
+            defer authority.abort();
+            _ = try @import("../source_authority.zig").require(&authority, .native, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
+            try self.batchInternal(req, null, .{
+                .validate_range_ownership = false,
+                .wait_for_sync_level = false,
+                .bypass_replication_write_gate = true,
+                .native_initial_child_entry = receipt,
+            });
+        }
+        if (self.sql_persistence) |lifetime| {
+            if (lifetime.kind == .unlogged)
+                try @import("relational/integrity/initial_child_publication.zig").persistUnloggedReceipt(self.core.store);
+        }
     }
 
     /// A native owner has no Raft log. Metadata still authorizes the exact

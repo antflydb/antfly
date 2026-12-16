@@ -82,8 +82,12 @@ def _sql(server, statement, *, api_url=None):
             and not result.get("ddl_receipt")
             and not result.get("mutation_outcome")
             and result.get("message", "").startswith(
-                "The relation catalog publication is not ready to authorize "
-                "this DDL. No schema change was admitted."
+                (
+                    "The relation catalog publication is not ready to authorize "
+                    "this DDL. No schema change was admitted.",
+                    "The metadata cluster is not yet ready for coordinated catalog "
+                    "publication. No schema change was admitted.",
+                )
             )
         )
         if (
@@ -265,8 +269,8 @@ def _boot_observation(metadata_url, table_id=None, *, node=2):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
-def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(populated):
+@pytest.mark.parametrize("creation", ["empty", "populated", "inline"])
+def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(creation):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
     try:
@@ -315,19 +319,27 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(populated):
 
         # Observe the physical generation separately from the asynchronous
         # catalog migration. An owner receipt alone cannot certify both.
-        _sql(
-            server,
-            "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, parent_id BIGINT)",
-        )
-        expected = [["7"]] if populated else []
-        if populated:
-            inserted = _sql(server, "INSERT INTO raft_child VALUES (1, 7)")
-            assert inserted["rows_affected"] == 1
-        added = _sql(
-            server,
-            "ALTER TABLE raft_child ADD CONSTRAINT fk_raft_parent "
-            "FOREIGN KEY (parent_id) REFERENCES raft_image(id)",
-        )
+        expected = [["7"]] if creation == "populated" else []
+        if creation == "inline":
+            added = _sql(
+                server,
+                "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, "
+                "parent_id BIGINT, CONSTRAINT fk_raft_parent FOREIGN KEY (parent_id) "
+                "REFERENCES raft_image(id))",
+            )
+        else:
+            _sql(
+                server,
+                "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, parent_id BIGINT)",
+            )
+            if creation == "populated":
+                inserted = _sql(server, "INSERT INTO raft_child VALUES (1, 7)")
+                assert inserted["rows_affected"] == 1
+            added = _sql(
+                server,
+                "ALTER TABLE raft_child ADD CONSTRAINT fk_raft_parent "
+                "FOREIGN KEY (parent_id) REFERENCES raft_image(id)",
+            )
 
         def published():
             response = requests.get(
@@ -335,9 +347,12 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(populated):
                 auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
                 timeout=5,
             )
-            return response.ok and "fk_raft_parent" in response.text
+            if response.ok and "fk_raft_parent" in response.text:
+                return int(response.json()["table_id"])
+            return None
 
-        assert wait_until(published, timeout_s=30), (added, server.debug_logs())
+        child_id = wait_until(published, timeout_s=30)
+        assert child_id, (added, server.debug_logs())
 
         def fully_enforced():
             response = requests.get(
@@ -357,6 +372,15 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(populated):
 
         assert wait_until(fully_enforced, timeout_s=30), server.debug_logs()
         assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == expected
+
+        child_before = _boot_observation(server.metadata_admin_url, child_id)[
+            "initialized"
+        ]
+        assert child_before["kind"] == "initialized" and child_before["version"] == 2
+        assert child_before["boot_generation"] == first["generation"]
+        if creation == "inline":
+            assert child_before["creation_scope"]["plan_id"]
+            assert child_before["creation_scope"]["plan_digest"]
 
         # Observe the signed clean drain on the still-running metadata process.
         server.data_proc.send_signal(signal.SIGTERM)
@@ -379,6 +403,16 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(populated):
         adopted = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
         assert adopted["kind"] == "adopted" and adopted["version"] == 2
         assert adopted["boot_generation"] == second["generation"]
+        child_after = _boot_observation(server.metadata_admin_url, child_id)[
+            "initialized"
+        ]
+        assert child_after["kind"] == "adopted" and child_after["version"] == 2
+        assert child_after["boot_generation"] == second["generation"]
+        assert (
+            child_after["binding"]["physical_root_incarnation"]
+            == child_before["binding"]["physical_root_incarnation"]
+        )
+        assert child_after.get("creation_scope") == child_before.get("creation_scope")
         assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == expected
         assert wait_until(fully_enforced, timeout_s=30), server.debug_logs()
         assert _sql(server, "SELECT id FROM raft_retire")["rows"] == [["9"]]

@@ -551,7 +551,9 @@ pub const fk_generation_pq_version: u16 = 343;
 pub const native_fk_finalization_version: u16 = 344;
 // Registry-owned relational activation pages may include native participants.
 pub const relational_activation_commit_version: u16 = 345;
-pub const current_version: u16 = relational_activation_commit_version;
+/// Boot-bound SQL images for hidden unlogged FK creation.
+pub const native_initial_child_version: u16 = 346;
+pub const current_version: u16 = native_initial_child_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

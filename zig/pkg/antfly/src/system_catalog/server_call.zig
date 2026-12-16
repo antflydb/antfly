@@ -244,7 +244,10 @@ pub const Call = union(enum) {
     constraint_name_check: domain.ConstraintNameCheck,
     fk_initial_child_decision: @import("../metadata/fk_generation_publication.zig").InitialChildDecisionRequest,
     fk_initial_create_begin: @import("../metadata/fk_generation_publication.zig").InitialCreatePlan,
-    fk_initial_create_mutate: @import("../metadata/fk_generation_publication.zig").InitialCommand,
+    // Both proof slots can hold a full ML-DSA signature. Borrow the
+    // immutable command for synchronous dispatch so unrelated requests
+    // never copy those buffers through every catalog stack frame.
+    fk_initial_create_mutate: *const @import("../metadata/fk_generation_publication.zig").InitialCommand,
     fk_initial_create_status: u64,
     fk_generation_table_locked: u64,
     fk_initial_create_work: u64,
@@ -1193,4 +1196,24 @@ test "store report basis observation requires body bound administrative read aut
     var decoded = try std.json.parseFromSlice(Call, a, bytes, .{});
     defer decoded.deinit();
     try std.testing.expectEqual(@as(u64, 17), decoded.value.store_report_basis);
+}
+
+test "SQL relation lifetime initial child proof buffers stay out of ordinary catalog calls" {
+    const a = std.testing.allocator;
+    const Initial = @import("../metadata/fk_generation_publication.zig").InitialCommand;
+    const command: Initial = .{
+        .plan_id = @splat(1),
+        .child_table_id = 7,
+        .action = .cancel,
+        .expected_revision = 2,
+    };
+    try std.testing.expectEqual(@sizeOf(*const Initial), @sizeOf(@FieldType(Call, "fk_initial_create_mutate")));
+    const old = try std.json.Stringify.valueAlloc(a, .{ .fk_initial_create_mutate = command }, .{});
+    defer a.free(old);
+    var parsed = try std.json.parseFromSlice(Call, a, old, .{});
+    defer parsed.deinit();
+    try parsed.value.fk_initial_create_mutate.validateShape();
+    const current = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(current);
+    try std.testing.expectEqualStrings(old, current);
 }

@@ -564,7 +564,9 @@ pub const native_generation_restore_mldsa87_version: u16 = 4;
 pub const native_sql_binding_pq_version: u16 = 5;
 /// Native owners countersign FK generation and source retirement receipts.
 pub const native_fk_generation_pq_version: u16 = 6;
-pub const native_generation_restore_protocol_version = native_fk_generation_pq_version;
+/// Hidden unlogged FK children use boot-pinned initialization and recovery.
+pub const native_initial_child_protocol_version: u16 = 7;
+pub const native_generation_restore_protocol_version = native_initial_child_protocol_version;
 /// Published HBC image restoration still requires only its original decoder.
 pub const native_generation_restore_base_protocol_version: u16 = 1;
 

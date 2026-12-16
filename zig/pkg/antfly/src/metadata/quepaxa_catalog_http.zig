@@ -1124,7 +1124,7 @@ fn AdapterFor(comptime Group: type) type {
                 }),
                 .fk_initial_create_mutate => |command| {
                     if (command.action == .begin) return error.UnsupportedOperation;
-                    return mutateFkInitialCreate(&session, a, request, command);
+                    return mutateFkInitialCreate(&session, a, request, command.*);
                 },
                 .fk_generation_publication_begin => |plan| {
                     if (!request.fk_generation_publication_authority) return error.Forbidden;

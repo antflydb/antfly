@@ -2848,6 +2848,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!no_ack_observed.registration_current or no_ack_observed.record == null or
             no_ack_observed.record.?.generation != boot.generation or
             !std.mem.eql(u8, &no_ack_observed.record.?.instance, &boot.instance)) return error.SqlRelationOwnerChanged;
+        if (descriptor.initial_child_bootstrap_json.len != 0) {
+            // Only a live uninitialized reservation may create this image.
+            // A missing or superseded private job must never authorize a
+            // fresh root even when this process still owns the SQL boot.
+            const expected = try initialChildCreationScope(alloc, descriptor);
+            if (!std.meta.eql(expected, creation_scope orelse return error.SqlRelationOwnerChanged)) return error.SqlRelationOwnerChanged;
+            if (no_ack_observed.uninitialized == null or no_ack_observed.initialized != null) return error.SqlRelationRecoveryIncomplete;
+        }
         if (no_ack_observed.uninitialized) |permit| {
             const p = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
             try permit.validateFor(p);
@@ -7491,6 +7499,37 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// A not-yet-published child has no catalog route. Only the exact hidden
     /// descriptor admitted by metadata may read its private control record;
     /// ordinary group reads must continue through the public route fence.
+    const InitialChildControl = struct {
+        lease: Lease,
+        proof: ?NativeGroupProof,
+    };
+
+    // Never dispatch through the generic prepared-owner port. A resident
+    // hidden native handle still needs a fresh boot and physical pin check.
+    fn acquireInitialChildControl(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, expected: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, controls: ReadControls) !InitialChildControl {
+        try expected.validate();
+        var lease = try self.acquirePreparedOwnerMode(group_id, table_name, true);
+        errdefer lease.deinit();
+        if (lease.entry.initial_child_bootstrap_json.len == 0 or
+            lease.entry.identity.table_id != expected.namespace.table_id or
+            lease.entry.identity.shard_id != expected.namespace.shard_id or
+            lease.entry.identity.range_id != expected.namespace.range_id)
+            return error.InitialChildPublicationChanged;
+        var stored = std.json.parseFromSlice(@TypeOf(expected), alloc, lease.entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
+        defer stored.deinit();
+        if (!stored.value.eql(expected)) return error.InitialChildPublicationChanged;
+        const native = lease.entry.sql_persistence orelse return .{ .lease = lease, .proof = null };
+        const descriptor: descriptor_contract.Descriptor = .{
+            .lsm_root_generation = lease.entry.generation,
+            .identity = lease.entry.identity,
+            .sql_persistence = native,
+            .initial_child_bootstrap_json = lease.entry.initial_child_bootstrap_json,
+        };
+        const proof = try self.nativeProofForDescriptor(descriptor, controls);
+        try requireInitializedLeasePin(alloc, &lease, descriptor, proof.initialized);
+        return .{ .lease = lease, .proof = proof };
+    }
+
     pub fn lookupInitialChildPrivate(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -7504,16 +7543,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             !std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"initial_child_publication\"}"))
             return error.InvalidInitialChildPublication;
         try self.prepareLookupRead(group_id, "", opts, .stale);
-        var lease = try self.acquirePreparedOwner(group_id, table_name);
-        defer lease.deinit();
-        if (lease.entry.initial_child_bootstrap_json.len == 0 or
-            lease.entry.identity.table_id != expected.namespace.table_id or
-            lease.entry.identity.shard_id != expected.namespace.shard_id or
-            lease.entry.identity.range_id != expected.namespace.range_id)
-            return error.InitialChildPublicationChanged;
-        var stored = std.json.parseFromSlice(@TypeOf(expected), alloc, lease.entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
-        defer stored.deinit();
-        if (!stored.value.eql(expected)) return error.InitialChildPublicationChanged;
+        var owner = try self.acquireInitialChildControl(alloc, group_id, table_name, expected, .{});
+        defer owner.lease.deinit();
+        const lease = &owner.lease;
         const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, "", opts);
         defer alloc.free(request_json);
         var response = lease.owner().lookupJson(table_name, request_json) catch |err| switch (err) {
@@ -9810,6 +9842,61 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer response.deinit();
     }
 
+    /// Re-read the durable operation slot while holding the same pinned
+    /// image used to attest it. The operation ordinal is a native sequence,
+    /// never a Raft position.
+    pub fn attestNativeInitialChildReceipt(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        expected: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap,
+        input: @import("relational_fk_generation_publication.zig").InitialChildReceipt,
+        root: @import("antfly_local_sources").storage_db_root_signing_identity.State,
+        context: request_operation.RequestContext,
+    ) !@TypeOf(input) {
+        const contract = @import("relational_fk_generation_publication.zig");
+        const hidden = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
+        try context.ensureActive();
+        const normalized = try platformDeadlineContext(context);
+        var owner = try self.acquireInitialChildControl(alloc, group_id, table_name, expected, .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
+        defer owner.lease.deinit();
+        const proof = owner.proof orelse return error.SqlRelationOwnerChanged;
+        const descriptor = owner.lease.entry.sql_persistence orelse return error.SqlRelationOwnerChanged;
+        const encoded = try table_reads.encodeStorageKernelLookupRequest(alloc, "", .{ .relational_topology_json = "{\"mode\":\"initial_child_publication\"}" });
+        defer alloc.free(encoded);
+        var response = try owner.lease.owner().lookupJson(table_name, encoded);
+        defer response.deinit();
+        var parsed = try std.json.parseFromSlice(?hidden.Record, alloc, response.bytes(), .{});
+        defer parsed.deinit();
+        const record = parsed.value orelse return error.GenerationAdmissionPending;
+        try record.validate();
+        const sequence: u64 = switch (input.action) {
+            .provision => if (record.phase == .hidden and record.provision_term == 1 and record.provision_index == 1) 1 else return error.InitialChildPublicationChanged,
+            .release => if (record.phase == .released and record.phase_term == 1 and record.phase_index == 2) 2 else return error.InitialChildPublicationChanged,
+            .cancel => if (record.phase == .canceled and record.phase_term == 1 and record.phase_index == 3) 3 else return error.InitialChildPublicationChanged,
+        };
+        if (!expected.matches(record) or input.child_group_id != group_id or input.child_table_id != expected.namespace.table_id or
+            !input.namespace.eql(record.namespace) or !std.mem.eql(u8, &input.plan_id, &record.plan_id) or
+            !std.mem.eql(u8, &input.plan_digest, &record.plan_digest) or input.schema_version != record.schema_version or
+            !std.mem.eql(u8, &input.schema_digest, &record.schema_digest) or !std.mem.eql(u8, &input.public_schema_json_digest, &record.public_schema_json_digest) or
+            !std.mem.eql(u8, &input.catalog_digest, &record.catalog_digest) or input.row_count != record.row_count or
+            input.applied_term != 1 or input.applied_index != sequence or input.root_attestation != null or input.native_position != null or
+            input.native_boot != null or input.native_proof != null or input.native_descriptor_fingerprint != null or input.fk_generation_mldsa87 != null)
+            return error.InitialChildPublicationChanged;
+        try context.ensureActive();
+        var result = input;
+        result.applied_term = 0;
+        result.applied_index = 0;
+        result.native_position = .{ .namespace = record.namespace, .sequence = sequence };
+        result.native_descriptor_fingerprint = try descriptor.fingerprint();
+        result.native_boot = .{ .generation = proof.boot.generation, .instance = proof.boot.instance };
+        const template: contract.NativeProof = .{ .identity = proof.signing.identity, .reporter_incarnation = proof.signing.reporter_incarnation, .authority = .{ .native = proof.signing.binding_digest }, .native_pin = proof.signing.native_pin, .root_generation = try indexRootEpoch(owner.lease.entry.generation), .signature = @splat(0) };
+        result.native_proof = try template.sign(root, result.digest());
+        try contract.requireCapturedPosition(result, descriptor, expected.namespace);
+        return result;
+    }
+
     pub fn applyInitialChildNative(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -9820,16 +9907,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         operation_index: u64,
     ) !void {
         try expected.validate();
-        var lease = try self.acquirePreparedOwner(group_id, table_name);
-        defer lease.deinit();
-        if (lease.entry.initial_child_bootstrap_json.len == 0 or
-            lease.entry.identity.table_id != expected.namespace.table_id or
-            lease.entry.identity.shard_id != expected.namespace.shard_id or
-            lease.entry.identity.range_id != expected.namespace.range_id)
-            return error.InitialChildPublicationChanged;
-        var stored = std.json.parseFromSlice(@TypeOf(expected), alloc, lease.entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
-        defer stored.deinit();
-        if (!stored.value.eql(expected)) return error.InitialChildPublicationChanged;
+        var owner = try self.acquireInitialChildControl(alloc, group_id, table_name, expected, .{});
+        defer owner.lease.deinit();
+        const lease = &owner.lease;
         const encoded = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(encoded);
         var response = try lease.owner().nativeInitialChildControlJson(table_name, encoded, operation_index);
@@ -10230,6 +10310,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         return boot;
     }
 
+    fn initialChildCreationScope(alloc: std.mem.Allocator, descriptor: descriptor_contract.Descriptor) !@import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope {
+        const native = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
+        if (native.kind != .unlogged or descriptor.restore_bootstrap_json.len != 0 or descriptor.restore != null or descriptor.native_reset_source != null or
+            descriptor.schema_json.len != 0 or descriptor.indexes_json.len != 0) return error.InvalidSqlRelationPersistence;
+        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
+        defer parsed.deinit();
+        const bootstrap = parsed.value;
+        try bootstrap.validate();
+        if (bootstrap.namespace.table_id != descriptor.identity.table_id or bootstrap.namespace.shard_id != descriptor.identity.shard_id or bootstrap.namespace.range_id != descriptor.identity.range_id)
+            return error.InitialChildPublicationChanged;
+        return @import("../metadata/sql/relation_lifecycle/initial_child.zig").scopeFor(bootstrap.plan_id, bootstrap.plan_digest);
+    }
+
     fn nativeProofForDescriptor(self: *ProvisionedKernelOwnerSource, descriptor: descriptor_contract.Descriptor, controls: ReadControls) !NativeGroupProof {
         return self.nativeProofForDescriptorFromObservation(descriptor, controls, null);
     }
@@ -10247,6 +10340,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             restore_table = bootstrap.table_name;
             creation_scope = .{ .plan_id = bootstrap.scope.plan_id, .plan_digest = bootstrap.scope.plan_digest };
         }
+        if (descriptor.initial_child_bootstrap_json.len != 0)
+            creation_scope = try initialChildCreationScope(region.allocator(), descriptor);
         const published = controls.native_published_restore;
         if (published) |selected| {
             if (controls.native_initialization or controls.native_adoption != null or controls.native_uninitialized != null or controls.native_empty_host != null or controls.native_empty_admission != null or controls.native_route != null or controls.historical_raft_apply or controls.durable_catalog) return error.InvalidSqlRelationPersistence;
@@ -10306,7 +10401,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const pin = try @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.fromBinding(signed.binding);
         const signing: @import("../metadata/relational_index/publication.zig").NativeSigningView = .{ .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_pin = pin, .binding_digest = try @import("../metadata/sql/relation_lifecycle/attestation.zig").nativeAuthorityDigest(boot.identity, pin) };
         try signing.validate(boot.identity.metadata_incarnation);
-        const attempt: ?@import("../metadata/native_restore_acceptance.zig").Attempt = if (creation_scope != null) captured: {
+        const attempt: ?@import("../metadata/native_restore_acceptance.zig").Attempt = if (restore_scope != null) captured: {
             const current = observed.attempt orelse return error.SqlRelationRecoveryIncomplete;
             break :captured .{ .number = current.number, .digest = current.digest };
         } else null;
@@ -10430,7 +10525,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         errdefer lease.deinit();
         if (lease.entry.catalog_deferred and !controls.allow_deferred_catalog and !controls.historical_raft_apply)
             return error.StorageReadTemporarilyUnavailable;
-        if (descriptor.sql_persistence != null and (controls.native_published_restore != null or descriptor.restore_bootstrap_json.len != 0) and controls.native_initialized != null)
+        if (descriptor.sql_persistence != null and (controls.native_published_restore != null or descriptor.restore_bootstrap_json.len != 0 or descriptor.initial_child_bootstrap_json.len != 0) and controls.native_initialized != null)
             try requireInitializedLeasePin(self.alloc, &lease, descriptor, controls.native_initialized.?);
         try controls.check();
         return lease;
@@ -12943,12 +13038,16 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// Prepared-owner admission is shared by native and replicated callers.
     /// Contention and publication fencing yield without prescribing a Raft retry.
     fn acquirePreparedOwner(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8) !Lease {
+        return self.acquirePreparedOwnerMode(group_id, table_name, false);
+    }
+
+    fn acquirePreparedOwnerMode(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, comptime private_child: bool) !Lease {
         const generation = self.visibleRootGeneration(group_id);
         if (!self.mutex.tryLock()) return error.StorageOwnerAdmissionPending;
         defer self.mutex.unlock();
         for (self.entries.items) |entry| {
             if (entry.frozen_population_scope != null or entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
-            if (entry.sql_persistence != null) return error.SqlRelationOwnerChanged;
+            if (entry.sql_persistence != null and (!private_child or entry.initial_child_bootstrap_json.len == 0)) return error.SqlRelationOwnerChanged;
             if (entry.retired or entry.closing or entry.generation != generation or
                 !tryReserveEntryLeaseLocked(entry, .shared)) return error.StorageOwnerAdmissionPending;
             entry.resident = true;
@@ -15945,6 +16044,16 @@ test "hidden initial child descriptor requires exact private bootstrap" {
     var wrong = expected;
     wrong.plan_id = @splat(6);
     try std.testing.expectError(error.InitialChildPublicationChanged, source.loadInitialChildDescriptor(alloc, 1, "hidden", wrong));
+    var private = loaded.view();
+    private.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 2, .generation_instance = @splat(3), .data_generation = 1 };
+    const scope = try ProvisionedKernelOwnerSource.initialChildCreationScope(alloc, private);
+    try std.testing.expectEqualDeep(@import("../metadata/sql/relation_lifecycle/initial_child.zig").scopeFor(expected.plan_id, expected.plan_digest), scope);
+    try std.testing.expect(!std.mem.eql(u8, &scope.plan_digest, &expected.plan_digest));
+    private.restore_bootstrap_json = "unrelated";
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, ProvisionedKernelOwnerSource.initialChildCreationScope(alloc, private));
+    private.restore_bootstrap_json = "";
+    private.identity.range_id += 1;
+    try std.testing.expectError(error.InitialChildPublicationChanged, ProvisionedKernelOwnerSource.initialChildCreationScope(alloc, private));
 }
 
 test "committed catch-up does not reconcile an older index-only descriptor" {

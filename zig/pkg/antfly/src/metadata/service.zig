@@ -3858,7 +3858,11 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             0,
         else => 0,
     };
-    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version);
+    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresNativeInitialChild(command.apply_fk_initial_create))
+        @import("hybrid_proof.zig").Policy.native_initial_child.version()
+    else
+        0;
+    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version);
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -4863,13 +4867,17 @@ test "catalog projection schema reader facts require their decoder profile at fi
 test "FK generation proof decoder gates parent and source evidence across catalog transitions" {
     const a = std.testing.allocator;
     const required = @import("hybrid_proof.zig").Policy.fk_generation.version();
+    const child =
+        \\{"child_receipt":{"native_positi\u006fn":{},"fk_generation_mldsa87":"signature"}}
+    ;
+    try std.testing.expectEqual(metadata_topology_protocol.native_initial_child_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = child }));
     const legacy =
         \\{"parent_receipt":{"note":"fk_generation_mldsa87"}}
     ;
     try std.testing.expectEqual(metadata_topology_protocol.fk_initial_create_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = legacy }));
     try std.testing.expectEqual(metadata_topology_protocol.fk_generation_column_addition_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = legacy }));
     const parent =
-        \\{"parent_receipt":{"fk_generation_mldsa87":"signature"}}
+        \\{"child_receipt":null,"parent_receipt":{"native_position":{},"fk_generation_mldsa87":"signature"}}
     ;
     const source =
         \\{"source_receipt":{"fk_generation_mlds\u006187":"signature"}}

@@ -386,7 +386,7 @@ pub fn mountedInitialScenario(scenario: Scenario) !void {
                     .deadline_ns = platform.time.monotonicNs() +| 10 * std.time.ns_per_s,
                     .setting_admin = true,
                     .fk_generation_publication_authority = true,
-                }, .{ .fk_initial_create_mutate = .{
+                }, .{ .fk_initial_create_mutate = &.{
                     .catalog_coverage = before.catalog_coverage,
                     .plan_id = before.plan_id,
                     .child_table_id = child_id,

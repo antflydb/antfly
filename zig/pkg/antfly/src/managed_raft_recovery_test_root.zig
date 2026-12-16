@@ -16,6 +16,12 @@
 test {
     _ = @import("metadata/storage/apply_store.zig");
     _ = @import("metadata/native_restore_acceptance.zig");
+    _ = @import("metadata/sql/relation_lifecycle/initial_child.zig");
+    _ = @import("metadata/sql/relation_lifecycle/hidden_lifetimes.zig");
+    _ = @import("api/relational_fk_generation_publication.zig");
+    _ = @import("api/kernel_owner_source.zig");
+    _ = @import("system_catalog/server_call.zig");
+    _ = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
     _ = @import("metadata/sql/relation_lifecycle/target_images.zig");
     _ = @import("metadata/sql/relation_lifecycle/restore_terminal.zig");
     _ = @import("metadata/sql/relation_lifecycle/unpublished_retirement.zig");

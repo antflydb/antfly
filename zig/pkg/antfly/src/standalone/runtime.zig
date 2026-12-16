@@ -3218,7 +3218,7 @@ const LocalStandaloneMetadata = struct {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var initial_fk_retirements: ?antfly.public_api.ProvisionedTableWriteSource.PreparedReplicaRetirements = null;
         if (call == .fk_initial_create_mutate and call.fk_initial_create_mutate.action == .cancel and self.localFkPublicationSupported())
-            initial_fk_retirements = try self.prepareInitialFkCancelRetirements(alloc, call.fk_initial_create_mutate);
+            initial_fk_retirements = try self.prepareInitialFkCancelRetirements(alloc, call.fk_initial_create_mutate.*);
         // The checksummed local intent is fsynced before the metadata CAS.
         // On either a known rejection or an unknown reply, recovery consults
         // the durable publication and keeps or retires the exact physical
@@ -4154,7 +4154,7 @@ const LocalStandaloneMetadata = struct {
                             .plan = plan,
                         };
                     },
-                    .fk_initial_create_mutate => |value| value,
+                    .fk_initial_create_mutate => |value| value.*,
                     else => unreachable,
                 };
                 try command.validateShape();
@@ -15353,7 +15353,7 @@ fn exerciseStandaloneInitialExternal(cancel_before_activation: bool) !void {
         // necessarily a staged receipt. Cancel at that exact pre-activation
         // phase; waiting for a receipt lets a fast local driver publish first.
         if (cancel_before_activation and lost_parent_reply and !cancel_requested and status.value.phase == .staging_parents) {
-            const canceled = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = .{
+            const canceled = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = &.{
                 .catalog_coverage = status.value.plan.catalog_coverage,
                 .plan_id = accepted.plan_id,
                 .child_table_id = accepted.child_table_id,
@@ -15761,7 +15761,7 @@ fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, pub
             .parent, .seal_support, .partition => return error.TestUnexpectedResult,
             .publish_child => command.action = .publish_child,
         }
-        const applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = command });
+        const applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = &command });
         alloc.free(applied);
         if (receipts == 1) {
             server.deinit();
@@ -16800,7 +16800,7 @@ test "standalone canceled initial self FK retires exact private owners after res
         .child_group_id = target.group_id,
         .action = .provision,
     }, context);
-    const first_applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = .{
+    const first_applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = &.{
         .catalog_coverage = work.catalog_coverage,
         .plan_id = id,
         .child_table_id = child.table_id,
@@ -16839,7 +16839,7 @@ test "standalone canceled initial self FK retires exact private owners after res
     try std.testing.expectError(error.InitialChildPublicationChanged, server.kernel_owner_source.?.retireCanceledInitialChildOwner(target.group_id, tracked.table_name, forged));
     try std.testing.expectEqual(@as(usize, 2), server.kernel_owner_source.?.ownerCountForTest());
 
-    const cancel_applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = .{
+    const cancel_applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = &.{
         .catalog_coverage = work.catalog_coverage,
         .plan_id = id,
         .child_table_id = child.table_id,
@@ -16877,7 +16877,7 @@ test "standalone canceled initial self FK retires exact private owners after res
             .child_group_id = child_target.group_id,
             .action = .cancel,
         }, context);
-        const applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = .{
+        const applied = try LocalStandaloneMetadata.systemCatalog(&metadata, alloc, context, .{ .fk_initial_create_mutate = &.{
             .catalog_coverage = step.catalog_coverage,
             .plan_id = id,
             .child_table_id = child.table_id,

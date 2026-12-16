@@ -10501,14 +10501,30 @@ The registry records the prepared decision before commit and retains
 the participants until delivery completes. A single native table still
 uses its local atomic write.
 
-The [local Raft test](e2e/antfly/test_sql_boot_enrollment.py) added an FK
-with `ALTER TABLE` to both an empty unlogged child and one with an
-existing valid row. Both runs verified the enrolled owner hint, catalog
-and range enforcement, and child contents before and after clean
-adoption. Both dropped the child and a separate unlogged table.
-Inline `CREATE UNLOGGED TABLE ... REFERENCES` still needs qualification.
-The earlier run waited for hidden child provisioning before parent
-signing. These tests do not cover QuePaxa or a crash during activation.
+Decoder 346 and data owner capability 7 support inline foreign keys on
+a single unlogged child. Upgrade the metadata voters and learners and
+the selected data owner before creating the table. Enrollment negotiates
+the decoder and the registered owner must advertise the capability.
+Preflight rejects an unsupported owner before it reserves a name.
+
+The [private reservation](pkg/antfly/src/metadata/sql/relation_lifecycle/initial_child.zig)
+binds the plan digest, table, namespace and captured owner. Initialization
+signs the empty image. The hidden lifetime directory tracks that image
+until publication. Each control write flushes and syncs before the owner
+attests it, including a retry after a failed sync. Metadata checks the
+current boot, physical pin and enrolled verifier before accepting a native
+receipt. Publication transfers the initialized image to the public lifetime
+and removes its private directory entries in the same transaction.
+
+The [local Raft test](e2e/antfly/test_sql_boot_enrollment.py) exercised
+inline creation and adding a reference with `ALTER TABLE` on both an
+empty child and one with an existing valid row. It checks the enrolled
+owner hint, catalog and range enforcement, and child contents before and
+after clean adoption. It then drops the child and a separate unlogged
+table. The control-write tests inject flush and sync failures. A crash
+or clean restart while the child is still hidden, canceled-root cleanup,
+and QuePaxa execution remain unqualified. An unclean restart cannot
+adopt a stale private image.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

@@ -1010,6 +1010,7 @@ test "store root enrollment activates the newest supported proof policy" {
         }
     };
     const versions = [_]u16{
+        protocol.native_initial_child_version,
         protocol.fk_generation_pq_version,
         protocol.index_ack_pq_version,
         protocol.sql_binding_pq_version,
@@ -2767,7 +2768,8 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     const owner_minimum: u16 = if (command.plan) |plan| (if (plan.sql_owner != null) protocol.sql_authorization_version else 0) else 0;
     const guarded_minimum: u16 = if (command.plan) |plan| (if (plan.expected_incarnation != null) protocol.guarded_generation_admission_version else if (plan.support_schema_format != .legacy or fk_publication.hasStampedSupport(plan.parents)) protocol.guarded_publication_version else 0) else 0;
     const fence_minimum: u16 = if (command.plan != null and command.plan.?.command_fence != null) protocol.fenced_initial_create_version else 0;
-    const proof_minimum = @max(if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else @as(u16, 0), fkGenerationProofMinimum(null, command.parent_receipt));
+    const native_initial = if (command.plan) |plan| plan.retirement_scope == .hosted_store and plan.child.sql_persistence != null else if (command.child_receipt) |receipt| receipt.native_position != null else false;
+    const proof_minimum = @max(if (native_initial) ProofPolicy.native_initial_child.version() else @as(u16, 0), if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else @as(u16, 0), fkGenerationProofMinimum(null, command.parent_receipt));
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, proof_minimum);
     if (proof_minimum != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, proof_minimum);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
@@ -3460,7 +3462,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             break :blk std.json.Stringify.valueAlloc(alloc, true, .{});
         },
         .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }),
-        .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command),
+        .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command.*),
         .fk_initial_create_work => |after| projectInitialChildWork(svc, alloc, context, after),
         // A shared internal catalog read capability cannot attest to the
         // requested physical store. Leave the durable projection available to

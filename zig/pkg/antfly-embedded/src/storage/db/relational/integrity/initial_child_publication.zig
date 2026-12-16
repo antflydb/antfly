@@ -29,9 +29,9 @@ const encoded_len = 4 + 1 + 1 + 2 + 16 + 32 + 24 + 4 + 8 + 32 + 32 + 32 + 8 + 8 
 pub const Phase = enum(u8) { hidden = 1, released = 2, canceled = 3 };
 
 /// Authenticated provisioning-only first-open gate. This is deliberately not
-/// durable authority: the Raft-provisioned Record below supplies that. It
+/// durable authority: the committed Record below supplies that. It
 /// denies direct group I/O during the gap between physical owner creation and
-/// the first replicated provision/cancel entry.
+/// the first provision/cancel operation.
 pub const Bootstrap = struct {
     plan_id: [16]u8,
     plan_digest: integrity.Digest,
@@ -197,6 +197,41 @@ pub fn stageUnprovisionedCancel(txn: anytype, record: Record) !Record {
     }
     try txn.put(key, &encoded);
     return record;
+}
+
+/// UNLOGGED has no WAL to recover a buffered control commit. Execute this
+/// barrier even on exact replay, since an earlier flush or sync may have
+/// failed after making the new phase visible to a local reader.
+pub fn persistUnloggedReceipt(store: anytype) !void {
+    try store.flushBufferedWritesWithOptions(.{ .compact = false });
+    try store.sync(true);
+}
+
+test "initial child durable marker retries the complete unlogged barrier after flush and sync failures" {
+    const Store = struct {
+        flushes: usize = 0,
+        syncs: usize = 0,
+
+        fn flushBufferedWritesWithOptions(self: *@This(), options: anytype) !void {
+            try std.testing.expect(!options.compact);
+            self.flushes += 1;
+            if (self.flushes == 1) return error.FlushFailed;
+        }
+
+        fn sync(self: *@This(), force: bool) !void {
+            try std.testing.expect(force);
+            self.syncs += 1;
+            try std.testing.expectEqual(self.flushes, self.syncs + 1);
+            if (self.syncs == 1) return error.SyncFailed;
+        }
+    };
+    var store: Store = .{};
+    try std.testing.expectError(error.FlushFailed, persistUnloggedReceipt(&store));
+    try std.testing.expectEqual(@as(usize, 0), store.syncs);
+    try std.testing.expectError(error.SyncFailed, persistUnloggedReceipt(&store));
+    try persistUnloggedReceipt(&store);
+    try std.testing.expectEqual(@as(usize, 3), store.flushes);
+    try std.testing.expectEqual(@as(usize, 2), store.syncs);
 }
 
 test "initial child durable marker rejects corruption and keeps canceled owners hidden" {

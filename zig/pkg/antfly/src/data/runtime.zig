@@ -11231,6 +11231,40 @@ pub const DataServer = struct {
     }
 
     fn recoverHiddenNativeRelation(self: *DataServer, a: std.mem.Allocator, metadata_group: u64, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, candidate: @import("../metadata/sql/relation_lifecycle/recovery_work.zig").Entry, hidden: @import("../metadata/sql/relation_lifecycle/hidden_lifetimes.zig").Reference, context: antfly.public_api.operation.RequestContext) !void {
+        if (hidden.initial_child) {
+            const before = candidate.table.initialized orelse return error.SqlRelationRecoveryIncomplete;
+            if (before.boot_generation == boot.generation and std.mem.eql(u8, &before.binding.native_instance, &boot.instance)) return;
+            if (boot.phase != .recovering or boot.unclean_restart or candidate.table.descriptor.kind != .unlogged)
+                return error.SqlRelationRecoveryIncomplete;
+            var authority = context;
+            authority.fk_generation_publication_authority = true;
+            const bytes = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_status = hidden.table });
+            defer a.free(bytes);
+            var parsed = try std.json.parseFromSlice(@import("../metadata/fk_generation_publication.zig").InitialPublication, a, bytes, .{});
+            defer parsed.deinit();
+            const job = parsed.value;
+            const child = job.plan.child;
+            if (child.table_id != hidden.table or !std.meta.eql(hidden.plan, @import("../metadata/sql/relation_lifecycle/initial_child.zig").scopeFor(job.plan.id, job.plan_digest)) or
+                !std.meta.eql(job.native_initialized, candidate.table.initialized) or job.plan.child_ranges.len != 1 or
+                job.plan.child_ranges[0].group_id != hidden.group or child.sql_persistence == null or !child.sql_persistence.?.eql(candidate.table.descriptor))
+                return error.SqlRelationOwnerChanged;
+            const descriptor: @import("../storage/kernel_owner_descriptor.zig").Descriptor = .{
+                .identity = .{ .table_id = hidden.table, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id },
+                .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(hidden.group),
+                .sql_persistence = child.sql_persistence,
+                .table_storage = child.storage,
+            };
+            const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, hidden.group });
+            defer a.free(path);
+            const source = try self.ensureKernelOwnerSource();
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, metadata_group, hidden.group, child.name, path, descriptor, before, boot, root, context);
+            _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .adopted = adopted } }, root, context);
+            return;
+        }
         const staging = @import("../metadata/restore_staging.zig");
         const encoded = (try self.status_source.getRestoreStaging(a, hidden.plan.plan_id, context)) orelse return error.RestoreStagingScopeChanged;
         defer a.free(encoded);
@@ -21565,7 +21599,8 @@ pub const DataServer = struct {
         const schema = @import("antfly_local_sources").schema_mod;
         try context.ensureActive();
         try request.validate(group_id);
-        const quepaxa_host = self.quepaxa_shards;
+        const native_child = request.native_owner != null;
+        const quepaxa_host = if (native_child) null else self.quepaxa_shards;
         const quepaxa = if (quepaxa_host) |host| switch (host.route(group_id)) {
             .raft => null,
             .unavailable => return error.GenerationAdmissionPending,
@@ -21575,7 +21610,7 @@ pub const DataServer = struct {
             quepaxa_host.?.localMountGeneration(group_id) orelse return error.GenerationAdmissionPending
         else
             0;
-        const leader_term: ?u64 = if (quepaxa != null) null else blk: {
+        const leader_term: ?u64 = if (native_child or quepaxa != null) null else blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse break :blk null;
@@ -21585,7 +21620,7 @@ pub const DataServer = struct {
         };
         if (leader_term != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
-        } else if (quepaxa == null) {
+        } else if (!native_child and quepaxa == null) {
             if (request.request_mldsa87) return error.GroupLeaderUnavailable;
             if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
             if (self.api_server_cfg.deployment_mode != .standalone or
@@ -21609,6 +21644,9 @@ pub const DataServer = struct {
         } });
         const decision = try std.json.parseFromSliceLeaky(publication.InitialChildDecision, scratch, decision_bytes, .{ .allocate = .alloc_always });
         try decision.validate();
+        if (native_child or self.api_server_cfg.deployment_mode != .standalone) {
+            if (!std.meta.eql(request.native_owner, decision.child.sql_persistence)) return error.SqlRelationOwnerChanged;
+        }
         if (!std.mem.eql(u8, &decision.plan_id, &request.plan_id) or
             decision.child.table_id != request.child_table_id or
             !std.mem.eql(u8, decision.child.name, table_name) or
@@ -21660,6 +21698,27 @@ pub const DataServer = struct {
             .public_schema_json_digest = public_digest,
             .catalog_digest = catalog_digest,
         };
+        if (request.native_owner) |native| {
+            const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
+            if (registration.node_id != native.owner_node_id or registration.store_id != native.owner_store_id)
+                return error.SqlRelationOwnerChanged;
+            const scope = @import("../metadata/sql/relation_lifecycle/initial_child.zig").scopeFor(request.plan_id, decision.plan_digest);
+            const observed = try self.write_source.catalog.sqlRelationBinding(scratch, .{ .node = native.owner_node_id, .binding_table = request.child_table_id, .creation_scope = scope }, context.deadline_ns);
+            const boot = try nativeInitializationBoot(observed, false);
+            if (observed.initialized == null and request.action != .provision) return error.SqlRelationRecoveryIncomplete;
+            const descriptor: @import("../storage/kernel_owner_descriptor.zig").Descriptor = .{
+                .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(group_id),
+                .identity = .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id },
+                .initial_range = .{ .start = decision.range.start_key, .end = decision.range.end_key orelse "" },
+                .sql_persistence = native,
+                .initial_child_bootstrap_json = try std.json.Stringify.valueAlloc(scratch, private_bootstrap, .{}),
+                .table_storage = decision.child.storage,
+            };
+            const path = try std.fmt.allocPrint(scratch, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, group_id });
+            try self.initializeNativeDescriptorFromObservation(scratch, decision.metadata_group_id, boot, group_id, table_name, path, descriptor, scope, observed, context);
+            try (try self.ensureKernelOwnerSource()).primeInitialChildOwner(group_id, table_name, descriptor);
+        }
+
         const predecessor = if (quepaxa) |mounted|
             try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, null)
         else
@@ -21702,10 +21761,12 @@ pub const DataServer = struct {
             const self_support = try publication.initialPartialSupportNames(scratch, decision.child.schema_json, decision.child);
             try requireInitialPartialSupportReady(scratch, read_source, group_id, table_name, decision.child, decision.range, self_support, context, owner_consistency);
         }
-        if (!already_completed) {
+        // Native storage has no WAL. A lost response can follow a failed
+        // flush, so replay the idempotent operation through its sync barrier.
+        if (!already_completed or native_child) {
             switch (request.action) {
                 .provision => {
-                    if (prior != null or preflight.has_schema or preflight.has_catalog) return error.InitialChildPublicationChanged;
+                    if (!already_completed and (prior != null or preflight.has_schema or preflight.has_catalog)) return error.InitialChildPublicationChanged;
                     const batch: antfly.db.types.BatchRequest = .{ .relational_topology = .{ .action = .provision_initial_child, .fence = fence, .initial_child_provision = .{
                         .schema_json = decision.child.schema_json,
                         .child_table_name = decision.child.name,
@@ -21723,8 +21784,8 @@ pub const DataServer = struct {
                         try (try self.ensureKernelOwnerSource()).applyInitialChildNative(scratch, group_id, table_name, private_bootstrap, batch, 1);
                 },
                 .release, .cancel => {
-                    if (request.action == .release and (prior == null or prior.?.phase != .hidden or !preflight.has_schema or !preflight.has_catalog)) return error.InitialChildPublicationChanged;
-                    if (request.action == .cancel and prior != null and prior.?.phase != .hidden) return error.InitialChildPublicationChanged;
+                    if (!already_completed and request.action == .release and (prior == null or prior.?.phase != .hidden or !preflight.has_schema or !preflight.has_catalog)) return error.InitialChildPublicationChanged;
+                    if (!already_completed and request.action == .cancel and prior != null and prior.?.phase != .hidden) return error.InitialChildPublicationChanged;
                     const batch: antfly.db.types.BatchRequest = .{ .relational_topology = .{
                         .action = if (request.action == .release) .release_initial_child else .cancel_initial_child,
                         .fence = fence,
@@ -21779,7 +21840,15 @@ pub const DataServer = struct {
             .applied_term = if (request.action == .provision) status.provision_term else status.phase_term,
             .applied_index = if (request.action == .provision) status.provision_index else status.phase_index,
         };
-        if (leader_term != null or quepaxa != null) {
+        if (native_child) {
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var root = try signing.load(scratch, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            receipt = try (try self.ensureKernelOwnerSource()).attestNativeInitialChildReceipt(scratch, group_id, table_name, private_bootstrap, receipt, root, context);
+            try self.countersignFkGenerationReceipt(scratch, io, &receipt, context);
+        } else if (leader_term != null or quepaxa != null) {
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -48909,7 +48978,9 @@ fn storeCapabilitiesForMetadata(topology_version: u16) RegistrationCapabilities 
     const manager = antfly.metadata.table_manager;
     if (topology_version >= topology.privacy_version) return .{
         .relational = manager.relational_topology_protocol_version,
-        .native_restore = if (topology_version >= topology.fk_generation_pq_version)
+        .native_restore = if (topology_version >= topology.native_initial_child_version)
+            manager.native_initial_child_protocol_version
+        else if (topology_version >= topology.fk_generation_pq_version)
             manager.native_fk_generation_pq_version
         else if (topology_version >= topology.sql_binding_pq_version)
             manager.native_sql_binding_pq_version
@@ -58241,6 +58312,18 @@ fn consumerTests() type {
                     topology.fk_generation_pq_version,
                     manager.relational_topology_protocol_version,
                     manager.native_fk_generation_pq_version,
+                    manager.artifact_sources_protocol_version,
+                },
+                .{
+                    topology.native_initial_child_version - 1,
+                    manager.relational_topology_protocol_version,
+                    manager.native_fk_generation_pq_version,
+                    manager.artifact_sources_protocol_version,
+                },
+                .{
+                    topology.native_initial_child_version,
+                    manager.relational_topology_protocol_version,
+                    manager.native_initial_child_protocol_version,
                     manager.artifact_sources_protocol_version,
                 },
             }) |case| {

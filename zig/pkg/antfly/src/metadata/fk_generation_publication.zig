@@ -34,7 +34,7 @@ pub const CatalogCoverage = @import("antfly_local_sources").schema_relational_de
 fn writeCoverageFields(value: anytype, writer: anytype) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| {
-        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else true;
+        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else if (comptime std.mem.eql(u8, field, "native_owner")) value.native_owner != null else true;
         if (include) {
             try writer.objectField(field);
             try writer.write(@field(value, field));
@@ -1053,11 +1053,13 @@ pub const InitialCreatePlan = struct {
             !std.mem.eql(u8, &receipt.schema_digest, &identity.schema_digest) or
             !std.mem.eql(u8, &receipt.public_schema_json_digest, &identity.public_schema_json_digest) or
             !std.mem.eql(u8, &receipt.catalog_digest, &identity.catalog_digest) or
-            receipt.row_count != 0 or receipt.applied_term == 0 or receipt.applied_index == 0)
+            receipt.row_count != 0)
             return error.InvalidGenerationPublication;
         const range = for (self.child_ranges) |candidate| {
             if (candidate.group_id == receipt.child_group_id) break candidate;
         } else return error.InvalidGenerationPublication;
+        _ = try receipt.position();
+        try @import("../api/relational_fk_generation_publication.zig").requireCapturedPosition(receipt, if (self.retirement_scope == .hosted_store) self.child.sql_persistence else null, receipt.namespace);
         if (receipt.namespace.table_id != self.child.table_id or
             receipt.namespace.shard_id != table_manager.rangeDocIdentityShardId(range) or
             receipt.namespace.range_id != table_manager.rangeDocIdentityRangeId(range))
@@ -1232,6 +1234,9 @@ pub const InitialCommand = struct {
 };
 
 pub const InitialPublication = struct {
+    // Stored with the hidden job until the public lifetime takes ownership.
+    // The immutable plan and the work revision do not change on boot adoption.
+    native_initialized: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
     plan: InitialCreatePlan,
     plan_digest: Digest,
     candidate: InitialCreatePlan.CandidateIdentity,
@@ -1251,7 +1256,7 @@ pub const InitialPublication = struct {
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else true;
+            const include = if (comptime std.mem.eql(u8, field, "native_initialized")) self.native_initialized != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1535,7 +1540,14 @@ pub const InitialPublication = struct {
             },
             .published, .canceled => return null,
         };
-        return .{ .catalog_coverage = self.plan.catalog_coverage, .plan_id = self.plan.id, .child_table_id = self.plan.child.table_id, .child_table_name = self.plan.child.name, .revision = self.revision, .phase = self.phase, .target = target };
+        const native_owner = switch (target) {
+            .child => if (self.plan.retirement_scope == .hosted_store) self.plan.child.sql_persistence else null,
+            .parent => |selected| for (self.plan.parents) |parent| {
+                if (parent.table.table_id == selected.table_id) break parent.table.sql_persistence;
+            } else return error.InvalidGenerationPublication,
+            else => null,
+        };
+        return .{ .native_owner = native_owner, .catalog_coverage = self.plan.catalog_coverage, .plan_id = self.plan.id, .child_table_id = self.plan.child.table_id, .child_table_name = self.plan.child.name, .revision = self.revision, .phase = self.phase, .target = target };
     }
 
     fn nextChild(self: InitialPublication, receipts: []const Receipt, action: @import("../api/relational_fk_generation_publication.zig").InitialChildAction) !InitialWork.Target {
@@ -1567,6 +1579,7 @@ pub const InitialWork = struct {
     phase: InitialPhase,
     target: Target,
     request_mldsa87: bool = false,
+    native_owner: ?records.RelationPersistence.Descriptor = null,
 
     pub fn jsonStringify(self: InitialWork, writer: anytype) !void {
         try writeCoverageFields(self, writer);
