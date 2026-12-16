@@ -13348,6 +13348,52 @@ fn collectSearchQueryResolvedDocSetAlloc(
     return resolved;
 }
 
+/// A published statement can only claim predicates that are entirely
+/// resolved against its pinned index. Missing coverage must never broaden
+/// an inclusion or silently remove an exclusion.
+pub fn pinnedTextPredicate(alloc: Allocator, req: types.SearchRequest, source: *const PinnedTextSource, json: []const u8) !IndexedTextPredicate {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json)) orelse return error.UnsupportedQueryRequest;
+    return .{ .bitmap = try source.snapshot.executeFilterBitmap(alloc, filter) };
+}
+
+fn exactTextFilter(
+    arena_alloc: Allocator,
+    req: types.SearchRequest,
+    snapshot: *const index_mod.IndexSnapshot,
+    analysis: introducer_mod.TextAnalysisConfig,
+    schema: ?runtime_schema_mod.TableSchema,
+    filter_query_json: []const u8,
+) !?query_mod.Filter {
+    const parsed = graph_exec.parsePatternJsonLeaky(arena_alloc, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (patternFilterValueHasRole(parsed)) return null;
+    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, analysis, schema) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+
+    if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
+
+    if (!(try searchQueryCanUseSnapshotWithControl(
+        snapshot,
+        search_query,
+        analysis,
+        schema,
+        false,
+        .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+    ))) return null;
+
+    const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    return filter.withControl(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
+}
+
 fn collectStructuredFilterTextDocNumsAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -13358,28 +13404,12 @@ fn collectStructuredFilterTextDocNumsAlloc(
     text_entry.lockAnalysisShared();
     defer text_entry.unlockAnalysisShared();
 
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const arena_alloc = arena.allocator();
-    const parsed = graph_exec.parsePatternJsonLeaky(arena_alloc, filter_query_json) catch return null;
-    if (patternFilterValueHasRole(parsed)) return null;
-    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
-
-    if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
-
     const snapshot = text_entry.persistent.acquireSnapshot();
     defer snapshot.release();
-    if (!(try searchQueryCanUseSnapshotWithControl(
-        snapshot,
-        search_query,
-        text_entry.text_analysis,
-        text_entry.runtime_schema,
-        false,
-        .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
-    ))) return null;
-
-    const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch return null;
-    const doc_nums = try snapshot.executeFilter(alloc, filter.withControl(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }));
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const filter = (try exactTextFilter(arena.allocator(), req, snapshot, text_entry.text_analysis, text_entry.runtime_schema, filter_query_json)) orelse return null;
+    const doc_nums = try snapshot.executeFilter(alloc, filter);
     if (doc_nums.len == 0) {
         alloc.free(doc_nums);
         return .none;
