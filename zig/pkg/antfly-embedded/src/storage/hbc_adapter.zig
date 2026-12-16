@@ -6127,6 +6127,11 @@ pub const HBCIndex = struct {
         exact_distance_ns_per_vector: u64 = 0,
         exact_native_lookup_ns_per_read: u64 = 0,
         exact_residual_ns_per_candidate: u64 = 0,
+        // A small HBC rerank can hit the same hot vectors on every query
+        // while an exact scan of the full filter misses on every row.
+        exact_artifact_read_decode_ns_per_vector: u64 = 0,
+        exact_cache_hit_permille: u64 = 0,
+        exact_cache_observations: u64 = 0,
         rerank_cache_hit_permille: u64 = 0,
         rerank_cache_observations: u64 = 0,
         exact_observations: u64 = 0,
@@ -20265,8 +20270,8 @@ pub const HBCIndex = struct {
             state.exact_residual_ns_per_candidate,
             perUnit(observation.residual_filter_ns, observation.candidates),
         );
-        state.artifact_read_decode_ns_per_vector = routeRateEwma(
-            state.artifact_read_decode_ns_per_vector,
+        state.exact_artifact_read_decode_ns_per_vector = routeRateEwma(
+            state.exact_artifact_read_decode_ns_per_vector,
             perUnit(
                 observation.artifact_read_decode_ns,
                 observation.artifact_vectors_loaded,
@@ -20279,12 +20284,12 @@ pub const HBCIndex = struct {
         const cache_total = observation.artifact_cache_hits +| observation.artifact_vectors_loaded;
         if (cache_total > 0) {
             const hit_permille = @min(@as(u64, 1000), observation.artifact_cache_hits *| 1000 / cache_total);
-            state.rerank_cache_hit_permille = routeRateEwmaObserved(
-                state.rerank_cache_hit_permille,
+            state.exact_cache_hit_permille = routeRateEwmaObserved(
+                state.exact_cache_hit_permille,
                 hit_permille,
-                state.rerank_cache_observations,
+                state.exact_cache_observations,
             );
-            state.rerank_cache_observations +|= 1;
+            state.exact_cache_observations +|= 1;
         }
         state.exact_observations +|= 1;
         state.last_route = .exact;
@@ -23710,6 +23715,21 @@ test "hbc route observation counts external distance timing once" {
     const snapshot = idx.denseRouteCostSnapshot();
     try std.testing.expectEqual(@as(u64, 875), snapshot.rerank_cache_hit_permille);
     try std.testing.expectEqual(@as(u64, 100), snapshot.artifact_read_decode_ns_per_vector);
+    try std.testing.expectEqual(0, snapshot.exact_cache_observations);
+    idx.observeExactDenseRouteCost(.{
+        .candidates = 8192,
+        .metadata_ns = 0,
+        .artifact_read_decode_ns = 8192 * 7000,
+        .distance_ns = 0,
+        .artifact_cache_hits = 0,
+        .artifact_vectors_loaded = 8192,
+    });
+    const cold = idx.denseRouteCostSnapshot();
+    try std.testing.expectEqual(1, cold.exact_cache_observations);
+    try std.testing.expectEqual(0, cold.exact_cache_hit_permille);
+    try std.testing.expectEqual(7000, cold.exact_artifact_read_decode_ns_per_vector);
+    try std.testing.expectEqual(875, cold.rerank_cache_hit_permille);
+    try std.testing.expectEqual(100, cold.artifact_read_decode_ns_per_vector);
 }
 
 test "hbc exact-route vector admission samples outside the search epoch" {

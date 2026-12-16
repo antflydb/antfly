@@ -19631,6 +19631,7 @@ const DenseRouteResolvedCosts = struct {
     filter_scan_ns_per_candidate: u64,
     quantized_score_ns_per_candidate: u64,
     artifact_miss_read_decode_ns_per_vector: u64,
+    exact_artifact_work_ns_per_vector: u64,
     exact_distance_ns_per_vector: u64,
 };
 
@@ -19658,6 +19659,10 @@ fn resolveDenseRouteCosts(
     return .{
         .filter_scan_ns_per_candidate = denseRouteCostOrPrior(cost.filter_scan_ns_per_candidate, filter_prior_ns),
         .quantized_score_ns_per_candidate = denseRouteCostOrPrior(cost.quantized_score_ns_per_candidate, quantized_prior_ns),
+        .exact_artifact_work_ns_per_vector = denseRouteCostOrPrior(
+            cost.exact_artifact_read_decode_ns_per_vector,
+            artifact_miss_prior_ns,
+        ) *| (1000 -| @min(cost.exact_cache_hit_permille, 1000)) / 1000,
         .artifact_miss_read_decode_ns_per_vector = denseRouteCostOrPrior(
             cost.artifact_read_decode_ns_per_vector,
             artifact_miss_prior_ns,
@@ -19758,9 +19763,9 @@ fn denseSearchRouteWithCosts(
         const filter_ns = resolved_cost.filter_scan_ns_per_candidate;
         const artifact_ns = resolved_cost.artifact_miss_read_decode_ns_per_vector;
         const exact_lookup_ns = if (external_vector_storage)
-            artifact_ns
+            resolved_cost.exact_artifact_work_ns_per_vector
         else
-            denseRouteCostOrPrior(cost.exact_native_lookup_ns_per_read, artifact_ns);
+            denseRouteCostOrPrior(cost.exact_native_lookup_ns_per_read, resolved_cost.exact_artifact_work_ns_per_vector);
         const exact_work_ns = candidate_count *|
             (filter_ns +| cost.exact_residual_ns_per_candidate +| exact_lookup_ns +| resolved_cost.exact_distance_ns_per_vector);
         var hbc_work_ns = hbc_candidates *|
@@ -19896,6 +19901,30 @@ test "native exact lookup costs affect the exact route without pricing HBC reran
     try std.testing.expectEqual(measured.estimated_hbc_work_ns, residual.estimated_hbc_work_ns);
 }
 
+test "dense search route isolates warm rerank hits from broad exact scans" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .quantized_score_ns_per_candidate = 500,
+        .exact_distance_ns_per_vector = 80,
+        .artifact_read_decode_ns_per_vector = 200,
+        .rerank_cache_hit_permille = 1000,
+        .hbc_observations = 32,
+        .last_route = .hbc,
+    };
+    const cold = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(!cold.exact_native_filter);
+    // Reproduce the previous estimator by applying the rerank hit rate
+    // to the exact scan too. It erroneously treats all 8192 reads as free.
+    costs.exact_cache_hit_permille = costs.rerank_cache_hit_permille;
+    const pooled = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(pooled.exact_native_filter);
+    try std.testing.expectEqual(cold.estimated_hbc_work_ns, pooled.estimated_hbc_work_ns);
+    costs.exact_cache_hit_permille = 0;
+    costs.exact_artifact_read_decode_ns_per_vector = 7000;
+    const observed = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, true, 0);
+    try std.testing.expect(!observed.exact_native_filter);
+    try std.testing.expect(denseSearchRouteWithCosts(true, 8, 16384, 768, 10, 68, 128, true, true, costs, false, 1000).exact_native_filter);
+}
+
 test "dense search route uses measured per-index costs pressure and hysteresis" {
     const cold_50k = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, .{}, false, 1000);
     try std.testing.expect(cold_50k.exact_native_filter);
@@ -19911,6 +19940,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
         .filter_scan_ns_per_candidate = 1,
         .quantized_score_ns_per_candidate = 100,
         .artifact_read_decode_ns_per_vector = 10,
+        .exact_artifact_read_decode_ns_per_vector = 10,
         .exact_distance_ns_per_vector = 10,
         .rerank_cache_hit_permille = 0,
         .exact_observations = 2,
@@ -19924,6 +19954,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
 
     costs.quantized_score_ns_per_candidate = 1;
     costs.artifact_read_decode_ns_per_vector = 1000;
+    costs.exact_artifact_read_decode_ns_per_vector = 1000;
     costs.exact_distance_ns_per_vector = 100;
     const hbc = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, costs, false, 1000);
     try std.testing.expect(!hbc.exact_native_filter);
@@ -19934,6 +19965,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
 
     costs.last_route = .exact;
     costs.artifact_read_decode_ns_per_vector = 50;
+    costs.exact_artifact_read_decode_ns_per_vector = 50;
     costs.exact_distance_ns_per_vector = 10;
     const sticky_exact = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, costs, false, 1000);
     try std.testing.expect(sticky_exact.exact_native_filter);
