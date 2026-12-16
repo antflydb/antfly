@@ -5326,10 +5326,10 @@ pub const ProvisionedTableReadSource = struct {
     ) !?query_api.QueryResponse {
         const local = origin.local_read_source orelse return null;
         if (!local.remote_statement_fences_safe or span.group_ids.len < 2 or
-            req.aggregations_json.len != 0 or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
+            req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
             req.field_projection_json.len != 0 or
             req.include_stored != (req.include_all_fields or req.fields.len != 0)) return null;
-        const shard = (try rankedShardRequest(alloc, req)) orelse return null;
+        const shard = (try ownerRankedShardRequest(alloc, req)) orelse return null;
         var adapter: ProvisionedTableReadSource = undefined;
         var borrowed: PreparedSpanRead = undefined;
         const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
@@ -9960,6 +9960,26 @@ fn validateRequiredIdentityGenerations(
     }
 }
 
+// The control archive and the embedded coordinator share this plan.
+// Every participating owner supplies the full bounded domain once.
+// A reducer needing another data source cannot use this path.
+fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+    if (req.aggregations_json.len == 0) return rankedShardRequest(a, req);
+    const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
+    defer query_api.freeAggregationRequests(a, requests);
+    if (!aggregation_contract.supportsStatementRows(requests) or
+        (req.fields.len != 0 and !db_mod.document_query.spanProjectionSupported(req.fields))) return null;
+    var collection = req;
+    collection.aggregations_json = "";
+    collection.count_only = false;
+    collection.limit = aggregationFullResultBudget();
+    collection.offset = 0;
+    collection.fields = &.{};
+    collection.include_all_fields = true;
+    collection.include_stored = true;
+    return rankedShardRequest(a, collection);
+}
+
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (!queryNeedsDistributedTextStats(req) or req.native_query_cut != null or req.minimum_revision != null or
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
@@ -10095,7 +10115,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
-    if (routed_pins and (req.aggregations_json.len != 0 or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))
+    if (routed_pins and (req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))
         return error.UnsupportedQueryRequest;
     // Merge only corresponding lists across shards. Two logical lists can
     // target the same field, even on indexes with different analyzers.
@@ -10168,7 +10188,31 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     else
         try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
     errdefer merged.deinit();
-    if (comptime !routed_pins) {
+    if (comptime routed_pins) {
+        if (aggregate) {
+            if (!aggregation_contract.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
+            if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total)
+                return error.QueryCandidateBudgetExceeded;
+            for (merged.hits) |hit| if (hit.stored_data == null) return error.InvalidRemoteResponse;
+            try applyAggregationResults(alloc, req, merged, .{}, &meta);
+            try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
+            var projection: ?db_mod.document_query.SpanProjectionPlan = if (req.include_stored and !req.include_all_fields)
+                (try db_mod.document_query.SpanProjectionPlan.init(alloc, .{ .fields = req.fields, .include_all_fields = false })) orelse return error.UnsupportedQueryRequest
+            else
+                null;
+            defer if (projection) |*plan| plan.deinit();
+            for (merged.hits) |*hit| {
+                try checkQueryDeadline(req);
+                if (req.include_stored and req.include_all_fields) continue;
+                const bytes = hit.stored_data.?;
+                hit.stored_data = if (projection) |*plan|
+                    (try db_mod.document_query.lookupJsonWithPlan(alloc, alloc, bytes, plan)).json
+                else
+                    null;
+                alloc.free(bytes);
+            }
+        }
+    } else {
         if (numeric) {
             if (merged.total_hits_relation != .exact or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
             var page = try db_mod.DB.RankedStatement.NumericPage.init(alloc, requests, merged.hits);
@@ -32352,7 +32396,11 @@ fn implementationTests() type {
                             try std.testing.expect(observation.object.get("freshness").?.object.get("caught_up").?.bool);
                         }
                         const hits = entry.get("hits").?.object.get("hits").?.array.items;
-                        try std.testing.expectEqual(2, hits.len);
+                        if (req.aggregations_json.len != 0) {
+                            const sum = entry.get("aggregations").?.object.get("total").?.object.get("value").?;
+                            try std.testing.expectEqual(@as(f64, 5), if (sum == .integer) @as(f64, @floatFromInt(sum.integer)) else sum.float);
+                        }
+                        try std.testing.expectEqual(@min(req.limit, 2), hits.len);
                         for (hits) |hit| {
                             const row: std.json.Value = hit.object.get("_source") orelse .null;
                             if (req.include_stored) {

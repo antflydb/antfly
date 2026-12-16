@@ -168,6 +168,21 @@ pub fn cloneSearchAggregationResultLabelsDeep(alloc: Allocator, result: *SearchA
 
 /// Control-side aggregation context. Physical consumers extend this contract
 /// with live index-manager and document-store handles in `aggregations.zig`.
+/// A row-only reduction can be completed entirely from the statement
+/// domain. Joins and background statistics need additional pinned readers.
+pub fn supportsStatementRows(requests: []const SearchAggregationRequest) bool {
+    return supportsStatementDomain(requests, false);
+}
+
+pub fn supportsStatementDomain(requests: []const SearchAggregationRequest, text: bool) bool {
+    for (requests) |item| {
+        const significant = std.mem.eql(u8, item.type, "significant_terms");
+        if (item.algebraic_join != null or (significant and !text) or (item.background_query != null and !significant) or
+            !supportsStatementDomain(item.aggregations, text)) return false;
+    }
+    return true;
+}
+
 pub const Context = struct {
     control: @import("../../search/execution_control.zig").ExecutionControl = .{},
     text_analysis: ?*const introducer_mod.TextAnalysisConfig = null,
