@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stateless document version requests borrow connected command authority.
+//! Stateless document versions and coordinated native SQL writes borrow connected command authority.
 //! Recovery may finish control delivery, never execute the body again.
 const std = @import("std");
 const local = @import("antfly_local_sources");
@@ -26,7 +26,7 @@ pub fn needed(root: *const execution.Adapter, statement: local.sql_ast.Statement
     return local.sql_ast.returningWriteVersion(statement) and eligible(root);
 }
 
-fn eligible(root: *const execution.Adapter) bool {
+pub fn eligible(root: *const execution.Adapter) bool {
     return root.connection_id == null and root.session_id == null and root.active_transaction == null and root.context.sql_command_fence == null and
         root.server.source.vtable.supports_sql_command_ownership;
 }

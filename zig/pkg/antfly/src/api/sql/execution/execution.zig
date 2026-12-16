@@ -857,8 +857,14 @@ pub const Adapter = struct {
             return @import("../copy/server.zig").execute(self, alloc, compiled, parameters, limits, guarded_backend);
         self.result_ddl_notices = &.{};
         defer self.releaseExecutionOwners();
-        var result = self.executeInner(alloc, compiled, parameters, limits, guarded_backend) catch |err| {
+        var result = (self.executeInner(alloc, compiled, parameters, limits, guarded_backend) catch |err| {
             return self.finishFailure(err);
+        }) orelse {
+            // Only the pre-execution binding probe can request a command.
+            // Unwind its catalog and policy owners before binding under the
+            // loan. An execution failure can never cause statement replay.
+            self.releaseExecutionOwners();
+            return @import("../session/ephemeral_command.zig").execute(self, alloc, compiled, parameters, limits, guarded_backend);
         };
         errdefer result.deinit();
         if (self.managed_operation_affected) |count| {
@@ -898,7 +904,7 @@ pub const Adapter = struct {
         self.routine_owner = null;
     }
 
-    fn executeInner(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !@import("antfly_local_sources").sql_runtime.Result {
+    fn executeInner(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !?@import("antfly_local_sources").sql_runtime.Result {
         // One statement cut precedes cursor selection, snapshot admission and
         // materializing fallback. The source remains borrowed from this owner.
         const statement_source: catalog.Clock.Source = .{ .io = self.server.embedding_provider_runtime.io };
@@ -1184,6 +1190,11 @@ pub const Adapter = struct {
             else => false,
         };
         const implicit_guarded = (protected_mutation or scoped_mutation or compiled.statement == .effect_block or compiled.statement == .merge or captured_conflict or deferred_conflict or versioned_returning) and session.transaction_id == null;
+        // A native participant cannot be the durable decision owner for
+        // multi-table integrity work. Borrow the metadata coordinator before
+        // BEGIN, retaining direct owner writes for simple native statements.
+        if (mutation_coordination.native and (implicit_guarded or mutation_coordination.outgoing_fk) and
+            @import("../session/ephemeral_command.zig").eligible(self)) return null;
         if (implicit_guarded) {
             if (!supportsRangeGuards(self.server)) return zig017_failure: {
                 zig017_return_error = error.SqlRangeTrackingRequired;

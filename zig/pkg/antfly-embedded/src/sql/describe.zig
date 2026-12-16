@@ -306,7 +306,7 @@ pub fn requiresMutationCoordination(a: std.mem.Allocator, backend: catalog.Backe
     return (try mutationCoordination(a, backend, statement)).required;
 }
 
-pub fn mutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) !struct { required: bool = false, managed_relational: bool = false } {
+pub fn mutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) !struct { required: bool = false, managed_relational: bool = false, native: bool = false, outgoing_fk: bool = false } {
     const target: ast.Name = switch (statement) {
         .insert => |v| v.table,
         .update => |v| v.table,
@@ -316,7 +316,14 @@ pub fn mutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, stat
     };
     const action: catalog.Action = if (statement == .merge or @import("mutation_policy.zig").selectRequired(statement)) .read_write else .write;
     const table = try backend.vtable.resolve(backend.ptr, a, target, action);
-    return .{ .required = @import("statement_effects.zig").requiresCoordination(table), .managed_relational = table.managed_relational != null };
+    return .{
+        .required = @import("statement_effects.zig").requiresCoordination(table),
+        .managed_relational = table.managed_relational != null,
+        .native = table.sql_persistence != null,
+        .outgoing_fk = for (table.constraints) |constraint| {
+            if (constraint.kind == .foreign_key) break true;
+        } else false,
+    };
 }
 
 pub fn bind(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {

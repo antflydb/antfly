@@ -10528,9 +10528,25 @@ durable publication record before signing adoption. The binding-only open
 cannot provision a missing child. The test verifies that the physical root
 and creation scope survive the restart and that enforcement resumes.
 
-The control-write tests inject flush and sync failures. A crash while the
-child is still hidden, canceled-root cleanup and QuePaxa execution remain
-unqualified. An unclean restart cannot adopt a stale private image.
+After publication the Raft test also kills the owner with populated
+parent and child tables. Both inline creation and `ALTER TABLE` recover
+empty unlogged images with fresh table IDs, physical roots and signed
+initialization receipts. The test inserts a new parent and child, then
+checks that an orphan insert and deletion of the referenced parent each
+return SQLSTATE `23503` and leave the rows unchanged.
+
+For coordinated stateless native writes the [SQL adapter](pkg/antfly/src/api/sql/execution/execution.zig)
+selects a metadata connection after authorized target resolution and
+before starting the transaction. This keeps the durable decision with
+metadata. An uncertain commit never triggers a second execution.
+The test configures the same SQL preparation issuer and secret across
+the participating processes and both boots.
+
+The control-write tests inject flush and sync failures. A forced crash
+during private provisioning exposed an outstanding recovery issue.
+The owner remains in recovery with the prior signed image still private.
+The initial publication needs to resolve its parent plan before recovery
+can finish. Canceled-root cleanup and QuePaxa execution remain unqualified.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)
