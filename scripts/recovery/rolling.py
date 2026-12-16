@@ -17,7 +17,9 @@
 
 import hashlib
 import json
+import os
 import re
+import secrets
 
 from recovery.evidence import string_set, timestamp
 from recovery.retirement_targets import RetirementTargets
@@ -29,6 +31,34 @@ def digest(value):
             value, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def publish_checkpoint(path, progress):
+    """Durably publish one complete progress record without replacing a prior cut."""
+    if progress["status"] != "rotation_progress":
+        raise ValueError("only verified progress can be checkpointed")
+    if not hasattr(os, "O_DIRECTORY"):
+        raise OSError("checkpoint publication requires directory sync support")
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # A same-directory hard link gives atomic create-if-absent semantics,
+        # including when a concurrent operator publishes to the same name.
+        name = ".rotation-" + secrets.token_hex(16)
+        fd = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as pending:
+                json.dump(progress, pending, sort_keys=True, allow_nan=False)
+                pending.write("\n")
+                pending.flush()
+                os.fsync(pending.fileno())
+            os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            os.unlink(name, dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def rotation_digest(plan, results):

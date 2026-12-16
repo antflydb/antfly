@@ -5889,6 +5889,73 @@ def test_rotation_progress_cli_never_clears_a_retained_dependency(
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
 
 
+def test_rotation_progress_publishes_only_verified_checkpoints(
+    voter_plan, tmp_path, capsys
+):
+    _, _, document, _ = make_rolling_plan(voter_plan, "gcs")
+    path = voter_plan[4](document)
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    command = ["--checkpoint-out", str(first), str(path)]
+    assert evidence.main(command) == 2
+    assert not first.exists()
+    capsys.readouterr()
+    assert evidence.main(["--rotation-progress", *command]) == 3
+    original = first.read_bytes()
+    assert original == capsys.readouterr().out.encode()
+    assert first.stat().st_mode & 0o077 == 0
+    resume = ["--rotation-progress", "--resume-from", str(first)]
+    assert evidence.main([*resume, *command]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
+    assert first.read_bytes() == original
+    assert evidence.main([*resume, "--checkpoint-out", str(second), str(path)]) == 3
+    assert second.read_bytes() == original
+    assert not list(tmp_path.glob(".rotation-*"))
+    invalid = tmp_path / "unverified.json"
+    assert evidence.main([*resume, "--checkpoint-out", str(invalid), str(first)]) == 2
+    assert not invalid.exists()
+
+
+@pytest.mark.parametrize("failure", ["file", "link", "directory"])
+def test_rotation_checkpoint_publication_failure(
+    voter_plan, tmp_path, capsys, monkeypatch, failure
+):
+    from recovery import rolling
+
+    _, _, document, _ = make_rolling_plan(voter_plan, "gcs")
+    path = voter_plan[4](document)
+    output = tmp_path / "next.json"
+    synced = []
+    original_sync = rolling.os.fsync
+
+    def sync(fd):
+        stage = "directory" if synced else "file"
+        if stage == failure:
+            raise OSError("sync failed")
+        original_sync(fd)
+        synced.append(stage)
+
+    def fail_link(*args, **kwargs):
+        raise OSError("link failed")
+
+    with monkeypatch.context() as faults:
+        faults.setattr(rolling.os, "fsync", sync)
+        if failure == "link":
+            faults.setattr(rolling.os, "link", fail_link)
+        assert (
+            evidence.main(
+                ["--rotation-progress", "--checkpoint-out", str(output), str(path)]
+            )
+            == 2
+        )
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
+    assert not list(tmp_path.glob(".rotation-*"))
+    if failure == "directory":
+        assert json.loads(output.read_text())["status"] == evidence.PROGRESS
+    else:
+        assert not output.exists()
+
+
 def test_rotation_progress_tracks_each_cluster_independently(rolling_plan):
     plan, reports, document, _ = rolling_plan
     recovery = plan["voter_recovery"]

@@ -68,6 +68,7 @@ from recovery.snapshots import (
 from recovery.rolling import (
     check_rolling_recovery,
     digest as checkpoint_digest,
+    publish_checkpoint,
     require_continuation,
     rotation_digest,
     voter_rows,
@@ -2523,8 +2524,15 @@ def main(argv=None):
         type=Path,
         help="extend a trusted checkpoint in progress mode or require the exact completed checkpoint at retirement",
     )
+    parser.add_argument(
+        "--checkpoint-out",
+        type=Path,
+        help="durably publish verified rotation progress to a new file in trusted operator storage",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.checkpoint_out is not None and not args.rotation_progress:
+            raise ValueError("--checkpoint-out requires --rotation-progress")
         report = reconcile(
             args.plan,
             lambda: datetime.now(UTC),
@@ -2532,6 +2540,8 @@ def main(argv=None):
             rotation_progress=args.rotation_progress,
             resume_from=args.resume_from,
         )
+        if args.checkpoint_out is not None and report["status"] == PROGRESS:
+            publish_checkpoint(args.checkpoint_out, report)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}
     json.dump(report, sys.stdout, sort_keys=True)

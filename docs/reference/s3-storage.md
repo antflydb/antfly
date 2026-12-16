@@ -744,8 +744,8 @@ after verifying all of its local reads. Refresh only the voter report digest
 in the plan through the trusted approval process.
 
 ```sh
-python3 scripts/verify_key_retirement_evidence.py --rotation-progress "$PLAN" > first.json
-python3 scripts/verify_key_retirement_evidence.py --rotation-progress --resume-from first.json "$PLAN" > next.json
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress --checkpoint-out first.json "$PLAN"
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress --resume-from first.json --checkpoint-out next.json "$PLAN"
 ```
 
 **Exit 3** with status `rotation_progress` means the submitted evidence is
@@ -753,6 +753,16 @@ consistent so far. Store each successful JSON result in trusted operator
 storage and pass the latest one to the next invocation. Use distinct files
 for input and output. Exit 2 means stop and investigate. Keep the previous
 checkpoint on failure. A progress report never authorizes key removal.
+
+Use `--checkpoint-out` in a trusted operator directory on a filesystem
+supporting hard links and directory sync. It creates a private file,
+syncs its contents, publishes the new name without replacing any existing
+file and syncs the directory. The JSON on stdout remains available.
+If the process is interrupted or the final sync fails, the new name may
+already exist. Continue from the last acknowledged checkpoint and choose
+a fresh output name. Only accept a checkpoint after exit 3. Operators
+using a separate durable store can omit the flag and persist stdout
+after checking the exit status.
 
 Each cluster advances independently in its pinned order.
 
