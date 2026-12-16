@@ -23,6 +23,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify deletion during paused vector replay on both dense and hybrid statements. On both branches 33 tests passed, followed by 20 rounds of four deletion cases per branch. The lagging hybrid sum is 10. After convergence the restricted sum is 2 and the unfiltered sum is 102. The vector-only window switches from the deleted winner to the surviving row.
 - [x] Verify hybrid significant-term counts and scores on Lite and LSM during physical text replacement. See the scoped background regression below.
 - [x] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
+- [x] Compute significant terms over scoped source parents for a single asset or passage stream on both embedded engines.
 - [x] Reduce grouped scalar assets and passages by source parent. Check projected labels across replacement and paused replay.
 - [x] Verify key inclusion, exclusion and explicit empty scope during independent vector replay, including aggregation.
 - [x] Verify multiple vector lists with one text reader, including duplicate physical indexes, independent replay and pressure.
@@ -1118,3 +1119,20 @@ checks labels and excerpts before replacement, at a lagging revision,
 and after the worker catches up. The two cases each cover Lite and LSM.
 Both branches passed 47 focused storage cases and twelve additional runs
 of the four parent-scope cases each, with zero leaks.
+
+### Background populations for derived results
+
+Four fixtures on each branch exposed `UnsupportedQueryRequest` when a
+grouped query requested significant terms. The statement parses the
+reduction plan before taking its apply lock. A reduction that needs a
+background population acquires a complete primary reader even without
+a structured filter. It must have the same revision and identity as
+the asset or passage reader. An ambiguous primary requires an explicit
+selection. A private projection cannot supply this population.
+
+The regression compares the parent population with one filtered row,
+all three rows and two after exclusion. The multi-passage parent
+contributes one document to the term count. An update during paused
+replay must leave the old label and its background count together.
+Both branches passed all 47 storage cases and twelve additional runs
+of the four grouped cases with zero leaks.
