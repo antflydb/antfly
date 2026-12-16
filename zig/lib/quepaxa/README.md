@@ -63,6 +63,10 @@ the outcome at the checkpoint boundary remain available from the archive.
 The archive stores a compact per-block expiry bitmap and allocates
 result codes only for retained rejections. It retains each slot's decision
 digest to verify the committed prefix.
+Compaction that captures a local snapshot also omits the expired results
+from the transferable checkpoint on the same pass. Mounted compaction
+uses the private rewritten log to make that decision while the source
+voter continues applying writes.
 On a grouped-append WAL, a follower can persist a predecessor's decision
 and the next vote in one durability barrier when their windowed IDs differ.
 If both carry the same ID, the follower learns the predecessor before

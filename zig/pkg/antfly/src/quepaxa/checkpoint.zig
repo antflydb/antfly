@@ -229,7 +229,20 @@ pub const CheckpointedApply = struct {
         }
 
         pub fn writeFile(self: NativeSnapshotPin, io: std.Io, file: std.Io.File, key: [32]u8, limit: usize) !void {
-            const receipts = try self.validateReceipts(limit);
+            try self.writeFileWithReceipts(io, file, key, limit, try self.validateReceipts(limit, null));
+        }
+
+        /// Compaction can use its private log to omit expired outcomes from
+        /// the exported checkpoint as well as the installed result archive.
+        pub fn writeRetainedFile(self: NativeSnapshotPin, io: std.Io, file: std.Io.File, key: [32]u8, limit: usize, log: anytype) !void {
+            if (log.config.group != self.cut.group or log.config.application != self.cut.application or
+                !std.meta.eql(log.config.incarnation, self.incarnation) or
+                !std.meta.eql(try log.prefixHash(self.cut.index), self.cut.prefix)) return error.WrongApplicationHistory;
+            const expiry = results_mod.Results.SnapshotExpiry.fromLog(log);
+            try self.writeFileWithReceipts(io, file, key, limit, try self.validateReceipts(limit, expiry));
+        }
+
+        fn writeFileWithReceipts(self: NativeSnapshotPin, io: std.Io, file: std.Io.File, key: [32]u8, limit: usize, receipts: results_mod.Results.SnapshotPrefix) !void {
             var image = try self.source.materialize(self.alloc);
             defer image.deinit(self.alloc);
             switch (image) {
@@ -239,7 +252,7 @@ pub const CheckpointedApply = struct {
         }
 
         pub fn materialize(self: NativeSnapshotPin, key: [32]u8, limit: usize) ![]u8 {
-            const receipts = try self.validateReceipts(limit);
+            const receipts = try self.validateReceipts(limit, null);
             var image = try self.source.materialize(self.alloc);
             defer image.deinit(self.alloc);
             return switch (image) {
@@ -248,8 +261,8 @@ pub const CheckpointedApply = struct {
             };
         }
 
-        fn validateReceipts(self: NativeSnapshotPin, limit: usize) !results_mod.Results.SnapshotPrefix {
-            const receipts = try self.results.validate();
+        fn validateReceipts(self: NativeSnapshotPin, limit: usize, expiry: ?results_mod.Results.SnapshotExpiry) !results_mod.Results.SnapshotPrefix {
+            const receipts = try self.results.validateWithExpiry(expiry);
             if (try Snapshot.encodedSize(0, 0, receipts.packed_len) > limit) return error.SnapshotTooLarge;
             return receipts;
         }

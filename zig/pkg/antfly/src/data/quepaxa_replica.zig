@@ -288,7 +288,7 @@ pub fn Replica(comptime voters: usize) type {
                 if (image) |encoded|
                     try file.writeStreamingAll(io, encoded)
                 else
-                    try pin.?.writeFile(io, file, key, staged_snapshot_limit);
+                    try pin.?.writeRetainedFile(io, file, key, staged_snapshot_limit, &self.log);
                 try file.sync(io);
             }
             const path = try generation.walPath(a, options.root);
@@ -571,15 +571,6 @@ pub fn Replica(comptime voters: usize) type {
             errdefer self.discardGeneration(generation);
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
-            {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
-                defer file.close(io);
-                switch (image) {
-                    .pinned => |pin| try pin.writeFile(io, file, key, staged_snapshot_limit),
-                    .encoded => |bytes| try file.writeStreamingAll(io, bytes),
-                }
-                try file.sync(io);
-            }
             const path = try generation.walPath(a, self.root_path);
             defer a.free(path);
             const stage = try a.create(MountedCompaction);
@@ -594,6 +585,15 @@ pub fn Replica(comptime voters: usize) type {
             errdefer stage.journal.close();
             stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
             errdefer stage.rewrite.deinit();
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                defer file.close(io);
+                switch (image) {
+                    .pinned => |pin| try pin.writeRetainedFile(io, file, key, staged_snapshot_limit, &stage.rewrite.log),
+                    .encoded => |bytes| try file.writeStreamingAll(io, bytes),
+                }
+                try file.sync(io);
+            }
             stage.snapshot_stat = try self.stageCompactionSnapshot(dir, &stage.rewrite.log, generation, key);
             return stage;
         }

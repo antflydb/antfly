@@ -245,6 +245,22 @@ pub const Results = struct {
         try verifySnapshot(log, index, bytes, self.observer.rejection);
     }
 
+    /// The source must be immutable through validation and serialization.
+    pub const SnapshotExpiry = struct {
+        ptr: *const anyopaque,
+        check: *const fn (*const anyopaque, u64, u64) anyerror!bool,
+
+        pub fn fromLog(log: anytype) SnapshotExpiry {
+            const Adapter = struct {
+                fn check(ptr: *const anyopaque, slot: u64, cut: u64) anyerror!bool {
+                    const source: @TypeOf(log) = @ptrCast(@alignCast(ptr));
+                    return source.windowedOutcomeExpiredAt(slot, cut);
+                }
+            };
+            return .{ .ptr = log, .check = Adapter.check };
+        }
+    };
+
     pub const SnapshotPrefix = struct {
         io: std.Io,
         file: std.Io.File,
@@ -256,6 +272,7 @@ pub const Results = struct {
         archive: ?Archive = null,
         group: u64 = 0,
         application: u64 = 0,
+        expiry: ?SnapshotExpiry = null,
 
         pub fn writePackedTo(self: SnapshotPrefix, writer: *std.Io.Writer) !void {
             var buffer: [64 * 1024]u8 = undefined;
@@ -272,11 +289,16 @@ pub const Results = struct {
                 .io = self.io,
                 .proof = self.proof,
             };
-            var remaining = self.proof.end.index - self.proof.base.index;
-            while (remaining != 0) : (remaining -= 1) {
+            var slot = self.proof.base.index;
+            while (slot < self.proof.end.index) {
+                slot += 1;
                 const frame = reader.take() catch |err| return journalReadError(file_reader, err);
                 hash.update(&frame);
-                try writePackedOutcome(writer, &frame, frame[92]);
+                if (try frameExpiredAt(&frame, self.expiry, slot, self.proof.end.index)) {
+                    try writer.writeByte(expired_marker);
+                } else {
+                    try writePackedOutcome(writer, &frame, frame[92]);
+                }
             }
             var digest: [32]u8 = undefined;
             hash.final(&digest);
@@ -284,13 +306,18 @@ pub const Results = struct {
         }
 
         fn writePackedOutcome(writer: *std.Io.Writer, frame: *const Frame, len: u8) !void {
-            if (isExpired(frame)) return writer.writeByte(expired_marker);
             if (len == 0) return writer.writeByte(0);
             const absent = len < tag_max and frame[primary_effect_absent_offset] == 1;
             try writer.writeAll(&.{ if (absent) 2 else 1, len });
             try writer.writeAll(frame[93..][0..len]);
         }
     };
+
+    fn frameExpiredAt(frame: *const Frame, expiry: ?SnapshotExpiry, slot: u64, cut: u64) !bool {
+        if (isExpired(frame)) return true;
+        const source = expiry orelse return false;
+        return source.check(source.ptr, slot, cut);
+    }
 
     pub const PinnedPrefix = struct {
         alloc: std.mem.Allocator,
@@ -314,6 +341,10 @@ pub const Results = struct {
         /// history commitment from the frame digests and pinned epochs. The
         /// verified terminal anchor binds every frame to the chosen history.
         pub fn validate(self: PinnedPrefix) !SnapshotPrefix {
+            return self.validateWithExpiry(null);
+        }
+
+        pub fn validateWithExpiry(self: PinnedPrefix, expiry: ?SnapshotExpiry) !SnapshotPrefix {
             var buffer: [64 * 1024]u8 = undefined;
             var file_reader = self.file.reader(self.io, &buffer);
             var reader: JournalReader = .{
@@ -338,7 +369,8 @@ pub const Results = struct {
                 hash = reader.archive_hash orelse self.proof.extendAt(slot, hash, std.mem.readInt(u256, frame[28..60], .big));
                 if (!std.mem.eql(u8, &hash, frame[60..92])) return error.WrongApplicationHistory;
                 try requireKnownRejection(&frame, self.rejection);
-                packed_len += if (frame[92] == 0) 1 else @as(usize, frame[92]) + 2;
+                const expired = try frameExpiredAt(&frame, expiry, slot, self.proof.end.index);
+                packed_len += if (expired or frame[92] == 0) 1 else @as(usize, frame[92]) + 2;
                 digest.update(&frame);
             }
             if (!std.mem.eql(u8, &hash, &self.proof.end.hash)) return error.WrongApplicationHistory;
@@ -355,6 +387,7 @@ pub const Results = struct {
                 .archive = self.archive,
                 .group = self.group,
                 .application = self.application,
+                .expiry = expiry,
             };
         }
     };
@@ -1372,6 +1405,12 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try std.testing.expectEqualSlices(u8, &packed_buffer, packed_again[0..21]);
     try std.testing.expectEqual(0, packed_again[21]);
     const retention_log: Log = .{ .expire_slot = 6 };
+    const filtered = try archive_pin.validateWithExpiry(Results.SnapshotExpiry.fromLog(&retention_log));
+    var filtered_buffer: [13]u8 = undefined;
+    var filtered_writer = std.Io.Writer.fixed(&filtered_buffer);
+    try filtered.writePackedTo(&filtered_writer);
+    try std.testing.expectEqual(filtered_buffer.len, filtered.packed_len);
+
     const pruned_file = try dir.dir.createFile(io, "pruned", .{ .read = true });
     defer pruned_file.close(io);
     var to_prune = std.Io.Reader.fixed(&original);
@@ -1391,6 +1430,7 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const pruned_encoding = pruned_writer.buffered();
     try std.testing.expectEqual(13, pruned_encoding.len);
     try std.testing.expectEqual(Results.expired_marker, pruned_encoding[1]);
+    try std.testing.expectEqualSlices(u8, pruned_encoding, filtered_writer.buffered());
     var pruned_reader = std.Io.Reader.fixed(pruned_encoding);
     try Results.verifyEncodedReader(retention_log, 8, pruned_encoding.len, &pruned_reader, .outcomes, Log.rejection);
     pruned_reader = std.Io.Reader.fixed(pruned_encoding);
