@@ -1684,6 +1684,11 @@ test "windowed commands recheck the ordered slot and survive cold compaction" {
     try std.testing.expectEqual(@as(?u64, last_slot.index), try source.receipt(live, legacy_value));
     try std.testing.expectEqual(Log.RequestReceipt{ .index = base + 1, .value = live_value }, (try source.committedWindowedRequest(live)).?);
     try std.testing.expectError(error.RequestExpired, source.committedWindowedRequest(expiring));
+    try std.testing.expect(!try source.windowedOutcomeExpiredAt(next_slot.index, next_slot.index));
+    try std.testing.expect(try source.windowedOutcomeExpiredAt(next_slot.index, last_slot.index));
+    try std.testing.expect(!try source.windowedOutcomeExpiredAt(base + 1, last_slot.index));
+    try std.testing.expect(!try source.windowedOutcomeExpiredAt(last_slot.index, last_slot.index));
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, source.windowedOutcomeExpiredAt(next_slot.index, last_slot.index + 1));
 
     const options: Log.Compaction = .{ .snapshot = .{ .index = last_slot.index, .hash = try source.prefixHash(last_slot.index) }, .key = @splat(29) };
     var compacted: TestWal = .{ .allocator = a };
@@ -1702,6 +1707,7 @@ test "windowed commands recheck the ordered slot and survive cold compaction" {
     try std.testing.expectEqual(@as(?u64, last_slot.index), try cold.receipt(live, legacy_value));
     try std.testing.expectError(error.RequestExpired, cold.committedWindowedRequest(delayed));
     try std.testing.expectError(error.RequestExpired, cold.committedWindowedRequest(expiring));
+    try std.testing.expect(try cold.windowedOutcomeExpiredAt(next_slot.index, last_slot.index));
     try std.testing.expectEqual(try source.prefixHash(cut.index), try cold.prefixHash(cut.index));
     try std.testing.expectEqual(expiring_value, (try cold.committedPosition(next_slot.index)).value);
     try std.testing.expectError(error.SnapshotRequired, cold.fetch(a, expiring_value));

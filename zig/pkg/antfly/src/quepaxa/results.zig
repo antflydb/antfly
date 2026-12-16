@@ -23,6 +23,7 @@ const PrefixProof = membership.PrefixProof;
 pub const Observation = struct {
     rejection: ?[]const u8 = null,
     primary_effect_absent: bool = false,
+    expired: bool = false,
 };
 
 pub const SnapshotEncoding = enum { frames, outcomes };
@@ -96,6 +97,9 @@ pub const Results = struct {
     // Old QOR1 writers zero this padding. Old readers validate its checksum
     // and recover the original rejection tag regardless of this evidence.
     const primary_effect_absent_offset = 223;
+    // A zero tag with the effect bit set was invalid in compact records.
+    const expired_code: u32 = 1 << 31;
+    const expired_marker: u8 = 3;
     io: std.Io,
     file: std.Io.File,
     observer: Observer,
@@ -153,7 +157,13 @@ pub const Results = struct {
     fn valid(frame: *const Frame) bool {
         var sum: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(frame[0..224], &sum, .{});
-        return std.mem.eql(u8, &sum, frame[224..]) and std.mem.eql(u8, frame[0..4], "QOR1") and frame[92] <= tag_max;
+        return std.mem.eql(u8, &sum, frame[224..]) and
+            ((std.mem.eql(u8, frame[0..4], "QOR1") and frame[92] <= tag_max) or
+                (isExpired(frame) and std.mem.allEqual(u8, frame[92..224], 0)));
+    }
+
+    fn isExpired(frame: *const Frame) bool {
+        return std.mem.eql(u8, frame[0..4], "QOX1");
     }
 
     fn matches(self: Results, index: u64, frame: *const Frame) bool {
@@ -274,6 +284,7 @@ pub const Results = struct {
         }
 
         fn writePackedOutcome(writer: *std.Io.Writer, frame: *const Frame, len: u8) !void {
+            if (isExpired(frame)) return writer.writeByte(expired_marker);
             if (len == 0) return writer.writeByte(0);
             const absent = len < tag_max and frame[primary_effect_absent_offset] == 1;
             try writer.writeAll(&.{ if (absent) 2 else 1, len });
@@ -788,14 +799,6 @@ pub const Results = struct {
         archive: ?Archive.Layout = null,
         block: ?*Archive.Block.Writer = null,
 
-        fn writeCommitted(self: JournalWriter, frame: *const Frame, epoch: u64, prior: [32]u8) !void {
-            if (self.block) |block| {
-                const value = std.mem.readInt(u256, frame[28..60], .big);
-                return block.append(self.writer, value, try compactCode(frameObservation(frame), self.tags), epoch, prior);
-            }
-            return self.write(frame);
-        }
-
         fn writeOutcome(self: JournalWriter, group: u64, application: u64, index: u64, value: u256, hash: [32]u8, observation: Observation, epoch: u64, prior: [32]u8) !void {
             if (self.block) |block|
                 return block.append(self.writer, value, try compactCode(observation, self.tags), epoch, prior);
@@ -839,6 +842,7 @@ pub const Results = struct {
             remaining -= 1;
             const observation: Observation = switch (marker) {
                 0 => .{},
+                expired_marker => .{ .expired = true },
                 1, 2 => blk: {
                     if (remaining == 0) return error.InvalidApplicationResultsLength;
                     const size = try reader.takeByte();
@@ -853,16 +857,7 @@ pub const Results = struct {
                 else => return error.InvalidApplicationResult,
             };
             const committed = try log.extendCommittedPrefix(slot, hash);
-            if (writer) |out| try out.writeOutcome(
-                log.config.group,
-                log.config.application,
-                slot,
-                committed.value,
-                committed.hash,
-                observation,
-                committed.epoch,
-                hash,
-            );
+            try restoreVerifiedOutcome(log, index, slot, hash, committed, observation, writer);
             hash = committed.hash;
         }
         if (remaining != 0) return error.InvalidApplicationResultsLength;
@@ -892,10 +887,26 @@ pub const Results = struct {
             if (std.mem.readInt(u256, frame[28..60], .big) != committed.value or
                 !std.mem.eql(u8, frame[60..92], &committed.hash)) return error.WrongApplicationHistory;
             try requireKnownRejection(frame, rejection);
-            if (writer) |out| try out.writeCommitted(frame, committed.epoch, hash);
+            try restoreVerifiedOutcome(log, index, slot, hash, committed, frameObservation(frame), writer);
             hash = committed.hash;
         }
         if (!std.mem.eql(u8, &hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
+    }
+
+    fn restoreVerifiedOutcome(log: anytype, cut: u64, slot: u64, prior: [32]u8, committed: anytype, observation: Observation, writer: ?JournalWriter) !void {
+        const pruning = if (writer) |out| out.block != null else false;
+        const expired = (pruning or observation.expired) and try log.windowedOutcomeExpiredAt(slot, cut);
+        if (observation.expired and !expired) return error.InvalidApplicationResult;
+        if (writer) |out| try out.writeOutcome(
+            log.config.group,
+            log.config.application,
+            slot,
+            committed.value,
+            committed.hash,
+            if (expired) .{ .expired = true } else observation,
+            committed.epoch,
+            prior,
+        );
     }
 
     pub fn outcome(self: Results, index: u64, value: u256, hash: [32]u8) !@import("../common/replicated_write.zig").CommandResult {
@@ -903,6 +914,7 @@ pub const Results = struct {
         try self.read(index, hash, &frame);
         if (std.mem.readInt(u256, frame[28..60], .big) != value) return error.WrongApplicationResult;
         if (!std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
+        if (isExpired(&frame)) return error.RequestExpired;
         if (frame[92] == 0) return .{ .applied_index = index };
         const rejection = self.observer.rejection(frame[93..][0..frame[92]]);
         if (rejection == error.UnsupportedApplicationResult) return rejection;
@@ -933,7 +945,8 @@ pub const Results = struct {
 
     fn buildFrame(group: u64, application: u64, index: u64, value: u256, hash: [32]u8, result: Observation) !Frame {
         var frame: Frame = @splat(0);
-        frame[0..4].* = "QOR1".*;
+        if (result.expired and (result.rejection != null or result.primary_effect_absent)) return error.InvalidApplicationResult;
+        frame[0..4].* = if (result.expired) "QOX1".* else "QOR1".*;
         std.mem.writeInt(u64, frame[4..12], group, .little);
         std.mem.writeInt(u64, frame[12..20], application, .little);
         std.mem.writeInt(u64, frame[20..28], index, .little);
@@ -949,6 +962,7 @@ pub const Results = struct {
     }
 
     fn frameObservation(frame: *const Frame) Observation {
+        if (isExpired(frame)) return .{ .expired = true };
         const len = frame[92];
         if (len == 0) return .{};
         return .{
@@ -958,6 +972,10 @@ pub const Results = struct {
     }
 
     fn compactCode(result: Observation, tags: ?TagCodec) !u32 {
+        if (result.expired) {
+            if (result.rejection != null or result.primary_effect_absent) return error.InvalidApplicationResult;
+            return expired_code;
+        }
         const tag = result.rejection orelse return 0;
         if (tag.len == 0 or tag.len > tag_max) return error.InvalidApplicationResult;
         const codec = tags orelse return error.UnsupportedApplicationResult;
@@ -1002,7 +1020,7 @@ pub const Results = struct {
     fn decodeCompactBody(compact: *const CompactFrame, tags: ?TagCodec) !Frame {
         const code = std.mem.readInt(u32, compact[92..96], .little);
         const id: u31 = @truncate(code);
-        const observation: Observation = if (code == 0) .{} else blk: {
+        const observation: Observation = if (code == expired_code) .{ .expired = true } else if (code == 0) .{} else blk: {
             if (id == 0) return error.InvalidApplicationResult;
             const codec = tags orelse return error.UnsupportedApplicationResult;
             break :blk .{ .rejection = codec.decode(id) orelse return error.UnsupportedApplicationResult, .primary_effect_absent = code >> 31 == 1 };
@@ -1029,6 +1047,7 @@ pub const Results = struct {
     };
 
     pub fn encodeAppend(self: Results, index: u64, value: u256, hash: [32]u8, result: Observation) !PendingFrame {
+        if (result.expired) return error.InvalidApplicationResult;
         return switch (self.format) {
             .legacy => .{ .legacy = try encodeFrame(self.group, self.application, index, value, hash, result) },
             .compact => .{ .compact = try encodeCompactOutcome(self.group, self.application, index, value, hash, result, self.observer.compact_tags) },
@@ -1050,6 +1069,7 @@ pub const Results = struct {
 test "packed receipt snapshots reconstruct original success and rejection outcomes" {
     const Log = struct {
         config: struct { group: u64 = 7, application: u64 = 8, snapshot_base: ?struct { index: u64 } = .{ .index = 4 } } = .{},
+        expire_slot: ?u64 = null,
 
         fn prefixHash(self: @This(), index: u64) ![32]u8 {
             var hash: [32]u8 = @splat(4);
@@ -1064,6 +1084,10 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
         fn extendCommittedPrefix(_: @This(), index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8, epoch: u64 } {
             const epoch: u64 = if (index <= 5) 1 else 2;
             return .{ .value = index * 2, .hash = membership.extend(prior, epoch, index * 2), .epoch = epoch };
+        }
+
+        fn windowedOutcomeExpiredAt(self: @This(), slot: u64, cut: u64) !bool {
+            return self.expire_slot == slot and cut >= 7;
         }
 
         fn pinPrefixProof(self: @This(), a: std.mem.Allocator, index: u64) !PrefixProof {
@@ -1158,6 +1182,7 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
         .base_index = 4,
         .format = .compact,
     };
+    try std.testing.expectError(error.InvalidApplicationResult, compact_results.encodeAppend(5, 10, try log.prefixHash(5), .{ .expired = true }));
     var expected_compact: [384]u8 = undefined;
     try std.testing.expectEqual(expected_compact.len, try compact_file.readPositionalAll(io, &expected_compact, 0));
     try compact_results.append(5, 10, try log.prefixHash(5), .{});
@@ -1224,6 +1249,29 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try archive_prefix.writePackedTo(&packed_again_writer);
     try std.testing.expectEqualSlices(u8, &packed_buffer, packed_again[0..21]);
     try std.testing.expectEqual(0, packed_again[21]);
+    const retention_log: Log = .{ .expire_slot = 6 };
+    const pruned_file = try dir.dir.createFile(io, "pruned", .{ .read = true });
+    defer pruned_file.close(io);
+    var to_prune = std.Io.Reader.fixed(&original);
+    try Results.writeArchive(retention_log, 7, io, pruned_file, &to_prune, original.len, .frames, compact_results.observer, .blocked_prefix);
+    var pruned = rotated;
+    pruned.archive.?.file = pruned_file;
+    try std.testing.expectError(error.RequestExpired, pruned.outcome(6, 12, try log.prefixHash(6)));
+    try std.testing.expect((try pruned.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
+    var pruned_pin = archive_pin;
+    pruned_pin.archive = pruned.archive;
+    const pruned_prefix = try pruned_pin.validate();
+    var pruned_bytes: [22]u8 = undefined;
+    var pruned_writer = std.Io.Writer.fixed(&pruned_bytes);
+    try pruned_prefix.writePackedTo(&pruned_writer);
+    const pruned_encoding = pruned_writer.buffered();
+    try std.testing.expectEqual(13, pruned_encoding.len);
+    try std.testing.expectEqual(Results.expired_marker, pruned_encoding[1]);
+    var pruned_reader = std.Io.Reader.fixed(pruned_encoding);
+    try Results.verifyEncodedReader(retention_log, 8, pruned_encoding.len, &pruned_reader, .outcomes, Log.rejection);
+    pruned_reader = std.Io.Reader.fixed(pruned_encoding);
+    try std.testing.expectError(error.InvalidApplicationResult, Results.verifyEncodedReader(log, 8, pruned_encoding.len, &pruned_reader, .outcomes, Log.rejection));
+
     try dir.dir.createDir(io, "reused", .default_dir);
     const reused_dir = try dir.dir.openDir(io, "reused", .{});
     defer reused_dir.close(io);

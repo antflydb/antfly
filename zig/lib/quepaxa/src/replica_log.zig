@@ -1999,6 +1999,20 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return position;
         }
 
+        /// A checkpoint can discard an outcome for a windowed request after
+        /// its last eligible slot has committed. The result at the checkpoint
+        /// boundary remains available for the writer that just applied it.
+        pub fn windowedOutcomeExpiredAt(self: *const Self, index: u64, cut: u64) !bool {
+            if (index > cut or cut > self.committed) return error.AppliedIndexAheadOfLog;
+            const position = try self.committedPosition(index);
+            if (index == cut) return false;
+            const payload = self.payloads.get(position.value).?;
+            return switch (payload.identity) {
+                .windowed, .expired_windowed => windowExpired(payload.identity.request(), cut),
+                else => false,
+            };
+        }
+
         /// Walk a retained, committed prefix without reading the commands.
         /// The supplied hash must be the preceding prefix in this walk.
         pub fn extendCommittedPrefix(self: *const Self, index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8, epoch: u64 } {

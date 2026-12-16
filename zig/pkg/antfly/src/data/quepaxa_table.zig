@@ -2269,8 +2269,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             if (try self.identifiedReceipt(a, identified.key)) |original| {
                                 if (original.index > prefix) continue;
                                 try requireOrdinaryRequest(original, identified.digest);
-                                const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
-                                    return error.RaftBatchWriteOutcomeUnknown;
+                                const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch |err| switch (err) {
+                                    error.RequestExpired => return err,
+                                    else => return error.RaftBatchWriteOutcomeUnknown,
+                                };
                                 _ = try result.requireSuccess();
                                 return;
                             }
@@ -2461,8 +2463,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             try requireOrdinaryRequest(original, identity.digest);
                             // The quorum read has already applied the original
                             // command through the same durable result sink.
-                            const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
-                                return error.RaftBatchWriteOutcomeUnknown;
+                            const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch |err| switch (err) {
+                                error.RequestExpired => return err,
+                                else => return error.RaftBatchWriteOutcomeUnknown,
+                            };
                             _ = try result.requireSuccess();
                             return;
                         }
@@ -2744,7 +2748,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 else if (windowed != null)
                     self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(id, encoded), self.sink)
                 else
-                    self.peer.commandResult(index, id, encoded, self.sink)) catch |err| return unknownWriteOutcome(group, index, .result, err);
+                    self.peer.commandResult(index, id, encoded, self.sink)) catch |err| switch (err) {
+                    error.RequestExpired => return err,
+                    else => return unknownWriteOutcome(group, index, .result, err),
+                };
                 if (result.rejection) |rejection| {
                     if (result.primary_effect_absent and (self.binding.native_first or
                         (req.writes.len == 0 and req.deletes.len == 0 and rejection == error.IntentConflict)))
