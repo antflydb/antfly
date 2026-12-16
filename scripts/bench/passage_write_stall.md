@@ -7431,3 +7431,49 @@ backed by it. The host check adds remaining sparse growth per filesystem
 and charges clones at full size to allow for copy-on-write. Use it with
 the guest free-space check, exclusive timing slot and live monitoring.
 Space consumed by unrelated tasks can change after preflight.
+
+### Isolate storage contention before changing HBC admission
+
+Build the standalone Linux probe from `zig/`. For an arm64 Linux guest use
+
+```sh
+zig build-exe lib/vectorindex/passage_contention.zig -target aarch64-linux-musl -O ReleaseFast -lc -femit-bin=probe
+docker run --rm --network none --memory 320m --memory-swap 320m --cpus=4 \
+  -v "$PWD/probe:/probe:ro" -v /scratch -w /scratch alpine:3.22 /probe write 0 8
+```
+
+Use a disk-backed scratch volume. Each invocation creates unlinked files
+with synthetic data. Compare `alone`, `write`, `release`, `replay` and
+`evict`. The second argument copies a prefix of the 192 MiB serving file
+into anonymous memory (0–256 MiB, capped at file size). The last argument
+selects one rotating reader or eight simultaneous readers per wave.
+All eight waves compare 24 MiB per reader against the reference digest.
+The writer syncs every 16 MiB in both write modes. Only `release` advises
+the kernel to drop those clean output ranges. Replay reads a permutation
+of 768 MiB. The eviction control explicitly drops the serving mapping's
+pages before each wave. Use disposable files only.
+
+The first wave becomes eligible after 80 MiB of background work, then
+every 96 MiB. The worker can run ahead. Report its duration and progress
+alongside the slowest caller, wave maximum, and initial copy cost.
+Reader input bytes are thread-level Linux resource accounting. They
+exclude setup and background I/O. Compare device counters separately.
+This models repeated access under pressure. It does not exercise HBC
+scoring, authorization, publication or recovery.
+
+#### Sustained ingestion control on the matched VM
+
+The four-bit control at `68dca20dc9` acknowledged 1,095,680 replacement
+rows in 3,782.5 s (289.7 rows/s, batch p95 1.093 s). The last sample
+before the 30-minute drain deadline showed 733,056 indexed rows and
+sequence 5797 of 8663. The run failed convergence. Of 11,131 scheduled
+arrivals, 1,827 were skipped. All 9,304 completed reads returned 100
+hits with zero reported scope errors. Completed request p95/p99/max
+were 5.32/20.14/136.43 s. The longest checkpoint took 553.43 s.
+Minimum sampled free space was 10.69 GiB with no capacity errors.
+
+Serving postings accounted for 13,920 of 20,837 sampled major faults
+in a window with ten skips, versus 5,958 of 31,583 across six windows
+without skips. Those samples cannot identify the operation that evicted
+a page or count physical device requests. The timed ingestion comparison
+and the capped qualification remain separate gates.
