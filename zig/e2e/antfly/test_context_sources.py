@@ -35,6 +35,7 @@ from helpers import start_http_server, wait_until
 from test_backup_restore import (
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
+    _quepaxa_backend,
     both_replication_backends,
 )
 from test_backup_restore import (
@@ -507,6 +508,14 @@ def test_cross_table_context_sources_follow_source_changes(
     assert not echo_generator.errors, echo_generator.errors
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_voters=4),
+    ],
+    indirect=True,
+)
 def test_forwarded_enrichment_wait_reports_committed_pending(
     three_by_three_backup_cluster, echo_generator, monkeypatch
 ):
@@ -516,7 +525,9 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
     with requests.Session() as client:
         _create_cluster_table_when_admitted(cluster, client, table, {"num_shards": 1})
         topology = wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
             timeout_s=90,
         )
         assert topology, cluster.debug_logs()
@@ -543,16 +554,26 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
             return original_reply(body)
 
         monkeypatch.setattr(echo_generator, "reply", blocked_reply)
-        leader = cluster.wait_for_group_leader(group)
-        follower = next(
+        if cluster.backend == "quepaxa":
+            snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+            proposing_nodes = {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            }
+            assert len(proposing_nodes) == 3
+        else:
+            leader = cluster.wait_for_group_leader(group)
+            proposing_nodes = {int(leader["leader_store_id"])}
+        forwarder = next(
             index
             for index, node in enumerate(cluster.data_node_ids)
-            if node != int(leader["leader_store_id"])
+            if node not in proposing_nodes
         )
-        follower_url = cluster.data_api_urls[follower]
+        forwarder_url = cluster.data_api_urls[forwarder]
         try:
             response = client.post(
-                f"{follower_url}/tables/{table}/batch",
+                f"{forwarder_url}/tables/{table}/batch",
                 headers={"X-Antfly-Timeout-Ms": "2500"},
                 json={
                     "inserts": {"pending": {"body": "blocked"}},

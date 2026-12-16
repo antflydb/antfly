@@ -4733,7 +4733,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // Owner transitions may be prerequisites of derived progress.
                 // Keep a fixed replay target, but never retain this lease for
                 // the entire visibility wait and block those transitions.
-                var lease = try self.acquire(group_id, table_name);
+                var lease = try self.acquireWithControls(group_id, table_name, .{ .cancellation = cancellation });
                 defer lease.deinit();
                 const slice = Slice{ .outer = cancellation, .until = @min(platform_time.monotonicNs() +| 50 * std.time.ns_per_ms, if (target.captured != 0) target.deadline_ns else std.math.maxInt(u64)) };
                 lease.owner().waitForSyncTargetWithCancellation(table_name, owner_sync_level, &target, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
