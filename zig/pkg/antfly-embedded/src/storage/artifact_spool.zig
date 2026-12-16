@@ -44,7 +44,7 @@ test "encrypted full text scratch rejects replay after truncation and regrowth" 
     defer a.free(bytes);
     @memset(bytes, 'x');
     try run.append(file, io, 0, bytes);
-    try std.testing.expectEqual(0, run.spool.state.rewrites.capacity);
+    try std.testing.expectEqual(0, run.spool.state.rewriteBytes());
     try std.testing.expectEqual(3 * (RunFile.page_size + 16), (try file.stat(io)).size);
     const previous = try a.alloc(u8, wire_size);
     defer a.free(previous);

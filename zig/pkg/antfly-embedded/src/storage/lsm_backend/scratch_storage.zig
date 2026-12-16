@@ -277,10 +277,8 @@ const Writer = struct {
         try owner.io.randomSecure(&random);
         const temp = try std.fmt.allocPrint(a, "{s}.scratch-{s}", .{ path, std.fmt.bytesToHex(random, .lower) });
         errdefer a.free(temp);
-        const run = try artifact.ArtifactFile.create(a, owner.io);
+        const run = try artifact.ArtifactFile.createWithStateAllocator(a, owner.a, owner.io);
         errdefer run.destroy(a);
-        // The rewrite counters move to the namespace on publication.
-        run.spool.allocator = owner.a;
         const file = try std.Io.Dir.cwd().createFile(owner.io, temp, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         _ = owner.refs.fetchAdd(1, .monotonic);
         self.* = .{ .owner = owner, .allocator = a, .path = name, .temp = temp, .file = file, .run = run };
@@ -323,15 +321,15 @@ const Writer = struct {
     // Called with the namespace locked. Allocate all metadata before rename.
     fn publish(self: *Writer, sync: bool) !void {
         const owner = self.owner;
-        try self.run.sealTail(self.file, owner.io, self.length);
-        if (sync) try self.file.sync(owner.io);
         const entry = try owner.a.create(ScratchStorage.Entry);
         errdefer owner.a.destroy(entry);
+        entry.* = .{ .length = self.length, .state = undefined };
+        try self.run.sealForPublication(self.file, owner.io, self.length, &entry.state);
+        errdefer entry.state.deinit(owner.a);
+        if (sync) try self.file.sync(owner.io);
         try owner.files.ensureUnusedCapacity(owner.a, 1);
         try owner.host.storage().renameAbsolute(self.temp, self.path);
         owner.forget(self.path);
-        entry.* = .{ .length = self.length, .state = self.run.spool.state };
-        self.run.spool.state.rewrites = .empty;
         owner.files.putAssumeCapacity(self.path, entry);
         self.published = true;
     }

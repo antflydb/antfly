@@ -852,9 +852,23 @@ class ScratchPolicy(unittest.TestCase):
         writer = lsm[lsm.index("const Writer = struct") :]
         self.assertEqual(
             list(
-                operations(writer, {"sealTail", "writeBlock", "tail", "renameAbsolute"})
+                operations(
+                    writer,
+                    {
+                        "createWithStateAllocator",
+                        "sealForPublication",
+                        "writeBlock",
+                        "tail",
+                        "renameAbsolute",
+                        "spool",
+                    },
+                )
             ),
-            [("publish", "sealTail"), ("publish", "renameAbsolute")],
+            [
+                ("create", "createWithStateAllocator"),
+                ("publish", "sealForPublication"),
+                ("publish", "renameAbsolute"),
+            ],
         )
         runs = (embedded / "postings_run.zig").read_text()
         native = runs[runs.index("const NativeRun = struct") :]

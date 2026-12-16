@@ -3336,6 +3336,20 @@ buffer across files and retains lengths, keys and rewrite counters until
 the last lease closes. The storage interface exposes logical offsets and
 lengths for checkpoint publication. It disables direct scratch path fallback.
 
+The [shared block spool](lib/platform/src/scratch.zig) allocates no
+rewrite counters for append-only files. A rewrite allocates a 1 KiB group
+of 256 counters on first use. Budget for the allocated groups and the
+pointer array through the last rewritten group. This trades a larger first
+allocation on small patched files for lower memory use on sparse rewrites
+of large runs. Truncation retains counters for recycled offsets.
+
+The namespace supplies the allocator for this metadata when opening the
+writer. Before rename, `sealForPublication` seals the tail, moves the
+key and counters into the namespace entry and closes the writer to further
+operations. A failed sync or rename destroys the unpublished entry.
+A bounded allocator test models three rewritten groups in an 8 GiB run
+of 8 KiB pages within 64 KiB of counter storage.
+
 Stripped Debug tests verified atomic aborts, cross-block patches, replacement
 key isolation, missing or damaged ciphertext and LSM reopen under a live
 lease. Lake integration tests checked the physical overlay file after

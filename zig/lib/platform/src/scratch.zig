@@ -248,17 +248,52 @@ pub fn BlockSpool(comptime page_size: usize) type {
         /// Retain the key and rewrite counters without retaining a block buffer
         /// for every closed file in a scratch namespace.
         pub const State = struct {
+            const group_size = 256;
+            const Group = [group_size]u32;
             key: ScratchKey,
 
             // An old page at the same offset still has a valid tag under this key.
             // Keep its expected generation outside the file, including offsets
             // reclaimed by compaction. Append-only runs need no generation array.
             high_water_blocks: usize = 0,
-            rewrites: std.ArrayListUnmanaged(u32) = .empty,
+            // A late patch needs only one pointer per 256 preceding pages.
+            // Allocate counters only for groups that actually change.
+            groups: std.ArrayListUnmanaged(?*Group) = .empty,
+            allocated_groups: usize = 0,
+
+            pub fn rewriteBytes(self: *const State) usize {
+                return self.groups.capacity * @sizeOf(?*Group) + self.allocated_groups * @sizeOf(Group);
+            }
+
+            fn generation(self: *const State, index: usize) u32 {
+                const slot = index / group_size;
+                if (slot >= self.groups.items.len) return 0;
+                const group = self.groups.items[slot] orelse return 0;
+                return group[index % group_size];
+            }
+
+            fn advance(self: *State, a: A, index: usize) !void {
+                const slot = index / group_size;
+                const old = self.groups.items.len;
+                if (slot >= old) {
+                    try self.groups.resize(a, slot + 1);
+                    @memset(self.groups.items[old..], null);
+                }
+                const group = self.groups.items[slot] orelse blk: {
+                    const created = try a.create(Group);
+                    created.* = @splat(0);
+                    self.groups.items[slot] = created;
+                    self.allocated_groups += 1;
+                    break :blk created;
+                };
+                const counter = &group[index % group_size];
+                counter.* = try std.math.add(u32, counter.*, 1);
+            }
 
             pub fn deinit(self: *State, a: std.mem.Allocator) void {
                 self.key.deinit();
-                self.rewrites.deinit(a);
+                for (self.groups.items) |group| if (group) |ptr| a.destroy(ptr);
+                self.groups.deinit(a);
             }
         };
 
@@ -280,7 +315,7 @@ pub fn BlockSpool(comptime page_size: usize) type {
         }
 
         fn generation(self: *const Self, index: usize) u64 {
-            return if (index < self.state.rewrites.items.len) self.state.rewrites.items[index] else 0;
+            return self.state.generation(index);
         }
 
         fn beginWrite(self: *Self, index: usize) !void {
@@ -289,13 +324,8 @@ pub fn BlockSpool(comptime page_size: usize) type {
                 self.state.high_water_blocks += 1;
                 return;
             }
-            const old = self.state.rewrites.items.len;
-            if (old <= index) {
-                try self.state.rewrites.resize(self.allocator, index + 1);
-                @memset(self.state.rewrites.items[old..], 0);
-            }
             // Never reuse a nonce, even when the file write subsequently fails.
-            self.state.rewrites.items[index] = try std.math.add(u32, self.state.rewrites.items[index], 1);
+            try self.state.advance(self.allocator, index);
         }
 
         fn physical(start: usize) u64 {
@@ -394,10 +424,16 @@ pub fn BufferedFile(comptime size: usize) type {
             if (self.failure) |err| return err;
         }
 
-        pub fn create(a: std.mem.Allocator, io: std.Io) !*Self {
+        pub fn create(a: A, io: std.Io) !*Self {
+            return createWithStateAllocator(a, a, io);
+        }
+
+        /// A published file can outlive the temporary writer. Allocate its
+        /// replay metadata from the namespace that will own it after sealing.
+        pub fn createWithStateAllocator(a: A, state_allocator: A, io: std.Io) !*Self {
             const self = try a.create(Self);
             errdefer a.destroy(self);
-            self.* = .{ .spool = .{ .allocator = a, .state = .{ .key = try ScratchKey.init(io) } } };
+            self.* = .{ .spool = .{ .allocator = state_allocator, .state = .{ .key = try ScratchKey.init(io) } } };
             return self;
         }
 
@@ -478,10 +514,21 @@ pub fn BufferedFile(comptime size: usize) type {
 
         /// For owners transferring the sealed file to a reader. Check the
         /// failure even at exact page boundaries where there is no tail I/O.
-        pub fn sealTail(self: *Self, file: std.Io.File, io: std.Io, total: usize) !void {
+        fn sealTail(self: *Self, file: std.Io.File, io: std.Io, total: usize) !void {
             try self.check();
             const used = total % page_size;
             if (used != 0) self.spool.writeBlock(file, io, total - used, self.tail[0..used]) catch |err| return self.fail(err);
+        }
+
+        /// Move the key and all replay metadata together. Only destruction
+        /// is valid on this writer after the handoff, even if rename fails.
+        pub fn sealForPublication(self: *Self, file: std.Io.File, io: std.Io, total: usize, destination: *Pages.State) !void {
+            try self.sealTail(file, io, total);
+            destination.* = self.spool.state;
+            self.spool.state.key.deinit();
+            self.spool.state.groups = .empty;
+            self.spool.state.allocated_groups = 0;
+            self.failure = error.ScratchPublished;
         }
 
         pub fn truncate(self: *Self, file: std.Io.File, io: std.Io, total: usize, length: usize) !void {
@@ -611,7 +658,7 @@ pub fn TemporaryFile(comptime size: usize) type {
         }
 
         pub fn residentBytes(self: *const Self) usize {
-            return @sizeOf(Buffer) + self.buffer.spool.state.rewrites.capacity * @sizeOf(u32) + if (self.backing.path) |p| p.len else 0;
+            return @sizeOf(Buffer) + self.buffer.spool.state.rewriteBytes() + if (self.backing.path) |p| p.len else 0;
         }
 
         pub fn diskLength(length: usize) usize {
@@ -1089,4 +1136,81 @@ test "scratch rejects all reuse after a failed mutation, checksum or page load" 
         try std.testing.expectError(expected, file.buffer.sealTail(raw, io, file.length));
         try std.testing.expectError(expected, file.replay(&sink));
     }
+}
+
+test "sparse scratch rewrites retain generations across empty groups within a bounded budget" {
+    const Pages = BlockSpool(8192);
+    var memory: [64 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&memory);
+    // Model the last page of an 8 GiB append-only run without creating it.
+    const count = 1024 * 1024;
+    var spool = Pages{ .allocator = fixed.allocator(), .state = .{
+        .key = .{ .bytes = @splat(0) },
+        .high_water_blocks = count,
+    } };
+    defer spool.deinit();
+    try std.testing.expectEqual(0, spool.state.rewriteBytes());
+    for ([_]usize{ count - 1, 255, 256, 255 }) |page| try spool.beginWrite(page);
+    try std.testing.expectEqual(3, spool.state.allocated_groups);
+    try std.testing.expect(spool.state.rewriteBytes() <= memory.len);
+    try std.testing.expectEqual(2, spool.generation(255));
+    try std.testing.expectEqual(1, spool.generation(256));
+    try std.testing.expectEqual(0, spool.generation(count / 2));
+    try std.testing.expectEqual(1, spool.generation(count - 1));
+    try spool.beginWrite(count);
+    try std.testing.expectEqual(0, spool.generation(count));
+    spool.state.groups.items[0].?[255] = std.math.maxInt(u32);
+    try std.testing.expectError(error.Overflow, spool.beginWrite(255));
+    try std.testing.expectEqual(std.math.maxInt(u32), spool.generation(255));
+}
+
+test "scratch publication transfers rewrite ownership and permanently closes the writer" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = try tmp.dir.createFile(io, "publish", .{ .read = true });
+    defer raw.close(io);
+    const writer = try BufferedFile(64).create(a, io);
+    defer writer.destroy(a);
+    const data = @as([64]u8, @splat('a')) ++ "tail";
+    try writer.append(raw, io, 0, data);
+    try writer.patch(raw, io, data.len, 63, "XY");
+    const bytes = writer.spool.state.rewriteBytes();
+    try std.testing.expect(bytes > 0);
+    var reader = BlockSpool(64){ .allocator = a, .state = undefined };
+    try writer.sealForPublication(raw, io, data.len, &reader.state);
+    defer reader.deinit();
+    try std.testing.expectEqual(bytes, reader.state.rewriteBytes());
+    try std.testing.expectEqual(0, writer.spool.state.rewriteBytes());
+    try std.testing.expectError(error.ScratchPublished, writer.append(raw, io, data.len, "x"));
+    try std.testing.expectError(error.ScratchPublished, writer.sealForPublication(raw, io, data.len, &reader.state));
+    var out: [5]u8 = undefined;
+    try reader.read(raw, io, data.len, 63, &out);
+    try std.testing.expectEqualStrings("XYail", &out);
+}
+
+test "scratch counter allocation failure preserves prior generations and prevents publication" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = try tmp.dir.createFile(io, "limited", .{ .read = true });
+    defer raw.close(io);
+    // The directory and first counter group fit. A second group cannot.
+    var memory: [1536]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&memory);
+    const writer = try BufferedFile(64).createWithStateAllocator(a, fixed.allocator(), io);
+    defer writer.destroy(a);
+    const page: [64]u8 = @splat(7);
+    for (0..257) |i| try writer.append(raw, io, i * page.len, &page);
+    const total = 257 * page.len;
+    try writer.patch(raw, io, total, 0, "X");
+    try std.testing.expectError(error.OutOfMemory, writer.patch(raw, io, total, 256 * page.len, "Y"));
+    try std.testing.expectEqual(1, writer.spool.state.generation(0));
+    try std.testing.expectEqual(0, writer.spool.state.generation(256));
+    var destination: BlockSpool(64).State = undefined;
+    try std.testing.expectError(error.OutOfMemory, writer.sealForPublication(raw, io, total, &destination));
 }
