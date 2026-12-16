@@ -65,7 +65,8 @@ zig build runtime-unit-distributed -Dstrip=true -j1 --summary all
 - [ ] Measure retained bytes for hydrated candidate rows under sustained ingestion.
 - [x] Route full-text ranking through local and remote pins. Check projection, per-shard identity, candidate counts and duplicate returned keys. Bound reduction allocations and release remote statistics before advancing to the next owner.
 - [x] Certify catalog coverage across the full domain before ranked fanout. Both branches passed six focused cases. The routing regression checks adjacency, gaps, overlaps, empty intervals, missing owners, changed shard identity and deadline expiry.
-- [ ] Verify physical row placement during range movement, including keys outside the returned page.
+- [x] Exclude moved rows before ranking and aggregation. Exercise a transfer with both physical copies still present and hybrid readers retained across a range change on Lite and LSM.
+- [ ] Compare each captured physical range with the pinned catalog boundaries, including empty shards.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 
 Keep this list aligned on main and v0.3.x. Check a row only when its stated scope has passing evidence on both branches. Record the regression, measured limits and any unsupported paths below. Release and production rollout are separate.
@@ -1541,3 +1542,33 @@ All twenty runs passed without skips or leaks. Process peak RSS ranged
 from 105,103,360 to 107,610,112 bytes on main and 96,124,928 to
 98,631,680 bytes on v0.3.x. These measurements include two databases,
 the test runtime, read-only reopen and other checks in the same case.
+
+### Visibility during shard movement
+
+The ownership interval is part of the statement. Split cleanup can lag
+behind metadata publication, so a live document and an index posting on
+a donor are insufficient evidence of current ownership. Copy the two
+bounds while capturing the statement and release apply. On the pinned
+transaction, seek the ordered document identity index before the inclusive
+lower bound and at or after the exclusive upper bound. Combine moved
+ordinals with the existing visibility exclusions. The resulting mask
+applies to statistics, candidate selection, hydration and metrics. Empty
+bounds skip both seeks. Scan cost grows with the number of residual
+identity records outside the owned interval. The bitmap is query-local.
+
+Before this change the mixed-owner transfer test returned
+`CatalogGenerationChanged` on both branches even with disjoint ranges.
+Both owners had a copy of x. The regression now checks the old overlap
+and a fresh statement on the same files. Only the receiving row contributes
+107 to the fresh sum. A separate full-row nearest-neighbor check initially
+returned the out-of-range row a on Lite and LSM. The dense admission
+check had declined full stored rows despite the batched loader already
+supporting them. Check both the stored value and read revision to catch
+fallbacks that happen to return the expected key.
+
+The stripped ranked cohort suite passed six cases per branch after the
+transfer fix. The stripped storage target passed all 47 cases on each
+branch after full-row hydration was enabled. In the hybrid regression a
+reader acquired before narrowing sums 112 across the text and vector
+union. Another acquired while the interval was [b,d) sums 10. Both
+execute after the range has returned to unbounded.

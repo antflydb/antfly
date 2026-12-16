@@ -51124,7 +51124,15 @@ pub const DB = struct {
     /// One sequential statement. The caller owns the request buffers and
     /// the DB lease until deinit. All index and document readers are fixed
     /// before the apply fence opens. Each execution owns its own scratch.
+    // Range changes replace the live buffers. Copy just the boundaries
+    // under apply and resolve their ordinals later on the statement txn.
+    fn captureOwnerRange(self: *DB, arena: Allocator) !types.ByteRange {
+        const current = self.core.byteRange();
+        return .{ .start = try arena.dupe(u8, current.start), .end = try arena.dupe(u8, current.end) };
+    }
+
     pub const RankedStatement = struct {
+        owner_range: types.ByteRange,
         reader: TextStatement,
         arena: std.heap.ArenaAllocator,
         vectors: []index_manager_mod.IndexManager.DenseReadSnapshot,
@@ -51184,14 +51192,22 @@ pub const DB = struct {
             return error.UnsupportedQueryRequest;
         }
 
-        fn resolveFilter(arena: Allocator, db: *DB, txn: anytype, request: types.SearchRequest, generation: u64, needs_visibility: bool, reader: ?*TextStatement) !doc_set.ResolvedDocFilter {
+        fn exclusions(a: Allocator, db: *DB, txn: *docstore_mod.DocStore.Txn, req: types.SearchRequest, generation: u64, needs_visibility: bool, bounds: types.ByteRange) !doc_set.ResolvedDocSet {
+            var moved = try doc_identity.outsideRangeFromTxnAlloc(a, db.core.store, txn, bounds, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
+            if (!needs_visibility) return moved;
+            defer moved.deinit(a);
+            var hidden = try doc_identity.nonVisibleDocSetFromTxnAlloc(a, db.core.store, txn, generation, doc_identity.default_max_nonvisible_doc_set_entries) orelse return error.QueryCandidateBudgetExceeded;
+            if (moved == .none) return hidden;
+            defer hidden.deinit(a);
+            return try doc_set.unionAlloc(a, &moved, &hidden) orelse return error.UnsupportedQueryRequest;
+        }
+
+        fn resolveFilter(arena: Allocator, db: *DB, txn: anytype, request: types.SearchRequest, generation: u64, needs_visibility: bool, reader: ?*TextStatement, bounds: types.ByteRange) !doc_set.ResolvedDocFilter {
             const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
             const filter_json = request.filter_query_json;
             const exclude_json = request.exclusion_query_json;
             var filter: doc_set.ResolvedDocFilter = .{};
-            if (needs_visibility) {
-                filter.exclude = try doc_identity.nonVisibleDocSetFromTxnAlloc(arena, db.core.store, txn, generation, doc_identity.default_max_nonvisible_doc_set_entries) orelse return error.UnsupportedQueryRequest;
-            }
+            filter.exclude = try exclusions(arena, db, txn, request, generation, needs_visibility, bounds);
             if (keys) filter.include = try resolveScope(arena, request, txn, request.filter_doc_ids);
             if (request.exclude_doc_ids.len != 0) {
                 const negative = try resolveScope(arena, request, txn, request.exclude_doc_ids);
@@ -51219,14 +51235,14 @@ pub const DB = struct {
                 const filter_json = request.filter_query_json;
                 const exclude_json = request.exclusion_query_json;
                 const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
-                if (!reader.needs_visibility and ((reader.asset == null and !background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
+                if (statement.owner_range.start.len == 0 and statement.owner_range.end.len == 0 and !reader.needs_visibility and ((reader.asset == null and !background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
                     (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
                 if (request.resolved_doc_filter != null or !try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 for (reader.peers) |*peer| {
                     try db_query_search.checkSearchRequestDeadline(request);
                     if (!try peer.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 }
-                statement.scope = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, reader.primaryReader());
+                statement.scope = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, reader.primaryReader(), statement.owner_range);
             }
             request.filter_doc_ids_positive = false;
             request.filter_doc_ids = &.{};
@@ -51573,7 +51589,8 @@ pub const DB = struct {
             if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or (reader != null and reader.?.asset != null) or
                 (self.lite_query_snapshot == null and (self.local_execution.table_storage.dense_embeddings != .vector_store or
                     !manager.vectorBlockProjectionRequiredForDenseIndex(name)))) return error.UnsupportedQueryRequest;
-            try self.proveVectorSearchAccessPath(name, .dense_vector, frontier.needs_visibility or
+            const owner_range = self.core.byteRange();
+            try self.proveVectorSearchAccessPath(name, .dense_vector, owner_range.start.len != 0 or owner_range.end.len != 0 or frontier.needs_visibility or
                 hasNativeDocIdConstraints(req) or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0);
             if (reader == null) _ = entry.statement_requested.fetchMax(frontier.target, .release);
             entries[n] = entry;
@@ -51847,6 +51864,7 @@ pub const DB = struct {
             break :retry try self.captureStatementVectors(a, &arena, req, selected, term, &frontier);
         } else &.{};
         errdefer for (vectors) |*pin| pin.deinit();
+        const owner_range = try self.captureOwnerRange(arena.allocator());
         if (fence) |held_fence| {
             const sequence = try self.statementFenceSequence(held_fence);
             if (reader.revision != sequence or reader.target != sequence) return error.IndexRebuilding;
@@ -51856,7 +51874,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null };
+        return .{ .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null };
     }
 
     fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {
@@ -52441,6 +52459,7 @@ pub const DB = struct {
             .generation = stamped.identity_read_generation.?,
             .needs_visibility = !doc_identity.allVisibleFromSummary(summary, stamped.identity_read_generation),
         };
+        const owner_range = try self.captureOwnerRange(scratch);
         const pins = try self.captureStatementVectors(a, arena, req, req.primary_text_index_name, .match_all, &frontier);
         defer for (pins) |*pin| pin.deinit();
         const revision = pins[0].ann.sourceSequence();
@@ -52457,7 +52476,7 @@ pub const DB = struct {
         var scoped = stamped;
         const pinned_summary = (try doc_identity.readVisibilitySummaryTxn(txn)) orelse return error.IndexRebuilding;
         if (predicate) |*reader| if (!try reader.source.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
-        const filter = try RankedStatement.resolveFilter(scratch, self, txn, stamped, generation, !doc_identity.allVisibleFromSummary(pinned_summary, generation), frontier.reader);
+        const filter = try RankedStatement.resolveFilter(scratch, self, txn, stamped, generation, !doc_identity.allVisibleFromSummary(pinned_summary, generation), frontier.reader, owner_range);
         scoped.filter_doc_ids_positive = false;
         scoped.filter_doc_ids = &.{};
         scoped.exclude_doc_ids = &.{};
@@ -52556,6 +52575,10 @@ pub const DB = struct {
             if (req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and req.graph_query_transport == null)
                 shape.graph_index_complete_snapshot = false;
         }
+        // Full ordinary rows use the same batched primary transaction as
+        // projected fields. Keep the original request for actual hydration.
+        if (native and req.document_authority_mode == .none and req.include_all_fields and req.fields.len == 0)
+            shape.include_stored = false;
         if (snapshotDenseRequestBlocker(shape)) |field| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot blocking_field={s}", .{field});
             return declineDenseSnapshot("request");
@@ -52582,13 +52605,15 @@ pub const DB = struct {
         if (entry.memberBacked() or entry.embedding_names.len != 0) return declineDenseSnapshot("result_shape");
         var snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return declineDenseSnapshot("identity_summary");
+        const owner_range = try self.captureOwnerRange(privacy_arena.allocator());
+        const bounded = owner_range.start.len != 0 or owner_range.end.len != 0;
         const needs_visibility = !doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation);
         const target = self.core.nextDerivedSequence();
         const minimum = req.minimum_revision orelse 0;
         if (target < minimum) return error.IndexRebuilding;
         const catalog = self.core.index_manager;
         const standalone = native and (lite or catalog.vectorBlockProjectionRequiredForDenseIndex(entry.config.name)) and req.document_authority_mode == .none;
-        if (needs_visibility and !standalone) return declineDenseSnapshot("visibility");
+        if ((bounded or needs_visibility) and !standalone) return declineDenseSnapshot("visibility");
         if (reducing and !standalone) return declineDenseSnapshot("aggregation_primary");
         if (standalone) try self.failIfIndexQuarantined(entry.config.name);
         const pin_primary = standalone or req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
@@ -52667,7 +52692,7 @@ pub const DB = struct {
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return declineDenseSnapshot("filter_residual");
         }
-        try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, needs_visibility or hasNativeDocIdConstraints(scope.req));
+        try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, bounded or needs_visibility or hasNativeDocIdConstraints(scope.req));
         var schema_view = if (reducing or req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (schema_view) |*view| view.release();
         // Every mutable input is now captured; index lifetime remains protected
@@ -52698,9 +52723,9 @@ pub const DB = struct {
         }
         var visibility: doc_set.ResolvedDocFilter = .{};
         defer visibility.deinit(alloc);
-        if (needs_visibility) {
+        if (bounded or needs_visibility) {
             const txn = try captured.documentReadTxn();
-            var excluded = (try doc_identity.nonVisibleDocSetFromTxnAlloc(alloc, self.core.store, txn, snapshot_req.identity_read_generation, doc_identity.default_max_nonvisible_doc_set_entries)) orelse return declineDenseSnapshot("visibility_budget");
+            var excluded = try RankedStatement.exclusions(alloc, self, txn, snapshot_req, snapshot_req.identity_read_generation.?, needs_visibility, owner_range);
             defer excluded.deinit(alloc);
             if (excluded != .none) {
                 const prior: *const doc_set.ResolvedDocFilter = if (scope.req.resolved_doc_filter) |ptr| @ptrCast(@alignCast(ptr)) else &.{};
@@ -125998,6 +126023,48 @@ fn checkHybridAggregation(comptime lite: bool) !void {
     try db.executor.waitForIndexes(1, &.{"vec"});
     try scoped.check(&db, 1, 1, .published, false, 12);
     try scoped.check(&db, 1, 1, null, true, 5);
+    // A range move is independent of document replay. Hold the original
+    // cut, narrow to [b,d), then restore ownership before using the second
+    // cut. Both masks must follow capture rather than execution time.
+    {
+        const hybrid: types.SearchRequest = .{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+            .limit = 3,
+            .aggregations_json = "{\"total\":{\"type\":\"sum\",\"field\":\"n\"}}",
+        };
+        var before = try db.captureRankedStatement(a, hybrid, null);
+        defer before.deinit();
+        try db.updateRange(.{ .start = "b", .end = "d" });
+        var during = try db.captureRankedStatement(a, hybrid, null);
+        defer during.deinit();
+        var nearest = try db.search(a, .{
+            .index_name = "vec",
+            .query = .{ .dense_knn = .{ .vector = &.{ 1, 0 }, .k = 1 } },
+            .limit = 1,
+            .read_mode = .published,
+        });
+        defer nearest.deinit();
+        try std.testing.expectEqual(1, nearest.hits.len);
+        try std.testing.expectEqualStrings("b", nearest.hits[0].id);
+        try std.testing.expectEqual(@as(?u64, 1), nearest.read_revision);
+        const body = try std.json.parseFromSlice(std.json.Value, a, nearest.hits[0].stored_data.?, .{});
+        defer body.deinit();
+        try std.testing.expectEqual(@as(i64, 3), body.value.object.get("n").?.integer);
+        try db.updateRange(.{ .start = "", .end = "" });
+        var old = try before.search(a, &.{});
+        defer old.result.deinit();
+        try std.testing.expectEqual(3, old.result.hits.len);
+        // The three-neighbor window includes c, d and b. The two text
+        // matches add a and b, so four distinct rows contribute to the sum.
+        try std.testing.expectEqual(@as(f64, 112), try std.fmt.parseFloat(f64, old.result.statement_aggregations[0].value_json.?));
+        var scoped_page = try during.search(a, &.{});
+        defer scoped_page.result.deinit();
+        try std.testing.expectEqual(2, scoped_page.result.hits.len);
+        for (scoped_page.result.hits) |hit| try std.testing.expect(std.mem.eql(u8, hit.id, "b") or std.mem.eql(u8, hit.id, "c"));
+        try std.testing.expectEqual(@as(f64, 10), try std.fmt.parseFloat(f64, scoped_page.result.statement_aggregations[0].value_json.?));
+    }
     // Two single-hit pages must equal the combined window for the same
     // pinned hybrid query. Its sum includes the complete vector prefix.
     {
