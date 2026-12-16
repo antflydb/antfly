@@ -48,6 +48,7 @@ pub const Row = struct {
 };
 
 pub const Page = struct {
+    ranked_primary_table_id: ?u64 = null,
     rows: []Row,
     /// True when the host has no rows after this page.
     exhausted: bool,
@@ -445,7 +446,13 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                 resolved[i] = .{ .bound = bound, .members = members, .ordered = true };
             },
             .search => {
-                const members = try resolveSearch(a, alloc, reader, bound, &audience, capture_row_images);
+                // Only a single primary-field retrieval can establish its entire
+                // input set this way. Keep mixed producers on the conservative path.
+                const attest = bindings.items.len == 1 and source.artifact_names.len == 0 and
+                    host.artifact_inputs_fn != null and host.artifact_inputs_ready_fn != null and
+                    !bound.unsatisfiable and try host.artifact_inputs_ready_fn.?(host.ptr, a);
+                const members = try resolveSearch(a, alloc, reader, bound, &audience, capture_row_images, attest);
+                if (attest and audience.complete) reader.artifact_inputs_fn = host.artifact_inputs_fn;
                 for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision(), .row_digest = m.row_digest });
                 try queries.append(a, .{
                     .source = source_name,
@@ -750,10 +757,9 @@ fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
 }
 
 /// Ranked snapshot retrieval in rank order.
-fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, audience: *InputAudience, capture_row_images: bool) ![]ctx.ConsumedInput {
+fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, audience: *InputAudience, capture_row_images: bool, attest: bool) ![]ctx.ConsumedInput {
     const source = bound.source;
     if (bound.unsatisfiable) return &.{};
-    audience.complete = false;
     const s = source.search;
     var page = if (s.request.len != 0) blk: {
         const request_fn = reader.request_fn orelse return error.ContextSearchUnavailable;
@@ -763,6 +769,17 @@ fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const c
         break :blk try search_fn(reader.ptr, alloc, source.table_id, .{ .text = bound.search_text, .text_field = s.text_field, .vector = bound.query_vector, .vector_index = s.vector_index, .k = s.k });
     };
     defer page.deinit(alloc);
+    const identity = reader.identity(source.table_id);
+    if (attest and page.ranked_primary_table_id != null and
+        page.ranked_primary_table_id.? != 0 and store.parseServerTableIdentity(identity) == page.ranked_primary_table_id)
+    {
+        // Include the corpus in the generation fingerprint and durable audience.
+        // A top-k page can never prove membership for a filtered reader.
+        try audience.identities.put(a, try a.dupe(u8, identity), {});
+        audience.rows_complete = false;
+    } else {
+        audience.complete = false;
+    }
     var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
     for (page.rows[0..@min(page.rows.len, s.k)], 0..) |row, rank| {
         const parsed = try logicalRow(a, reader, source, row.key, row.value, audience);

@@ -233,7 +233,7 @@ fn pageFrom(alloc: Allocator, owned: []u8) !resolution.Page {
         dst.* = .{ .key = key, .value = try alloc.dupe(u8, src.value), .primary_image = src.primary_image };
         filled += 1;
     }
-    return .{ .rows = rows, .exhausted = parsed.value.exhausted };
+    return .{ .rows = rows, .exhausted = parsed.value.exhausted, .ranked_primary_table_id = parsed.value.ranked_primary_table_id };
 }
 
 test "json host adapter round trips pages and lookups" {

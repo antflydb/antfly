@@ -4354,15 +4354,25 @@ source titles. This check cannot establish protection for every encoded
 representation, temporary file or transferred snapshot. Encrypted host
 volumes remain required.
 
-The ranked descendant case has a protocol-dependent limitation. Portable
-snapshot support activates the inherited audience checks before the first
-publication. The ranked input does not establish the full set of indirect
-sources. The original artifact remains available to the unrestricted
-reader, but the descendant and its dependency report are withheld even
-from the administrator. Granting access to the declared tables or
-removing a row filter cannot prove that missing lineage. Restoring
-positive access requires evidence for the complete source set. Earlier
-protocols still exercise the positive path before and after revocation.
+For a single ranked full-text match on a named primary-field index,
+the query host binds the physical index incarnation to the read. The
+[context resolver](pkg/antfly-embedded/src/storage/db/enrichment/context_resolution.zig)
+checks that the returned corpus identity matches the declared source.
+After inherited audiences activate, the publication fingerprint and
+manifest include that table identity. Descendants can then inherit its
+table permission. A top-k result never proves the entire corpus satisfies
+a reader's row filter. The query still records incomplete membership
+even when every returned hit is visible.
+
+The stripped Debug CLI passed the directory case and two encrypted Raft
+cases. On the protected replica, the source and its descendant both
+recorded the same corpus before and after restart. The unrestricted
+reader saw the descendant, lost access when a filter was added and
+regained access after removal. The second encrypted case added a
+predicate outside the supported proof. Its descendant was withheld even
+from the administrator. Mixed producers, generated indexes and requests
+with additional stages still require independent source evidence.
+Earlier manifests without that evidence cannot be upgraded by a read.
 
 Ranked search checks generated fields requested for highlights, grouped
 matches and source and unit ancestors independently of the top-level

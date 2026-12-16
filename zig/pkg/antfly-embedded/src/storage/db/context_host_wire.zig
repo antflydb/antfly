@@ -186,10 +186,17 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
 pub const WirePage = struct {
     rows: []const struct { key: []const u8, value: []const u8, primary_image: bool = false } = &.{},
     exhausted: bool = true,
+    ranked_primary_table_id: ?u64 = null,
 };
 
 /// Encode a resolution page for the wire (hosts answering query/request).
 pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool) ![]u8 {
+    return encodeRankedPageAlloc(alloc, rows, exhausted, null);
+}
+
+/// Only the routed query host can attest to a fenced primary-field index.
+/// A complete table audience never implies complete ranked row evidence.
+pub fn encodeRankedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, primary_table_id: ?u64) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"rows\":[");
@@ -199,7 +206,9 @@ pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted
         if (row.primary_image) try out.appendSlice(alloc, ",\"primary_image\":true");
         try out.append(alloc, '}');
     }
-    try out.print(alloc, "],\"exhausted\":{}}}", .{exhausted});
+    try out.print(alloc, "],\"exhausted\":{}", .{exhausted});
+    if (primary_table_id) |id| try out.print(alloc, ",\"ranked_primary_table_id\":{d}", .{id});
+    try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }
 

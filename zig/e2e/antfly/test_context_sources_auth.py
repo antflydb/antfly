@@ -1168,8 +1168,19 @@ def test_artifact_row_filter_checks_bound_source_image(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    ("derived_artifact_auth_api", "additional_predicate"),
+    [
+        ("directory", False),
+        ("encrypted-volume", False),
+        ("encrypted-raft", False),
+        ("encrypted-raft", True),
+    ],
+    indirect=["derived_artifact_auth_api"],
+)
 def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     derived_artifact_auth_api: AuthApi,
+    additional_predicate: bool,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
     api = derived_artifact_auth_api
@@ -1199,18 +1210,21 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             "sync_level": "full_index",
         },
     )
+    ranking = {
+        "table": "ranked_inputs",
+        "full_text_index": "titles",
+        "full_text_search": {"field": "title", "match": "horizon"},
+        "limit": 1,
+    }
+    if additional_predicate:
+        ranking["filter_query"] = {"term": {"org": "one"}}
     registered = api.put(
         "/tables/ranked_outputs/artifacts/brief/enrichment",
         _enrichment(
             echo_generator,
             {
                 "ranked": {
-                    "query": {
-                        "table": "ranked_inputs",
-                        "full_text_index": "titles",
-                        "full_text_search": {"field": "title", "match": "horizon"},
-                        "limit": 1,
-                    },
+                    "query": ranking,
                     "fields": ["title"],
                 }
             },
@@ -1362,13 +1376,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             == 404
         )
 
-    # Portable encrypted snapshots activate Raft v120 before this write,
-    # including inherited audiences (v105). A ranked producer cannot
-    # attest to every indirect input. Its descendant must then fail closed
-    # even for readers with unrestricted access to the declared tables.
-    inherited_audience = isinstance(api, _EncryptedArtifactApi)
+    # The extra predicate is outside the primary-index proof. Under
+    # inherited audiences a missing proof must deny even an administrator.
     check_unfiltered = (
-        assert_ranked_denied if inherited_audience else assert_ranked_allowed
+        assert_ranked_denied if additional_predicate else assert_ranked_allowed
     )
     assert _wait_until(
         lambda: any(
@@ -1383,7 +1394,23 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         if restart:
             api._server.restart()
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-        if inherited_audience:
+        if isinstance(api, _EncryptedArtifactApi):
+            corpus = f"srv:{api.get('/tables/ranked_inputs')['table_id']}"
+            output = f"srv:{api.get('/tables/ranked_outputs')['table_id']}"
+            publication = api.get(origin_report)["versions"][-1]
+            assert not publication.get("inherited_rows")
+            assert not publication["queries"][0]["complete"]
+            if additional_predicate:
+                assert not publication.get("inherited_source_table_ids")
+            else:
+                assert publication["inherited_source_table_ids"] == [corpus]
+                descendant = api.get(base + "/artifacts/digest/dependencies")[
+                    "versions"
+                ][-1]
+                assert descendant["inherited_source_table_ids"] == [corpus]
+                assert descendant["inputs"][0]["table_id"] == output
+                assert not descendant.get("inherited_rows")
+        if additional_predicate:
             assert_ranked_denied()
             assert_digest_hidden()
         else:

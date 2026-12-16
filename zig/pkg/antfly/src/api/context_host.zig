@@ -521,6 +521,14 @@ pub const Host = struct {
                 var req = try p.parse_query_fn(p.ptr, a, name, body.request);
                 req.include_stored = true;
                 req.include_all_fields = true;
+                var fence: [1]db_types.IndexAliasFence = undefined;
+                const primary_table_id = if (req.full_text_queries.len == 1 and req.index_alias_fences.len == 0) proof: {
+                    const source = findByIdentity(try p.tables_fn(p.ptr, a), body.table) orelse break :proof null;
+                    if (!std.mem.eql(u8, name, source.name)) return error.CatalogGenerationChanged;
+                    fence[0] = try primaryTextFence(a, source.indexes_json, body.request, req.full_text_queries[0].index_name) orelse break :proof null;
+                    req.index_alias_fences = &fence;
+                    break :proof source.table_id;
+                } else null;
                 if (req.limit == 0 or req.limit > body.k) req.limit = body.k;
                 const response = (try p.reads_fn(p.ptr).query(alloc, name, req, .read_index)) orelse return error.ContextSearchUnavailable;
                 defer alloc.free(response.json);
@@ -531,7 +539,7 @@ pub const Host = struct {
                     const rows = try hydrateRows(p, alloc, a, name, keys);
                     return host_json.encodePageAlloc(alloc, rows, true);
                 }
-                return hitsPageAlloc(alloc, a, response.json);
+                return hitsPageAlloc(alloc, a, response.json, primary_table_id);
             },
             .topology => {
                 const tables = try p.tables_fn(p.ptr, a);
@@ -661,7 +669,42 @@ fn graphResultKeysAlloc(a: Allocator, body: []const u8, limit: u32) ![]const []c
     return keys.items;
 }
 
-fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8) ![]u8 {
+/// A simple match over an explicit primary field cannot consult an artifact
+/// producer. Bind the physical index generation to the read before attesting.
+/// Unknown request stages or index options require independent provenance.
+fn primaryTextFence(a: Allocator, catalog_json: []const u8, body: []const u8, name: []const u8) !?db_types.IndexAliasFence {
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    if (request != .object or name.len == 0) return null;
+    for (request.object.keys()) |key| {
+        if (!std.mem.eql(u8, key, "full_text_index") and !std.mem.eql(u8, key, "full_text_search") and !std.mem.eql(u8, key, "limit")) return null;
+    }
+    const index = request.object.get("full_text_index") orelse return null;
+    if (index != .string or !std.mem.eql(u8, index.string, name)) return null;
+    const search = request.object.get("full_text_search") orelse return null;
+    if (search != .object or search.object.count() != 2) return null;
+    const field = search.object.get("field") orelse return null;
+    const term = search.object.get("match") orelse return null;
+    if (term != .string or field != .string or field.string.len == 0 or field.string[0] == '_' or
+        std.mem.indexOfNone(u8, field.string, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != null) return null;
+    const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, catalog_json, .{});
+    if (catalog != .object) return null;
+    const config = catalog.object.get(name) orelse return null;
+    if (config != .object) return null;
+    for (config.object.keys()) |key| {
+        if (!std.mem.eql(u8, key, "name") and !std.mem.eql(u8, key, "type") and !std.mem.eql(u8, key, "field") and !std.mem.eql(u8, key, "_index_incarnation")) return null;
+    }
+    const kind = config.object.get("type") orelse return null;
+    const stored = config.object.get("field") orelse return null;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "full_text") or stored != .string or !std.mem.eql(u8, stored.string, field.string)) return null;
+    if (config.object.get("name")) |physical| {
+        if (physical != .string or !std.mem.eql(u8, physical.string, name)) return null;
+    }
+    const incarnation = local.api_coverage_policy.incarnation(config) orelse return null;
+    if (incarnation == 0) return null;
+    return .{ .name = name, .incarnation = incarnation };
+}
+
+fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8, primary_table_id: ?u64) ![]u8 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
     var rows = std.ArrayListUnmanaged(local.storage_db_enrichment_context_resolution.Row).empty;
     hits: {
@@ -681,7 +724,7 @@ fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8) ![]u8 {
             try rows.append(a, .{ .key = try a.dupe(u8, id.string), .value = try std.json.Stringify.valueAlloc(a, source, .{}) });
         }
     }
-    return host_json.encodePageAlloc(alloc, rows.items, true);
+    return host_json.encodeRankedPageAlloc(alloc, rows.items, true, primary_table_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -967,4 +1010,108 @@ test "graph-only snapshot members come from graph results" {
     try std.testing.expectError(error.UnsupportedContextPredicate, graphResultKeysAlloc(a,
         \\{"responses":[{"graph_results":{"n":{"kind":"aggregates","rows":[]}}}]}
     , 10));
+}
+
+test "ranked primary source requires a physical index fence and a single field match" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const direct =
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":47}}
+    ;
+    const query =
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1}
+    ;
+    const fence = (try primaryTextFence(a, direct, query, "titles")).?;
+    try std.testing.expectEqualStrings("titles", fence.name);
+    try std.testing.expectEqual(@as(u64, 47), fence.incarnation);
+    try std.testing.expect(try primaryTextFence(a, direct, query, "other") == null);
+    for ([_][]const u8{
+        \\{"titles":{"type":"full_text","field":"title"}}
+        ,
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":0}}
+        ,
+        \\{"titles":{"name":"other","type":"full_text","field":"title","_index_incarnation":47}}
+        ,
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":47,"sources":[{"artifact":"brief"}]}}
+        ,
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":47,"artifact_name":"brief"}}
+        ,
+        \\{"titles":{"type":"full_text","field":"body","_index_incarnation":47}}
+        ,
+    }) |catalog| try std.testing.expect(try primaryTextFence(a, catalog, query, "titles") == null);
+    for ([_][]const u8{
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"filter_query":{"reachable":{}}}
+        ,
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet","extra":true}}
+        ,
+        \\{"full_text_search":{"field":"title","match":"comet"}}
+        ,
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"ranked_primary_table_id":7}
+        ,
+    }) |body| try std.testing.expect(try primaryTextFence(a, direct, body, "titles") == null);
+}
+
+test "ranked primary source identity survives empty hits without claiming row coverage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]?u64{ null, 42 }) |id| {
+        const encoded = try hitsPageAlloc(a, a,
+            \\{"responses":[{"hits":{"hits":[]}}],"ranked_primary_table_id":77}
+        , id);
+        const page = try std.json.parseFromSliceLeaky(host_json.WirePage, a, encoded, .{});
+        try std.testing.expectEqual(id, page.ranked_primary_table_id);
+        try std.testing.expectEqual(@as(usize, 0), page.rows.len);
+    }
+}
+
+test "ranked primary source requires negotiated evidence for the exact corpus" {
+    const resolution = local.storage_db_enrichment_context_resolution;
+    const Fixture = struct {
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return true;
+        }
+        fn legacy(_: *anyopaque, _: Allocator) anyerror!bool {
+            return false;
+        }
+        fn unused(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!resolution.CapturedArtifactInputs {
+            return error.TestUnexpectedResult;
+        }
+        fn request(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: u32) anyerror!resolution.Page {
+            return .{ .rows = try a.alloc(resolution.Row, 0), .exhausted = true, .ranked_primary_table_id = 42 };
+        }
+    };
+    const a = std.testing.allocator;
+    var tables = resolution.MemoryTables{ .alloc = a };
+    defer tables.deinit();
+    var config = try ctx.parsePublicJson(a,
+        \\{"ranked":{"query":{"table":"orgs","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]}}
+    , "");
+    defer config.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const document = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{}", .{});
+    var reader = tables.reader("srv:11");
+    reader.request_fn = Fixture.request;
+    reader.artifact_inputs_fn = Fixture.unused;
+    for ([_][]const u8{ "srv:42", "srv:43" }) |target| {
+        @constCast(&config.sources[0]).table_id = target;
+        var bindings = try ctx.bindForKeyAlloc(a, &config, "dep", document);
+        defer bindings.deinit();
+        reader.artifact_inputs_ready_fn = Fixture.legacy;
+        var old = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer old.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), old.inherited_source_table_ids.len);
+        reader.artifact_inputs_ready_fn = Fixture.ready;
+        var current = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer current.deinit(a);
+        const matches = std.mem.eql(u8, target, "srv:42");
+        try std.testing.expectEqual(matches, current.inherited_audience_complete);
+        try std.testing.expectEqual(@as(usize, @intFromBool(matches)), current.inherited_source_table_ids.len);
+        if (matches) try std.testing.expectEqualStrings(target, current.inherited_source_table_ids[0]);
+        try std.testing.expect(!current.queries[0].complete);
+        try std.testing.expectEqual(@as(usize, 0), current.inherited_rows.len);
+        try std.testing.expectEqual(matches, !std.mem.eql(u8, &old.rendered.fingerprint, &current.rendered.fingerprint));
+    }
 }
