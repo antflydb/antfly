@@ -28,7 +28,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify multiple vector lists with one text reader, including duplicate physical indexes, independent replay and pressure.
 - [x] Verify the pending primary enrollment race and repeat mixed reads on both engines.
 - [x] Verify standalone multi-vector capture on both engines during replay, with key filtering, aggregation, offsets and minimum revisions.
-- [ ] Cover multiple text indexes, unit grouping, background statistics and joins with compatible readers.
+- [x] Verify named primary text indexes on one owner, including skewed replay, deletion, slow readers and aggregate pages.
+- [ ] Cover mixed multi-text and vector queries, distributed multi-text statistics, field projections, highlights, unit grouping, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [ ] Verify candidate limits, allocation failures and cleanup of partially built results.
@@ -708,3 +709,34 @@ repeat rounds with both the standalone and hybrid multiple-vector tests
 sets, projected second pages and a bounded minimum-revision timeout.
 The API case checks duplicate lists on a single physical index. Distinct
 physical indexes were tested directly in storage.
+
+## Queries over multiple full-text indexes
+
+The standalone vector work is at main `8590ab5bbf` and v0.3.x
+`0dae50a66c`. On these baselines the two-index regression expects
+revision 1. The earlier executor did not report a read revision.
+
+A named text query acquires the participating primary indexes under
+the statement admission fence. The readers must agree on document
+revision and identity. Their projection and instance identifiers are
+checked against each physical index separately. Only the first
+transaction hydrates rows. Component lookups use the name bound during
+capture, including the rerun that collects the full aggregate domain.
+The last compatible set retains references to the existing cuts. An
+exact requested revision triggers replay publication and idle indexes
+keep their normal sampling interval. Retention pressure and age sweeps
+drop owner references independently of readers.
+
+The two workers index three rows including one that matches both
+lists. While the second worker is paused the writer updates one row
+and deletes the common hit. The retained page must still total 12.
+After catch-up a new statement must total 15, an older reader must still
+total 12, and restricting keys to the second match must total 3.
+
+Each branch passed 42 storage tests, 25 further runs of both engines
+with `--suite-filter "published text query pins multiple text indexes"`,
+and four API cases. The bound response has consistency metadata and
+sums both lists (105) on implicit and explicit reads. The first API
+fixture used the English stop word “other” and returned 5 on both
+branches. Changing the indexed and queried term to “handbook” exercised
+the intended second match without changing the expected sum.

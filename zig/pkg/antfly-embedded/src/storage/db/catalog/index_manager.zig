@@ -1928,6 +1928,8 @@ pub const IndexManager = struct {
         cut_mutex: std.atomic.Mutex = .unlocked,
         cut: ?*TextCut = null,
         pending_cut: ?*PendingCut = null,
+        text_requested: std.atomic.Value(u64) = .init(0),
+        cohort_cut: ?*TextCut = null,
         // Protected by cut_mutex. A replay reader can select a newer
         // primary while a candidate transaction is being opened.
         replay_read_epoch: u64 = 0,
@@ -2088,9 +2090,13 @@ pub const IndexManager = struct {
         }
 
         pub fn acquireCut(self: *TextIndex) ?*TextCut {
+            return self.acquireTextCut(false);
+        }
+
+        pub fn acquireTextCut(self: *TextIndex, common: bool) ?*TextCut {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
-            const cut = self.cut orelse return null;
+            const cut = (if (common) self.cohort_cut else self.cut) orelse return null;
             _ = cut.refs.fetchAdd(1, .monotonic);
             return cut;
         }
@@ -2100,6 +2106,10 @@ pub const IndexManager = struct {
         pub fn retireCutBefore(self: *TextIndex, revision: ?u64) void {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.cut;
+            const common = self.cohort_cut;
+            const drop_common = common != null and (revision == null or common.?.revision < revision.?);
+            if (drop_common) self.cohort_cut = null;
+            defer if (drop_common) common.?.release();
             const pending = self.pending_cut;
             const discard = pending != null and (revision == null or pending.?.revision < revision.?);
             if (discard) self.pending_cut = null;
@@ -6570,6 +6580,44 @@ pub const IndexManager = struct {
         defer pin.release();
         current.abort();
         return pin.primary.forkStatementRead();
+    }
+
+    // Keep only the last jointly readable cut on active text indexes.
+    // Physical projection IDs can differ. Document, identity and schema
+    // revisions must agree before exchanging the references.
+    pub fn refreshTextCohort(self: *IndexManager, revision: u64) void {
+        if (self.text_indexes.items.len < 2 or revision == 0 or self.textCutPressure()) return;
+        const Slot = struct { entry: *TextIndex, cut: ?*TextCut };
+        var slots: std.ArrayListUnmanaged(Slot) = .empty;
+        defer {
+            for (slots.items) |slot| if (slot.cut) |cut| cut.release();
+            slots.deinit(self.alloc);
+        }
+        for (self.text_indexes.items) |*entry| {
+            if (entry.text_requested.load(.acquire) != revision) continue;
+            slots.ensureUnusedCapacity(self.alloc, 1) catch return;
+            const cut = entry.acquireCut() orelse return;
+            slots.appendAssumeCapacity(.{ .entry = entry, .cut = cut });
+            const first = slots.items[0].cut.?;
+            if (cut.revision != revision or cut.identity != first.identity or cut.binding.root != first.binding.root or
+                cut.binding.schema != first.binding.schema or cut.binding.version != first.binding.version) return;
+        }
+        if (slots.items.len < 2) return;
+        while (!self.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.cohort_mutex.unlock();
+        if (self.textCutPressure()) return;
+        for (slots.items) |slot| {
+            const entry = slot.entry;
+            while (!entry.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.cut_mutex.unlock();
+            if (entry.cut != slot.cut) return;
+        }
+        for (slots.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.cut_mutex.unlock();
+            std.mem.swap(?*TextCut, &slot.cut, &entry.cohort_cut);
+        }
     }
 
     pub fn refreshVectorCohort(self: *IndexManager, entry: *DenseIndex) void {
