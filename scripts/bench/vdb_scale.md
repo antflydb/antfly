@@ -124,3 +124,10 @@ layers or interpret missing devices as zero. For a virtual disk, these
 counts measure guest operations, not physical media operations on the host.
 The progress summaries report sampled peak and end-of-load backlog in
 rows independently for text and dense indexes.
+
+On macOS the scheduler uses the same monotonic kqueue timer as the
+OfficeQA lifecycle driver. The interval stays at 500 ms with eight active
+slots. A tick delayed by a full interval counts as scheduler lateness,
+even if all slots are occupied. An on-time tick with eight outstanding
+requests counts as a client-limit skip. Arrival latency includes dispatch
+delay. Request time starts in the worker and includes client processing.

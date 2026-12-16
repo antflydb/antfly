@@ -151,6 +151,25 @@ class ScaleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             device_difference(last, first)
 
+    def test_skips_and_dispatch_are_attributed_without_changing_latency(self):
+        from vdb_scale import serving_phases, skip_reason
+
+        self.assertEqual(skip_reason(0.5, 1), "scheduler_late")
+        self.assertEqual(skip_reason(0.3, 8), "client_limit")
+        self.assertIsNone(skip_reason(0.49, 7))
+        phases = serving_phases(
+            [
+                {"i": 0, "dispatch_ms": 300, "request_ms": 10, "ms": 310},
+                {"i": 1, "skip": True, "reason": "scheduler_late"},
+            ],
+            1,
+        )
+        load = phases["ingestion"]
+        self.assertEqual(load["skip_reasons"], {"scheduler_late": 1})
+        self.assertEqual(load["ms"]["p95"], 310)
+        self.assertEqual(load["request_ms"]["p95"], 10)
+        self.assertEqual(load["dispatch_ms"]["p95"], 300)
+
     def test_host_port_avoids_existing_listener(self):
         import socket
 
