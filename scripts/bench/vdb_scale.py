@@ -226,11 +226,10 @@ def run(a):
         for f in FLAGS:
             args.extend(["-e", f"ANTFLY_EXPERIMENT_{f}=1"])
         args.extend(["-e", "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256"])
-    with binary.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
+
     receipt = dict(
         container=name,
-        binary_sha256=digest,
+        binary_sha256=digest(binary),
         arm=a.arm,
         flags=args,
         rows=a.rows,
