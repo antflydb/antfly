@@ -61,13 +61,102 @@ pub const OwnerScope = struct {
     }
 };
 
-pub fn ProofFor(comptime message_domain: []const u8, comptime accepted_domain: []const u8) type {
-    comptime {
-        if (message_domain.len == 0 or accepted_domain.len == 0 or std.mem.eql(u8, message_domain, accepted_domain))
-            @compileError("root attestation requires distinct nonempty protocol domains");
+/// The strings are durable transcript bytes, including any trailing NUL.
+/// A family selects both domains together so a caller cannot mix protocols.
+pub const Family = enum {
+    fk_generation,
+    index_owner,
+    logical_capture_abort_fence,
+    logical_capture_capacity,
+    logical_capture_observation,
+    logical_capture_outbox,
+    logical_capture_owner,
+    logical_capture_terminal,
+    logical_collection,
+    managed_file,
+    native_restore,
+    schema_bootstrap,
+    schema_native,
+    schema_preparation,
+    schema_raft,
+    schema_snapshot_parent,
+    source_apply,
+    source_physical_ack,
+
+    const Domains = struct {
+        signature: []const u8,
+        accepted: []const u8,
+        policy: ?@import("hybrid_proof.zig").Policy,
+    };
+
+    fn domains(comptime self: Family) Domains {
+        return switch (self) {
+            .fk_generation => .{ .signature = "antfly/fk-generation-native-receipt/signature/v1", .accepted = "antfly/fk-generation-native-receipt/accepted/v1", .policy = null },
+            .index_owner => .{ .signature = "antfly/index-build-owner-receipt/v2", .accepted = "antfly/index-owner-accepted-root/v1", .policy = .index_publication },
+            .logical_capture_abort_fence => .{ .signature = "antfly/logical-capture-abort-fence/signature/v1\x00", .accepted = "antfly/logical-capture-abort-fence/accepted/v1\x00", .policy = null },
+            .logical_capture_capacity => .{ .signature = "antfly/logical-capture-capacity/signature/v1\x00", .accepted = "antfly/logical-capture-capacity/accepted/v1\x00", .policy = null },
+            .logical_capture_observation => .{ .signature = "antfly/logical-capture-observation/signature/v1\x00", .accepted = "antfly/logical-capture-observation/accepted/v1\x00", .policy = null },
+            .logical_capture_outbox => .{ .signature = "antfly/logical-capture-outbox/signature/v1\x00", .accepted = "antfly/logical-capture-outbox/accepted/v1\x00", .policy = null },
+            .logical_capture_owner => .{ .signature = "antfly/logical-capture-owner/signature/v1\x00", .accepted = "antfly/logical-capture-owner/accepted/v1\x00", .policy = null },
+            .logical_capture_terminal => .{ .signature = "antfly/logical-capture-terminal/signature/v1\x00", .accepted = "antfly/logical-capture-terminal/accepted/v1\x00", .policy = null },
+            .logical_collection => .{ .signature = "antfly/logical-collection/signature/v1\x00", .accepted = "antfly/logical-collection/accepted/v1\x00", .policy = null },
+            .managed_file => .{ .signature = "antfly/managed-table/store-install/v1", .accepted = "antfly/managed-table/accepted-install/v1", .policy = .managed_file },
+            .native_restore => .{ .signature = "antfly/native-restore-acceptance/signature/v1", .accepted = "antfly/native-restore-acceptance/accepted/v1", .policy = .native_restore },
+            .schema_bootstrap => .{ .signature = "antfly/schema-validation-bootstrap-root/v1", .accepted = "antfly/schema-validation-bootstrap-accepted-root/v1", .policy = null },
+            .schema_native => .{ .signature = "antfly/schema-validation-native-observation/v1", .accepted = "antfly/schema-validation-native-accepted-root/v1", .policy = null },
+            .schema_preparation => .{ .signature = "antfly/schema-validation-preparation/v1", .accepted = "antfly/schema-validation-preparation-accepted-root/v1", .policy = null },
+            .schema_raft => .{ .signature = "antfly/schema-validation-raft-observation/v1", .accepted = "antfly/schema-validation-raft-accepted-root/v1", .policy = null },
+            .schema_snapshot_parent => .{ .signature = "antfly/schema-validation-snapshot-parent/v1", .accepted = "antfly/schema-validation-snapshot-parent-accepted-root/v1", .policy = null },
+            .source_apply => .{ .signature = "antfly/source-apply/signature/v1\x00", .accepted = "antfly/source-apply/accepted/v1\x00", .policy = null },
+            .source_physical_ack => .{ .signature = "antfly/source-physical-ack/signature/v1\x00", .accepted = "antfly/source-physical-ack/accepted/v1\x00", .policy = null },
+        };
     }
+};
+
+comptime {
+    @setEvalBranchQuota(100000);
+    const families = std.meta.tags(Family);
+    var seen: [families.len * 2][]const u8 = undefined;
+    var count: usize = 0;
+    for (families) |family| {
+        const pair = family.domains();
+        // Only existing, not-yet-migrated transcripts can lack a hybrid
+        // policy. Adding a family must select a coordinated decoder floor.
+        if (pair.policy == null) switch (family) {
+            .fk_generation,
+            .logical_capture_abort_fence,
+            .logical_capture_capacity,
+            .logical_capture_observation,
+            .logical_capture_outbox,
+            .logical_capture_owner,
+            .logical_capture_terminal,
+            .logical_collection,
+            .schema_bootstrap,
+            .schema_native,
+            .schema_preparation,
+            .schema_raft,
+            .schema_snapshot_parent,
+            .source_apply,
+            .source_physical_ack,
+            => {},
+            else => @compileError("new store root proof must declare a hybrid policy"),
+        };
+        for ([_][]const u8{ pair.signature, pair.accepted }) |domain| {
+            if (domain.len == 0) @compileError("empty store root domain");
+            for (seen[0..count]) |prior| {
+                if (std.mem.eql(u8, prior, domain)) @compileError("duplicate store root domain: " ++ domain);
+            }
+            seen[count] = domain;
+            count += 1;
+        }
+    }
+}
+
+pub fn ProofFor(comptime family: Family) type {
+    const domains = comptime family.domains();
     return struct {
         const Proof = @This();
+        pub const hybrid_policy = domains.policy;
         identity: enrollment.Identity,
         reporter_incarnation: u64,
         authority: Authority,
@@ -98,7 +187,7 @@ pub fn ProofFor(comptime message_domain: []const u8, comptime accepted_domain: [
             if (self.reporter_incarnation == 0 or self.root_generation == 0)
                 return error.InvalidGenerationPublication;
             var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update(message_domain);
+            hash.update(domains.signature);
             hash.update(&(try self.identity.digest()));
             hash.update(&logical_digest);
             var bytes: [8]u8 = undefined;
@@ -148,7 +237,7 @@ pub fn ProofFor(comptime message_domain: []const u8, comptime accepted_domain: [
         /// deliberately differs for re-attestation by another current reporter.
         pub fn commitment(self: Proof, logical_digest: [32]u8) ![32]u8 {
             var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update(accepted_domain);
+            hash.update(domains.accepted);
             hash.update(&(try self.message(logical_digest)));
             hash.update(&self.signature);
             var result: [32]u8 = undefined;
@@ -197,7 +286,7 @@ pub const NativeView = struct {
 };
 
 test "store root attestation preserves exact index protocol bytes for native and Raft roots" {
-    const index = ProofFor("antfly/index-build-owner-receipt/v2", "antfly/index-owner-accepted-root/v1");
+    const index = ProofFor(.index_owner);
     const seed: [32]u8 = @splat(7);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: signing.State = .{ .root_incarnation = 9, .seed = seed, .public_key = pair.public_key.toBytes() };
@@ -244,5 +333,35 @@ test "store root attestation preserves exact index protocol bytes for native and
         var commitment: [32]u8 = undefined;
         accepted.final(&commitment);
         try std.testing.expectEqualSlices(u8, &commitment, &try signed.commitment(logical));
+    }
+}
+
+test "store root attestation separates every signature and acceptance transcript" {
+    const seed: [32]u8 = @splat(7);
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const root: signing.State = .{ .root_incarnation = 9, .seed = seed, .public_key = key.public_key.toBytes() };
+    const identity: enrollment.Identity = .{
+        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+        .node_id = 2,
+        .store_id = 3,
+        .root_incarnation = root.root_incarnation,
+        .public_key = root.public_key,
+    };
+    const logical: [32]u8 = @splat(11);
+    const families = comptime std.meta.tags(Family).*;
+    var signatures: [families.len][64]u8 = undefined;
+    var commitments: [families.len][32]u8 = undefined;
+    inline for (families, 0..) |family, i| {
+        const template: ProofFor(family) = .{ .identity = identity, .reporter_incarnation = 5, .authority = .{ .raft = 17 }, .root_generation = 6, .signature = undefined };
+        const signed = try template.sign(root, logical);
+        try signed.verify(logical);
+        signatures[i] = signed.signature;
+        commitments[i] = try signed.commitment(logical);
+        if (i != 0) {
+            var other = signed;
+            other.signature = signatures[i - 1];
+            try std.testing.expectError(error.InvalidGenerationPublication, other.verify(logical));
+        }
+        for (commitments[0..i]) |prior| try std.testing.expect(!std.mem.eql(u8, &prior, &commitments[i]));
     }
 }

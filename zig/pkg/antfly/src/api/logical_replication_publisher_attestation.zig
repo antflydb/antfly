@@ -24,9 +24,9 @@ const publisher = local.system_catalog_logical_replication_publisher;
 const attestation = @import("../metadata/store_root_attestation.zig");
 const signing = local.storage_db_root_signing_identity;
 const A = std.mem.Allocator;
-pub const ObservationProof = attestation.ProofFor("antfly/logical-capture-observation/signature/v1\x00", "antfly/logical-capture-observation/accepted/v1\x00");
-pub const GuardProof = attestation.ProofFor("antfly/logical-capture-owner/signature/v1\x00", "antfly/logical-capture-owner/accepted/v1\x00");
-pub const CapacityProof = attestation.ProofFor("antfly/logical-capture-capacity/signature/v1\x00", "antfly/logical-capture-capacity/accepted/v1\x00");
+pub const ObservationProof = attestation.ProofFor(.logical_capture_observation);
+pub const GuardProof = attestation.ProofFor(.logical_capture_owner);
+pub const CapacityProof = attestation.ProofFor(.logical_capture_capacity);
 pub const CapacityReceipt = struct {
     value: local.system_catalog_logical_replication_capacity.Observation,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
@@ -57,7 +57,7 @@ pub const CapacityReceipt = struct {
     }
 };
 
-pub const OutboxProof = attestation.ProofFor("antfly/logical-capture-outbox/signature/v1\x00", "antfly/logical-capture-outbox/accepted/v1\x00");
+pub const OutboxProof = attestation.ProofFor(.logical_capture_outbox);
 fn requireImage(proof: anytype, namespace: local.storage_db_doc_identity.Namespace, root: u128, position: local.storage_db_receipt_position.Position, incarnation: [32]u8) !void {
     try position.requireNamespace(namespace);
     if (!std.mem.eql(u8, &proof.identity.metadata_incarnation, &incarnation) or root == 0 or
@@ -121,7 +121,7 @@ pub const OutboxReceipt = struct {
     }
 };
 
-pub const TerminalProof = attestation.ProofFor("antfly/logical-capture-terminal/signature/v1\x00", "antfly/logical-capture-terminal/accepted/v1\x00");
+pub const TerminalProof = attestation.ProofFor(.logical_capture_terminal);
 
 pub const TerminalReceipt = struct {
     value: publisher.OrderedTerminal,
@@ -155,7 +155,7 @@ pub const TerminalReceipt = struct {
     }
 };
 
-pub const AbortFenceProof = attestation.ProofFor("antfly/logical-capture-abort-fence/signature/v1\x00", "antfly/logical-capture-abort-fence/accepted/v1\x00");
+pub const AbortFenceProof = attestation.ProofFor(.logical_capture_abort_fence);
 
 pub const AbortFenceReceipt = struct {
     value: local.system_catalog_logical_replication_capacity.AbortAbsence,
@@ -190,7 +190,7 @@ pub const AbortFenceReceipt = struct {
 
 pub const TerminalResult = union(enum) { captured: TerminalReceipt, absent: AbortFenceReceipt };
 
-pub const CollectionProof = attestation.ProofFor("antfly/logical-collection/signature/v1\x00", "antfly/logical-collection/accepted/v1\x00");
+pub const CollectionProof = attestation.ProofFor(.logical_collection);
 pub const CollectionReceipt = struct {
     permission: publisher.GcPermission,
     value: publisher.GcObservation,

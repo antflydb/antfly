@@ -32,7 +32,7 @@ pub const NativeBoot = struct {
         if (current.phase != .ready or self.generation != current.generation or !std.mem.eql(u8, &self.instance, &current.instance)) return error.InvalidGenerationPublication;
     }
 };
-pub const NativeProof = @import("../metadata/store_root_attestation.zig").ProofFor("antfly/fk-generation-native-receipt/signature/v1", "antfly/fk-generation-native-receipt/accepted/v1");
+pub const NativeProof = @import("../metadata/store_root_attestation.zig").ProofFor(.fk_generation);
 
 fn receiptPosition(receipt: anytype) !receipt_position.Position {
     const stamp = try receipt_position.fromFields(receipt.applied_term, receipt.applied_index, receipt.native_position);

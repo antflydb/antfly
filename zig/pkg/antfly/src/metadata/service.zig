@@ -3839,7 +3839,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         0;
     const audience_version = switch (command) {
         .apply_restore_staging => |bytes| if (wire.requiresNativeRestoreMldsa87(bytes))
-            ProofPolicy.native_restore.version()
+            @import("native_restore_acceptance.zig").Proof.hybrid_policy.?.version()
         else
             restoreAudienceBindingsDecoderVersion(bytes),
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),

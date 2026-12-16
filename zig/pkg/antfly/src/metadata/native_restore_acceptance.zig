@@ -46,7 +46,7 @@ const PqProof = struct {
     }
 };
 
-pub const Proof = @import("store_root_attestation.zig").ProofFor("antfly/native-restore-acceptance/signature/v1", "antfly/native-restore-acceptance/accepted/v1");
+pub const Proof = @import("store_root_attestation.zig").ProofFor(.native_restore);
 pub const Attempt = struct {
     number: u64,
     digest: Digest,

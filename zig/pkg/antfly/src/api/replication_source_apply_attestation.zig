@@ -60,7 +60,7 @@ pub const Driver = struct {
     observe: *const fn (*anyopaque, A, []const u8, Request, Context) anyerror!?Observation,
 };
 
-pub const Proof = root.ProofFor("antfly/source-apply/signature/v1\x00", "antfly/source-apply/accepted/v1\x00");
+pub const Proof = root.ProofFor(.source_apply);
 pub const Receipt = struct {
     value: apply.ApplyReceipt,
     proof: Proof,
@@ -134,7 +134,7 @@ pub fn terminalCompletions(
     return result;
 }
 
-pub const AckProof = root.ProofFor("antfly/source-physical-ack/signature/v1\x00", "antfly/source-physical-ack/accepted/v1\x00");
+pub const AckProof = root.ProofFor(.source_physical_ack);
 
 pub const Acknowledged = struct {
     value: local.storage_db_replication_source_apply_store.AckRecord,

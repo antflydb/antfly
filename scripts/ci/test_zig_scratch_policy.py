@@ -290,16 +290,27 @@ def dependency_report_operations(source):
 
 
 class HybridProofPolicy(unittest.TestCase):
-    def test_new_metadata_proofs_use_shared_codecs(self):
-        root = ROOT / "antfly/src/metadata"
+    def test_new_server_proofs_use_shared_codecs(self):
+        root = ROOT / "antfly/src"
         direct = []
         for path in root.rglob("*.zig"):
             name = path.relative_to(root).as_posix()
-            if name in {"hybrid_proof.zig", "detached_proof.zig"}:
+            if name in {"metadata/hybrid_proof.zig", "metadata/detached_proof.zig"}:
                 continue
             direct.extend((name, op) for op in raw_proof_operations(path.read_text()))
-        # Enrollment authenticates the verifier itself before it can be used.
-        self.assertEqual(direct, [("store_root_enrollment.zig", "verifyPq")])
+        # Enrollment authenticates the verifier itself. Raft wire proofs
+        # use their own negotiated transport contexts. Manifest verification
+        # pairs ML-DSA with SLH-DSA under a separate backup trust policy.
+        self.assertEqual(
+            sorted(direct),
+            [
+                ("api/store_root_enrollment_http.zig", "signWithContext"),
+                ("metadata/store_root_enrollment.zig", "verifyPq"),
+                ("raft/transport/managed_checkpoint_activation.zig", "verifyPq"),
+                ("raft/transport/managed_checkpoint_proof.zig", "verifyPq"),
+                ("storage/backup_manifest_attestation.zig", "verifyWithContext"),
+            ],
+        )
 
     def test_detached_proof_adapters_use_enrolled_evidence(self):
         # SQL persists binary signatures and native restore distinguishes a

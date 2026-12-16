@@ -22,10 +22,7 @@ const job = local.storage_db_relational_schema_owner_contract;
 const roots = @import("../store_root_attestation.zig");
 const Digest = [32]u8;
 
-pub const Proof = roots.ProofFor(
-    "antfly/schema-validation-native-observation/v1",
-    "antfly/schema-validation-native-accepted-root/v1",
-);
+pub const Proof = roots.ProofFor(.schema_native);
 pub const RootedObservation = struct {
     root_generation: u64,
     observation: job.NativeObservation,
@@ -46,10 +43,7 @@ pub fn bindingDigest(binding: job.Binding) !Digest {
     return hashValue("antfly/schema-validation-owner-binding/v1", binding);
 }
 
-pub const PreparationProof = roots.ProofFor(
-    "antfly/schema-validation-preparation/v1",
-    "antfly/schema-validation-preparation-accepted-root/v1",
-);
+pub const PreparationProof = roots.ProofFor(.schema_preparation);
 
 /// Bootstrap evidence has its own signature domain. It cannot be replayed as
 /// ready/installed evidence and does not adopt a root from a later job ACK.
@@ -182,10 +176,7 @@ pub const Result = union(enum) {
     signed: SignedNativeObservation,
 };
 
-pub const RaftProof = roots.ProofFor(
-    "antfly/schema-validation-raft-observation/v1",
-    "antfly/schema-validation-raft-accepted-root/v1",
-);
+pub const RaftProof = roots.ProofFor(.schema_raft);
 pub const RootedRaftObservation = struct {
     root_generation: u64,
     observation: job.RaftObservation,
@@ -309,10 +300,7 @@ pub const SignedObservation = union(enum) {
 /// Frozen source-image witness for a separately durable parent authorization.
 /// This is neither a progress ACK nor permission to install/adopt a root. The
 /// metadata writer must authenticate its live source before retaining a grant.
-pub const SnapshotParentProof = roots.ProofFor(
-    "antfly/schema-validation-snapshot-parent/v1",
-    "antfly/schema-validation-snapshot-parent-accepted-root/v1",
-);
+pub const SnapshotParentProof = roots.ProofFor(.schema_snapshot_parent);
 pub const SnapshotParent = struct {
     version: u8 = 1,
     binding: job.Binding,
@@ -927,7 +915,7 @@ test "schema validation attestation snapshot parents bind frozen source without 
     invalid = image;
     invalid.stream_digest = @splat(0);
     try std.testing.expectError(error.InvalidGenerationPublication, invalid.validate());
-    const ProgressProof = roots.ProofFor("antfly/schema-validation-raft-observation/v1", "antfly/schema-validation-raft-accepted-root/v1");
+    const ProgressProof = roots.ProofFor(.schema_raft);
     const wrong_domain: ProgressProof = .{ .identity = signed.proof.identity, .reporter_incarnation = signed.proof.reporter_incarnation, .authority = signed.proof.authority, .root_generation = signed.proof.root_generation, .signature = signed.proof.signature };
     try std.testing.expectError(error.InvalidGenerationPublication, wrong_domain.verify(try signed.evidenceDigest()));
     const wrong_signed = try wrong_domain.sign(root, try signed.evidenceDigest());

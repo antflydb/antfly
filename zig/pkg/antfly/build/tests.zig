@@ -4117,6 +4117,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "store-root enrollment requires cluster admin",
             "managed relational activation survives cold reopen and rejects mismatched stores",
             "managed row recovery reconciles the primary receipt with the encrypted WAL projection",
+            "managed conditional decoder activation",
             "managed multi-column row command",
             "httpx antfly lookup route preserves projection and headers",
         }),

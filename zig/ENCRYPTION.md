@@ -6399,7 +6399,12 @@ carry the command digest and terminal outcome without row values. Before
 enabling conditional writes, require every eligible voter to support this
 encoding. The leader collects signatures from the enrolled roots over one
 challenge for its election term and commits the proof to the encrypted
-Raft projection. The encrypted WAL first records the activation using a
+Raft projection. For hybrid cohorts the [detached proof codec](pkg/antfly/src/metadata/detached_proof.zig)
+uses different ML-DSA-87 contexts for the activation request and approval.
+Each contribution binds the challenge, classical signature and enrolled
+key ID. [Managed row replay](pkg/antfly/src/data/managed_row_log.zig)
+checks the included public key against that voter’s enrolled fingerprint.
+The encrypted WAL first records the activation using a
 version that older readers reject. Later checkpoints retain that version
 floor, including when an uncommitted activation is superseded by a new
 leader. Reopening a legacy WAL upgrades the format when its retained
@@ -10420,6 +10425,16 @@ qualification in other deployment environments remains open.
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.
+
+The [store-root family registry](pkg/antfly/src/metadata/store_root_attestation.zig)
+pairs each Ed25519 signing domain with its acceptance domain. These strings
+are part of the durable format, including trailing zero bytes where present.
+Compilation rejects duplicate domains and requires a hybrid policy for new
+families. The registry links index ownership, managed-file installation and
+native restore to their respective decoder policies. The other 15 registered
+families remain classical. They cover FK generation, schema validation,
+logical replication capture and collection, source apply and physical
+acknowledgment. A registry entry alone does not countersign a receipt.
 
 Store-root enrollment and renewal probe the [registered proof
 policies](pkg/antfly/src/metadata/hybrid_proof.zig) in descending decoder

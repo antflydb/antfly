@@ -17,7 +17,6 @@
 //! has authenticated both envelopes. Metadata compares the acknowledgment with
 //! its committed expectation and current enrolled placement.
 const std = @import("std");
-const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const local = @import("antfly_local_sources");
 const keys = local.common_config.primary_key_policy;
 const storage = local.storage_lite_protected_documents;
@@ -26,7 +25,7 @@ const enrollment = @import("store_root_enrollment.zig");
 const birth = @import("managed_table_birth.zig");
 const replica_cohort = @import("managed_replica_cohort.zig");
 
-const RootProof = roots.ProofFor("antfly/managed-table/store-install/v1", "antfly/managed-table/accepted-install/v1");
+const RootProof = roots.ProofFor(.managed_file);
 
 pub const report_source = "managed_lite";
 
@@ -971,7 +970,7 @@ pub const Command = union(enum) {
 
     pub fn proofProtocolVersion(self: Command) ?u16 {
         if (self == .reserve_offer or (self == .acknowledge and self.acknowledge.installed.mldsa87 != null))
-            return ProofPolicy.managed_file.version();
+            return RootProof.hybrid_policy.?.version();
         return self.rotationProtocolVersion();
     }
 

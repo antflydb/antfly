@@ -24,10 +24,7 @@ const roots = @import("../store_root_attestation.zig");
 const contract = local.storage_db_relational_schema_owner_contract;
 const Digest = [32]u8;
 
-pub const Proof = roots.ProofFor(
-    "antfly/schema-validation-bootstrap-root/v1",
-    "antfly/schema-validation-bootstrap-accepted-root/v1",
-);
+pub const Proof = roots.ProofFor(.schema_bootstrap);
 
 pub const CertifiedPreparation = struct {
     preparation: attestation.SignedPreparation,

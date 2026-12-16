@@ -57,10 +57,10 @@ pub const Activation = struct {
     pub const Contribution = [public_size + @sizeOf(signing.PqSignature)]u8;
     pub const max_encoded_bytes = header_bytes + hybrid_tag.len + @as(usize, max_voters) * (signature_bytes + @sizeOf(Contribution));
     pub const Purpose = enum { request, approval };
-    fn domain(purpose: Purpose) []const u8 {
+    fn family(purpose: Purpose) @import("../metadata/detached_proof.zig").Family {
         return switch (purpose) {
-            .request => "antfly/managed-raft/activation-request/mldsa87/v1",
-            .approval => "antfly/managed-raft/activation-approval/mldsa87/v1",
+            .request => .activation_request,
+            .approval => .activation_approval,
         };
     }
 
@@ -86,7 +86,7 @@ pub const Activation = struct {
         }
 
         pub fn countersign(self: *const Signer, purpose: Purpose, transcript: []const u8, classical: [64]u8) !Contribution {
-            const signature = try self.root.sign(&message(transcript, classical, self.root.key_id), domain(purpose));
+            const signature = try family(purpose).signRaw(&self.root, &message(transcript, classical, self.root.key_id));
             return self.public ++ signature;
         }
     };
@@ -94,7 +94,7 @@ pub const Activation = struct {
     pub fn verifyContribution(proof: *const Contribution, pin: [32]u8, purpose: Purpose, transcript: []const u8, classical: [64]u8) !void {
         const public = proof[0..public_size];
         if (!std.crypto.timing_safe.eql([32]u8, signing.pqKeyId(public), pin)) return error.Forbidden;
-        signing.verifyPq(public, &message(transcript, classical, pin), domain(purpose), proof[public_size..]) catch return error.Forbidden;
+        try family(purpose).verifyRaw(public, &message(transcript, classical, pin), proof[public_size..]);
     }
     pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal, operation_wal, no_match_wal };
 
@@ -593,6 +593,29 @@ test "managed zero-row results require one tracked relational absence check" {
         try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, digest, 60, .relational, &.{malformed}, operation));
         @memcpy(encoded[0..magic.len], tracked_magic);
         try std.testing.expectError(error.InvalidManagedRowCommand, decode(encoded));
+    }
+}
+
+test "managed conditional decoder activation preserves both hybrid signature domains" {
+    const keys = Activation.signing;
+    var pair = try keys.MLDSA87.KeyPair.generateDeterministic(@splat(51));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    const public = pair.public_key.toBytes();
+    const pin = keys.pqKeyId(&public);
+    const pq: keys.PqIdentity = .{ .seed = @splat(51), .root_incarnation = 5, .key_id = pin };
+    const signer = try Activation.Signer.init(&pq, pin);
+    const classical: [64]u8 = @splat(28);
+    const transcript = "cohort activation";
+    const digest = Activation.message(transcript, classical, pin);
+    inline for (.{ Activation.Purpose.request, Activation.Purpose.approval }) |purpose| {
+        const domain = if (purpose == .request) "antfly/managed-raft/activation-request/mldsa87/v1" else "antfly/managed-raft/activation-approval/mldsa87/v1";
+        const other: Activation.Purpose = if (purpose == .request) .approval else .request;
+        const proof = try signer.countersign(purpose, transcript, classical);
+        try keys.verifyPq(&public, &digest, domain, proof[Activation.public_size..]);
+        try Activation.verifyContribution(&proof, pin, purpose, transcript, classical);
+        try std.testing.expectError(error.Forbidden, Activation.verifyContribution(&proof, pin, other, transcript, classical));
+        try std.testing.expectError(error.Forbidden, Activation.verifyContribution(&proof, @splat(0), purpose, transcript, classical));
+        try std.testing.expectError(error.Forbidden, Activation.verifyContribution(&proof, pin, purpose, transcript, @splat(1)));
     }
 }
 

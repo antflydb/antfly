@@ -220,7 +220,7 @@ pub const Family = enum {
 
     pub fn version(comptime self: Family) u16 {
         return switch (self) {
-            .index_owner_ack, .index_target_claim, .index_source_closure, .index_source_consumption, .index_source_batch, .index_physical_audit => Policy.index_publication.version(),
+            .index_owner_ack, .index_target_claim, .index_source_closure, .index_source_consumption, .index_source_batch, .index_physical_audit => @import("relational_index/root_attestation.zig").Proof.hybrid_policy.?.version(),
         };
     }
 
