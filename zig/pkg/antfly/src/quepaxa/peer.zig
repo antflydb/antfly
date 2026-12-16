@@ -1090,35 +1090,26 @@ pub fn Peer(comptime Log: type) type {
                 defer self.unlockAfterMutation(protection);
                 break :blk try self.log.proposeWindowedAfter(prefix, key, bytes);
             };
-            return switch (started) {
-                .committed => |index| index,
-                .proposal => |proposal| self.finishAfter(.{ .proposal = proposal.pending }, proposal.requested_value, random, max_rounds),
-            };
+            return self.finishPayloadAfter(started, random, max_rounds);
         }
 
         /// Propose an internal command identified by its exact position and
         /// a distinct invocation nonce. A retry never moves to a newer slot.
         pub fn submitSlotBoundAfter(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
             try self.validateProposalSize(bytes.len);
-            const index = try std.math.add(u64, prefix, 1);
-            const request = Log.slotBoundRequest(index, nonce);
-            const value = Log.slotBoundDigest(request, bytes);
-            const started: Start = started: {
+            const started = blk: {
                 const protection = try self.lockForMutation();
                 defer self.unlockAfterMutation(protection);
-                if (self.log.committed >= index) {
-                    const committed = self.log.committedPosition(index) catch |err| switch (err) {
-                        error.SnapshotRequired => return error.PrefixChanged,
-                        else => return err,
-                    };
-                    if (committed.value != value) return error.PrefixChanged;
-                    break :started .{ .committed = index };
-                }
-                if (self.log.committed != prefix) return error.PrefixChanged;
-                if (self.log.sealed != null) return error.ConfigurationSealed;
-                break :started .{ .proposal = try self.log.proposeWithPayload(index, value, request, bytes) };
+                break :blk try self.log.proposeSlotBoundAfter(prefix, nonce, bytes);
             };
-            return self.finishAfter(started, value, random, max_rounds);
+            return self.finishPayloadAfter(started, random, max_rounds);
+        }
+
+        fn finishPayloadAfter(self: *Self, started: Log.ConditionalPayloadProposal, random: std.Random, max_rounds: usize) !u64 {
+            return switch (started) {
+                .committed => |index| index,
+                .proposal => |proposal| self.finishAfter(.{ .proposal = proposal.pending }, proposal.requested_value, random, max_rounds),
+            };
         }
 
         /// Seal only the prefix covered by the host's authorized return plan.

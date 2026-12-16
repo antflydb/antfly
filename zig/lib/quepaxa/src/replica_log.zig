@@ -1812,14 +1812,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         pub const ConditionalProposal = union(enum) { committed: u64, proposal: Proposal };
 
-        pub const WindowedProposal = union(enum) {
+        pub const ConditionalPayloadProposal = union(enum) {
             committed: u64,
             proposal: struct { pending: Proposal, requested_value: u256 },
         };
 
         /// Reuse a matching committed result, or retain a proposal at the
         /// exact next slot of the prefix that authorized a new mutation.
-        pub fn proposeWindowedAfter(self: *Self, prefix: u64, key: qp.WindowedKey, bytes: []const u8) !WindowedProposal {
+        pub fn proposeWindowedAfter(self: *Self, prefix: u64, key: qp.WindowedKey, bytes: []const u8) !ConditionalPayloadProposal {
             try key.requireScope(self.config.group, self.config.incarnation);
             if (self.committed < prefix) return error.PrefixChanged;
             if (try self.committedWindowedRequest(key.request)) |original| {
@@ -1828,11 +1828,31 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
             if (self.committed != prefix) return error.PrefixChanged;
             const next_index = try std.math.add(u64, prefix, 1);
-            const value = windowedDigest(key.request, bytes);
+            return self.proposeVerifiedAfter(next_index, key.request, bytes, .windowed, windowedDigest(key.request, bytes));
+        }
+
+        /// A slot-bound invocation can be replayed only at its original slot.
+        pub fn proposeSlotBoundAfter(self: *Self, prefix: u64, nonce: u64, bytes: []const u8) !ConditionalPayloadProposal {
+            const index = try std.math.add(u64, prefix, 1);
+            const request = slotBoundRequest(index, nonce);
+            if (self.committed >= index) {
+                const committed = self.committedPosition(index) catch |err| switch (err) {
+                    error.SnapshotRequired => return error.PrefixChanged,
+                    else => return err,
+                };
+                if (committed.value != slotBoundDigest(request, bytes)) return error.PrefixChanged;
+                return .{ .committed = index };
+            }
+            if (self.committed != prefix) return error.PrefixChanged;
+            if (self.sealed != null) return error.ConfigurationSealed;
+            return self.proposeVerifiedAfter(index, request, bytes, .slot_bound, slotBoundDigest(request, bytes));
+        }
+
+        fn proposeVerifiedAfter(self: *Self, index: u64, request: u128, bytes: []const u8, kind: PayloadKind, value: u256) !ConditionalPayloadProposal {
             // A previous invocation may already have bound the preferred
             // value. The caller must compare the decision to this request.
             return .{ .proposal = .{
-                .pending = try self.proposePayload(next_index, value, key.request, bytes, .windowed),
+                .pending = try self.proposePayload(index, value, request, bytes, kind),
                 .requested_value = value,
             } };
         }

@@ -1653,7 +1653,7 @@ test "windowed commands recheck the ordered slot and survive cold compaction" {
     try std.testing.expectEqual(live_value, competing.pending.proposal.value);
     try std.testing.expectEqual(Log.windowedDigest(live, "different"), competing.requested_value);
     try source.catchUp(2, try source.slot(base + 1), live_value, live, "live");
-    try std.testing.expectEqualDeep(Log.WindowedProposal{ .committed = base + 1 }, try source.proposeWindowedAfter(base + 1, live_key, "live"));
+    try std.testing.expectEqualDeep(Log.ConditionalPayloadProposal{ .committed = base + 1 }, try source.proposeWindowedAfter(base + 1, live_key, "live"));
     try std.testing.expectError(error.RequestConflict, source.proposeWindowedAfter(base + 1, live_key, "different"));
 
     const next_slot = try source.slot(base + 2);
@@ -1784,8 +1784,12 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     const value = Log.slotBoundDigest(first, command);
     const independent = Log.slotBoundDigest(Log.slotBoundRequest(1, 72), command);
     try std.testing.expect(value != independent);
-    try source.retain(independent, Log.slotBoundRequest(1, 72), command);
-    var losing_proposal = try source.propose(1, independent);
+    const losing = (try source.proposeSlotBoundAfter(0, 72, command)).proposal;
+    try std.testing.expectEqual(independent, losing.requested_value);
+    var losing_proposal = losing.pending;
+    const competing_proposal = (try source.proposeSlotBoundAfter(0, 71, command)).proposal;
+    try std.testing.expectEqual(value, competing_proposal.requested_value);
+    try std.testing.expectEqual(independent, competing_proposal.pending.proposal.value);
     const delayed_reply = try source.record(.{
         .slot = losing_proposal.slot,
         .step = 4,
@@ -1794,6 +1798,8 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     const wrong = Log.slotBoundRequest(2, 71);
     try std.testing.expectError(error.WrongSlot, source.catchUp(2, try source.slot(1), Log.slotBoundDigest(wrong, command), wrong, command));
     try source.catchUp(2, try source.slot(1), value, first, command);
+    try std.testing.expectEqualDeep(Log.ConditionalPayloadProposal{ .committed = 1 }, try source.proposeSlotBoundAfter(0, 71, command));
+    try std.testing.expectError(error.PrefixChanged, source.proposeSlotBoundAfter(0, 72, command));
     // A durable legacy ID has an independent namespace even if its bits
     // match a scoped request. It must keep its own first-execution position.
     const legacy = Log.digest(first, command);
