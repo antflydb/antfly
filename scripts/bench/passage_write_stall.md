@@ -8002,3 +8002,21 @@ A separate four-arm run used a fresh preload verified across all four arms. Rows
 The base-only 128-segment catalog used 99,784 filter bytes and took 0.18–0.25 ms to prepare with filtering enabled. The last arm had one incomplete preparation trace. Both protected arms served 95% of native row scans from resident copies. All 473 scheduled build arrivals completed with the expected ordering, each serving control scored 229/320 against exhaustive filtered L2 at ten, and every arm reached rank one without restart and verified all 262,144 rows after restart. The host was shared. The variation across trials precludes recommending either optimization as a default.
 
 For subsequent trials, `during_build.profile` separates stage distributions from the subset of successful requests whose dispatch-to-completion intervals span at least one skipped arrival. Each request contributes at most once to each distribution. A skipped arrival has no measured latency. Timing counters can overlap, and estimates are excluded. The harness retains native row counts even when a missed scheduled read fails the run.
+
+### Exact reranking under ingestion
+
+Compare the same stopped preload with and without
+`ANTFLY_EXPERIMENT_EXACT_CACHE=1`. Set `ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE=1`
+in both processes and use `--profile-reads`. Compare the request counts in
+`during_build.profile.request_counts` alongside ordered hit digests, recall,
+search tails, write throughput, peak memory and restart verification.
+Mapped requests count views requested from immutable files. Measure physical
+reads separately at the device.
+
+The optional cache admits repeated mapped float32 serving payloads. It shares
+the existing 2,048 slots of up to 16 KiB each with projection pages. A short
+vector still occupies one slot. Replay and checkpoint reads bypass admission.
+Each hit validates the current reader and payload checksum and uses the
+request's source sequence and revision. A reclaimed slot or failed allocation
+falls back to the mapped file. This targets repeat access under pressure and
+does not reduce compulsory reads for new vectors.

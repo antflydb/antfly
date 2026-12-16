@@ -1415,6 +1415,7 @@ pub const ResourceManager = struct {
     dense_reused_delete_vectors: bool = false,
     dense_stable_posting_origins: bool = false,
     dense_posting_row_deltas: bool = false,
+    dense_exact_cache_enabled: bool = false,
     dense_projection_pages_enabled: bool = false,
     dense_projection_borrow_enabled: bool = false,
     dense_projection_trace_enabled: bool = false,
@@ -1542,6 +1543,7 @@ pub const ResourceManager = struct {
             .dense_reused_delete_vectors = dense_perf.enabled("ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS"),
             .dense_stable_posting_origins = dense_perf.enabled("ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS"),
             .dense_posting_row_deltas = dense_perf.enabled("ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS"),
+            .dense_exact_cache_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_EXACT_CACHE"),
             .dense_projection_pages_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_PAGES"),
             .dense_projection_borrow_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_BORROW"),
             .dense_projection_trace_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_TRACE"),
@@ -1629,6 +1631,15 @@ pub const ResourceManager = struct {
 
     pub fn projectionPageCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
         if (!self.dense_projection_pages_enabled) return null;
+        return self.vectorPageCache();
+    }
+
+    pub fn exactPayloadCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
+        if (!self.dense_exact_cache_enabled) return null;
+        return self.vectorPageCache();
+    }
+
+    fn vectorPageCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
         if (self.dense_projection_pages.load(.acquire)) |cache| return cache;
         if (!self.dense_projection_pages_mutex.tryLock()) return null;
         defer self.dense_projection_pages_mutex.unlock();

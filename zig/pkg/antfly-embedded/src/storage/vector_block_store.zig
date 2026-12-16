@@ -2339,6 +2339,9 @@ pub const ProjectionReadRequest = struct {
 };
 
 pub const ExactReadRequest = struct {
+    // Bulk replay, split construction and checkpoint reads bypass admission.
+    serving: bool = false,
+    cached: bool = false,
     located: LocatedValue,
     scratch: []u8,
     /// Caller destination identity, carried with the request when I/O is sorted.
@@ -4289,11 +4292,43 @@ pub const Opened = struct {
         };
     }
 
+    // Share the existing reclaimed page budget. Cache only authenticated
+    // bytes, never a logical document, version, or pointer into a retired file.
+    fn mappedExact(self: *const Opened, request: *ExactReadRequest) !vector_block.Value {
+        const block = request.located.block;
+        const loc = block.location;
+        if (!request.serving or loc.residual_len != 0 or loc.vector_len > request.scratch.len or
+            loc.vector_len > resource_manager_mod.ProjectionPageCache.page_size)
+            return self.viewExact(request.located);
+        const cache = self.resource_manager.?.exactPayloadCache() orelse return self.viewExact(request.located);
+        const owner = block.owner orelse self;
+        _ = try owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id);
+        const file = owner.blocks[block.reader_index];
+        const size = file.bytes().len;
+        if (loc.vector_offset > size or loc.vector_len > size - loc.vector_offset or loc.residual_offset > size)
+            return error.CorruptedVectorBlock;
+        const out = request.scratch[0..loc.vector_len];
+        switch (cache.copy(file.shared.identity, loc.vector_offset, 0, out)) {
+            .hit => {
+                const value = try loc.valueFromPayload(out, &.{});
+                request.cached = true;
+                return value;
+            },
+            .miss => return self.viewExact(request.located),
+            .admit => {
+                const value = try self.viewExact(request.located);
+                cache.put(file.shared.identity, loc.vector_offset, value.bytes);
+                return value;
+            },
+        }
+    }
+
     fn runExactRead(self: *const Opened, request: *ExactReadRequest) std.Io.Cancelable!void {
         request.value = null;
         request.err = null;
+        request.cached = false;
         if (self.exactMappedEnabled(request.located)) {
-            request.value = self.viewExact(request.located) catch |err| {
+            request.value = self.mappedExact(request) catch |err| {
                 request.err = err;
                 return;
             };
@@ -4395,6 +4430,10 @@ pub const Opened = struct {
             .wal => {},
             .block => |block| {
                 if (self.exactMappedEnabled(request.located)) {
+                    if (request.cached) {
+                        stats.cache_hits += 1;
+                        continue;
+                    }
                     // Mapped accesses can fault. These count requested views,
                     // not resident-cache hits or measured device I/O.
                     if (profile_reads) {
@@ -5057,10 +5096,15 @@ fn adaptiveReadWorkers(remaining: usize, per_read_ns: u64) usize {
 
 // Time every completed window: two resident reads can precede page faults
 // elsewhere in a physically ordered batch. Keep the hot path amortized.
-fn adaptiveReadPrefix(context: anytype, requests: anytype, comptime run: anytype, comptime now: anytype, stats: ?*ReadDispatchStats) !usize {
+fn adaptiveReadPrefix(context: anytype, requests: anytype, comptime run: anytype, comptime now: anytype, stats: ?*ReadDispatchStats, manager: ?*resource_manager_mod.ResourceManager, io: ?std.Io) !usize {
     var completed: usize = 0;
     var window: usize = 2;
     while (completed < requests.len) {
+        // Rejoin the lane between windows so warm prefixes cannot starve
+        // queued readers. Exclude admission waits from the cold-read probe.
+        const Budget = resource_manager_mod.StorageIo;
+        var permit = try Budget.acquireFor(manager, Budget.current, io);
+        defer permit.release();
         const end = @min(requests.len, completed + window);
         const start = now(context);
         for (requests[completed..end]) |*request| try run(context, request);
@@ -5127,11 +5171,7 @@ fn runPositionalReadBatchProfiled(
         m.dense_read_adaptive orelse (Request == ExactReadRequest and context.adaptiveMappedExactReads(requests))
     else
         false;
-    const completed = if (adaptive) prefix: {
-        var permit = try IoBudget.acquireFor(resource_manager, io_class, maybe_io);
-        defer permit.release();
-        break :prefix try adaptiveReadPrefix(context, requests, run, readWindowClock, stats);
-    } else 0;
+    const completed = if (adaptive) try adaptiveReadPrefix(context, requests, run, readWindowClock, stats, resource_manager, maybe_io) else 0;
     if (adaptive) {
         if (completed == requests.len) {
             if (stats) |p| p.adaptive_inline_batches += 1;
@@ -5266,6 +5306,30 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expect(requests[0].err == null);
     try std.testing.expect(requests[0].value != null);
+    manager.dense_exact_cache_enabled = true;
+    manager.dense_projection_pages_enabled = false;
+    try std.testing.expect(manager.projectionPageCache() == null);
+    var scratch: [8]u8 align(4) = undefined;
+    requests[0].scratch = &scratch;
+    requests[0].serving = true;
+    for (0..2) |_| try std.testing.expectEqual(0, (try opened.readExactIntoBatch(null, &requests)).cache_hits);
+    requests[0].located.block.location.revision = 7;
+    const cached = try opened.readExactIntoBatch(null, &requests);
+    try std.testing.expectEqual(1, cached.cache_hits);
+    try std.testing.expectEqual(0, cached.dispatch.mapped_requests);
+    try std.testing.expectEqual(7, requests[0].value.?.revision);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 3 }, try requests[0].value.?.decodeExactInto(&decoded));
+    requests[0].located.block.location.vector_checksum ^= 1;
+    _ = try opened.readExactIntoBatch(null, &requests);
+    try std.testing.expectEqual(error.VectorBlockPayloadChecksumMismatch, requests[0].err.?);
+    requests[0].located = located;
+    requests[0].located.block.reader_generation += 1;
+    _ = try opened.readExactIntoBatch(null, &requests);
+    try std.testing.expect(requests[0].err != null and requests[0].value == null);
+    requests[0].located = located;
+    try std.testing.expect(resource_manager_mod.ProjectionPageCache.Cache.reclaim(manager.exactPayloadCache().?, std.math.maxInt(u64)) > 0);
+    try std.testing.expectEqual(0, (try opened.readExactIntoBatch(null, &requests)).cache_hits);
+    requests[0].scratch = &.{};
     manager.dense_exact_mapped = false;
     try std.testing.expect(!opened.adaptiveMappedExactReads(&mapped_pair));
     _ = try opened.readExactIntoBatch(null, &requests);
@@ -9024,6 +9088,34 @@ test "storage.vector_block_store adaptive reads detect cold pages without evicti
     try std.testing.expectEqualSlices(u8, &bytes, serving.exclusiveMappedPages().?);
 }
 
+test "storage.vector_block_store adaptive reads detect cold pages and honor cancellation between windows" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn stop(ptr: *const anyopaque) bool {
+            const probe: *const @This() = @ptrCast(@alignCast(ptr));
+            return probe.calls >= 2;
+        }
+        fn read(probe: *@This(), _: *u8) !void {
+            probe.calls += 1;
+        }
+        fn now(_: *@This()) u64 {
+            return 0;
+        }
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    const Budget = resource_manager_mod.StorageIo;
+    const saved = Budget.request;
+    defer Budget.request = saved;
+    var probe = Probe{};
+    Budget.request = .{ .cancel = .{ .ptr = &probe, .is_cancelled = Probe.stop } };
+    var requests: [64]u8 = undefined;
+    try std.testing.expectError(error.Canceled, adaptiveReadPrefix(&probe, requests[0..], Probe.read, Probe.now, null, &manager, std.testing.io));
+    try std.testing.expectEqual(2, probe.calls);
+    try std.testing.expectEqual(0, manager.storage_io.lanes[@backingInt(Budget.Class.interactive)].active);
+}
+
 test "storage.vector_block_store adaptive reads detect cold pages after a warm prefix" {
     const Clock = struct {
         ns: u64 = 0,
@@ -9041,12 +9133,12 @@ test "storage.vector_block_store adaptive reads detect cold pages after a warm p
     var costs: [128]u64 = @splat(100);
     costs[2] = std.time.ns_per_ms;
     var stats: ReadDispatchStats = .{};
-    const prefix = try adaptiveReadPrefix(&clock, costs[0..], Clock.read, Clock.now, &stats);
+    const prefix = try adaptiveReadPrefix(&clock, costs[0..], Clock.read, Clock.now, &stats, null, null);
     try std.testing.expectEqual(@as(usize, 18), prefix);
     for (costs[0..prefix]) |cost| try std.testing.expectEqual(@as(u64, 0), cost);
     for (costs[prefix..]) |cost| try std.testing.expectEqual(@as(u64, 100), cost);
     try std.testing.expectEqual(clock.ns, stats.caller_ns);
-    try std.testing.expectEqual(costs.len - prefix, try adaptiveReadPrefix(&clock, costs[prefix..], Clock.read, Clock.now, null));
+    try std.testing.expectEqual(costs.len - prefix, try adaptiveReadPrefix(&clock, costs[prefix..], Clock.read, Clock.now, null, null, null));
 }
 
 test "storage.vector_block_store adaptive read cost and available work gate helpers" {

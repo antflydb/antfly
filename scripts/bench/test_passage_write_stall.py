@@ -277,6 +277,7 @@ class WarmTest(unittest.TestCase):
                     latency_ms=1600,
                     counters=dict(
                         hbc_search_ns=17,
+                        hbc_rerank_read_mapped_requests=8,
                         search_route="x",
                         route_estimated_exact_work_ns=101,
                     ),
@@ -294,6 +295,9 @@ class WarmTest(unittest.TestCase):
         data = scheduled_profile(rows)
         self.assertEqual((data["successes"], data["spanning_skips"]), (3, 1))
         self.assertEqual(data["stages_ns"]["hbc_search_ns"]["count"], 2)
+        self.assertEqual(
+            data["request_counts"]["hbc_rerank_read_mapped_requests"]["max"], 8
+        )
         self.assertNotIn("route_estimated_exact_work_ns", data["stages_ns"])
         self.assertEqual(data["spanning_stages_ns"]["hbc_search_ns"]["max"], 17)
         self.assertEqual(data["spanning_stages_ns"]["hbc_search_ns"]["count"], 1)
