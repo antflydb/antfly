@@ -18437,7 +18437,7 @@ pub const DB = struct {
         alloc: Allocator,
         intent: index_repair_state.IndexRepairIntent,
     ) !bool {
-        if (try self.localArtifactSourceRecoveryIsServiceable(alloc, intent)) return true;
+        if (try self.artifactSourceRecoveryIsServiceable(alloc, intent)) return true;
         if (try self.activationFenceAdmissionIsServiceable(alloc, intent)) return true;
         const minimum_replay = (try self.managedInitialBuildMinimumReplay(alloc, intent)) orelse return false;
         if (!initialBuildCanRetireBeforeActivation(intent) or intent.source_replay_state == .pending) return false;
@@ -18455,7 +18455,7 @@ pub const DB = struct {
     /// Receipt migration reuses the published text/graph generation. Once its
     /// bounded source pass, producer receipts and native checkpoint agree, a
     /// shadow rebuild would only duplicate already published artifacts.
-    fn localArtifactSourceRecoveryIsServiceable(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
+    fn artifactSourceRecoveryIsServiceable(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
         if ((intent.kind != .full_text and intent.kind != .graph) or
             intent.work_class != .initial_build or
             (intent.trigger != .replay_artifact_unavailable and intent.trigger != .catalog_admission) or
@@ -18493,9 +18493,34 @@ pub const DB = struct {
         if (sources.len == 0) return false;
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
-        if (try @import("artifact_publication.zig").authority(&read) != null) return false;
+        const producer_readiness = @import("artifact_producer_readiness.zig");
+        if (try @import("artifact_publication.zig").authority(&read) != null) {
+            // Replicated producers track completion against the committed
+            // producer catalog. Require a clean repair summary at that cut.
+            const ready_key = try internal_keys.artifactRepairSummaryReadyKeyAlloc(alloc);
+            defer alloc.free(ready_key);
+            const ready = read.get(ready_key) catch |err| if (err == error.NotFound) return false else return err;
+            if (!std.mem.eql(u8, ready, artifact_repair_summary_ready_marker)) return false;
+            const issues_key = try internal_keys.artifactRepairSummaryIndexKeyAlloc(alloc, intent.index_name);
+            defer alloc.free(issues_key);
+            const issues = read.get(issues_key) catch |err| if (err == error.NotFound) null else return err;
+            if (issues) |raw| {
+                if (raw.len != @sizeOf(u64)) return error.InvalidArtifactPayload;
+                if (std.mem.readInt(u64, raw[0..@sizeOf(u64)], .little) != 0) return false;
+            }
+            const inputs = try range_cardinality.loadOrProveEmptyFromTxn(&read);
+            return producer_readiness.sourcesComplete(
+                alloc,
+                &read,
+                plan.plan(),
+                self.root_incarnation,
+                sources,
+                inputs != null and inputs.? == 0,
+                null,
+            );
+        }
         for (sources) |source| {
-            const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, intent.index_name, source, plan.plan());
+            const scope = try producer_readiness.localScopeAlloc(alloc, intent.index_name, source, plan.plan());
             defer alloc.free(scope);
             const counts = try DerivedCoverageCounters.load(alloc, &read, scope, generation);
             const total = counts.source_total orelse return false;
@@ -18516,7 +18541,7 @@ pub const DB = struct {
     /// a transient error here can only have hit *post*-commit bookkeeping
     /// (`recoverCommittedIndexAdmission`'s comment on
     /// `runUntilIdleWithReplayDrainOptions` has the long version). There is
-    /// no corpus to rebuild and -- unlike `localArtifactSourceRecoveryIsServiceable`'s
+    /// no corpus to rebuild and -- unlike `artifactSourceRecoveryIsServiceable`'s
     /// managed_rebuild case above -- no artifact-source replay to wait on:
     /// this index has no admission debt at all beyond the unfinished
     /// bookkeeping. Routing it into a shadow rebuild instead of retiring it
@@ -45848,7 +45873,7 @@ pub const DB = struct {
         // activation fault resolves itself exactly like the managed-admission
         // case once the underlying I/O recovers, instead of leaving the index
         // `IndexRebuilding` forever. `activationFenceAdmissionIsServiceable`
-        // (db.zig, next to `localArtifactSourceRecoveryIsServiceable`) makes
+        // (db.zig, next to `artifactSourceRecoveryIsServiceable`) makes
         // this a cheap retire instead of a destructive shadow rebuild for the
         // ordinary-admission case this drain exists for. A deferred/paused/
         // terminal intent is left alone -- this is a retry of a known-
@@ -132934,11 +132959,11 @@ test "producer readiness local receipt migration retires only after source and c
     const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg, .replay_artifact_unavailable, 0, 0, null, null, .complete, .initial_build);
     var entry = try db.loadIndexRepairEntryById(alloc, id);
     defer entry.deinit(alloc);
-    try std.testing.expect(try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    try std.testing.expect(try db.artifactSourceRecoveryIsServiceable(alloc, entry.intent));
     // Synchronous publication precedes its replay invalidation turn. The
     // current revision's receipt must survive that turn after an overwrite.
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"gold submarine\"}" }}, .sync_level = .full_index });
-    try std.testing.expect(try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    try std.testing.expect(try db.artifactSourceRecoveryIsServiceable(alloc, entry.intent));
     // An asynchronous overwrite keeps the identity's creation generation but
     // advances its primary revision. Its previous receipt must reopen debt.
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"bronze submarine\"}" }}, .sync_level = .write });
@@ -132953,7 +132978,7 @@ test "producer readiness local receipt migration retires only after source and c
         try std.testing.expectError(error.NotFound, db.core.store.get(alloc, marker));
     }
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"gold submarine\"}" }}, .sync_level = .full_index });
-    try std.testing.expect(try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    try std.testing.expect(try db.artifactSourceRecoveryIsServiceable(alloc, entry.intent));
     // A repeated row must keep its producer revision even after another
     // document has advanced the table's replay sequence.
     var before_read = try db.core.store.beginReadTxn();
@@ -132966,7 +132991,7 @@ test "producer readiness local receipt migration retires only after source and c
     after_read.abort();
     try std.testing.expectEqual(primary_before, primary_after);
     try local_mutation.deleteDerivedCoverageForDocKeys(alloc, db.core.store, db.core.index_manager, cfg.name, &.{ "doc", "doc" });
-    try std.testing.expect(try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    try std.testing.expect(try db.artifactSourceRecoveryIsServiceable(alloc, entry.intent));
     const checkpoint = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
     try db.core.saveProjectionCheckpoint(cfg.name, .{
         .applied_sequence = checkpoint.applied_sequence,
@@ -132974,7 +132999,7 @@ test "producer readiness local receipt migration retires only after source and c
         .config_hash = checkpoint.config_hash,
         .status = .rebuilding,
     });
-    try std.testing.expect(!try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    try std.testing.expect(!try db.artifactSourceRecoveryIsServiceable(alloc, entry.intent));
     try db.core.saveProjectionCheckpoint(cfg.name, checkpoint);
     var plan = try db.core.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
@@ -132984,7 +133009,7 @@ test "producer readiness local receipt migration retires only after source and c
     const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, generation, "produced");
     defer alloc.free(key);
     try db.core.store.delete(key);
-    try std.testing.expect(!try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    try std.testing.expect(!try db.artifactSourceRecoveryIsServiceable(alloc, entry.intent));
     const held = try db.repairRecoverableStartupIndexFailures(alloc, 1, .{ .source_replay_only = true });
     try std.testing.expect(held.repaired == 0 and held.attempted == 0);
     var pending = try db.loadIndexRepairEntryById(alloc, id);
