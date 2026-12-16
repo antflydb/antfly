@@ -91,6 +91,9 @@ pub const Context = struct {
     index_manager: ?*index_manager_mod.IndexManager = null,
     doc_store: ?*docstore_mod.DocStore = null,
     full_text_index_name: ?[]const u8 = null,
+    /// Borrowed from the ranked statement through the final nested bucket.
+    statement_text: ?*const @import("../../index.zig").IndexSnapshot = null,
+    statement_scope: ?*const doc_set.ResolvedDocFilter = null,
     algebraic_index_name: ?[]const u8 = null,
     algebraic_scope: AlgebraicScope = .disabled,
     algebraic_available: bool = false,
@@ -172,9 +175,14 @@ const HistogramBucketAccum = struct {
 /// A row-only reduction can be completed entirely from the statement
 /// domain. Joins and background statistics need additional pinned readers.
 pub fn supportsStatementRows(requests: []const SearchAggregationRequest) bool {
+    return supportsStatementDomain(requests, false);
+}
+
+pub fn supportsStatementDomain(requests: []const SearchAggregationRequest, text: bool) bool {
     for (requests) |item| {
-        if (item.background_query != null or item.algebraic_join != null or std.mem.eql(u8, item.type, "significant_terms") or
-            !supportsStatementRows(item.aggregations)) return false;
+        const significant = std.mem.eql(u8, item.type, "significant_terms");
+        if (item.algebraic_join != null or (significant and !text) or (item.background_query != null and !significant) or
+            !supportsStatementDomain(item.aggregations, text)) return false;
     }
     return true;
 }
@@ -182,7 +190,7 @@ pub fn supportsStatementRows(requests: []const SearchAggregationRequest) bool {
 /// Result labels must survive release of the request arena. Keep ownership
 /// transfer and cleanup identical for embedded and Lake statements.
 pub fn reduceStatementRows(alloc: Allocator, requests: []const SearchAggregationRequest, rows: types.SearchResult, ctx: Context) ![]SearchAggregationResult {
-    if (!supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
+    if (!supportsStatementDomain(requests, ctx.statement_text != null)) return error.UnsupportedQueryRequest;
     const results = try computeSearchAggregations(alloc, requests, rows, ctx);
     errdefer deinitResults(alloc, results);
     for (results) |*result| {
@@ -7364,6 +7372,15 @@ fn computeCompositeTermsAggregation(
     };
 }
 
+// Keep borrowed tokens out of the owning maps, including on OOM.
+fn insertOwnedTerm(comptime Value: type, alloc: Allocator, map: *std.StringHashMap(Value), term: []const u8, initial: Value) !*Value {
+    if (map.getPtr(term)) |slot| return slot;
+    const key = try alloc.dupe(u8, term);
+    errdefer alloc.free(key);
+    try map.putNoClobber(key, initial);
+    return map.getPtr(key).?;
+}
+
 fn computeSignificantTermsAggregation(
     alloc: Allocator,
     request: SearchAggregationRequest,
@@ -7374,10 +7391,17 @@ fn computeSignificantTermsAggregation(
     const size: usize = @intCast(if (request.size > 0) request.size else 10);
     const candidate_limit = try significantTermsCandidateLimit(size);
     const manager = ctx.index_manager;
+    if (ctx.statement_text != null and (manager != null or ctx.distributed_text_stats.len != 0 or ctx.distributed_background_text_stats.len != 0))
+        return error.UnsupportedAggregation;
+    // Even an implicit whole-index background must obey statement visibility.
+    const background: ?BackgroundQuery = if (ctx.statement_scope != null and request.background_query == null)
+        .{ .match_all = {} }
+    else
+        request.background_query;
     var analyzer_fields_buf: [2][]const u8 = undefined;
     analyzer_fields_buf[0] = request.field;
     var analyzer_field_count: usize = 1;
-    if (request.background_query) |background_query| switch (background_query) {
+    if (background) |background_query| switch (background_query) {
         .match => |match| if (!std.mem.eql(u8, match.field, request.field)) {
             analyzer_fields_buf[1] = match.field;
             analyzer_field_count = 2;
@@ -7389,14 +7413,14 @@ fn computeSignificantTermsAggregation(
     else
         null;
     defer if (text_lease) |*lease| lease.deinit();
-    const snapshot = if (text_lease) |*lease| lease.snapshot else null;
+    const snapshot: ?*const @import("../../index.zig").IndexSnapshot = if (text_lease) |*lease| lease.snapshot else ctx.statement_text;
     const field_analyzer = if (text_lease) |*lease|
         lease.analyzerForField(request.field) orelse return error.InvalidIndexConfig
     else
         try aggregationAnalyzerForField(ctx, request.field);
     const distributed_stats = findDistributedTextStats(ctx.distributed_text_stats, request.field);
     const distributed_background_stats = findDistributedBackgroundTextStats(ctx.distributed_background_text_stats, request.name, request.field);
-    if (text_lease == null and distributed_stats == null and distributed_background_stats == null) return error.UnsupportedAggregation;
+    if (snapshot == null and distributed_stats == null and distributed_background_stats == null) return error.UnsupportedAggregation;
 
     var foreground = std.StringHashMap(i64).init(alloc);
     defer {
@@ -7419,25 +7443,21 @@ fn computeSignificantTermsAggregation(
     else
         0;
 
-    if (request.background_query != null) {
+    if (background != null) {
         if (distributed_background_stats) |stats| {
             background_doc_count = @intCast(stats.background_doc_count);
             for (stats.term_doc_freqs) |term| {
                 if (!background_counts.contains(term.term) and background_counts.count() >= candidate_limit)
                     return error.QueryCandidateBudgetExceeded;
-                const bg_entry = try background_counts.getOrPut(term.term);
-                if (bg_entry.found_existing) {
-                    bg_entry.value_ptr.* = @intCast(term.doc_freq);
-                } else {
-                    bg_entry.key_ptr.* = try alloc.dupe(u8, term.term);
-                    bg_entry.value_ptr.* = @intCast(term.doc_freq);
-                }
+                const slot = try insertOwnedTerm(i64, alloc, &background_counts, term.term, 0);
+                slot.* = @intCast(term.doc_freq);
             }
         } else _ = snapshot orelse return error.UnsupportedAggregation;
     }
 
     var foreground_memberships: usize = 0;
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
         defer parsed.deinit();
@@ -7469,17 +7489,12 @@ fn computeSignificantTermsAggregation(
                 return error.QueryCandidateBudgetExceeded;
             if (foreground_memberships > max_significant_terms_memberships)
                 return error.QueryCandidateBudgetExceeded;
-            const count_entry = try foreground.getOrPut(term);
-            if (count_entry.found_existing) {
-                count_entry.value_ptr.* += 1;
-            } else {
-                count_entry.key_ptr.* = try alloc.dupe(u8, term);
-                count_entry.value_ptr.* = 1;
-            }
+            const slot = try insertOwnedTerm(i64, alloc, &foreground, term, 0);
+            slot.* += 1;
         }
     }
 
-    if (request.background_query) |background_query| {
+    if (background) |background_query| {
         if (distributed_background_stats == null) {
             const snap = snapshot orelse return error.UnsupportedAggregation;
             const background_analyzer: ?*const analysis_mod.Analyzer = switch (background_query) {
@@ -7496,19 +7511,32 @@ fn computeSignificantTermsAggregation(
                 background_analyzer,
             );
             defer background_docs.deinit();
+            if (ctx.statement_scope) |scope| {
+                if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys)
+                    return error.UnsupportedAggregation;
+                const Membership = struct {
+                    filter: *const doc_set.ResolvedDocFilter,
+                    pub fn contains(self: @This(), ordinal: u32) bool {
+                        return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
+                    }
+                };
+                var visible = try snap.tryDocNumBitmapForOrdinalMembershipWithCoverageAlloc(alloc, Membership{ .filter = scope }, ctx.control, true) orelse return error.UnsupportedAggregation;
+                defer visible.deinit();
+                background_docs.andWith(&visible);
+            }
             background_doc_count = @intCast(background_docs.cardinality());
 
             var foreground_it = foreground.keyIterator();
             while (foreground_it.next()) |term_ptr| {
+                try ctx.control.check();
                 const term = term_ptr.*;
                 if ((foreground.get(term) orelse 0) < min_doc_count) continue;
                 const count = try snap.countFilterIntersection(alloc, .{ .term = .{
                     .field = request.field,
                     .term = term,
                 } }, &background_docs);
-                const bg_entry = try background_counts.getOrPut(term);
-                if (!bg_entry.found_existing) bg_entry.key_ptr.* = try alloc.dupe(u8, term);
-                bg_entry.value_ptr.* = @intCast(count);
+                const slot = try insertOwnedTerm(i64, alloc, &background_counts, term, 0);
+                slot.* = @intCast(count);
             }
         }
     }
@@ -7524,20 +7552,27 @@ fn computeSignificantTermsAggregation(
 
     var it = foreground.iterator();
     while (it.next()) |entry| {
+        try ctx.control.check();
         const term = entry.key_ptr.*;
         const fg_count = entry.value_ptr.*;
         if (fg_count < min_doc_count) continue;
 
-        const bg_count: i64 = if (request.background_query != null)
+        const bg_count: i64 = if (background != null)
             background_counts.get(term) orelse 0
         else blk: {
             var whole_bg_count: i64 = if (distributed_stats) |stats|
                 @intCast(stats.termDocFreq(term) orelse 0)
             else blk2: {
                 const snap = snapshot orelse return error.UnsupportedAggregation;
-                break :blk2 @intCast(try snap.termDocFreq(alloc, request.field, term));
+                // Dictionary frequencies used by BM25 include superseded
+                // postings until compaction. Bucket counts must use the same
+                // live documents as the denominator, even without a filter.
+                break :blk2 @intCast(try snap.countFilter(alloc, .{ .term = .{
+                    .field = request.field,
+                    .term = term,
+                } }));
             };
-            if (whole_bg_count == 0) whole_bg_count = fg_count;
+            if (distributed_stats != null and whole_bg_count == 0) whole_bg_count = fg_count;
             break :blk whole_bg_count;
         };
 
@@ -7577,6 +7612,7 @@ fn computeSignificantTermsAggregation(
         for (scored.items[0..limit]) |entry| try grouped.put(entry.key, .empty);
         var selected_memberships: usize = 0;
         for (hits) |hit| {
+            try ctx.control.check();
             const stored = hit.stored_data orelse continue;
             var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
             defer parsed.deinit();
@@ -8671,14 +8707,33 @@ fn collectSignificantTermsFromValue(
             for (tokens) |tok| {
                 if (!seen_terms.contains(tok.term) and seen_terms.count() >= candidate_limit)
                     return error.QueryCandidateBudgetExceeded;
-                const entry = try seen_terms.getOrPut(tok.term);
-                if (entry.found_existing) continue;
-                entry.key_ptr.* = try alloc.dupe(u8, tok.term);
-                entry.value_ptr.* = {};
+                _ = try insertOwnedTerm(void, alloc, seen_terms, tok.term, {});
             }
         },
         else => {},
     }
+}
+
+test "published text query pins owned term allocation and candidate limits" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var counts = std.StringHashMap(i64).init(a);
+            defer {
+                var keys = counts.keyIterator();
+                while (keys.next()) |key| a.free(key.*);
+                counts.deinit();
+            }
+            const count = try insertOwnedTerm(i64, a, &counts, "one", 3);
+            try std.testing.expectEqual(count, try insertOwnedTerm(i64, a, &counts, "one", 9));
+            try std.testing.expectEqual(@as(i64, 3), count.*);
+            var hits = [_]types.SearchHit{.{ .id = @constCast("a"), .stored_data = @constCast("{\"v\":1}") }};
+            const results = try reduceStatementRows(a, &.{.{ .name = "metric", .type = "sum", .field = "v" }}, .{ .alloc = a, .hits = &hits, .total_hits = 1 }, .{});
+            defer deinitResults(a, results);
+            try std.testing.expect(results[0].owns_labels);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, significantTermsCandidateLimit(max_significant_terms_candidates + 1));
 }
 
 fn matchesNumericRangeValue(value: f64, range_spec: NumericRangeRequest) bool {

@@ -22342,6 +22342,11 @@ pub const IndexManager = struct {
         return @max(start + 1, end);
     }
 
+    /// Requires the apply lock, like the scheduler's dispatch and completion.
+    pub fn textMergeInFlight(self: *const IndexManager) bool {
+        return self.text_merge_scheduler.in_flight.items.len != 0;
+    }
+
     pub fn drainScheduledTextMerges(self: *IndexManager) !void {
         while (try self.runTextMergeScheduler(text_merge_scheduler_default_steps) > 0) {}
     }

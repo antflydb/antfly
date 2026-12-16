@@ -11,7 +11,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Compute primary text buckets and nested metrics over the complete scoped domain on Lite and LSM. Preserve the original page and projection during replacement. See the primary aggregation section for embedded and bound API checks.
 - [x] Union primary text matches with one dense window on Lite and LSM. Deduplicate overlaps and preserve filters and freshness through replay lag.
 - [x] Verify deletion during paused vector replay on both dense and hybrid statements. On both branches 33 tests passed, followed by 20 rounds of four deletion cases per branch. The lagging hybrid sum is 10. After convergence the restricted sum is 2 and the unfiltered sum is 102. The vector-only window switches from the deleted winner to the surviving row.
-- [ ] Check hybrid bucket scores and index replacement during reduction.
+- [x] Verify hybrid significant-term counts and scores on Lite and LSM during physical text replacement. See the scoped background regression below.
 - [x] Reduce standalone vector windows against their captured primary rows. Verify projected and omitted documents and minimum revision waits.
 - [x] Reduce grouped scalar assets and passages by source parent. Check projected labels across replacement and paused replay.
 - [ ] Cover multiple vector lists, multiple text indexes, unit grouping, background statistics and joins with compatible readers.
@@ -25,6 +25,46 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Qualify restricted document statistics, projected pages and count-only aggregation in the same two-owner test. Each branch passed the focused build and 20 repetitions. The test excludes a second match before statistics and scoring, projects away the metric input and checks that count-only and projected responses retain the same sum.
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
+
+### Scoped background regression
+
+On top of main `665515db84` and v0.3.x `7ff41c818b`, the new regression first
+observed three occurrences of the tenant label after updating one of two
+matching documents. This reproduced on both engines and branches. A dictionary
+frequency includes obsolete postings before compaction. That made the numerator
+incompatible with the live population. Count visible postings for unfiltered
+backgrounds and intersect filtered backgrounds with the statement's ordinal
+scope. Apply the same scope at nested levels, including count-only requests.
+Keep BM25 scoring statistics separate.
+
+The test pauses a hybrid query after fusion, updates two rows, advances replay
+and activates a shadow full-text index before releasing the old reader.
+The dense admission ends after fusion. Primary rows, schema, analyzer and
+text visibility remain pinned during reduction. Check the original JLH score,
+a narrower analyzed background, replacement counts and subsequent deletion.
+A standalone dense statement cannot supply this text background. The
+aggregation suite also injects allocation failures during key ownership
+transfer and rejects a candidate window of 100001 against a 100000 limit.
+
+An initial 20-round stress run stopped at round 17 on v0.3.x. One replacement
+yielded inside a 500 ms activation budget. This is inconclusive about reader
+blocking. The test now uses a five-second activation budget and a 15-second
+reader timeout, and requires replacement to finish before releasing the
+reader. Both branches also logged a canceled WAL open during replay testing.
+The old drain could return with a merge in flight. Check the scheduler under
+apply, release both gates while waiting and require zero in-flight and failed
+merges at teardown. Cancellation was observed locally, without a production
+trace connecting it to a search failure.
+
+From each branch's zig directory run
+`zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all`.
+Both branches passed 35 cases. Reusing the stripped test executable with
+`--suite-filter` for hybrid aggregation, aggregation rows, standalone vector,
+owned term allocation and continuous replay, each branch then passed 20
+sequential rounds of eight tests. Across the 320 cases no errors were logged,
+no reader timed out and the allocator reported no leaks.
+
+Distributed reduction of significant terms remains outside this test.
 
 ### Native statement ownership
 

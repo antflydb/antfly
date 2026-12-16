@@ -34189,11 +34189,26 @@ pub const DB = struct {
 
     pub fn drainScheduledTextMerges(self: *DB) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        var snapshot_replay = try self.acquireSnapshotReplayMutation();
-        defer snapshot_replay.release();
-        try self.lockApplyForPortableRuntime();
-        defer self.core.unlockApply();
-        try self.core.drainScheduledTextMerges();
+        const io = self.backend_runtime.controlIo() orelse self.backend_runtime.io();
+        const clock = self.backend_runtime.monotonicClock();
+        const wait = derived_executor_mod.VisibilityWait{
+            .clock = clock,
+            .deadline_ns = clock.nowRealtimeNs() +| default_visibility_wait_timeout_ms * std.time.ns_per_ms,
+        };
+        while (true) {
+            try wait.check();
+            {
+                var snapshot_replay = try self.acquireSnapshotReplayMutation();
+                defer snapshot_replay.release();
+                try self.lockApplyForPortableRuntime();
+                defer self.core.unlockApply();
+                try self.core.drainScheduledTextMerges();
+                if (!self.core.index_manager.textMergeInFlight()) return;
+            }
+            // A worker owns a candidate. It needs both gates to finish.
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
+            if (io) |runtime_io| try runtime_io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
+        }
     }
 
     /// Internal search-kernel indexing boundary. Source documents are already
@@ -50549,10 +50564,16 @@ pub const DB = struct {
                 result.total_hits = collected.?.total_hits;
                 result.total_hits_relation = collected.?.total_hits_relation;
             }
-            try reduce(requests, scoped, collected orelse result.*, .{
+            try reduce(requests, scoped, collected orelse result.*, self.aggregationContext(scoped), result);
+        }
+
+        fn aggregationContext(self: *TextStatement, scoped: types.SearchRequest) aggregations_mod.Context {
+            return .{
                 .identity_read_generation = self.generation,
                 .text_analysis = &self.source.text_analysis,
-            }, result);
+                .statement_text = if (self.asset == null) self.source.snapshot else null,
+                .statement_scope = if (scoped.resolved_doc_filter) |raw| @ptrCast(@alignCast(raw)) else null,
+            };
         }
 
         fn reduce(requests: []const aggregations_mod.SearchAggregationRequest, scoped: types.SearchRequest, rows: types.SearchResult, context: aggregations_mod.Context, result: *types.SearchResult) !void {
@@ -50706,11 +50727,16 @@ pub const DB = struct {
         policy: ?row_policy_gate_mod.Gate.Lease = null,
         scope: ?doc_set.ResolvedDocFilter = null,
 
+        fn releaseVector(statement: *@This()) void {
+            const pin = if (statement.vector_snapshot) |*value| value else return;
+            pin.deinit();
+            statement.vector_snapshot = null;
+            statement.reader.db.endPublishedDenseSearch();
+        }
+
         pub fn deinit(statement: *@This()) void {
-            const db = statement.reader.db;
-            if (statement.vector_snapshot) |*pin| pin.deinit();
+            statement.releaseVector();
             statement.reader.release();
-            if (statement.vector_snapshot != null) db.endPublishedDenseSearch();
             statement.arena.deinit();
             if (statement.policy) |*lease| lease.release();
             statement.* = undefined;
@@ -50743,7 +50769,7 @@ pub const DB = struct {
         /// Resolve the statement's visibility after releasing capture fences.
         /// Both coordinator passes use this same ordinal domain. In particular
         /// the latest identity summary cannot describe an older replay cut.
-        fn scopedRequest(statement: *@This()) !types.SearchRequest {
+        fn scopedRequest(statement: *@This(), background: bool) !types.SearchRequest {
             var request = statement.reader.request;
             const reader = &statement.reader;
             if (reader.asset != null) return request;
@@ -50752,7 +50778,7 @@ pub const DB = struct {
                 const filter_json = request.filter_query_json;
                 const exclude_json = request.exclusion_query_json;
                 const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
-                if (!reader.needs_visibility and ((statement.policy == null and statement.vector_snapshot == null) or
+                if (!reader.needs_visibility and ((!background and statement.policy == null and statement.vector_snapshot == null) or
                     (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
                 if (request.resolved_doc_filter != null or !try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 var filter: doc_set.ResolvedDocFilter = .{};
@@ -50817,7 +50843,7 @@ pub const DB = struct {
 
         pub fn textStats(statement: *@This(), a: Allocator) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
-            return db_query_search.collectPinnedSearchRequestTextStats(a, try statement.scopedRequest(), &statement.reader.source);
+            return db_query_search.collectPinnedSearchRequestTextStats(a, try statement.scopedRequest(false), &statement.reader.source);
         }
 
         pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
@@ -50989,12 +51015,14 @@ pub const DB = struct {
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         var request = reader.request;
         request.distributed_text_stats = term_stats;
-        var scoped = try statement.scopedRequest();
+        const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), request.aggregations_json);
+        const background = !aggregations_mod.supportsStatementRows(aggregates);
+        if (background and (reader.asset != null or term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)))
+            return error.UnsupportedQueryRequest;
+        var scoped = try statement.scopedRequest(background);
         scoped.distributed_text_stats = term_stats;
         if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
         scoped.highlight = null;
-        const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), request.aggregations_json);
-        if (aggregates.len != 0 and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;
         scoped.aggregations_json = "";
         var parent_filter: doc_set.ResolvedDocFilter = .{};
         defer parent_filter.deinit(a);
@@ -51027,7 +51055,10 @@ pub const DB = struct {
             .postprocess = TextStatement.finish,
             .all_docs_visible = TextStatement.all,
         };
-        const zero_vector_window = hybrid and request.limit == 0 and (request.merge_config == null or request.merge_config.?.window_size == 0);
+        const vector_window = @import("query/control_contract.zig").composedVectorComponentWindow(request);
+        if (hybrid and aggregates.len != 0 and vector_window > @import("../../api/aggregation_plan.zig").aggregationFullResultBudget())
+            return error.QueryCandidateBudgetExceeded;
+        const zero_vector_window = hybrid and vector_window == 0;
         const metrics_only = aggregates.len != 0 and (!hybrid or zero_vector_window) and (request.count_only or request.limit == 0);
         var selection = if (reader.passages) types.canonicalGroupedMatchSelectionRequest(scoped) else scoped;
         if (metrics_only) {
@@ -51050,16 +51081,16 @@ pub const DB = struct {
             break :blk try composition.run(a, combined);
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();
+        // Fusion owns its hits and the reduction window copied every key.
+        // The remaining passes use only the immutable text and primary views.
+        statement.releaseVector();
         try db_query_search.checkSearchRequestDeadline(request);
         if (aggregates.len != 0) {
             if (builtin.is_test) if (test_before_aggregation) |hook| hook.pause(hook.ctx);
             if (metrics_only) {
                 const plan = @import("../../api/aggregation_plan.zig");
                 try plan.requireCompleteAggregationFullResult(selection, result, "count");
-                try TextStatement.reduce(aggregates, scoped, result, .{
-                    .identity_read_generation = reader.generation,
-                    .text_analysis = &reader.source.text_analysis,
-                }, &result);
+                try TextStatement.reduce(aggregates, scoped, result, reader.aggregationContext(scoped), &result);
                 try db_query_search.pageCapturedWindow(&result, 0, 0);
             } else {
                 try reader.aggregate(aggregates, scoped, term, execution, window, &result);
@@ -51610,7 +51641,9 @@ pub const DB = struct {
         scope.req.aggregations_json = "";
         if (reducing) {
             scope.req.count_only = false;
-            scope.req.limit = req.limit +| req.offset;
+            scope.req.limit = @import("query/control_contract.zig").composedVectorComponentWindow(req);
+            if (scope.req.limit > @import("../../api/aggregation_plan.zig").aggregationFullResultBudget())
+                return error.QueryCandidateBudgetExceeded;
             scope.req.offset = 0;
         }
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
@@ -123871,7 +123904,9 @@ test "published text query pins one document generation under continuous replay"
                 // Closing immediately can cancel a merge opening its WAL.
                 if (mixed) {
                     try database.drainScheduledTextMerges();
-                    try std.testing.expectEqual(@as(u64, 0), database.snapshotTextMergeStats().failed_merges);
+                    const drained = database.snapshotTextMergeStats();
+                    try std.testing.expectEqual(@as(u64, 0), drained.in_flight_merges);
+                    try std.testing.expectEqual(@as(u64, 0), drained.failed_merges);
                 }
             }
         }
@@ -124271,13 +124306,13 @@ fn checkHybridAggregation(comptime lite: bool) !void {
                 .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
                 .read_mode = mode,
                 .minimum_revision = if (mode == .at_least) revision else null,
-                .filter_query_json = if (filtered) "{\"term\":{\"tenant\":\"allowed\"}}" else "",
+                .filter_query_json = if (filtered) "{\"term\":{\"tenant\":\"amber\"}}" else "",
                 .limit = 1,
                 .include_stored = true,
                 .include_all_fields = false,
                 .fields = &.{"page"},
                 .aggregations_json =
-                \\{"total":{"type":"sum","field":"n"}}
+                \\{"total":{"type":"sum","field":"n"},"terms":{"type":"significant_terms","field":"tenant"},"subset":{"type":"significant_terms","field":"tenant","background_filter":{"match":{"body":"archive"}}}}
                 ,
             };
             var result = try database.search(a, req);
@@ -124288,8 +124323,28 @@ fn checkHybridAggregation(comptime lite: bool) !void {
             const row = try std.json.parseFromSlice(std.json.Value, a, result.hits[0].stored_data.?, .{});
             defer row.deinit();
             try std.testing.expect(row.value.object.get("n") == null);
-            try std.testing.expectEqual(@as(usize, 1), result.statement_aggregations.len);
-            try std.testing.expectEqual(sum, try std.fmt.parseFloat(f64, result.statement_aggregations[0].value_json.?));
+            try std.testing.expectEqual(@as(usize, 3), result.statement_aggregations.len);
+            for (result.statement_aggregations) |metric| {
+                if (std.mem.eql(u8, metric.name, "total")) {
+                    try std.testing.expectEqual(sum, try std.fmt.parseFloat(f64, metric.value_json.?));
+                    continue;
+                }
+                const subset = std.mem.eql(u8, metric.name, "subset");
+                errdefer std.debug.print("revision {d}, filtered {}, metric {s}, metadata {s}, bucket count {d}\n", .{ revision, filtered, metric.name, metric.metadata_json.?, metric.buckets.len });
+                const allowed: i64 = if (revision == 3) 1 else 2;
+                const population: i64 = if (filtered or subset) allowed else allowed + 2;
+                const metadata = try std.json.parseFromSlice(std.json.Value, a, metric.metadata_json.?, .{});
+                defer metadata.deinit();
+                try std.testing.expectEqual(population, metadata.value.object.get("bg_doc_count").?.integer);
+                try std.testing.expectEqual(@as(usize, if (filtered or revision == 2) 1 else 2), metric.buckets.len);
+                for (metric.buckets) |bucket| {
+                    const member = std.mem.eql(u8, bucket.key_json, "\"amber\"");
+                    try std.testing.expectEqual(@as(i64, if (member) allowed else if (subset) 0 else if (revision == 1) 2 else 1), bucket.bg_count.?);
+                    if (member and revision == 1 and !filtered and !subset) {
+                        try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0 * @log2(4.0 / 3.0)), bucket.score.?, 1e-10);
+                    }
+                }
+            }
         }
     };
     // Force the text transaction to open before vector replay writes
@@ -124298,10 +124353,10 @@ fn checkHybridAggregation(comptime lite: bool) !void {
         try std.testing.expect(try db.executor.pauseWorker("vec"));
         defer db.executor.resumeWorker("vec");
         try db.batch(.{ .writes = &.{
-            .{ .key = "a", .value = "{\"page\":\"one\",\"tenant\":\"allowed\",\"body\":\"archive\",\"n\":2,\"_embeddings\":{\"vec\":[1,0]}}" },
-            .{ .key = "b", .value = "{\"page\":\"two\",\"tenant\":\"allowed\",\"body\":\"archive\",\"n\":3,\"_embeddings\":{\"vec\":[1,0.5]}}" },
-            .{ .key = "c", .value = "{\"page\":\"three\",\"tenant\":\"other\",\"body\":\"else\",\"n\":7,\"_embeddings\":{\"vec\":[0,1]}}" },
-            .{ .key = "d", .value = "{\"page\":\"four\",\"tenant\":\"other\",\"body\":\"else\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.7]}}" },
+            .{ .key = "a", .value = "{\"page\":\"one\",\"tenant\":\"amber\",\"body\":\"archive\",\"n\":2,\"_embeddings\":{\"vec\":[1,0]}}" },
+            .{ .key = "b", .value = "{\"page\":\"two\",\"tenant\":\"amber\",\"body\":\"archive\",\"n\":3,\"_embeddings\":{\"vec\":[1,0.5]}}" },
+            .{ .key = "c", .value = "{\"page\":\"three\",\"tenant\":\"cobalt\",\"body\":\"else\",\"n\":7,\"_embeddings\":{\"vec\":[0,1]}}" },
+            .{ .key = "d", .value = "{\"page\":\"four\",\"tenant\":\"cobalt\",\"body\":\"else\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.7]}}" },
         }, .sync_level = .write });
         try db.executor.waitForIndexes(1, &.{"text"});
         const text = db.core.textIndexEntry("text").?;
@@ -124348,14 +124403,22 @@ fn checkHybridAggregation(comptime lite: bool) !void {
             try std.testing.expect(try db.executor.pauseWorker("vec"));
             defer db.executor.resumeWorker("vec");
             try db.batch(.{ .writes = &.{
-                .{ .key = "b", .value = "{\"page\":\"two\",\"tenant\":\"allowed\",\"body\":\"archive\",\"n\":8,\"_embeddings\":{\"vec\":[0,1]}}" },
-                .{ .key = "c", .value = "{\"page\":\"three\",\"tenant\":\"other\",\"body\":\"else\",\"n\":77,\"_embeddings\":{\"vec\":[1,0]}}" },
+                .{ .key = "b", .value = "{\"page\":\"two\",\"tenant\":\"amber\",\"body\":\"archive\",\"n\":8,\"_embeddings\":{\"vec\":[0,1]}}" },
+                .{ .key = "c", .value = "{\"page\":\"three\",\"tenant\":\"guest\",\"body\":\"else\",\"n\":77,\"_embeddings\":{\"vec\":[1,0]}}" },
             }, .sync_level = .write });
             try db.executor.waitForIndexes(2, &.{"text"});
             try scoped.check(&db, 1, 2, null, false, 12);
         }
         try db.executor.waitForIndexes(2, &.{"vec"});
         try scoped.check(&db, 2, 2, .at_least, false, 10);
+
+        // Replace the physical postings while the old reader still needs
+        // its text domain, analyzer and primary rows for reduction.
+        var cfg = try types.IndexConfig.clone(a, db.core.textIndexEntry("text").?.config);
+        defer cfg.deinit(a);
+        const rebuilt = try db.rebuildIndexWithShadowReplacement(a, cfg, .{ .max_activation_pause_ms = 5_000 }, null);
+        if (rebuilt.yielded) return error.HybridReaderBlockedReplacement;
+        try scoped.check(&db, 2, 2, .published, false, 10);
     }
     try held.outcome;
     try std.testing.expect(!held.timed_out);
@@ -124509,6 +124572,24 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             try std.testing.expectEqual(@as(usize, if (empty) 0 else 1), buckets.len);
             if (!empty) try std.testing.expectEqual(@as(i64, 2), buckets[0].count);
         }
+
+        // The third row matches the same term. Its presence must not be
+        // observable via background statistics, even on a count-only page.
+        req.full_text = .{ .match = .{ .field = "body", .text = "archive" } };
+        req.aggregations_json =
+            \\{"tags":{"type":"terms","field":"tag","sub_aggregations":{"sig":{"type":"significant_terms","field":"body"}}}}
+        ;
+        var nested = try db.search(a, req);
+        defer nested.deinit();
+        try std.testing.expectEqual(@as(usize, 0), nested.hits.len);
+        try std.testing.expectEqual(@as(usize, 1), nested.statement_aggregations.len);
+        const red = nested.statement_aggregations[0].buckets;
+        try std.testing.expectEqual(@as(usize, 1), red.len);
+        try std.testing.expectEqual(@as(usize, 1), red[0].aggregations.len);
+        const sig = red[0].aggregations[0].buckets;
+        try std.testing.expectEqual(@as(usize, 1), sig.len);
+        try std.testing.expectEqual(@as(?i64, 2), sig[0].bg_count);
+        try std.testing.expectEqual(@as(?f64, 0), sig[0].score);
     }
     try scoped.check(&db, 1, .published);
     {
@@ -125167,6 +125248,9 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     var first = scoped.aggregateRequest(false);
     first.read_mode = .published;
     try scoped.check(&db, first, "old", 1, 1);
+    var oversized = first;
+    oversized.offset = @import("../../api/aggregation_plan.zig").aggregationFullResultBudget();
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, db.search(a, oversized));
     for ([_]u32{ 0, 1 }) |limit| {
         var req = first;
         req.limit = limit;
