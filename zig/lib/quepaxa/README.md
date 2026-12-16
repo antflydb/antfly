@@ -57,6 +57,8 @@ the nonce and command bytes. The authenticated record retains the issuing
 index and decision digest for prefix verification and voter catch-up.
 The mounted table write queue accepts an authenticated, incarnation-scoped
 windowed key and returns the durable result for the matching admitted batch.
+The internal `batch-windowed-v1` endpoint carries the group and incarnation
+to the destination and reports expired keys as a terminal retry error.
 Public HTTP routes currently issue opaque IDs.
 
 The paired agent backup's command-history export preserves opaque,

@@ -2138,6 +2138,7 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.algebraic_partials_suffix, httpx.Handler.bind(self, internalAlgebraicPartials));
         try server.post(table_prefix ++ routes.routed_batch_suffix, httpx.Handler.bind(self, internalGroupRoutedBatch));
         try server.post(table_prefix ++ routes.identified_batch_suffix, httpx.Handler.bind(self, internalGroupIdentifiedBatch));
+        try server.post(table_prefix ++ routes.windowed_batch_suffix, httpx.Handler.bind(self, internalGroupWindowedBatch));
         try server.post(table_prefix ++ routes.graph_request_claim_suffix, httpx.Handler.bind(self, internalGroupGraphRequestClaim));
         try server.post(table_prefix ++ routes.txn_begin_suffix, httpx.Handler.bind(self, internalTxnBegin));
         try server.post(table_prefix ++ routes.txn_prepare_suffix, httpx.Handler.bind(self, internalTxnPrepare));
@@ -5797,12 +5798,22 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalGroupRoutedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
-        if (ctx.header(internal_batch_forwarding.request_id_header) != null)
+        if (ctx.header(internal_batch_forwarding.request_id_header) != null or ctx.header(internal_batch_forwarding.request_scope_header) != null)
             return textResponse(ctx, 400, "raft request identity requires identified endpoint");
         return self.internalGroupForwardedBatch(ctx, null);
     }
 
     fn internalGroupIdentifiedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        if (ctx.header(internal_batch_forwarding.request_scope_header) != null)
+            return textResponse(ctx, 400, "windowed identity requires windowed endpoint");
+        return self.internalGroupAuthenticatedBatch(ctx, false);
+    }
+
+    fn internalGroupWindowedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalGroupAuthenticatedBatch(ctx, true);
+    }
+
+    fn internalGroupAuthenticatedBatch(self: *AntflyApiHandler, ctx: *httpx.Context, windowed: bool) !httpx.Response {
         const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
         var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
         defer identity.deinit(self.api_server.alloc);
@@ -5810,7 +5821,14 @@ pub const AntflyApiHandler = struct {
         const encoded = ctx.header(internal_batch_forwarding.request_id_header) orelse
             return textResponse(ctx, 400, "missing raft request identity");
         const id = @import("graph_request_claim.zig").parseRequestId(encoded) catch return textResponse(ctx, 400, "invalid raft request identity");
-        return self.internalGroupForwardedBatch(ctx, id);
+        var request: internal_batch_forwarding.RequestIdentity = .{ .id = id };
+        if (windowed) {
+            const encoded_scope = ctx.header(internal_batch_forwarding.request_scope_header) orelse
+                return textResponse(ctx, 400, "missing request scope");
+            request.windowed_scope = internal_batch_forwarding.WindowedScope.decode(encoded_scope) catch
+                return textResponse(ctx, 400, "invalid request scope");
+        }
+        return self.internalGroupForwardedBatch(ctx, request);
     }
 
     fn internalGroupGraphRequestClaim(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -5848,9 +5866,12 @@ pub const AntflyApiHandler = struct {
         return textResponse(ctx, 200, @tagName(result));
     }
 
-    fn internalGroupForwardedBatch(self: *AntflyApiHandler, ctx: *httpx.Context, request_id: ?u128) !httpx.Response {
+    fn internalGroupForwardedBatch(self: *AntflyApiHandler, ctx: *httpx.Context, write_identity: ?internal_batch_forwarding.RequestIdentity) !httpx.Response {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
+        const windowed_scope = if (write_identity) |key| key.windowed_scope else null;
+        if (windowed_scope) |scope| if (scope.group != params.group_id)
+            return textResponse(ctx, 409, "WrongRequestScope");
         const forwarding = internal_batch_forwarding.parseValues(
             ctx.header(internal_batch_forwarding.remaining_ms_header),
             ctx.header(internal_batch_forwarding.forwards_remaining_header),
@@ -5887,11 +5908,15 @@ pub const AntflyApiHandler = struct {
         var seed_collector = public_table_http.SeedCollector{ .alloc = ctx.allocator };
         defer seed_collector.deinit();
         var routed_req = input.req;
-        if (request_id == null and routed_req.transaction == null and (routed_req.writes.len != 0 or routed_req.transforms.len != 0))
+        if (write_identity == null and routed_req.transaction == null and (routed_req.writes.len != 0 or routed_req.transforms.len != 0))
             routed_req.seed_report = seed_collector.sink();
         var request = operationContext(ctx, null);
         request.internal_dag_source_resolution = dag_resolution;
-        if (request_id) |id| request.batch_identity = .{ .group = params.group_id, .id = id };
+        if (write_identity) |key| request.batch_identity = .{
+            .group = params.group_id,
+            .id = key.id,
+            .windowed_incarnation = if (windowed_scope) |scope| scope.incarnation else null,
+        };
         const result = self.internalGroupOperations().routedBatch(
             ctx.allocator,
             request,
@@ -5909,6 +5934,8 @@ pub const AntflyApiHandler = struct {
                 break :blk textResponse(ctx, 409, "IdentifiedGraphRequired");
             },
             error.RequestConflict => textResponse(ctx, 409, "RequestConflict"),
+            error.RequestExpired => textResponse(ctx, 410, "RequestExpired"),
+            error.RequestFromFuture, error.WrongRequestScope => textResponse(ctx, 409, @errorName(err)),
             error.DecisionNotProposed => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
                 break :blk textResponse(ctx, 409, "decision not proposed");

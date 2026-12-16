@@ -847,6 +847,11 @@ pub const TableHost = struct {
         fence.admission_deadline_io = null;
         const batch = if (request.batch_identity) |identity| result: {
             if (identity.group != group) return error.TopologyChanged;
+            if (identity.windowed_incarnation) |incarnation| break :result self.batchWindowed(a, fence, table, req, context.cancellation, .{
+                .group = group,
+                .incarnation = incarnation,
+                .request = identity.id,
+            });
             break :result self.batchIdentified(a, fence, table, req, context.cancellation, identity.id);
         } else self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, context.cancellation);
         batch catch |err| return switch (err) {

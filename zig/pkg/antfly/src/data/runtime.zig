@@ -21076,6 +21076,7 @@ pub const DataServer = struct {
             .raft => {},
         };
         if (request.batch_identity) |identity| {
+            if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
             const fence = switch (authority) {
                 .catalog => |route| route,
                 else => return error.IdentifiedBatchUnsupported,

@@ -141,7 +141,11 @@ pub const SQLCompletionOwner = struct {
 
 /// A public batch retry is bound to the selected shard and the authenticated
 /// credential. The HTTP adapter derives the opaque ID before dispatch.
-pub const ShardWriteIdentity = struct { group: u64, id: u128 };
+pub const ShardWriteIdentity = struct {
+    group: u64,
+    id: u128,
+    windowed_incarnation: ?[32]u8 = null,
+};
 
 pub const RequestContext = struct {
     pub fn checkCatalogIncarnation(self: RequestContext, epoch: ?@import("../system_catalog/relation_reconciliation.zig").Epoch) !void {

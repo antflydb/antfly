@@ -1562,7 +1562,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqualStrings("{\"count\":25}", published.body);
 
             const Windowed = struct {
-                fn verify(host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica) !void {
+                fn verify(host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica, client: *app.public_api.ApiHttpClient, address: []const u8) !void {
                     const before = try replica.appliedIndex();
                     const request: qp.WindowedKey = .{
                         .group = replica.log.config.group,
@@ -1571,21 +1571,49 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     };
                     const batch: app.db.types.BatchRequest = .{ .deletes = &.{"z-windowed-absent"}, .sync_level = .write };
                     try host.batchWindowed(alloc, route, "docs", batch, .none, request);
-                    try host.batchWindowed(alloc, route, "docs", batch, .none, request);
+                    const fence_json = try std.json.Stringify.valueAlloc(alloc, route, .{});
+                    defer alloc.free(fence_json);
+                    const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, batch);
+                    defer alloc.free(body);
+                    const hop = app.public_api.internal_batch_forwarding.Context{ .remaining_ms = 3000, .forwards_remaining = 0, .campaign_allowed = false };
+                    var replay = try client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
+                        .id = request.request,
+                        .windowed_scope = .{ .group = request.group, .incarnation = request.incarnation },
+                    });
+                    defer replay.deinit(alloc);
+                    try std.testing.expectEqual(@as(u16, 201), replay.status);
                     var different = batch;
                     different.deletes = &.{"zulu"};
                     try std.testing.expectError(error.RequestConflict, host.batchWindowed(alloc, route, "docs", different, .none, request));
                     var stale = request;
                     stale.incarnation[0] ^= 1;
-                    try std.testing.expectError(error.WrongRequestScope, host.batchWindowed(alloc, route, "docs", batch, .none, stale));
+                    try std.testing.expectError(error.WrongRequestScope, client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
+                        .id = stale.request,
+                        .windowed_scope = .{ .group = stale.group, .incarnation = stale.incarnation },
+                    }));
+                    const future = @TypeOf(replica.log.*).windowedRequest(before + 10, 42);
+                    try std.testing.expectError(error.RequestFromFuture, client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
+                        .id = future,
+                        .windowed_scope = .{ .group = request.group, .incarnation = request.incarnation },
+                    }));
                     try std.testing.expectEqual(before + 1, try replica.appliedIndex());
                     try replica.peer.mutex.lock(replica.peer.io);
                     defer replica.peer.mutex.unlock(replica.peer.io);
                     try std.testing.expectEqual(before + 1, replica.log.committed);
                 }
             };
-            var windowed_check = try worker_io.concurrent(Windowed.verify, .{ &table_host, a, right_fence, second_replica });
-            try windowed_check.await(worker_io);
+            {
+                var listener = try @import("api/http_test_runtime.zig").Runtime.startOwned(a, &api);
+                defer listener.deinit();
+                const address = try listener.baseUri(a);
+                defer a.free(address);
+                var transport = app.raft.transport.StdHttpExecutor.init(a, .{});
+                defer transport.deinit();
+                var client = app.public_api.ApiHttpClient.init(a, transport.executor());
+                _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
+                var windowed_check = try worker_io.concurrent(Windowed.verify, .{ &table_host, a, right_fence, second_replica, &client, address });
+                try windowed_check.await(worker_io);
+            }
 
             {
                 try dir.dir.createDirPath(std.testing.io, "group-85");
