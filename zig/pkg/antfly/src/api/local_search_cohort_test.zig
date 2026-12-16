@@ -88,6 +88,7 @@ pub fn rankedAggregation() !void {
     try groupedParents(true, .overlap);
     try groupedParents(true, .split);
     try groupedParents(true, .unit_total);
+    try groupedParents(true, .unit_numeric);
     try groupedParents(true, .unit_rows);
     try groupedParents(true, .unit_keys);
     try checkOwnerPair(false);
@@ -428,13 +429,13 @@ fn namedTextLists() !void {
     try std.testing.expectEqualStrings("5", no_page.aggregation_results[0].value_json.?);
 }
 
-const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_total, unit_rows, unit_keys };
+const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_total, unit_numeric, unit_rows, unit_keys };
 
 fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     errdefer std.debug.print("groupedParents chunks={} mode={s}\n", .{ chunks, @tagName(mode) });
     const aggregate = mode == .labels or mode == .sum;
     const bare = mode == .unit_rows or mode == .unit_keys;
-    const reduce_units = mode == .unit_total or mode == .overlap or mode == .split;
+    const reduce_units = mode == .unit_numeric or mode == .unit_total or mode == .overlap or mode == .split;
     const unit = reduce_units or bare or mode == .unit or mode == .all_units or mode == .overlap;
     const last = if (mode == .overlap) @as([]const u8, "a") else "z";
     const a = std.testing.allocator;
@@ -442,7 +443,9 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     defer left_dir.cleanup();
     var right_dir = try TestDirectory.init("grouped-right");
     defer right_dir.cleanup();
-    const options = db_mod.OpenOptions{ .enrichment = .{ .owner_id = "worker", .enable_without_producers = true } };
+    var resources = @import("antfly_local_sources").storage_resource_manager.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    const options = db_mod.OpenOptions{ .resource_manager = &resources, .enrichment = .{ .owner_id = "worker", .enable_without_producers = true } };
     var left = try db_mod.DB.open(a, left_dir.path(), options);
     defer left.close();
     var right = try db_mod.DB.open(a, right_dir.path(), options);
@@ -497,7 +500,9 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
     defer parsed.deinit(a);
     var req = parsed.req;
     if (mode == .split or mode == .all_units or mode == .overlap) req.limit = 3;
-    if (reduce_units) req.aggregations_json =
+    if (mode == .unit_numeric) req.aggregations_json =
+        \\{"chars":{"type":"sum","field":"provenance.char_end"}}
+    else if (reduce_units) req.aggregations_json =
         \\{"units":{"type":"terms","field":"unit_id"}}
     ;
     if (mode == .sum) req.aggregations_json =
@@ -532,12 +537,26 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
         try std.testing.expectEqual(0, meta.shard_reads.len);
         try std.testing.expectEqual(0, meta.aggregation_results.len);
     }
+    if (reduce_units) {
+        const limit = resources.sliceStats(.search_aggregation_working_set).hard_limit_bytes;
+        var occupied = try resources.reserve(.search_aggregation_working_set, limit);
+        defer occupied.release();
+        try std.testing.expectError(error.ResourceBudgetExceeded, routes.executeRankedCohort(a, &ids, req, &pins, &meta));
+        try std.testing.expectEqual(0, meta.aggregation_results.len);
+        try std.testing.expectEqual(0, meta.shard_reads.len);
+    }
     var result = try routes.executeRankedCohort(a, &ids, req, &pins, &meta);
     defer result.deinit();
     if (reduce_units) {
-        const buckets = meta.aggregation_results[0].buckets;
-        try std.testing.expectEqual(1, buckets.len);
-        try std.testing.expectEqual(if (mode == .overlap) @as(i64, 1) else 2, buckets[0].count);
+        const charge = resources.sliceStats(.search_aggregation_working_set);
+        try std.testing.expectEqual(0, charge.used_bytes);
+        const metric = meta.aggregation_results[0];
+        if (mode == .unit_numeric) {
+            try std.testing.expectEqualStrings("600", metric.value_json.?);
+        } else {
+            try std.testing.expectEqual(1, metric.buckets.len);
+            try std.testing.expectEqual(if (mode == .overlap) @as(i64, 1) else 2, metric.buckets[0].count);
+        }
     }
     if (unit) {
         // The bounded distinct merge only proves an exact count after
@@ -588,7 +607,9 @@ fn groupedParents(comptime chunks: bool, mode: ParentReduction) !void {
             var local = try entry.value.search(a, &.{});
             defer local.result.deinit();
             try std.testing.expectEqual(1, local.result.hits.len);
-            if (reduce_units) {
+            if (mode == .unit_numeric) {
+                try std.testing.expectEqualStrings("300", local.result.statement_aggregations[0].value_json.?);
+            } else if (reduce_units) {
                 const buckets = local.result.statement_aggregations[0].buckets;
                 try std.testing.expectEqual(1, buckets.len);
                 try std.testing.expectEqual(@as(i64, 1), buckets[0].count);
