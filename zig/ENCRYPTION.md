@@ -10337,17 +10337,18 @@ image built for the nodes. For Linux arm64 workers on Docker Desktop use
 (cd zig && zig build antfly --cache-dir ../.zig-cache --prefix-exe-dir bin/linux-arm64 \
   -Dtarget=aarch64-linux-gnu -Doptimize=Debug -Dstrip=true -Dcpu=baseline \
   -Dmetal=false -Dcuda=false)
+binary_sha256=$(shasum -a 256 zig/zig-out/bin/linux-arm64/antfly | cut -d ' ' -f1)
 image=antfly-recovery:local
 docker build --network=none -t "$image" -f - zig/zig-out/bin/linux-arm64 <<'DOCKER'
 FROM debian:bookworm-slim
 COPY antfly /usr/local/bin/antfly
 DOCKER
 kind load docker-image "$image" --name "$CLUSTER"
-uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image"
-uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image"
-uv run --no-project --python 3.12 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image"
+uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
+uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
+uv run --no-project --python 3.12 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 uv run --no-project --python 3.12 --with cryptography python scripts/kind_encrypted_volumes.py \
-  --cluster "$CLUSTER" --image "$image"
+  --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 ```
 
 The [Lite drill](../scripts/kind_encrypted_recovery.py) writes an encrypted

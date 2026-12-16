@@ -18,7 +18,21 @@ import subprocess
 
 import pytest
 
-from recovery.kind import rotation_evidence, rotation_script
+from recovery.kind import qualify_report, rotation_evidence, rotation_script
+
+
+def test_kind_drill_requires_candidate_digest_when_pinned():
+    digest = "ab" * 32
+    report = {"status": "verified", "binary_sha256": digest}
+    qualify_report(report, digest)
+    qualify_report(report, None)
+    with pytest.raises(ValueError, match="different Antfly binary"):
+        qualify_report(report, "cd" * 32)
+    with pytest.raises(ValueError, match="incomplete"):
+        qualify_report(dict(report, status="running"), digest)
+    for invalid in (None, "", digest.upper(), digest[:-1]):
+        with pytest.raises(ValueError, match="SHA-256"):
+            qualify_report(dict(report, binary_sha256=invalid), None)
 
 
 def report(gen):

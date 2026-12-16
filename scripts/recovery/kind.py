@@ -109,10 +109,30 @@ def rotation_evidence(log, node, targets):
     return result
 
 
+def binary_digest(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError("expected a lowercase SHA-256 binary digest")
+    return value
+
+
+def qualify_report(report, expected):
+    """Require the observed pod binary to match the external build pin."""
+    if report.get("status") != "verified":
+        raise ValueError("incomplete kind recovery drill")
+    observed = binary_digest(report.get("binary_sha256"))
+    if expected is not None and observed != binary_digest(expected):
+        raise ValueError("kind recovery ran against a different Antfly binary")
+
+
 def main(drill):
     parser = argparse.ArgumentParser(description=drill.__doc__)
     parser.add_argument("--cluster", required=True)
     parser.add_argument("--image", required=True)
+    parser.add_argument(
+        "--binary-sha256",
+        type=binary_digest,
+        help="reject evidence unless the pod binary matches the candidate build",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         config = Path(directory) / "config"
@@ -125,6 +145,7 @@ def main(drill):
             )
         started = audit_timestamp()
         report = drill(config, args.cluster, args.image)
+        qualify_report(report, args.binary_sha256)
         report.update(
             started_at=started, completed_at=audit_timestamp(), environment="kind"
         )
