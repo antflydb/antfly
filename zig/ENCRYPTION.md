@@ -1122,6 +1122,30 @@ to 4,096 deterministic samples per pass and nearest-rank percentiles.
 Every requested result is checked even when the timing sample is smaller.
 The first pass runs after a fresh open. Filesystem caches may still be warm.
 
+**macOS arm64 remount trial.** Stripped ReleaseFast library
+`319943ac6408` with baseline CPU settings passed three restores on two
+encrypted APFS volumes. The single export of 32,768 indexed documents
+with 2 KiB of synthetic input each produced a 97.64 MiB archive in 2.15 s.
+Each trial verified the same ciphertext digest, 17 active text segments,
+every document and two passes of 512 searches on each side of the
+remount. A missing key and an incorrect key with the expected ID both
+failed after remount.
+
+Restore times were 35.19, 54.90 and 65.29 s. Median archive throughput was
+1.78 MiB/s. Peak restore RSS ranged from 1,405 to 1,640 MiB with a median
+of 1,605 MiB. The median restored file size was 734.4 MiB. Primary staging
+alone varied from 9.01 to 29.88 s on this shared host. Treat these as
+local observations. The trials did not isolate the cost of encryption.
+
+After remount with the backup offline, median open time was 1.49 s and
+median reader peak RSS through both search passes was 548 MiB. The table
+shows medians of the three independent per-pass measurements.
+
+| Remounted reader | Queries/s | p50 ms | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| First pass | 1,268 | 0.599 | 2.033 | 4.239 |
+| Repeat pass | 6,649 | 0.127 | 0.285 | 0.489 |
+
 For a retained test fixture, use `restore --destination-dir` to place the
 database and staging files in a new private directory. The directory
 remains available for inspection on failure. Pass `--file-keyring` to
@@ -5216,6 +5240,14 @@ source image, finished in pages of at most 128 rows, then restored the
 successor with the new keys alone and checked every recovered value.
 The predecessor archive still required its original keys.
 
+Stripped ReleaseFast library `319943ac6408` passed the same five cases
+with `ANTFLY_FIELD_REKEY_ROWS=8192` on encrypted APFS. A separate run
+in the same suite set `ANTFLY_DOCUMENT_REKEY_ROWS=2049` with 4 KiB notes
+and independent field grants. It checked recovery after the first 128 rows,
+resumed with a one-row batch, completed the rotation and reclaimed the
+retired file. Both predecessor and successor archives reopened with their
+respective keys. These are [SDK correctness checks](../py/packages/embedded/tests/test_protected_tables.py).
+
 The C ABI uses the same binary frame as the Zig owner.
 A native storage test swapped ciphertext between columns and verified
 that the owner rejected it. The packaged SDK recovered both values from
@@ -6644,6 +6676,15 @@ The test decrypted and compared every row, checked public redaction at
 both ends of each 256-row page including the final singleton, and verified
 the original file digest. The harness generates one batch at a time and
 hashes the input as a stream. This run qualifies correctness only.
+
+The 65,537-row interrupted copy also passed on encrypted APFS with
+stripped ReleaseFast library `319943ac6408`. The same library passed 81
+checks covering [released plaintext fixtures](../py/packages/embedded/tests/test_released_plaintext_upgrade.py),
+protected tables, encrypted Lite files and managed archives. Cases that
+also called the CLI used the existing stripped Debug executable
+`fe7d33b1ec79`. The managed drill used real encrypted archives and local
+restores with simulated S3 and GCS responses. Production IAM and cloud
+storage recovery still require environment-specific qualification.
 
 For portable plaintext sources, the encrypted import file now shares the
 candidate's private staging directory. The importer creates it after
