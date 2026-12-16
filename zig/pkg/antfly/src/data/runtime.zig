@@ -10241,18 +10241,19 @@ pub const DataServer = struct {
             null;
         api_server_cfg.native_return_source = if (self.quepaxa_shards != null) .{ .ptr = self, .execute = controlNativeReturnSource } else null;
         api_server_cfg.quepaxa_successor = if (self.quepaxa_shards != null) .{ .ptr = self, .execute = controlQuePaxaSuccessor } else null;
-        api_server_cfg.native_source_plan_control = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = sourcePlanControlOperation } else null;
-        api_server_cfg.native_source_plan_observe = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = sourcePlanObserveOperation } else null;
-        api_server_cfg.native_source_scope_control = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = sourceScopeControlOperation } else null;
-        api_server_cfg.native_source_retirement_control = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = sourceRetirementControlOperation } else null;
-        api_server_cfg.native_source_scope_observe = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = sourceScopeObserveOperation } else null;
-        api_server_cfg.native_source_producer_closure_observe = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = sourceProducerClosureObserveOperation } else null;
-        api_server_cfg.native_source_producer_control = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = sourceProducerControlOperation } else null;
-        api_server_cfg.native_legacy_inventory = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = legacyInventoryOperation } else null;
-        api_server_cfg.native_legacy_terminal = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = legacyTerminalOperation } else null;
-        api_server_cfg.native_source_checkpoint_observe = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = sourceCheckpointObserveOperation } else null;
-        api_server_cfg.native_source_plan_chunk = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = sourcePlanChunkOperation } else null;
-        api_server_cfg.native_history_control = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = historyControlOperation } else null;
+        const has_replicated_source_controls = linked_storage and (self.data_raft != null or self.quepaxa_shards != null);
+        api_server_cfg.native_source_plan_control = if (has_replicated_source_controls) .{ .ptr = self, .execute_fn = sourcePlanControlOperation } else null;
+        api_server_cfg.native_source_plan_observe = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = sourcePlanObserveOperation } else null;
+        api_server_cfg.native_source_scope_control = if (has_replicated_source_controls) .{ .ptr = self, .execute_fn = sourceScopeControlOperation } else null;
+        api_server_cfg.native_source_retirement_control = if (has_replicated_source_controls) .{ .ptr = self, .execute_fn = sourceRetirementControlOperation } else null;
+        api_server_cfg.native_source_scope_observe = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = sourceScopeObserveOperation } else null;
+        api_server_cfg.native_source_producer_closure_observe = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = sourceProducerClosureObserveOperation } else null;
+        api_server_cfg.native_source_producer_control = if (has_replicated_source_controls) .{ .ptr = self, .execute_fn = sourceProducerControlOperation } else null;
+        api_server_cfg.native_legacy_inventory = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = legacyInventoryOperation } else null;
+        api_server_cfg.native_legacy_terminal = if (has_replicated_source_controls) .{ .ptr = self, .execute_fn = legacyTerminalOperation } else null;
+        api_server_cfg.native_source_checkpoint_observe = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = sourceCheckpointObserveOperation } else null;
+        api_server_cfg.native_source_plan_chunk = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = sourcePlanChunkOperation } else null;
+        api_server_cfg.native_history_control = if (has_replicated_source_controls) .{ .ptr = self, .execute_fn = historyControlOperation } else null;
         api_server_cfg.native_history_bootstrap_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyBootstrapPageOperation } else null;
         api_server_cfg.native_artifact_history = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = artifactHistoryLocalOperation } else null;
         api_server_cfg.native_split_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
@@ -22548,8 +22549,8 @@ pub const DataServer = struct {
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
         const quepaxa_history = switch (kind) {
-            .control, .page, .bootstrap_page, .grant, .owner, .decision, .resolution, .publication => true,
-            else => false,
+            .artifact_history, .split_cut, .merge_cut => false,
+            else => true,
         };
         const observed = try self.observeHistoryRouteOwner(group, quepaxa_history, context);
         if (observed.local) return switch (kind) {
@@ -23062,16 +23063,10 @@ pub const DataServer = struct {
     const LegacyTerminalHttp = @import("source_legacy_terminal_http_wire.zig");
     const ProducerControlHttp = @import("source_producer_control_http_wire.zig");
     const CheckpointRead = @import("antfly_local_sources").storage_source_checkpoint_read;
-    const NativeControlKind = enum { history, source_plan, source_scope, source_retirement, producer_closure, legacy_terminal };
+    const OrderedControl = @import("ordered_control.zig").Command;
+    const NativeControlKind = std.meta.Tag(OrderedControl);
     fn NativeControlCommand(comptime kind: NativeControlKind) type {
-        return switch (kind) {
-            .history => @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.Command,
-            .source_plan => SourcePlanHttp.ControlRequest,
-            .source_scope => ScopeRead.Command,
-            .source_retirement => @import("antfly_local_sources").storage_source_scope_retirement.Command,
-            .producer_closure => @import("antfly_local_sources").storage_transaction_completion.RoutedOwner,
-            .legacy_terminal => LegacyRead.policy.LegacyTerminalCommand,
-        };
+        return @FieldType(OrderedControl, @tagName(kind));
     }
     fn NativeControlOutcome(comptime kind: NativeControlKind) type {
         return switch (kind) {
@@ -23123,14 +23118,12 @@ pub const DataServer = struct {
         try original_fence.validate();
         if (intent.owner.group_id != original_fence.route.group_id) return error.HistoryResynchronizationRequired;
         if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
-        const raft = self.data_raft orelse return error.ChangefeedCapabilityUnsupported;
+        if (self.data_raft == null and self.quepaxa_shards == null) return error.ChangefeedCapabilityUnsupported;
         const original: antfly.public_api.operation.RequestContext = .{ .deadline_ns = original_fence.admission_deadline_ns, .deadline_io = original_fence.admission_deadline_io, .cancellation = original_fence.admission_cancellation };
         var context = try original.platformDeadline();
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        try self.lockHistoryRaftOwner(context);
-        const leader = raft.host.http_host.host.isLocalLeader(intent.owner.group_id);
-        self.data_raft_mutex.unlock();
-        if (!leader) return error.GroupLeaderUnavailable;
+        const serving = try self.observeHistoryRouteOwner(intent.owner.group_id, true, context);
+        if (!serving.local) return error.GroupLeaderUnavailable;
         var authorized = try (@import("../api/source_retirement_authority.zig").Authority{ .catalog_source = self.write_source.catalog, .decision_port = self.historyDecisionPort() }).capture(a, intent, coordinator_locator, context);
         errdefer authorized.deinit();
         try context.ensureActive();
@@ -23160,23 +23153,6 @@ pub const DataServer = struct {
     /// Private submission to the serving shard. Known accepted controls preserve their
     /// exact receipt on failure; RaftBatchWriteOutcomeUnknown is ambiguous.
     pub fn submitHistoryControlLocal(self: *DataServer, alloc: std.mem.Allocator, original_fence: antfly.metadata_api.CatalogRouteFence, table_name: []const u8, command: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.Command) !HistorySubmission {
-        if (self.quepaxa_shards) |host| switch (host.route(original_fence.route.group_id)) {
-            .raft => {},
-            .unavailable => return error.GroupLeaderUnavailable,
-            .mounted => |mount| {
-                var receipt: ?antfly.db.types.OrderedApplyReceipt = null;
-                mount.submitHistoryControl(alloc, original_fence, table_name, command, &receipt) catch |err| {
-                    const position = receipt orelse return err;
-                    return .{ .entry = .{ .term = position.term, .index = position.index } };
-                };
-                const position = receipt orelse return error.RaftBatchWriteOutcomeUnknown;
-                const entry: NativeControlReceipt(.history) = .{ .term = position.term, .index = position.index };
-                return .{
-                    .entry = entry,
-                    .outcome = self.recoverHistoryControlLocal(alloc, original_fence, table_name, command, entry) catch null,
-                };
-            },
-        };
         return self.submitNativeControlLocal(alloc, original_fence, table_name, .history, command);
     }
     pub fn submitSourcePlanControlLocal(self: *DataServer, alloc: std.mem.Allocator, original_fence: antfly.metadata_api.CatalogRouteFence, table_name: []const u8, command: SourcePlanHttp.ControlRequest) !SourcePlanSubmission {
@@ -23191,7 +23167,7 @@ pub const DataServer = struct {
         try original_fence.validate();
         if (intent.owner.group_id != original_fence.route.group_id) return error.HistoryResynchronizationRequired;
         if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
-        if (self.data_raft == null) return error.ChangefeedCapabilityUnsupported;
+        if (self.data_raft == null and self.quepaxa_shards == null) return error.ChangefeedCapabilityUnsupported;
         const remote = self.remote_metadata orelse return error.MetadataUnavailable;
         const original: antfly.public_api.operation.RequestContext = .{ .deadline_ns = original_fence.admission_deadline_ns, .deadline_io = original_fence.admission_deadline_io, .cancellation = original_fence.admission_cancellation };
         const normalized = try original.platformDeadline();
@@ -23245,6 +23221,24 @@ pub const DataServer = struct {
 
     fn submitNativeControlLocal(self: *DataServer, alloc: std.mem.Allocator, original_fence: antfly.metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: NativeControlKind, command: NativeControlCommand(kind)) !ControlSubmission(kind) {
         if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
+        const ordered = @unionInit(OrderedControl, @tagName(kind), command);
+        if (self.quepaxa_shards) |host| switch (host.route(original_fence.route.group_id)) {
+            .raft => {},
+            .unavailable => return error.GroupLeaderUnavailable,
+            .mounted => |mount| {
+                var receipt: ?antfly.db.types.OrderedApplyReceipt = null;
+                mount.submitOrderedControl(alloc, original_fence, table_name, ordered, &receipt) catch |err| {
+                    const position = receipt orelse return err;
+                    return .{ .entry = .{ .term = position.term, .index = position.index } };
+                };
+                const position = receipt orelse return error.RaftBatchWriteOutcomeUnknown;
+                const entry: NativeControlReceipt(kind) = .{ .term = position.term, .index = position.index };
+                return .{
+                    .entry = entry,
+                    .outcome = self.recoverNativeControlLocal(alloc, original_fence, table_name, kind, command, entry, entry.index) catch null,
+                };
+            },
+        };
         const raft = self.data_raft orelse return error.ChangefeedCapabilityUnsupported;
         const apply_sm = self.data_raft_apply orelse return error.ChangefeedCapabilityUnsupported;
         const owner = apply_sm.kernel_owner_source orelse return error.ChangefeedCapabilityUnsupported;
@@ -23262,14 +23256,7 @@ pub const DataServer = struct {
         const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation };
         const deadline = fence.admission_deadline_ns.?;
         const group = fence.route.group_id;
-        const required = switch (kind) {
-            .history => @import("history_control_entry.zig").requiredProtocol(command),
-            .source_plan => @import("source_plan_entry.zig").required_protocol_version,
-            .source_scope => @import("source_scope_entry.zig").requiredProtocol(command),
-            .source_retirement => @import("source_retirement_entry.zig").required_protocol_version,
-            .producer_closure => @import("source_producer_closure_entry.zig").required_protocol_version,
-            .legacy_terminal => @import("source_legacy_terminal_entry.zig").required_protocol_version,
-        };
+        const required = ordered.requiredProtocol();
         // Create cache ownership atomically with the hosted-group check, so
         // retirement cannot clean the group just before a stale insertion.
         const activation = blk: {
@@ -23310,22 +23297,8 @@ pub const DataServer = struct {
         defer descriptor.deinit(alloc);
         const expected_identity = fence.route.identity_namespace;
         if (descriptor.identity.table_id != expected_identity.table_id or descriptor.identity.shard_id != expected_identity.shard_id or descriptor.identity.range_id != expected_identity.range_id) return error.HistoryResynchronizationRequired;
-        if (comptime kind == .source_plan) try @import("../api/completion_owner_admission.zig").require(alloc, owner.catalog, table_name, fence, descriptor.view(), try command.routedOwner(fence.topology_epoch), context);
-        if (comptime kind == .producer_closure) try @import("../api/completion_owner_admission.zig").require(alloc, owner.catalog, table_name, fence, descriptor.view(), command, context);
-        if (comptime kind == .legacy_terminal) try @import("../api/completion_owner_admission.zig").require(alloc, owner.catalog, table_name, fence, descriptor.view(), command.owner, context);
-        if (comptime kind == .source_scope or kind == .source_retirement) {
-            var routed = command.intent.owner;
-            if (comptime kind == .source_retirement) routed.topology_epoch = fence.topology_epoch;
-            try @import("../api/completion_owner_admission.zig").require(alloc, owner.catalog, table_name, fence, descriptor.view(), routed, context);
-        }
-        const encoded = switch (kind) {
-            .history => try @import("history_control_entry.zig").encode(alloc, .{ .table = table_name, .protocol = required, .storage_owner = descriptor.view(), .history_control = .{ .command = command } }, required),
-            .source_plan => try @import("source_plan_entry.zig").encode(alloc, .{ .table = table_name, .protocol = required, .storage_owner = descriptor.view(), .source_owner = command.source_owner, .source_plan = command.command }, required),
-            .source_scope => try @import("source_scope_entry.zig").encode(alloc, .{ .table = table_name, .protocol = required, .storage_owner = descriptor.view(), .source_owner = command.intent.owner, .source_scope_control = command }, required),
-            .source_retirement => try @import("source_retirement_entry.zig").encode(alloc, .{ .table = table_name, .protocol = required, .storage_owner = descriptor.view(), .source_owner = command.intent.owner, .source_retirement = command }, required),
-            .producer_closure => try @import("source_producer_closure_entry.zig").encode(alloc, .{ .table = table_name, .protocol = required, .storage_owner = descriptor.view(), .source_owner = command, .source_producer_closure = true }, required),
-            .legacy_terminal => try @import("source_legacy_terminal_entry.zig").encode(alloc, .{ .table = table_name, .protocol = required, .storage_owner = descriptor.view(), .source_owner = command.owner, .source_legacy_terminal = command }, required),
-        };
+        try ordered.requireOwner(alloc, owner.catalog, table_name, fence, descriptor.view(), context);
+        const encoded = try ordered.encode(alloc, table_name, descriptor.view(), required);
         defer alloc.free(encoded);
         const durable = try self.durableDataRaftBatchProtocolVersion(group);
         activation.protocol_version.store(durable, .release);

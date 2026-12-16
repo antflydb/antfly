@@ -4406,7 +4406,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         const opts: db_types.ScanOptions = .{ .execution_deadline_ns = context.deadline_ns, .cancellation = fence.admission_cancellation };
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
         const proof = try capture(barrier.ptr, group);
-        if (proof.incarnation == 0 or proof.term == 0 or proof.applied_index == 0) return error.ReadUnavailable;
+        if (proof.applied_index == 0) return error.ReadUnavailable;
+        if (proof.quepaxa == null and (proof.incarnation == 0 or proof.term == 0)) return error.ReadUnavailable;
         const minimum = switch (kind) {
             .observation => request.query.minimum_applied_index,
             .checkpoint, .scope, .scope_outcome, .retirement_outcome, .producer_closure, .legacy_terminal, .legacy_inventory => request.minimum_applied_index,

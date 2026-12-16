@@ -3859,6 +3859,9 @@ const QuePaxaWorkHandoff = struct {
         }
 
         var owner: history.history_resolution_wire.completion.RoutedOwner = undefined;
+        const source_scope = @import("antfly_local_sources").storage_source_scope_control;
+        var scope_command: source_scope.Command = undefined;
+        var scope_receipt: ?app.db.types.OrderedApplyReceipt = null;
         var admission_digest: [32]u8 = undefined;
         var manifest_digest: [32]u8 = undefined;
         {
@@ -3889,6 +3892,31 @@ const QuePaxaWorkHandoff = struct {
             owner = try prepared.plan.admission.coordinatorOwner();
             admission_digest = prepared.plan.admission.digest();
             manifest_digest = (try prepared.plan.admission.manifest(commit_version)).digest();
+
+            scope_command = .{
+                .version = 1,
+                .intent = .{
+                    .version = 1,
+                    .owner = owner,
+                    .spec = .{
+                        .actor_table_id = binding.table_id,
+                        .source_id = @splat(71),
+                        .generation = 1,
+                        .binding = @splat(72),
+                        .checkpoint_owner = try source_scope.scope.Basis.fromOwner(owner),
+                    },
+                    .minimum_metadata_index = 17,
+                    .action = .bind,
+                },
+                .metadata_cut = .{ .group_id = binding.metadata_group, .incarnation = binding.metadata_incarnation, .index = 17 },
+            };
+            var stale_scope = scope_command;
+            stale_scope.intent.owner.root_generation += 1;
+            stale_scope.intent.spec.checkpoint_owner = try source_scope.scope.Basis.fromOwner(stale_scope.intent.owner);
+            try std.testing.expectError(error.TopologyChanged, voters[0].table_host.submitOrderedControl(a, fences[0], binding.table, .{ .source_scope = stale_scope }, &scope_receipt));
+            try std.testing.expect(scope_receipt == null);
+            try voters[0].table_host.submitOrderedControl(a, fences[0], binding.table, .{ .source_scope = scope_command }, &scope_receipt);
+            try std.testing.expect(scope_receipt != null);
         }
 
         // Lose the original voter and every in-memory transaction or work
@@ -3910,6 +3938,15 @@ const QuePaxaWorkHandoff = struct {
             survivor.server.kernel_owner_source = null;
             survivor.server.data_raft_apply = null;
         }
+
+        const scope_outcome = try survivor.server.recoverSourceScopeControlLocal(a, fences[0], binding.table, .{
+            .command = scope_command,
+            .entry = .{ .term = scope_receipt.?.term, .index = scope_receipt.?.index },
+            .minimum_applied_index = scope_receipt.?.index,
+        });
+        // A version-one first bind requires an already strict scope. The
+        // ordered rejection must survive loss of the submitter and its reply.
+        try std.testing.expectEqual(@as(@TypeOf(scope_outcome), .{ .rejected = .pending }), scope_outcome);
 
         const decision_request: decision_ops.Request = .{ .version = 1, .owner = owner, .transaction_id = txn_id, .minimum_applied_index = 1 };
         var observed = try survivor.server.historyDecisionPort().read(a, fences[0], binding.table, decision_request, .{});

@@ -44,7 +44,7 @@ const protocol = @import("../common/data_raft_protocol.zig");
 const shard_work = @import("quepaxa_work.zig");
 const local = @import("antfly_local_sources");
 const sql_locks = local.storage_pessimistic_lock_control;
-const history_entry = @import("history_control_entry.zig");
+const OrderedControl = @import("ordered_control.zig").Command;
 const HistoryCommand = local.api_local_table_writes.table_write_source.history_consumer.Command;
 const TopologyCommand = local.storage_db_relational_integrity_topology_contract.Command;
 const InitialChildBootstrap = local.storage_db_relational_initial_child_publication.Bootstrap;
@@ -358,7 +358,7 @@ pub const TableHost = struct {
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey) anyerror!void,
         issue_windowed_key: *const fn (*anyopaque, []const u8, operation.RequestContext) anyerror!WindowedKey,
         claim_graph_request: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!GraphRequestClaim,
-        history_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, HistoryCommand, *?types.OrderedApplyReceipt) anyerror!void,
+        ordered_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, OrderedControl, *?types.OrderedApplyReceipt) anyerror!void,
         work: Work,
         generation_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
         private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
@@ -497,7 +497,7 @@ pub const TableHost = struct {
             .identified_batch = @TypeOf(table.*).batchIdentified,
             .issue_windowed_key = @TypeOf(table.*).issueWindowedKey,
             .claim_graph_request = @TypeOf(table.*).claimGraphRequest,
-            .history_control = @TypeOf(table.*).submitHistoryControl,
+            .ordered_control = @TypeOf(table.*).submitOrderedControl,
             .work = table.workDispatch(),
             .generation_control = @TypeOf(table.*).generationControl,
             .private_child = @TypeOf(table.*).privateChild,
@@ -733,9 +733,13 @@ pub const TableHost = struct {
     }
 
     pub fn submitHistoryControl(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: HistoryCommand, receipt: *?types.OrderedApplyReceipt) !void {
+        return self.submitOrderedControl(a, fence, table, .{ .history = command }, receipt);
+    }
+
+    pub fn submitOrderedControl(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: OrderedControl, receipt: *?types.OrderedApplyReceipt) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
-        try entry.history_control(entry.writes.ptr, a, fence, table, command, receipt);
+        try entry.ordered_control(entry.writes.ptr, a, fence, table, command, receipt);
     }
 
     /// Only owner controls with a validated metadata decision call this.
@@ -2509,7 +2513,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
         }
 
-        fn submitHistoryControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: HistoryCommand, receipt: *?types.OrderedApplyReceipt) anyerror!void {
+        fn submitOrderedControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: OrderedControl, receipt: *?types.OrderedApplyReceipt) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
             if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null)
@@ -2520,7 +2524,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
-            if (history_entry.requiredProtocol(command) > decoder_version) return error.ChangefeedCapabilityUnsupported;
+            if (command.requiredProtocol() > decoder_version) return error.ChangefeedCapabilityUnsupported;
             const source = &self.apply.write_source;
             const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
             var clock = catalog.RoutingBudget.initIo(null, self.peer.io);
@@ -2531,7 +2535,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .fence = fence,
                 .deadline = deadline,
                 .quorum = quorum,
-                .history_control = .{ .command = command, .receipt = receipt },
+                .ordered_control = .{ .command = command, .receipt = receipt },
             } };
             if (!try self.write_queue.acquire(&waiter)) return error.ChangefeedCapabilityUnsupported;
             defer self.write_queue.release(self.peer.io);
@@ -2595,7 +2599,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (work.identity != null) break :scoped false;
                 // History controls recover their typed result by the
                 // executing position. The generated ID is not a retry key.
-                if (work.history_control != null) break :scoped true;
+                if (work.ordered_control != null) break :scoped true;
                 if (work.work_token != null or work.control != null or work.proposal_receipt != null) break :scoped false;
                 merge_write.validateFields(work.req, &.{
                     "writes", "deletes", "transforms", "sync_level", "timestamp_ns", "source_producer", "document_version_scheme",
@@ -2698,7 +2702,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         }
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
-                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.history_control != null);
+                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null);
                     if (req.group_source) |command| {
                         const key = try command.routeAlloc(a);
                         defer a.free(key);
@@ -2728,11 +2732,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // closed, so use the same preflight rule as Raft.
                     // The ordered index reducer checks its own phase and
                     // source fence, including after ordinary writes close.
-                    const preflight_write = work.history_control == null and
+                    const preflight_write = work.ordered_control == null and
                         ((req.relational_topology == null and req.relational_index_owner_control == null) or runtime.needsDenseRepairWritePreflight(req));
                     var owner = self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, preflight_write) catch |err|
                         return rowPreDispatchError(replicaStorageAvailabilityError(err), work);
                     defer if (owner) |*value| value.deinit(a);
+                    if (work.ordered_control) |control| {
+                        const descriptor = if (owner) |*value| value.view() else return error.ChangefeedCapabilityUnsupported;
+                        try control.command.requireOwner(a, source.catalog, table, fence, descriptor, .{
+                            .deadline_ns = deadline,
+                            .deadline_io = source.catalog.budget(null).io,
+                            .cancellation = cancellation,
+                        });
+                    }
                     if (work.index_root_generation) |expected| {
                         const descriptor = owner orelse return error.PrivateIndexRootRecoveryRequired;
                         const actual = try local.storage_db_root_signing_identity.attestedRootGeneration(descriptor.generation);
@@ -2776,8 +2788,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         null;
                     const active = if (batch_admission) |state| state.protocol_version else try projection.raftBatchProtocolVersionForRequest(group);
                     if (active < row_protocol or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
-                    const required = if (work.history_control) |control|
-                        @max(row_protocol, history_entry.requiredProtocol(control.command))
+                    const required = if (work.ordered_control) |control|
+                        @max(row_protocol, control.command.requiredProtocol())
                     else if (work.control) |control| required_version: {
                         // Activate the receiver's final receipt format while
                         // all voters are available to accept a new merge.
@@ -2895,12 +2907,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         repair_prefix = true;
                         continue;
                     }
-                    encoded = if (work.history_control) |control| try history_entry.encode(a, .{
-                        .table = table,
-                        .protocol = history_entry.requiredProtocol(control.command),
-                        .storage_owner = if (owner) |*value| value.view() else return error.ChangefeedCapabilityUnsupported,
-                        .history_control = .{ .command = control.command },
-                    }, active) else try self.encodeRows(a, req, active, if (owner) |*value| value.view() else null);
+                    encoded = if (work.ordered_control) |control|
+                        try control.command.encode(a, table, if (owner) |*value| value.view() else return error.ChangefeedCapabilityUnsupported, active)
+                    else
+                        try self.encodeRows(a, req, active, if (owner) |*value| value.view() else null);
                     if (work.identity) |identity| {
                         const batch = encoded;
                         defer a.free(batch);
@@ -2949,7 +2959,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 };
                 defer a.free(encoded);
                 if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = index };
-                if (work.history_control) |control| control.receipt.* = .{ .term = self.peer.log.config.epoch, .index = index };
+                if (work.ordered_control) |control| control.receipt.* = .{ .term = self.peer.log.config.epoch, .index = index };
                 if (req.sync_level == .propose) return;
                 while (true) {
                     self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
@@ -2968,7 +2978,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
                 // The owner retains the typed control outcome, including a
                 // durable rejection, under this exact command and position.
-                if (work.history_control != null) return;
+                if (work.ordered_control != null) return;
                 const result = (if (slot_bound)
                     self.peer.slotBoundCommandResult(index, @truncate(id), encoded, self.sink)
                 else if (windowed != null)
@@ -3539,7 +3549,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, control: ?*const merge_write.OrderedAdmission, history_control: bool) !*const table_manager.TableRecord {
+        fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, control: ?*const merge_write.OrderedAdmission, has_ordered_control: bool) !*const table_manager.TableRecord {
             const online_merge = if (control) |private| private.* == .merge else false;
             const materialized_refresh = if (control) |private|
                 private.* == .rewrite and private.rewrite.input.rewrite_donor.?.replacement_fence != null
@@ -3549,7 +3559,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             // Ordered history controls have no graph effects. They still
             // require the current catalog binding and shard below.
-            if (routing.has_dag and !history_control and !isDagActivationCommand(req) and req.leann_record == null and req.relational_generation_gc == null) {
+            if (routing.has_dag and !has_ordered_control and !isDagActivationCommand(req) and req.leann_record == null and req.relational_generation_gc == null) {
                 // New graph effects still require the transaction coordinator
                 // or fenced publication. An authenticated merge copies effects
                 // whose DAG authority already resides on the surviving shard.
@@ -3563,7 +3573,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (record.sql_persistence != null or (record.sql_materialized_view_id != null and !materialized_refresh) or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
             try checkRouteScope(fence, routing);
-            if (history_control or req.leann_record != null or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
+            if (has_ordered_control or req.leann_record != null or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -3780,12 +3790,12 @@ const QueuedRows = struct {
     identity: ?RequestIdentity = null,
     control: ?*const merge_write.OrderedAdmission = null,
     index_root_generation: ?u64 = null,
-    history_control: ?struct { command: HistoryCommand, receipt: *?types.OrderedApplyReceipt } = null,
+    ordered_control: ?struct { command: OrderedControl, receipt: *?types.OrderedApplyReceipt } = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
         const fence = self.fence;
-        if (self.identity != null or self.work_token != null or self.history_control != null or req.sql_lock != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+        if (self.identity != null or self.work_token != null or self.ordered_control != null or req.sql_lock != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
             req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or req.row_policy_admitted_at_seconds != 0 or
             self.quorum.cancellation.check_fn != null or fence.admission_cancellation.check_fn != null or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or
