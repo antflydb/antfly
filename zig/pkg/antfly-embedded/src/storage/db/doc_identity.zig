@@ -1774,7 +1774,17 @@ pub fn nonVisibleDocSetFromStoreAlloc(
     var txn = try store.beginReadTxn();
     defer txn.abort();
 
-    if (try readVisibilitySummaryTxn(&txn)) |summary| {
+    return nonVisibleDocSetFromTxnAlloc(alloc, store, &txn, generation, max_entries);
+}
+
+pub fn nonVisibleDocSetFromTxnAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    generation: ?u64,
+    max_entries: usize,
+) !?doc_set.ResolvedDocSet {
+    if (try readVisibilitySummaryTxn(txn)) |summary| {
         // A request generation at or beyond the latest identity mutation has
         // current-state visibility semantics. Use the compact deleted-ordinal
         // side index just like an unpinned current read; older generations
@@ -1783,13 +1793,13 @@ pub fn nonVisibleDocSetFromStoreAlloc(
             generation.? >= latestGenerationFromSummary(summary);
         if (current_state_read) {
             if (summary.tombstone_ordinals == 0) return .none;
-            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, &txn, summary, max_entries)) |current| {
+            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, txn, summary, max_entries)) |current| {
                 return current;
             }
         }
     }
 
-    return try nonVisibleDocSetFromVisibilityChunksAlloc(alloc, store, &txn, generation, max_entries);
+    return try nonVisibleDocSetFromVisibilityChunksAlloc(alloc, store, txn, generation, max_entries);
 }
 
 fn currentNonVisibleDocSetFromDeletedChunksAlloc(

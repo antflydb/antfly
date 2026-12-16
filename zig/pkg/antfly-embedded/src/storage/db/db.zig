@@ -3693,6 +3693,10 @@ pub const DB = struct {
             trace.acquired = platform_time.monotonicNs();
         };
         errdefer self.core.unlockApplyShared();
+        try self.validateApplyShared();
+    }
+
+    fn validateApplyShared(self: *DB) !void {
         try self.enforcePortableRuntimeGate();
         // A failed split may have withdrawn only some graph owners. Keep the
         // live handle closed to reads until the durable retirement is repaired.
@@ -60685,6 +60689,7 @@ pub const DB = struct {
     }
 
     const TextStatement = struct {
+        needs_visibility: bool = false,
         db: *DB,
         txn: docstore_mod.DocStore.Txn,
         schema: ?schema_registry_mod.SchemaView,
@@ -60996,7 +61001,132 @@ pub const DB = struct {
         }
     };
 
+    /// One sequential statement. The caller owns the request buffers and
+    /// the DB lease until deinit. All index and document readers are fixed
+    /// before the apply fence opens. Each execution owns its own scratch.
+    pub const RankedStatement = struct {
+        reader: TextStatement,
+        arena: std.heap.ArenaAllocator,
+        vector_snapshot: ?index_manager_mod.IndexManager.DenseReadSnapshot,
+        term: types.TextQuery,
+        direct: bool,
+        project: bool,
+        policy: ?row_policy_gate_mod.Gate.Lease = null,
+        scope: ?doc_set.ResolvedDocFilter = null,
+
+        pub fn deinit(statement: *@This()) void {
+            const db = statement.reader.db;
+            if (statement.vector_snapshot) |*pin| pin.deinit();
+            statement.reader.release();
+            if (statement.vector_snapshot != null) db.endPublishedDenseSearch();
+            statement.arena.deinit();
+            if (statement.policy) |*lease| lease.release();
+            statement.* = undefined;
+        }
+
+        pub fn revision(statement: *const @This()) u64 {
+            return statement.reader.revision;
+        }
+
+        pub fn identity(statement: *const @This()) u64 {
+            return statement.reader.generation;
+        }
+
+        pub fn schemaVersion(statement: *const @This()) ?u32 {
+            return if (statement.reader.schema) |view| view.version() else null;
+        }
+
+        fn documentScope(statement: *@This(), keys: []const []const u8) !doc_set.ResolvedDocSet {
+            const arena = statement.arena.allocator();
+            const ordinals = try arena.alloc(doc_identity.DocOrdinal, keys.len);
+            var count: usize = 0;
+            for (keys) |key| {
+                try db_query_search.checkSearchRequestDeadline(statement.reader.request);
+                ordinals[count] = try doc_identity.lookupLiveOrdinalTxn(arena, &statement.reader.txn, key) orelse continue;
+                count += 1;
+            }
+            return doc_set.fromOrdinalsAlloc(arena, ordinals[0..count]);
+        }
+
+        /// Resolve the statement's visibility after releasing capture fences.
+        /// Both coordinator passes use this same ordinal domain. In particular
+        /// the latest identity summary cannot describe an older replay cut.
+        fn scopedRequest(statement: *@This()) !types.SearchRequest {
+            var request = statement.reader.request;
+            const reader = &statement.reader;
+            if (reader.asset != null or statement.vector_snapshot != null) return request;
+            if (statement.scope == null) {
+                const arena = statement.arena.allocator();
+                const filter_json = request.filter_query_json;
+                const exclude_json = request.exclusion_query_json;
+                const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
+                if (!reader.needs_visibility and (statement.policy == null or
+                    (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
+                if (request.resolved_doc_filter != null or !try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+                var filter: doc_set.ResolvedDocFilter = .{};
+                if (reader.needs_visibility) {
+                    filter.exclude = try doc_identity.nonVisibleDocSetFromTxnAlloc(arena, reader.db.core.store, &reader.txn, reader.generation, doc_identity.default_max_nonvisible_doc_set_entries) orelse return error.UnsupportedQueryRequest;
+                }
+                if (keys) filter.include = try statement.documentScope(request.filter_doc_ids);
+                if (request.exclude_doc_ids.len != 0) {
+                    const negative = try statement.documentScope(request.exclude_doc_ids);
+                    filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &negative) orelse return error.UnsupportedQueryRequest;
+                }
+                if (filter_json.len != 0) {
+                    const include = try db_query_search.pinnedParentOrdinals(arena, request, &reader.source, filter_json);
+                    filter.include = try doc_set.intersectAlloc(arena, &filter.include, &include) orelse return error.UnsupportedQueryRequest;
+                }
+                if (exclude_json.len != 0) {
+                    const exclude = try db_query_search.pinnedParentOrdinals(arena, request, &reader.source, exclude_json);
+                    filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &exclude) orelse return error.UnsupportedQueryRequest;
+                }
+                statement.scope = filter;
+            }
+            request.filter_doc_ids_positive = false;
+            request.filter_doc_ids = &.{};
+            request.exclude_doc_ids = &.{};
+            request.filter_query_json = "";
+            request.exclusion_query_json = "";
+            request.resolved_doc_filter = &statement.scope.?;
+            return request;
+        }
+
+        pub fn textStats(statement: *@This(), a: Allocator) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
+            try db_query_search.checkSearchRequestDeadline(statement.reader.request);
+            return db_query_search.collectPinnedSearchRequestTextStats(a, try statement.scopedRequest(), &statement.reader.source);
+        }
+
+        pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
+            try db_query_search.checkSearchRequestDeadline(statement.reader.request);
+            const db = statement.reader.db;
+            try db.enforcePortableRuntimeGate();
+            return db.executeRankedStatement(a, statement, term_stats);
+        }
+    };
+
+    /// Fanout must own all participating statement fences at the same time.
+    /// Local sequence numbers need not agree. Each must match its own fence.
+    pub fn captureRankedStatementAtFence(self: *DB, a: Allocator, req: types.SearchRequest, fence: *const StatementReadFence) !RankedStatement {
+        if (comptime storage_engine.enabled) return error.UnsupportedQueryRequest;
+        try db_query_search.checkSearchRequestDeadline(req);
+        if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
+        if ((req.read_mode != null and req.read_mode != .published) or req.minimum_revision != null or req.distributed_text_stats.len != 0 or
+            req.dense_queries.len != 0) return error.UnsupportedQueryRequest;
+        _ = try self.statementFenceSequence(fence);
+        var lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
+        errdefer lease.release();
+        var statement = try self.captureRankedStatement(a, req, fence);
+        statement.policy = lease;
+        return statement;
+    }
+
     fn searchPublishedText(self: *DB, a: Allocator, req: types.SearchRequest) !SearchWithCapturedRequestResult {
+        var statement = try self.captureRankedStatement(a, req, null);
+        defer statement.deinit();
+        return self.executeRankedStatement(a, &statement, req.distributed_text_stats);
+    }
+
+    fn captureRankedStatement(self: *DB, a: Allocator, req: types.SearchRequest, fence: ?*const StatementReadFence) !RankedStatement {
         const direct = db_query_search.simpleTextQuery(req.query);
         if (req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
@@ -61069,16 +61199,22 @@ pub const DB = struct {
         const term = if (named) |list| list.query else direct orelse req.full_text orelse return error.UnsupportedQueryRequest;
         if (term != .term and term != .phrase and term != .match) return error.UnsupportedQueryRequest;
         var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        try self.lockApplySharedControlled(req.cancellation, req.execution_deadline_ns);
+        errdefer arena.deinit();
+        if (fence != null) {
+            // Never park behind an apply owner while holding other shards.
+            try self.enforcePortableRuntimeGate();
+            if (!self.core.apply_mutex.tryLockShared()) return error.IndexRebuilding;
+            errdefer self.core.unlockApplyShared();
+            try self.validateApplyShared();
+        } else try self.lockApplySharedControlled(req.cancellation, req.execution_deadline_ns);
         var held = true;
         defer if (held) self.core.unlockApplyShared();
         if (hybrid and !self.beginPublishedDenseSearch()) return error.IndexRebuilding;
-        defer if (hybrid) self.endPublishedDenseSearch();
+        errdefer if (hybrid) self.endPublishedDenseSearch();
         var reader = try self.beginTextStatementLocked(a, &arena, req, selected, term);
-        defer reader.release();
+        errdefer reader.release();
         var vector_snapshot: ?index_manager_mod.IndexManager.DenseReadSnapshot = null;
-        defer if (vector_snapshot) |*dense_pin| dense_pin.deinit();
+        errdefer if (vector_snapshot) |*dense_pin| dense_pin.deinit();
         if (hybrid) {
             const name = req.dense_queries[0].index_name;
             const entry = (try denseIndexCallback(self, name)) orelse return error.IndexNotFound;
@@ -61119,14 +61255,30 @@ pub const DB = struct {
                 vector_snapshot = try pair.forkDense(entry);
             }
         }
+        if (fence) |held_fence| {
+            const sequence = try self.statementFenceSequence(held_fence);
+            if (reader.revision != sequence or reader.target != sequence) return error.IndexRebuilding;
+        }
         self.core.unlockApplyShared();
         held = false;
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
+        return .{ .reader = reader, .arena = arena, .vector_snapshot = vector_snapshot, .term = term, .direct = direct != null, .project = project };
+    }
+
+    fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const reader = &statement.reader;
+        const hybrid = statement.vector_snapshot != null;
+        const term = statement.term;
+        const project = statement.project;
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
-        const request = reader.request;
-        var scoped = request;
+        var request = reader.request;
+        request.distributed_text_stats = term_stats;
+        var scoped = try statement.scopedRequest();
+        scoped.distributed_text_stats = term_stats;
         if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
         scoped.highlight = null;
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), request.aggregations_json);
@@ -61155,10 +61307,10 @@ pub const DB = struct {
         const combined = scoped;
         scoped.index_name = reader.source.name;
         scoped.full_text_queries = &.{};
-        if (direct == null) scoped.full_text = term;
+        if (!statement.direct) scoped.full_text = term;
         db_query_search.resetLastSortRejectionDiagnostic();
         const execution: db_query_search.SearchTextQueryExecutor = .{
-            .ctx = &reader,
+            .ctx = reader,
             .acquire_text_source = TextStatement.acquire,
             .resolve_indexed_filter = TextStatement.predicate,
             .text_index_entry = DenseSnapshotExecutor.text,
@@ -61181,7 +61333,7 @@ pub const DB = struct {
         }
         var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
         const window = if (hybrid and aggregates.len != 0) &neighbors else null;
-        var result = if (vector_snapshot) |*dense_pin| blk: {
+        var result = if (statement.vector_snapshot) |*dense_pin| blk: {
             try dense_pin.prepareReader();
             dense_pin.activate();
             defer dense_pin.deactivate();
@@ -61294,7 +61446,8 @@ pub const DB = struct {
     fn captureTextReaderLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: TextReaderFrontier) !TextStatement {
         const request = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return error.UnsupportedQueryRequest;
-        if (!doc_identity.allVisibleFromSummary(summary, request.identity_read_generation)) return error.UnsupportedQueryRequest;
+        const needs_visibility = !doc_identity.allVisibleFromSummary(summary, request.identity_read_generation);
+        if (needs_visibility and frontier != .primary) return error.UnsupportedQueryRequest;
         const entry = self.core.textIndexEntry(selected) orelse return error.UnsupportedQueryRequest;
         const name = try arena.allocator().dupe(u8, entry.config.name);
         try self.failIfIndexQuarantined(name);
@@ -61308,7 +61461,11 @@ pub const DB = struct {
             if (cached) |cut| cut.release();
         };
         const applied = self.executor.appliedSequence(name) orelse try self.managedIndexAppliedSequence(a, name);
-        if (entry.backfill_active.load(.acquire) != 0 or seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
+        // A rebuilding writer cannot supply a new snapshot. Its previous
+        // immutable reader remains usable while the original schema, identity
+        // and index incarnation still satisfy all checks below.
+        const backfilling = entry.backfill_active.load(.acquire) != 0;
+        if (seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
         var schema = self.core.acquireSchemaView();
         errdefer if (schema) |*v| v.release();
         entry.lockAnalysisShared();
@@ -61331,7 +61488,7 @@ pub const DB = struct {
             .asset => |through| through >= seq,
             .parent => |wanted| wanted == seq,
         };
-        if (frontier == .primary and applied < seq and !pressured)
+        if (!backfilling and frontier == .primary and applied < seq and !pressured)
             entry.requestCut(self.core.index_manager.alloc, self.core.store, binding, seq, request.identity_read_generation.?, applied);
         const reuse = if (cached) |cut| !pressured and cut.revision == seq and
             cut.identity == request.identity_read_generation.? and std.meta.eql(binding, cut.binding) and
@@ -61341,7 +61498,7 @@ pub const DB = struct {
         // only with its own journal sequence and an unchanged text writer.
         var fresh: ?docstore_mod.DocStore.Txn = null;
         defer if (fresh) |*read| read.abort();
-        const acquired = can_refresh and !reuse and applied == seq and entry.apply_mutex.tryLock();
+        const acquired = !backfilling and can_refresh and !reuse and applied == seq and entry.apply_mutex.tryLock();
         defer if (acquired) entry.apply_mutex.unlock();
         if (acquired) {
             fresh = try self.core.store.beginReadTxn();
@@ -61389,7 +61546,7 @@ pub const DB = struct {
         };
         if (previous == null and seq != 0 and !pressured)
             entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding);
-        return .{ .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
+        return .{ .needs_visibility = needs_visibility, .db = self, .txn = txn, .schema = schema, .source = source, .generation = resolved.identity_read_generation.?, .revision = if (previous) |cut| cut.revision else seq, .target = seq, .request = resolved };
     }
 
     fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {
@@ -138070,6 +138227,13 @@ fn checkStatementAggregates(comptime lite: bool) !void {
         }
     }
     try scoped.check(&db, 1, .published);
+    {
+        const entry = db.core.textIndexEntry("text").?;
+        _ = entry.backfill_active.fetchAdd(1, .acq_rel);
+        defer _ = entry.backfill_active.fetchSub(1, .acq_rel);
+        try scoped.check(&db, 1, .published);
+        try scoped.check(&db, 1, null);
+    }
     var reader: scoped = .{ .db = &db };
     {
         const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
@@ -138082,6 +138246,55 @@ fn checkStatementAggregates(comptime lite: bool) !void {
     }
     try reader.outcome;
     try std.testing.expect(!reader.timed_out);
+
+    const req = types.SearchRequest{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .include_stored = true,
+        .include_all_fields = true,
+        .limit = 3,
+        .aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+        ,
+    };
+    var pin = blk: {
+        var fence = (try db.tryStatementReadFence()) orelse return error.TestExpectedStatementFence;
+        defer fence.release();
+        break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+    };
+    defer pin.deinit();
+    try std.testing.expectEqual(@as(u64, 2), pin.revision());
+    try std.testing.expect(pin.schemaVersion() != null);
+    const stats = try pin.textStats(a);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    try std.testing.expect(stats.len != 0);
+    // The mutation and replay finish after collecting term statistics but
+    // before scoring. All three old documents must still hydrate.
+    try db.batch(.{ .deletes = &.{"excluded"}, .sync_level = .full_index });
+    var ranked = try pin.search(a, stats);
+    defer ranked.result.deinit();
+    try std.testing.expectEqual(@as(?u64, pin.revision()), ranked.result.read_revision);
+    try std.testing.expectEqual(@as(?u64, pin.identity()), ranked.request.identity_read_generation);
+    try std.testing.expectEqual(@as(usize, 3), ranked.result.hits.len);
+    try std.testing.expectEqual(@as(usize, 1), ranked.result.statement_aggregations.len);
+    try std.testing.expectEqual(@as(f64, 109), try std.fmt.parseFloat(f64, ranked.result.statement_aggregations[0].value_json.?));
+    var fresh = try db.search(a, req);
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fresh.hits.len);
+    try std.testing.expectEqual(@as(?u64, 3), fresh.read_revision);
+    try std.testing.expectEqual(@as(usize, 1), fresh.statement_aggregations.len);
+    try std.testing.expectEqual(@as(f64, 9), try std.fmt.parseFloat(f64, fresh.statement_aggregations[0].value_json.?));
+    var restricted = req;
+    restricted.filter_doc_ids_positive = true;
+    restricted.filter_doc_ids = &.{ "a", "b", "excluded" };
+    restricted.exclude_doc_ids = &.{"b"};
+    restricted.read_mode = .published;
+    var subset = try db.search(a, restricted);
+    defer subset.deinit();
+    try std.testing.expectEqual(@as(usize, 1), subset.hits.len);
+    try std.testing.expectEqualStrings("a", subset.hits[0].id);
+    try std.testing.expectEqual(@as(usize, 1), subset.statement_aggregations.len);
+    try std.testing.expectEqual(@as(f64, 2), try std.fmt.parseFloat(f64, subset.statement_aggregations[0].value_json.?));
 }
 
 test "published text query pins highlight source on Lite" {
