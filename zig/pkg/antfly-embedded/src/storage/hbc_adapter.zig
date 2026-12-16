@@ -19663,12 +19663,15 @@ pub const HBCIndex = struct {
         return true;
     }
 
-    pub fn appendNativePostingRows(self: *HBCIndex, txn: anytype, leaf: *const Node, vectors: []const f32, count: usize) !bool {
-        if (!self.nativePostingRowsEnabled() or leaf.parent == 0 or count == 0 or count > leaf.members.len) return false;
-        const row = (try self.currentPostingRows(txn, leaf.id)) orelse return false;
+    pub fn appendNativePostingRows(self: *HBCIndex, txn: anytype, leaf: *const Node, vectors: []const f32, count: usize) !enum { legacy, rebuild, appended } {
+        if (!self.nativePostingRowsEnabled() or leaf.parent == 0 or count == 0 or count > leaf.members.len) return .legacy;
+        const row = (try self.currentPostingRows(txn, leaf.id)) orelse return .legacy;
         const previous_count = leaf.members.len - count;
-        if (!std.mem.eql(u64, row.members, leaf.members[0..previous_count])) return error.Corrupted;
         if (vectors.len != count * self.config.dims) return error.Corrupted;
+        // A deferred delete or move can leave a valid older row manifest
+        // behind the mutable membership. Even equal counts cannot establish
+        // row alignment. Bypass the count-only legacy append in this case.
+        if (!std.mem.eql(u64, row.members, leaf.members[0..previous_count])) return .rebuild;
         const identity = try self.allocatePostingRowIdentity();
         const origin = row.snapshot.runs[0].chunk.view;
         var added = try self.quantizer.quantize(origin.centroid, vectors, count);
@@ -19681,7 +19684,7 @@ pub const HBCIndex = struct {
         errdefer next.deinit();
         try self.captureNativeRowValue(identity.serial, .row_chunk, chunk.bytes);
         try self.stagePostingRows(leaf.id, next);
-        return true;
+        return .appended;
     }
 
     fn splitFallback(comptime reason: []const u8) ?vectorindex_hbc_runtime.NativeLeafScanView {
@@ -19724,12 +19727,13 @@ pub const HBCIndex = struct {
             const staged = try vectorindex_posting.decodeState(value.bytes());
             if (!std.meta.eql(staged, leaf.posting_state)) return splitFallback("state_overlay");
         }
-        return try resolvedSplitView(arena, generation, leaf.id, leaf) orelse splitFallback("checkpoint");
+        const allow_rows = if (self.resource_manager) |manager| manager.dense_row_split_reuse else false;
+        return try resolvedSplitView(arena, generation, leaf.id, leaf, allow_rows) orelse splitFallback("checkpoint");
     }
 
     // Resolve both planes from the same pinned generation. The exact-matrix
     // audit may inspect a checkpoint without treating it as reusable.
-    fn resolvedSplitView(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64, appended: ?*const Node) !?vectorindex_hbc_runtime.NativeLeafScanView {
+    fn resolvedSplitView(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64, appended: ?*const Node, allow_rows: bool) !?vectorindex_hbc_runtime.NativeLeafScanView {
         var base = try generation.resolveValueAlloc(alloc, id, .base) orelse return null;
         defer base.deinit(alloc);
         const packed_node = try vectorindex_hbc.decodePackedNodeValue(base.bytes);
@@ -19747,9 +19751,24 @@ pub const HBCIndex = struct {
         }
         var value = try generation.resolveValueAlloc(alloc, id, .quantized_checkpoint) orelse return null;
         defer value.deinit(alloc);
-        // Row-delta checkpoints name independently stored chunks. They are
-        // valid postings, but do not supply a standalone RaBitQ prefix.
-        if (posting_rows.isManifest(value.bytes)) return null;
+        if (posting_rows.isManifest(value.bytes)) {
+            if (!allow_rows) return null;
+            // rowView validates the cursor, origin, revision, coverage and ordered
+            // membership against this pinned generation. Never read staged chunks
+            // from the mutable writer. prepareSplitReuse checks the batch suffix,
+            // decodes the prefix and clones the scoring set before releasing it.
+            const rows = try generation.rowView(id) orelse return null;
+            const runs = rows.snapshot.runs;
+            if (runs.len == 0) return null;
+            for (runs) |run| if (run.chunk.view.ex_bits != 4) return null;
+            if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE"))
+                std.debug.print("split_row_prefix members={} runs={}\n", .{ rows.members.len, runs.len });
+            if (runs.len == 1) return runs[0].scan();
+            return .{
+                .member_ids = rows.members,
+                .quantized = .{ .rabit = try rows.snapshot.materialize(alloc) },
+            };
+        }
         const codes = try proto.RaBitQuantizedVectorSet.decode(alloc, value.bytes);
         if (packed_node.ids_bytes.len != codes.getCount() * 8 or codes.centroid_distances.len != codes.getCount()) return null;
         const ids = try alloc.alloc(u64, codes.getCount());
@@ -19780,7 +19799,7 @@ pub const HBCIndex = struct {
                         .quantized = .{ .rabit = .{} },
                         .row_snapshot = &rows.snapshot,
                     };
-                    if (try resolvedSplitView(resolved_arena.allocator(), generation, leaf.id, null)) |view| {
+                    if (try resolvedSplitView(resolved_arena.allocator(), generation, leaf.id, null, false)) |view| {
                         resolved = true;
                         break :prior view;
                     }
@@ -34914,10 +34933,55 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 // Enable promotion even for this heap-backed test generation.
                 // Fixture.check exercises both ordinary and filtered scoring.
                 rows.hot = vectorindex_quantized_directory.HotRows.init(1024 * 1024);
-                // A manifest must decline reuse before the protobuf decoder.
+                // Disabled controls must decline manifests before protobuf decode.
                 var split_arena = std.heap.ArenaAllocator.init(alloc);
                 defer split_arena.deinit();
-                try std.testing.expect(try HBCIndex.resolvedSplitView(split_arena.allocator(), generation, id, null) == null);
+                const tmp = split_arena.allocator();
+                try std.testing.expect(try HBCIndex.resolvedSplitView(tmp, generation, id, null, false) == null);
+                if (metric == .cosine) {
+                    var base = (try generation.resolveValueAlloc(tmp, id, .base)).?;
+                    defer base.deinit(tmp);
+                    const packed_node = try vectorindex_hbc.decodePackedNodeValue(base.bytes);
+                    var state = (try generation.resolveValueAlloc(tmp, id, .posting_state)).?;
+                    defer state.deinit(tmp);
+                    var leaf = Node{
+                        .id = id,
+                        .is_leaf = true,
+                        .level = 0,
+                        .parent = packed_node.header.parent,
+                        .centroid = &.{},
+                        .children = &.{},
+                        .members = try tmp.alloc(u64, rows.members.len + 1),
+                        .posting_state = try vectorindex_posting.decodeState(state.bytes),
+                    };
+                    @memcpy(leaf.members[0..rows.members.len], rows.members);
+                    leaf.members[rows.members.len] = 65;
+                    leaf.posting_state.noteMembersChanged(leaf.members.len);
+                    try idx.beginExperimentalPostingMutationCapture();
+                    defer idx.cancelExperimentalPostingMutationCapture();
+                    // Simulate a deferred membership edit before an append.
+                    // Neither a changed ID at equal length nor a shortened
+                    // prefix may reuse stale codes or stage a partial append.
+                    const txn = struct {}{};
+                    const saved = leaf.members[0];
+                    leaf.members[0] = 66;
+                    try std.testing.expect(try idx.appendNativePostingRows(&txn, &leaf, &Fixture.vector(65), 1) == .rebuild);
+                    leaf.members[0] = saved;
+                    try std.testing.expect(try idx.appendNativePostingRows(&txn, &leaf, &@as([8]f32, @splat(0)), 2) == .rebuild);
+                    try std.testing.expect(!idx.experimental_posting_captured_rows.contains(id));
+                    manager.dense_row_split_reuse = false;
+                    try std.testing.expect(try idx.splitAppendPrefix(tmp, &leaf) == null);
+                    manager.dense_row_split_reuse = true;
+                    defer manager.dense_row_split_reuse = false;
+                    const view = (try idx.splitAppendPrefix(tmp, &leaf)) orelse return error.MissingSplitPrefix;
+                    try std.testing.expectEqualSlices(u64, rows.members, view.member_ids);
+                    try std.testing.expectEqualDeep(try rows.snapshot.materialize(tmp), view.quantized.rabit);
+                    leaf.posting_state.noteMembersChanged(leaf.members.len);
+                    try std.testing.expect(try idx.splitAppendPrefix(tmp, &leaf) == null);
+                    leaf.posting_state.mutation_version -= 1;
+                    try idx.captureNativeRowValue(id, .quantized_checkpoint, "staged");
+                    try std.testing.expect(try idx.splitAppendPrefix(tmp, &leaf) == null);
+                }
                 row_count += rows.members.len;
                 const origin = rows.snapshot.runs[0].chunk.origin;
                 for (rows.snapshot.runs) |run| try std.testing.expect(run.chunk.origin == origin);

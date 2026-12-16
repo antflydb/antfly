@@ -1730,9 +1730,13 @@ pub fn updateQuantizedWithAddedVector(
 
     const previous_count = node.members.len - 1;
     if (comptime @hasDecl(childType(@TypeOf(self)), "appendNativePostingRows")) {
-        if (try self.appendNativePostingRows(txn, node, transformed_vector, 1)) {
-            self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
-            return true;
+        switch (try self.appendNativePostingRows(txn, node, transformed_vector, 1)) {
+            .legacy => {},
+            .rebuild => return false,
+            .appended => {
+                self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
+                return true;
+            },
         }
     }
     var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
@@ -1839,9 +1843,13 @@ pub fn updateQuantizedWithAddedVectors(
 
     const previous_count = node.members.len - added_count;
     if (comptime @hasDecl(childType(@TypeOf(self)), "appendNativePostingRows")) {
-        if (try self.appendNativePostingRows(txn, node, transformed_vectors, added_count)) {
-            self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
-            return true;
+        switch (try self.appendNativePostingRows(txn, node, transformed_vectors, added_count)) {
+            .legacy => {},
+            .rebuild => return false,
+            .appended => {
+                self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
+                return true;
+            },
         }
     }
     var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
