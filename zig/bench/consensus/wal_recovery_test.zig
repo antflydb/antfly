@@ -508,9 +508,9 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
     };
     const path = "/quepaxa/replicas/node-2/full-wal";
     const Command = struct {
-        fn vote(index: u64, content: Log.PeerProtocol.Content) Log.Request {
+        fn vote(cfg: Log.Config, index: u64, content: Log.PeerProtocol.Content) Log.Request {
             return .{
-                .slot = .{ .group = config.group, .configuration = config.epoch, .index = index },
+                .slot = .{ .group = cfg.group, .configuration = cfg.epoch, .index = index },
                 .step = 4,
                 .proposal = .{ .priority = 1, .author = 0, .value = content.value },
             };
@@ -519,8 +519,8 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
     const first = voteContent(Log, windowed, 1, "insert");
     const second = voteContent(Log, windowed, 2, "update");
     const third = voteContent(Log, windowed, 3, "delete");
-    const second_vote = Command.vote(2, second);
-    const third_vote = Command.vote(3, third);
+    const second_vote = Command.vote(config, 2, second);
+    const third_vote = Command.vote(config, 3, third);
 
     const Fault = enum { device_full, torn_write };
     for ([_]Fault{ .device_full, .torn_write }) |fault| {
@@ -539,7 +539,7 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
                 var log = try Log.create(a, &wal, config);
                 defer log.deinit();
 
-                _ = try log.recordWithContent(Command.vote(1, first), first);
+                _ = try log.recordWithContent(Command.vote(config, 1, first), first);
                 _ = try log.recordWithPredecessor(1, second_vote, second, first.value);
                 const last_lsn = wal.lastLsn();
                 const expected = switch (fault) {
