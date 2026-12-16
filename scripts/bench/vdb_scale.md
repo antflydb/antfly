@@ -18,13 +18,17 @@ From scripts/bench run the following for each arm on an otherwise idle host.
 python vdb_scale_inputs.py "$DATA"
 python vdb_scale.py --binary "$BIN" --dataset "$DATA" --output "$OUT/shipping" --arm shipping
 python vdb_scale.py --binary "$BIN" --dataset "$DATA" --output "$OUT/candidate" --arm candidate
+python vdb_scale.py --binary "$BIN" --dataset "$DATA" --output "$OUT/incremental" --arm incremental
 ```
 
 Use `--preload 4096 --rows 32768` for a smoke test. Only the full five
-million rows support the provided ground truth. Keep both arms on one
+million rows support the provided ground truth. Keep all arms on one
 binary. Shipping sets no experimental flags. Candidate enables the
 serving residency, scan scheduling, source filter and exact cache settings
-listed in summary.json. Both use direct data volumes and loopback HTTP.
+listed in summary.json. The incremental arm adds native row deltas, trimming,
+batched and deferred repacking, checkpoint yielding and publication during
+capture, and small posting writeback to the candidate. It measures that
+bundle as a whole. All arms use direct data volumes and loopback HTTP.
 There is no simulated device limit. Disk counters from /proc/1/io include
 all server work and cannot identify individual search reads.
 
@@ -59,3 +63,11 @@ Restart checks cover a clean shutdown, an acknowledged primary ID, sampled
 document IDs across the load, final vector and lexical visibility, and the
 original ordered serving results. They complement crash tests. The restart
 timer includes Docker startup. Keep matched OfficeQA qualification separate.
+
+For existing logs, recompute the stage breakdown with the same parser across
+all arms. Stage timings overlap and can include unpublished workers. Count
+published bytes only at handoff. Missing timing fields stay absent.
+
+```sh
+python -c 'from pathlib import Path; from vdb_scale import checkpoint_summary; import sys; print(checkpoint_summary(Path(sys.argv[1])))' "$OUT/shipping/server.log"
+```

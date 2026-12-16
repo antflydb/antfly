@@ -18,8 +18,8 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 SOURCE = "https://assets.zilliz.com/benchmark/openai_large_5m/"
 MANIFEST = Path(__file__).with_name("vdb_scale_sha256.json")

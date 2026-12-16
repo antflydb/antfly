@@ -14,9 +14,9 @@
 # limitations under the License.
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
@@ -71,18 +71,18 @@ class ScaleTests(unittest.TestCase):
                 progress_summary(self.records(bad))
 
     def test_acknowledgement_does_not_establish_visibility(self):
-        s = dict(
-            total_indexed=42,
-            query_visible_doc_count=42,
-            publication={"complete": True},
-            backfill_state="ready",
-        )
+        s = {
+            "total_indexed": 42,
+            "query_visible_doc_count": 42,
+            "publication": {"complete": True},
+            "backfill_state": "ready",
+        }
         self.assertTrue(dense_ready(s, 42))
         for change in [
-            dict(query_visible_doc_count=41),
-            dict(backfill_state="rebuilding"),
-            dict(dense_publish_pending=True),
-            dict(publication={}),
+            {"query_visible_doc_count": 41},
+            {"backfill_state": "rebuilding"},
+            {"dense_publish_pending": True},
+            {"publication": {}},
         ]:
             self.assertFalse(dense_ready(s | change, 42))
 
@@ -96,6 +96,35 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(s["publication_wait_ms"]["max"], 2)
         self.assertEqual(s["install_ms"]["max"], 0.5)
 
+    def test_optional_experiments_are_isolated(self):
+        from vdb_scale import arm_args
+
+        self.assertEqual(arm_args("shipping"), [])
+        candidate = arm_args("candidate")
+        experiment = arm_args("incremental")
+        self.assertEqual(candidate, experiment[: len(candidate)])
+        flag = "ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1"
+        self.assertNotIn(flag, candidate)
+        self.assertIn(flag, experiment)
+        with self.assertRaises(ValueError):
+            arm_args("typo")
+
+    def test_checkpoint_work_is_distinct_from_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_text(
+                "dense checkpoint worker build_wall_ns=70000000 build_pause_ns=5000000\n"
+                "dense checkpoint handoff kind=delta completed_wait_ns=3000000 "
+                "install_ns=1000000 written_bytes=99\n"
+                "dense checkpoint delta scan rebuild_ns=40000000\n"
+            )
+            rec = checkpoint_summary(path)
+            self.assertEqual(rec["by_kind"]["delta"]["written_bytes"], 99)
+            self.assertEqual(rec["stages_ms"]["build_wall"]["max"], 70)
+            self.assertEqual(rec["stages_ms"]["rebuild"]["max"], 40)
+            self.assertEqual(rec["publication_wait_ms"]["max"], 3)
+            self.assertNotIn("rebase", rec["stages_ms"])
+
     def test_mixed_document(self):
         r = row(987, "abc")
         self.assertEqual(r["_embeddings"], {"vec": "abc"})
@@ -106,6 +135,7 @@ class ScaleTests(unittest.TestCase):
         import hashlib
         from types import SimpleNamespace
         from unittest.mock import patch
+
         import vdb_scale
         import vdb_scale_inputs
 
@@ -129,9 +159,9 @@ class ScaleTests(unittest.TestCase):
                 patch.object(
                     vdb_scale, "run_cmd", side_effect=RuntimeError("stop at creation")
                 ),
+                self.assertRaisesRegex(RuntimeError, "stop at creation"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "stop at creation"):
-                    vdb_scale.run(args)
+                vdb_scale.run(args)
             stage.assert_called_once_with(root)
             rec = json.loads((args.output / "summary.json").read_text())
             self.assertEqual(

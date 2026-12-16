@@ -17,15 +17,15 @@
 
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
-from pathlib import Path
-import shutil
 import re
+import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from passage_write_stall import summary
 
@@ -39,13 +39,22 @@ FLAGS = (
     "SOURCE_BASE_FILTER",
     "EXACT_CACHE",
 )
+INCREMENTAL = (
+    "POSTING_ROW_DELTAS",
+    "TRIM_ROW_DELTA",
+    "BATCH_ROW_REPACK",
+    "DEFER_AGE_REPACK",
+    "DENSE_CHECKPOINT_YIELD",
+    "CHECKPOINT_DURING_CAPTURE",
+    "SMALL_POSTING_WRITEBACK",
+)
 TABLES = ("serve", "replacement")
 clock = time.monotonic
 
 
 def training(root, count):
-    import pyarrow.parquet as pq
     import numpy as np
+    import pyarrow.parquet as pq
 
     remaining = count
     for part in range(10):
@@ -178,35 +187,74 @@ def progress_summary(path):
             if c is not None and q > c:
                 advanced_under_debt += 1
         last = q
-    return dict(
-        samples=count,
-        matched_probes=probes,
-        matched_with_zero_consolidated=visible_before_consolidation,
-        unknown_searchable=unknown,
-        searchable_advances=steps,
-        advances_ahead_of_consolidation=advanced_under_debt,
-        max_durable_searchable_gap=serving_lag,
-    )
+    return {
+        "samples": count,
+        "matched_probes": probes,
+        "matched_with_zero_consolidated": visible_before_consolidation,
+        "unknown_searchable": unknown,
+        "searchable_advances": steps,
+        "advances_ahead_of_consolidation": advanced_under_debt,
+        "max_durable_searchable_gap": serving_lag,
+    }
 
 
 def checkpoint_summary(path):
     waits = []
     installs = []
     written = 0
+    stages = {
+        "dense checkpoint worker ": ("build_wall", "build_pause", "readers_stage"),
+        "dense checkpoint delta scan ": ("rebuild",),
+        "dense checkpoint completion blockers ": ("source_capture_overlap",),
+        "dense checkpoint install ": ("rebase", "durable"),
+    }
+    timings = {key: [] for keys in stages.values() for key in keys}
+    kinds = {}
     with path.open(errors="replace") as lines:
         for line in lines:
-            if "dense checkpoint handoff " not in line:
+            if "dense checkpoint " not in line:
                 continue
+            if "dense checkpoint handoff " not in line:
+                for marker, keys in stages.items():
+                    if marker in line:
+                        for key in keys:
+                            match = re.search(rf"\b{key}_ns=(\d+)", line)
+                            if match:
+                                timings[key].append(int(match[1]) / 1e6)
+                        break
+                continue
+            kind = re.search(r"\bkind=(full|delta)\b", line)
+            bucket = kinds.setdefault(
+                kind[1] if kind else "unknown", {"count": 0, "written_bytes": 0}
+            )
             fields = dict(re.findall(r"(\w+)=(\d+)", line))
             waits.append(int(fields["completed_wait_ns"]) / 1e6)
             installs.append(int(fields["install_ns"]) / 1e6)
             written += int(fields["written_bytes"])
-    return dict(
-        count=len(waits),
-        publication_wait_ms=summary(waits),
-        install_ms=summary(installs),
-        written_bytes=written,
-    )
+            bucket["count"] += 1
+            bucket["written_bytes"] += int(fields["written_bytes"])
+    return {
+        "count": len(waits),
+        "by_kind": kinds,
+        "stages_ms": {
+            k: dict(samples=len(v), **summary(v)) for k, v in timings.items() if v
+        },
+        "publication_wait_ms": summary(waits),
+        "install_ms": summary(installs),
+        "written_bytes": written,
+    }
+
+
+def arm_args(arm):
+    if arm == "shipping":
+        return []
+    if arm not in ("candidate", "incremental"):
+        raise ValueError("unknown benchmark arm")
+    flags = FLAGS + (INCREMENTAL if arm == "incremental" else ())
+    args = ["-e", "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256"]
+    for flag in flags:
+        args.extend(["-e", f"ANTFLY_EXPERIMENT_{flag}=1"])
+    return args
 
 
 def run(a):
@@ -221,26 +269,21 @@ def run(a):
     if a.rows == N:
         stage(a.dataset)
     q = queries(a.dataset)
-    args = []
-    if a.arm == "candidate":
-        for f in FLAGS:
-            args.extend(["-e", f"ANTFLY_EXPERIMENT_{f}=1"])
-        args.extend(["-e", "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256"])
-
-    receipt = dict(
-        container=name,
-        binary_sha256=digest(binary),
-        arm=a.arm,
-        flags=args,
-        rows=a.rows,
-        preload=a.preload,
-        batch=a.batch,
-        complete=False,
-        full=a.rows == N,
-        input_manifest_sha256=digest(MANIFEST) if a.rows == N else None,
-        driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        acknowledged=0,
-    )
+    args = arm_args(a.arm)
+    receipt = {
+        "container": name,
+        "binary_sha256": digest(binary),
+        "arm": a.arm,
+        "flags": args,
+        "rows": a.rows,
+        "preload": a.preload,
+        "batch": a.batch,
+        "complete": False,
+        "full": a.rows == N,
+        "input_manifest_sha256": digest(MANIFEST) if a.rows == N else None,
+        "driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "acknowledged": 0,
+    }
 
     def save():
         tmp = root / "next.json"
@@ -283,7 +326,7 @@ def run(a):
     def search(table, vec, k=100):
         res = call(
             table + "/query",
-            dict(embeddings={"vec": vec}, indexes=["vec"], limit=k, fields=[]),
+            {"embeddings": {"vec": vec}, "indexes": ["vec"], "limit": k, "fields": []},
         )
         hits = res.get("responses", [res])[0]["hits"]["hits"]
         ids = [int(h["_id"].removeprefix("key:")) for h in hits]
@@ -313,9 +356,10 @@ def run(a):
             with ThreadPoolExecutor(max_workers=width) as pool:
                 start = clock()
                 lat = list(pool.map(probe, range(256)))
-                results[str(width)] = dict(
-                    qps=len(lat) / (clock() - start), ms=summary(lat)
-                )
+                results[str(width)] = {
+                    "qps": len(lat) / (clock() - start),
+                    "ms": summary(lat),
+                }
         return results
 
     def stop():
@@ -323,7 +367,9 @@ def run(a):
         client.close()
         run_cmd("stop", "-t", "120", name)
         code = run_cmd("inspect", "-f", "{{.State.ExitCode}}", name)
-        receipt.setdefault("shutdown", []).append(dict(seconds=clock() - t, code=code))
+        receipt.setdefault("shutdown", []).append(
+            {"seconds": clock() - t, "code": code}
+        )
         if code != "0":
             raise RuntimeError("unclean shutdown")
 
@@ -336,12 +382,12 @@ def run(a):
             "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1",
         )
         lines = raw.splitlines()
-        return dict(
-            memory=int(lines[0]),
-            peak=int(lines[1]),
-            io=dict((k, int(v)) for k, v in (x.split(":") for x in lines[2:-1])),
-            disk_free=int(lines[-1].split()[3]) * 1024,
-        )
+        return {
+            "memory": int(lines[0]),
+            "peak": int(lines[1]),
+            "io": {k: int(v) for k, v in (x.split(":") for x in lines[2:-1])},
+            "disk_free": int(lines[-1].split()[3]) * 1024,
+        }
 
     stop_read = threading.Event()
     samples = []
@@ -356,7 +402,14 @@ def run(a):
                 if i % 8 == 0 and not lexical("serve", witness):
                     raise ValueError("missing term")
                 return {"i": i, "ms": 1000 * (clock() - due)}
-            except Exception as e:
+            except (
+                httpx.HTTPError,
+                ValueError,
+                RuntimeError,
+                KeyError,
+                TypeError,
+                IndexError,
+            ) as e:
                 return {"i": i, "error": str(e)[:180]}
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -415,7 +468,7 @@ def run(a):
             if len(batch) < a.batch and rows < count:
                 continue
             t = clock()
-            result = call(table + "/batch", dict(inserts=batch, sync_level="write"))
+            result = call(table + "/batch", {"inserts": batch, "sync_level": "write"})
             if result.get("errors"):
                 raise RuntimeError("batch errors")
             if table == "replacement":
@@ -430,16 +483,16 @@ def run(a):
             batch.clear()
             if clock() - mark >= 30 or rows == count:
                 mark = clock()
-                rec = dict(
-                    table=table,
-                    rows=rows,
-                    elapsed=mark - started,
-                    dense=status(table),
-                    text=call(table + "/indexes/full_text_index_v0")["status"],
-                    serving=status("serve"),
-                    system=sample(),
-                    host_free=shutil.disk_usage(root).free,
-                )
+                rec = {
+                    "table": table,
+                    "rows": rows,
+                    "elapsed": mark - started,
+                    "dense": status(table),
+                    "text": call(table + "/indexes/full_text_index_v0")["status"],
+                    "serving": status("serve"),
+                    "system": sample(),
+                    "host_free": shutil.disk_usage(root).free,
+                }
                 record(rec)
                 print(
                     table,
@@ -515,15 +568,15 @@ def run(a):
             )
             call(
                 table + "/indexes/vec",
-                dict(
-                    name="vec",
-                    type="embeddings",
-                    external=True,
-                    dimension=D,
-                    distance_metric="cosine",
-                ),
+                {
+                    "name": "vec",
+                    "type": "embeddings",
+                    "external": True,
+                    "dimension": D,
+                    "distance_metric": "cosine",
+                },
             )
-            wait(lambda: ready(table, 0), 120)
+            wait(lambda table=table: ready(table, 0), 120)
         witness, _ = load("serve", a.preload)
         wait(lambda: ready("serve", a.preload), 1800)
         if not lexical("serve", witness):
@@ -547,16 +600,18 @@ def run(a):
                 done = ready("replacement", a.rows)
                 if done or clock() - last_sample >= 30:
                     last_sample = clock()
-                    rec = dict(
-                        table="replacement",
-                        phase="drain",
-                        rows=a.rows,
-                        elapsed=clock() - t,
-                        dense=status("replacement"),
-                        serving=status("serve"),
-                        text=call("replacement/indexes/full_text_index_v0")["status"],
-                        system=sample(),
-                    )
+                    rec = {
+                        "table": "replacement",
+                        "phase": "drain",
+                        "rows": a.rows,
+                        "elapsed": clock() - t,
+                        "dense": status("replacement"),
+                        "serving": status("serve"),
+                        "text": call("replacement/indexes/full_text_index_v0")[
+                            "status"
+                        ],
+                        "system": sample(),
+                    }
                     record(rec)
                     print(
                         "drain",
@@ -658,7 +713,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for arg in ("dataset", "binary", "output"):
         p.add_argument("--" + arg, type=Path, required=True)
-    p.add_argument("--arm", choices=["shipping", "candidate"], required=True)
+    p.add_argument(
+        "--arm", choices=["shipping", "candidate", "incremental"], required=True
+    )
     p.add_argument("--rows", type=int, default=N)
     p.add_argument("--preload", type=int, default=65536)
     p.add_argument("--batch", type=int, default=128)
