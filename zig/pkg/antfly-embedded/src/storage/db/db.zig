@@ -51119,10 +51119,7 @@ pub const DB = struct {
         statement.releaseVector();
         try db_query_search.checkSearchRequestDeadline(request);
         if (aggregates.len != 0) {
-            if (builtin.is_test) if (test_statement_reduction_error) |err| {
-                test_statement_reduction_error = null;
-                return err;
-            };
+            if (builtin.is_test) try checkStatementReductionFailure();
             if (builtin.is_test) if (test_before_aggregation) |hook| hook.pause(hook.ctx);
             if (metrics_only) {
                 const plan = @import("../../api/aggregation_plan.zig");
@@ -51387,6 +51384,7 @@ pub const DB = struct {
 
         fn aggregate(self: *@This(), req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *types.SearchResult) !void {
             if (requests.len == 0) return;
+            if (builtin.is_test) try checkStatementReductionFailure();
             const a = result.alloc;
             try db_query_search.checkSearchRequestDeadline(req);
             if (req.include_stored and req.include_all_fields and req.fields.len == 0) {
@@ -51492,6 +51490,12 @@ pub const DB = struct {
     threadlocal var statement_trace: ?*StatementTrace = null;
 
     threadlocal var test_before_passage_expansion: @TypeOf(test_snapshot_before_scoring) = null;
+    fn checkStatementReductionFailure() !void {
+        const err = test_statement_reduction_error orelse return;
+        test_statement_reduction_error = null;
+        return err;
+    }
+
     pub threadlocal var test_statement_reduction_error: ?error{ UnsupportedQueryRequest, IndexRebuilding } = null;
     threadlocal var test_before_aggregation: @TypeOf(test_snapshot_before_scoring) = null;
     threadlocal var test_before_highlight: @TypeOf(test_snapshot_before_scoring) = null;
@@ -51504,14 +51508,18 @@ pub const DB = struct {
 
     pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
+        // Only a missing frontier is waitable. A late rebuild error belongs
+        // to this statement, even when the minimum revision is satisfied.
+        var admitted = false;
         if (req.read_mode == .at_least) {
             if (req.minimum_revision == null) return error.InvalidQueryRequest;
             var bounded = req;
             bounded.execution_deadline_ns = req.execution_deadline_ns orelse platform_time.monotonicNs() +| std.time.ns_per_s;
             while (true) {
                 try db_query_search.checkSearchRequestDeadline(bounded);
-                return self.captureDenseStatement(alloc, bounded, dense, include_profile) catch |err| switch (err) {
+                return self.captureDenseStatement(alloc, bounded, dense, include_profile, &admitted) catch |err| switch (err) {
                     error.IndexRebuilding => {
+                        if (admitted) return err;
                         const remaining = bounded.execution_deadline_ns.? -| platform_time.monotonicNs();
                         if (remaining == 0) return error.Timeout;
                         sleepNs(@min(std.time.ns_per_ms * 5, remaining));
@@ -51521,10 +51529,10 @@ pub const DB = struct {
                 };
             }
         }
-        return self.captureDenseStatement(alloc, req, dense, include_profile);
+        return self.captureDenseStatement(alloc, req, dense, include_profile, &admitted);
     }
 
-    fn captureDenseStatement(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
+    fn captureDenseStatement(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool, executing: *bool) !?SearchWithDenseProfileResult {
         // Only the frozen filter experiment requires the owner-bound
         // selection in searchRequestWithAlgebraicDocFilterAlloc. Snapshot
         // lowering consumes the predicate before that binding can run.
@@ -51685,6 +51693,7 @@ pub const DB = struct {
                 return error.QueryCandidateBudgetExceeded;
             scope.req.offset = 0;
         }
+        executing.* = true;
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         var filter: doc_set.ResolvedDocFilter = .{};
         defer filter.deinit(alloc);
@@ -125355,6 +125364,16 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     var aggregate = scoped.aggregateRequest(false);
     aggregate.read_mode = .at_least;
     aggregate.minimum_revision = 2;
+    {
+        DB.test_statement_reduction_error = error.IndexRebuilding;
+        defer DB.test_statement_reduction_error = null;
+        if (db.search(a, aggregate)) |unexpected| {
+            var result = unexpected;
+            defer result.deinit();
+            return error.TestUnexpectedVectorRetry;
+        } else |err| try std.testing.expectEqual(error.IndexRebuilding, err);
+        try std.testing.expect(DB.test_statement_reduction_error == null);
+    }
     try scoped.check(&db, aggregate, "new", 2, 2);
     aggregate.include_stored = true;
     aggregate.include_all_fields = true;
