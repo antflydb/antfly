@@ -2701,6 +2701,7 @@ const ExperimentalPostingReadState = struct {
     row_layouts: std.AutoHashMapUnmanaged(u64, posting_rows.ManifestStats.Layout) = .empty,
     row_debt_deadline_ns: u64 = std.math.maxInt(u64),
     row_ingest_deadline_ns: u64 = std.math.maxInt(u64),
+    row_urgent: bool = false,
     scan_admission: vectorindex_quantized_directory.AdmissionStats = .{},
     /// Exact physical scan cost for postings shadowed above the immutable
     /// quantized directory. This is rebuilt from bounded segment/WAL deltas on
@@ -3296,6 +3297,7 @@ const ExperimentalPostingReadState = struct {
                 try self.row_debts.put(self.alloc, id.*, debt);
                 self.row_debt_deadline_ns = @min(self.row_debt_deadline_ns, debt.deadline());
                 self.row_ingest_deadline_ns = @min(self.row_ingest_deadline_ns, debt.ingestDeadline());
+                self.row_urgent = self.row_urgent or debt.urgent();
             }
         }
     }
@@ -3303,11 +3305,13 @@ const ExperimentalPostingReadState = struct {
     fn inheritRowDebt(self: *@This(), source: *ExperimentalPostingReadGeneration) void {
         self.row_debt_deadline_ns = std.math.maxInt(u64);
         self.row_ingest_deadline_ns = std.math.maxInt(u64);
+        self.row_urgent = false;
         var debts = self.row_debts.iterator();
         while (debts.next()) |entry| {
             entry.value_ptr.* = NativePostingRowDebt.observe(entry.value_ptr.stats, source.rowDebt(entry.key_ptr.*), entry.value_ptr.observed_ns);
             self.row_debt_deadline_ns = @min(self.row_debt_deadline_ns, entry.value_ptr.deadline());
             self.row_ingest_deadline_ns = @min(self.row_ingest_deadline_ns, entry.value_ptr.ingestDeadline());
+            self.row_urgent = self.row_urgent or entry.value_ptr.urgent();
         }
     }
 
@@ -3916,6 +3920,17 @@ const NativePostingRowDebt = struct {
     // During writes let small appends accumulate until a normal WAL
     // checkpoint. Preserve the previous pressure limits and the original
     // age bound. Idle and already-required builds use the tighter policy.
+    // Distinguish a soft chunk-count trigger from deletion, fragmentation
+    // and byte pressure. Leave at least three quarters of the format's
+    // chunk capacity available while an asynchronous builder runs.
+    fn urgent(self: @This()) bool {
+        return self.stats.needsRepack(.{
+            .soft_chunks = posting_rows.Policy.hard_chunks / 4,
+            .tombstone_percent = 25,
+            .max_tail_percent = null,
+        }, 0);
+    }
+
     fn ingestDeadline(self: @This()) u64 {
         const policy = posting_rows.Policy{ .soft_chunks = 16, .tombstone_percent = 25, .max_tail_percent = null };
         return if (self.stats.needsRepack(policy, 0)) 0 else self.observed_ns +| policy.max_age_ns;
@@ -3939,6 +3954,16 @@ const RowCheckpointSchedule = struct {
     // Under sustained replay, age-only work can consume every delta
     // slot just before the next WAL checkpoint. Let that checkpoint pay
     // for it. Never defer structural or tombstone pressure here.
+    fn deferSoftChunks(self: *const @This(), phase: Phase, at: u64, urgent: bool, wal_bytes: u64, delta_count: usize) bool {
+        if (urgent) return false;
+        const last = self.last_commit.load(.acquire);
+        if (phase == .idle and (last == 0 or at -| last >= quiet_ns)) return false;
+        // A small WAL must not consume a delta slot on every commit.
+        // At the chain limit only the ordinary full-build threshold can
+        // justify rewriting the base during an active append stream.
+        return delta_count >= managedPostingMaxDeltaSegments or wal_bytes < managedPostingIdleCheckpointWalBytes;
+    }
+
     fn deferAge(self: *const @This(), phase: Phase, at: u64, ingest: u64, replaying: bool) bool {
         if (ingest == 0) return false;
         const last = self.last_commit.load(.acquire);
@@ -4207,6 +4232,7 @@ const ExperimentalPostingReadGeneration = struct {
     /// preparation, never postpone another leaf. A checkpoint rebuilds it.
     row_debt_deadline_ns: u64 = std.math.maxInt(u64),
     row_ingest_deadline_ns: u64 = std.math.maxInt(u64),
+    row_urgent: bool = false,
     routing_mu: std.atomic.Mutex = .unlocked,
     routing_directory: ?*vectorindex_spfresh_index.FlatCentroidDirectory = null,
     row_mu: std.atomic.Mutex = .unlocked,
@@ -4224,6 +4250,7 @@ const ExperimentalPostingReadGeneration = struct {
             .scan_admission = state.scan_admission,
             .row_debt_deadline_ns = state.row_debt_deadline_ns,
             .row_ingest_deadline_ns = state.row_ingest_deadline_ns,
+            .row_urgent = state.row_urgent,
             .root = state,
         };
         if (state.patch_cache_manager) |manager|
@@ -4248,6 +4275,7 @@ const ExperimentalPostingReadGeneration = struct {
             .scan_admission = parent.scan_admission,
             .row_debt_deadline_ns = parent.row_debt_deadline_ns,
             .row_ingest_deadline_ns = parent.row_ingest_deadline_ns,
+            .row_urgent = parent.row_urgent,
             .overlay_depth = parent.overlay_depth +| 1,
             .parent = parent,
         };
@@ -4533,7 +4561,10 @@ const ExperimentalPostingReadGeneration = struct {
                 null else null;
             try self.row_debts.put(self.alloc, posting_id, debt);
             if (debt) |pending| self.row_debt_deadline_ns = @min(self.row_debt_deadline_ns, pending.deadline());
-            if (debt) |pending| self.row_ingest_deadline_ns = @min(self.row_ingest_deadline_ns, pending.ingestDeadline());
+            if (debt) |pending| {
+                self.row_ingest_deadline_ns = @min(self.row_ingest_deadline_ns, pending.ingestDeadline());
+                self.row_urgent = self.row_urgent or pending.urgent();
+            }
         }
     }
 
@@ -10005,6 +10036,7 @@ pub const HBCIndex = struct {
         merged_row_debts_owned = false;
         replacement.row_debt_deadline_ns = newest.row_debt_deadline_ns;
         replacement.row_ingest_deadline_ns = newest.row_ingest_deadline_ns;
+        replacement.row_urgent = newest.row_urgent;
         replacement.overlay_depth = root.overlay_depth +| 1;
         const view = newest.search_view;
         if (newest.acquireRoutingDirectory(
@@ -11136,7 +11168,7 @@ pub const HBCIndex = struct {
         }
         const wal_due = shouldStartExperimentalPostingCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            posting_store.checkpoint != null and (wal_due or self.rowRepackDue(.ingest, posting_store.deltaSegmentCount())))
+            posting_store.checkpoint != null and (wal_due or self.rowRepackDue(.ingest, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
         {
             if (!try self.startPostingCheckpointFor(posting_store, null, if (wal_due) .wal else .row_ingest)) {
                 // A deferred live build still owns its retry policy. Only
@@ -11189,7 +11221,7 @@ pub const HBCIndex = struct {
         // WAL traffic arrives. That build still yields to foreground work.
         const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
-            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount())))
+            (compact_obsolete_scans or idle_wal or self.rowRepackDue(.idle, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
         {
             const trigger: CheckpointTrigger = if (compact_obsolete_scans) .obsolete else if (idle_wal) .idle_wal else .row_idle;
             _ = try self.startPostingCheckpointFor(posting_store, null, trigger);
@@ -19348,12 +19380,14 @@ pub const HBCIndex = struct {
         return .{ .rabit = try snapshot.materialize(self.alloc) };
     }
 
-    fn rowRepackDue(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase, delta_count: usize) bool {
+    fn rowRepackDue(self: *const HBCIndex, phase: RowCheckpointSchedule.Phase, delta_count: usize, wal_bytes: u64) bool {
         const generation = @constCast(self).retainCurrentExperimentalPostingReadGeneration() orelse return false;
         defer generation.release();
         if (generation.row_debt_deadline_ns == std.math.maxInt(u64)) return false;
         const at = nowNs();
         if (self.resource_manager) |manager| {
+            if (manager.dense_batch_row_repack and generation.row_ingest_deadline_ns == 0 and
+                self.row_checkpoint_schedule.deferSoftChunks(phase, at, generation.row_urgent, wal_bytes, delta_count)) return false;
             if (manager.dense_defer_age_repack and self.row_checkpoint_schedule.deferAge(
                 phase,
                 at,
@@ -34371,6 +34405,33 @@ test "native posting row debt is revision scoped oldest first and bounded" {
     burst.chunks = 17;
     burst.runs = 17;
     try std.testing.expectEqual(@as(u64, 0), NativePostingRowDebt.observe(burst, null, 100).ingestDeadline());
+    // Replay the short WAL prefixes observed in the sustained fixture.
+    // Legacy scheduling requests a new build for each of these prefixes.
+    const soft = NativePostingRowDebt.observe(burst, null, 100);
+    try std.testing.expect(!soft.urgent());
+    for ([_]u64{ 30266024, 5816630, 5809875, 4829921 }) |prefix| {
+        try std.testing.expect(busy.due(.ingest, quiet, soft.ingestDeadline(), soft.deadline(), 1));
+        try std.testing.expect(busy.deferSoftChunks(.ingest, quiet, soft.urgent(), prefix, 1));
+        try std.testing.expect(busy.deferSoftChunks(.idle, quiet - 1, soft.urgent(), prefix, 1));
+        try std.testing.expect(!busy.deferSoftChunks(.idle, quiet, soft.urgent(), prefix, 1));
+    }
+    try std.testing.expect(!busy.deferSoftChunks(.ingest, quiet, false, managedPostingIdleCheckpointWalBytes, 1));
+    try std.testing.expect(busy.deferSoftChunks(.ingest, quiet, false, managedPostingIdleCheckpointWalBytes, managedPostingMaxDeltaSegments));
+    for (0..4) |pressure| {
+        var critical = burst;
+        switch (pressure) {
+            0 => critical.physical_rows = 140,
+            1 => critical.physical_bytes = 9 * 1024 * 1024,
+            2 => critical.runs = 129,
+            else => {
+                critical.chunks = 65;
+                critical.runs = 65;
+            },
+        }
+        const debt = NativePostingRowDebt.observe(critical, null, 100);
+        try std.testing.expect(debt.urgent());
+        try std.testing.expect(!busy.deferSoftChunks(.ingest, quiet, debt.urgent(), 1, managedPostingMaxDeltaSegments));
+    }
     const old = NativePostingRowDebt.observe(stats, null, 100);
     var later = stats;
     later.revision = 10;

@@ -1102,6 +1102,31 @@ test "dense aggregate resource manager bounds callers and helpers together" {
 pub const StorageIo = struct {
     pub const Class = enum { interactive, replay, checkpoint };
     pub threadlocal var current: Class = .interactive;
+
+    // Scoped to a synchronous search arm. Helpers copy the descriptor
+    // and join before the request owner returns. Never invoke a fallible
+    // publication checkpoint or task-local callback from a queue waiter.
+    pub const Request = struct {
+        cancel: ?DenseSearchCancellation = null,
+        deadline_ns: ?u64 = null,
+
+        pub fn fromSearch(req: anytype) Request {
+            var result = Request{ .deadline_ns = req.execution_deadline_ns };
+            if (req.cancellation) |token| {
+                if (token.ptr) |ptr| if (token.is_cancelled_fn) |probe| {
+                    result.cancel = .{ .ptr = ptr, .is_cancelled = probe };
+                };
+            }
+            return result;
+        }
+
+        fn expired(raw: *const anyopaque) bool {
+            const req: *const Request = @ptrCast(@alignCast(raw));
+            if (req.deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return true;
+            return if (req.cancel) |token| token.is_cancelled(token.ptr) else false;
+        }
+    };
+    pub threadlocal var request: Request = .{};
     const Queue = admission.Fifo(u64);
     const Lane = struct {
         queue: Queue = .{},
@@ -1196,8 +1221,22 @@ pub const StorageIo = struct {
     }
 
     pub fn acquireFor(manager: ?*ResourceManager, class: Class, io: ?std.Io) error{Canceled}!Lease {
+        return acquireControlled(manager, class, io, request);
+    }
+
+    pub fn acquireControlled(manager: ?*ResourceManager, class: Class, io: ?std.Io, control: Request) error{Canceled}!Lease {
         const m = manager orelse return .{};
         if (!m.storage_io.enabled) return .{};
+        if (class == .interactive and (control.cancel != null or control.deadline_ns != null)) {
+            var lease = try m.storage_io.acquire(class, io, .{ .ptr = &control, .is_cancelled = Request.expired });
+            // The handoff and cancellation can race. Return a granted
+            // permit exactly once before reporting a late cancellation.
+            if (Request.expired(&control)) {
+                lease.release();
+                return error.Canceled;
+            }
+            return lease;
+        }
         const Stop = struct {
             fn stopping(raw: *const anyopaque) bool {
                 const rm: *const ResourceManager = @ptrCast(@alignCast(raw));
@@ -1215,6 +1254,36 @@ pub const StorageIo = struct {
         return @as(u64, @min(10, 1 +| replay.queued)) * std.time.ns_per_ms;
     }
 };
+
+test "storage io reservations cancel queued search and return racing permits" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    const Probe = struct {
+        calls: usize = 0,
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            return self.calls >= 2;
+        }
+    };
+    var probe = Probe{};
+    const control = StorageIo.Request{ .cancel = .{ .ptr = &probe, .is_cancelled = Probe.stop } };
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, null, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, null, control));
+    const lane = &manager.storage_io.lanes[@backingInt(StorageIo.Class.interactive)];
+    try std.testing.expectEqual(0, lane.active);
+    var held: [6]StorageIo.Lease = undefined;
+    for (&held) |*lease| lease.* = try StorageIo.acquireControlled(&manager, .interactive, null, .{});
+    defer for (&held) |*lease| lease.release();
+    probe.calls = 0;
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, std.testing.io, control));
+    try std.testing.expectEqual(0, lane.queued);
+    try std.testing.expectEqual(6, lane.active);
+    try std.testing.expect(!manager.storage_io.readPressure());
+    var replay = try StorageIo.acquireControlled(&manager, .replay, null, control);
+    replay.release();
+}
 
 test "storage io reservations preserve replay and interactive progress under checkpoint pressure" {
     var io: StorageIo = .{};
@@ -1336,6 +1405,7 @@ pub const ResourceManager = struct {
     storage_io: StorageIo = .{},
     dense_checkpoint_during_capture: bool = false,
     dense_checkpoint_yield: bool = false,
+    dense_batch_row_repack: bool = false,
     dense_defer_age_repack: bool = false,
     dense_deferred_source_capture: bool = false,
     dense_coalesced_replay_deletes: bool = false,
@@ -1458,6 +1528,7 @@ pub const ResourceManager = struct {
             .dense_certified_subgroups = dense_perf.enabled("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"),
             .storage_io = .{ .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO") },
             .dense_checkpoint_during_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE"),
+            .dense_batch_row_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_BATCH_ROW_REPACK"),
             .dense_defer_age_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_AGE_REPACK"),
             .dense_checkpoint_yield = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD"),
             .dense_deferred_source_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"),

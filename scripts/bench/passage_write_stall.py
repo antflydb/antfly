@@ -29,6 +29,7 @@ import random
 import re
 import resource
 import shutil
+import signal
 import socket
 import sys
 import subprocess
@@ -55,13 +56,20 @@ def summary(values):
 
 
 # Each metric has its own budget so a fast warm path cannot mask a slow restart.
-LATENCY_METRICS = ("write_max", "dense_p95", "document_ready", "dense_ready")
+LATENCY_METRICS = (
+    "write_max",
+    "write_p95",
+    "dense_p95",
+    "document_ready",
+    "dense_ready",
+)
 
 
 def check_budgets(receipt, budgets):
     probes = receipt.get("restart_probes", {})
     measured = {
         "write_max": receipt["write_ms"].get("max"),
+        "write_p95": receipt["write_ms"].get("p95"),
         "dense_p95": receipt["read_ms"].get("p95"),
         "document_ready": probes.get("document", {}).get("first_success_ms"),
         "dense_ready": probes.get("dense", {}).get("first_success_ms"),
@@ -74,13 +82,111 @@ def check_budgets(receipt, budgets):
     return failures
 
 
+# Source-vector phases and text summaries share one trace prefix. Only
+# subtract adjacent markers from a complete, monotonic, single-ID chain.
+SOURCE_PHASES = (
+    "validate_blocks",
+    "snapshot_suffix",
+    "prepare_publication",
+    "open_readers",
+    "prepare_read_view",
+    "prepare_inventory",
+    "commit_manifest",
+    "refresh_directory",
+    "retire",
+)
+
+
+def source_checkpoint_profile(chains):
+    samples = {}
+    complete = 0
+    for chain in chains.values():
+        if not chain or chain[0][0] not in ("stage_wal", "stage_base"):
+            continue
+        if tuple(name for name, _ in chain[1:]) != SOURCE_PHASES:
+            continue
+        if any(a[1] > b[1] for a, b in zip(chain, chain[1:])):
+            continue
+        complete += 1
+        for (name, start), (_, end) in zip(chain, chain[1:]):
+            samples.setdefault(name, []).append((end - start) / 1e6)
+        times = dict(chain)
+        for name, start in (
+            ("writer_fence", "snapshot_suffix"),
+            ("through_publish", chain[0][0]),
+        ):
+            samples.setdefault(name, []).append((times["retire"] - times[start]) / 1e6)
+    return {
+        "complete": complete,
+        "partial": len(chains) - complete,
+        "timing_ms": {
+            name: dict(n=len(values), **summary(values))
+            for name, values in samples.items()
+        },
+    }
+
+
 def checkpoint_profile(lines):
     """Summarize one server lifetime. Overlap is evidence, not attribution."""
     events = {}
     readers = {}
     stages = {}
+    source = {}
+    posting = dict(
+        starts={},
+        published=0,
+        published_bytes=0,
+        full_rewrites=0,
+        canceled=0,
+        failures=0,
+        incomplete=0,
+    )
+    prefixes = []
+    replay = dict(batches=0, documents=0, apply_ms=0, incomplete=0)
     incomplete = staged = installed = checkpoints = 0
     for line in lines:
+        if "dense posting checkpoint " in line:
+            # Independent aggregate counts. Generations are local to a
+            # shard and can repeat after cancellation, so never join by ID.
+            fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+            try:
+                if line.count("dense posting checkpoint ") != 1 or "antfly_" in line:
+                    raise ValueError
+                if "dense posting checkpoint build started " in line:
+                    prefix = int(fields["wal_prefix_bytes"])
+                    trigger = fields["trigger"]
+                    if prefix < 0 or not re.fullmatch("[a-z_]+", trigger):
+                        raise ValueError
+                    posting["starts"][trigger] = posting["starts"].get(trigger, 0) + 1
+                    if trigger == "row_ingest":
+                        prefixes.append(prefix)
+                elif "dense posting checkpoint published " in line:
+                    written = int(fields["bytes"])
+                    if written < 0 or fields["kind"] not in ("full", "delta"):
+                        raise ValueError
+                    posting["published"] += 1
+                    posting["published_bytes"] += written
+                    posting["full_rewrites"] += fields["kind"] == "full"
+                elif "dense posting checkpoint background build failed " in line:
+                    posting[
+                        "canceled" if fields["err"] == "Canceled" else "failures"
+                    ] += 1
+            except (ValueError, KeyError):
+                posting["incomplete"] += 1
+        if "antfly_bench_derived_worker index=build_vec " in line:
+            fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+            try:
+                documents, elapsed = (
+                    int(fields["documents"]),
+                    int(fields["dense_apply_ms"]),
+                )
+                if min(documents, elapsed) < 0 or line.count("antfly_") != 1:
+                    raise ValueError
+                replay["batches"] += 1
+                replay["documents"] += documents
+                replay["apply_ms"] += elapsed
+            except (ValueError, KeyError):
+                replay["incomplete"] += 1
         if "antfly_stall_" not in line:
             continue
         # Concurrent stderr writers can splice two events together. Never
@@ -95,6 +201,16 @@ def checkpoint_profile(lines):
         fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
         try:
             if "antfly_stall_checkpoint " in line:
+                if "checkpoint" in fields or "phase" in fields:
+                    if (
+                        not fields["checkpoint"].isdecimal()
+                        or not fields["at_ns"].isdecimal()
+                    ):
+                        raise ValueError
+                    source.setdefault(fields["checkpoint"], []).append(
+                        (fields["phase"], int(fields["at_ns"]))
+                    )
+                    continue
                 times = {
                     k: int(fields[k])
                     for k in ("total_ns", "publish_ns", "file_ns", "status_ns")
@@ -151,6 +267,9 @@ def checkpoint_profile(lines):
             )
             overlapping += 10 * covered > 9 * duration
     return {
+        "posting": dict(posting, row_ingest_wal_bytes=summary(prefixes)),
+        "replacement_replay": replay,
+        "source": source_checkpoint_profile(source),
         "incomplete": incomplete,
         "admissions": len(waits),
         "wait_ms": summary(waits),
@@ -448,17 +567,24 @@ class Server:
         if wait_for_catalog:
             self.wait(lambda: self.request() is not None, "server startup")
 
-    def stop(self):
+    def stop(self, *, crash=False):
         if self.process is None:
+            if crash:
+                raise RuntimeError("no synthetic server to interrupt")
             return
         started = time.monotonic()
         event = {"pid": self.process.pid, "running": self.process.poll() is None}
         self.shutdown_events.append(event)
         if event["running"]:
-            self.process.terminate()
+            if crash:
+                event["injected"] = "SIGKILL"
+                self.process.kill()
+                signaled = time.monotonic()
+            else:
+                self.process.terminate()
         try:
             code = self.process.wait(timeout=self.args.timeout)
-            if not event["running"] or code:
+            if not event["running"] or code != (-signal.SIGKILL if crash else 0):
                 raise RuntimeError(
                     f"server exited unexpectedly at shutdown (code {code})"
                 )
@@ -472,6 +598,8 @@ class Server:
             )
             self.thread.join()
             self.process = None
+        if crash:
+            return signaled
 
     def wait(self, check, label):
         deadline = time.monotonic() + self.args.timeout
@@ -554,7 +682,7 @@ def verify_replacement(server, seed, last, baseline, rows, receipt):
             raise TimeoutError("replacement did not converge under reads")
         return left
 
-    def lookup(row, scoped):
+    def lookup(row, scoped, *, targeted=False):
         body = {"embeddings": row["_embeddings"], "indexes": ["build_vec"], "limit": 1}
         if scoped:
             body["filter_query"] = {"ids": [row["label"]]}
@@ -563,7 +691,11 @@ def verify_replacement(server, seed, last, baseline, rows, receipt):
         reply = server.request("/build_vec/query", encoded(body), timeout=remaining())
         hits = reply.get("responses", [reply])[0]["hits"]["hits"]
         if not hits or hits[0]["_id"] != row["label"]:
-            stage = "continuing_reader" if scoped else "last_ack"
+            stage = (
+                "last_ack_targeted"
+                if targeted
+                else ("continuing_reader" if scoped else "last_ack")
+            )
             receipt[stage + "_failure"] = dict(
                 hits=len(hits), wrong_top=bool(hits), seconds=time.monotonic() - start
             )
@@ -625,16 +757,34 @@ def verify_replacement(server, seed, last, baseline, rows, receipt):
                 )["status"]
                 applied = status["dense_replay_applied_sequence"]
                 target = status["dense_replay_target_sequence"]
+                frontier = status.get("dense_posting_frontier")
+                if frontier is not None:
+                    # These values come from one native generation. Do not
+                    # compare its clock with a separately sampled status.
+                    durable, logical = frontier["durable"], frontier["applied"]
+                    if not 0 <= logical <= durable or any(
+                        value is not None and not 0 <= value <= logical
+                        for value in (
+                            frontier.get("searchable"),
+                            frontier.get("consolidated"),
+                        )
+                    ):
+                        raise ValueError("inconsistent native posting frontier")
                 receipt["samples"].append(
                     dict(
                         seconds=time.monotonic() - start,
                         applied=applied,
                         target=target,
                         rows=status["total_indexed"],
+                        posting_frontier=frontier,
                     )
                 )
                 if applied >= target > baseline and status["total_indexed"] == rows:
+                    # Exercise broad routing first so the targeted lookup
+                    # cannot warm the last payload or hide a routing miss.
                     lookup(last, False)
+                    lookup(last, True, targeted=True)
+                    receipt["last_ack_targeted"] = True
                     if server.process.pid != pid or server.process.poll() is not None:
                         raise RuntimeError("replacement process changed")
                     remaining()
@@ -898,7 +1048,34 @@ def copy_preload(source, dest, contract):
     return observed
 
 
+def verify_rows(server, build, serve, args, receipt):
+    with (args.output / "restart-progress.jsonl").open("w", buffering=1) as progress:
+        for name, paths, count in (
+            ("build_vec", build, args.rows + args.preload),
+            ("serve_vec", serve, args.preload),
+        ):
+            server.ready(name, count)
+            for path in paths:
+                for key, row in json.loads(path.read_bytes())["inserts"].items():
+                    actual = server.request(
+                        f"/{name}/documents/{key}?fields=label,_embeddings"
+                    )
+                    if (
+                        actual.get("label") != key
+                        or actual.get("_embeddings", {}).get(name)
+                        != row["_embeddings"][name]
+                    ):
+                        raise RuntimeError(f"restart vector or label mismatch at {key}")
+                    receipt["verified_rows"] += 1
+                if receipt["verified_rows"] % 4096 == 0:
+                    print(
+                        json.dumps({"verified_rows": receipt["verified_rows"]}),
+                        file=progress,
+                    )
+
+
 def run(args):
+    crash = getattr(args, "crash_after_ack", False)
     root = args.output
     root.mkdir(parents=True, exist_ok=False)
     if args.preload % args.batch or args.rows % args.batch:
@@ -987,6 +1164,7 @@ def run(args):
             "HYBRID_SNAPSHOT",
             "CONSERVATIVE_EXACT",
             "DEFER_AGE_REPACK",
+            "BATCH_ROW_REPACK",
             "DENSE_APPLY_BUDGET",
             "DEFER_SOURCE_CAPTURE",
         )
@@ -1087,7 +1265,7 @@ def run(args):
                     (root / "writes.jsonl").open("w", buffering=1) as events,
                 ):
                     for i, path in enumerate(build[len(serve) :]):
-                        if i == args.read_start_after_batches:
+                        if not crash and i == args.read_start_after_batches:
                             read_start = time.monotonic()
                             receipt["read_start_elapsed_s"] = read_start - start
                             reader = scheduler.submit(
@@ -1109,14 +1287,22 @@ def run(args):
                         )
                         sent = time.monotonic()
 
-                        def record(event, **extra):
+                        def record(event, *, observed=None, **extra):
                             print(
                                 json.dumps(
                                     dict(
                                         batch=token,
                                         first_key=key,
                                         event=event,
-                                        elapsed_ms=(time.monotonic() - sent) * 1000,
+                                        elapsed_ms=(
+                                            (
+                                                time.monotonic()
+                                                if observed is None
+                                                else observed
+                                            )
+                                            - sent
+                                        )
+                                        * 1000,
                                         **extra,
                                     )
                                 ),
@@ -1154,8 +1340,16 @@ def run(args):
                                 }
                             record("error", error=str(exc))
                             raise
-                        latencies.append((time.monotonic() - sent) * 1000)
-                        record("ack")
+                        acknowledged = time.monotonic()
+                        if crash and i + 1 == args.rows // args.batch:
+                            # No status request, drain or orderly shutdown may
+                            # advance the replay boundary before this signal.
+                            signaled = server.stop(crash=True)
+                            receipt["crash_after_ack_ms"] = (
+                                signaled - acknowledged
+                            ) * 1000
+                        latencies.append((acknowledged - sent) * 1000)
+                        record("ack", observed=acknowledged)
                         if latencies[-1] >= receipt.get("worst_write", {}).get(
                             "latency_ms", -1
                         ):
@@ -1170,6 +1364,33 @@ def run(args):
                                     ),
                                 }
                 last_ack = time.monotonic()
+                if crash:
+                    server.start(wait_for_catalog=False)
+                    receipt["restart_probes"] = {}
+                    last = next(
+                        reversed(json.loads(build[-1].read_bytes())["inserts"].values())
+                    )
+                    probe_restart(
+                        server, last["label"], queries[0], receipt["restart_probes"]
+                    )
+                    seed = next(
+                        iter(json.loads(build[0].read_bytes())["inserts"].values())
+                    )
+                    receipt["post_crash_replacement"] = {}
+                    verify_replacement(
+                        server,
+                        seed,
+                        last,
+                        initial["dense_replay_applied_sequence"],
+                        args.preload + args.rows,
+                        receipt["post_crash_replacement"],
+                    )
+                    verify_rows(server, build, serve, args, receipt)
+                    server.stop()
+                    # This is a durability test only. Never certify the
+                    # sustained-serving gate with a restarted process.
+                    receipt["crash_recovery_verified"] = True
+                    return
                 if getattr(args, "stop_after_ack", False):
                     # Drain scheduled HTTP traffic, then stop during replay.
                     # A timing diagnostic can never certify convergence.
@@ -1245,23 +1466,7 @@ def run(args):
         probe_restart(
             server, next(reversed(last_batch)), queries[0], receipt["restart_probes"]
         )
-        for name, paths, count in (
-            ("build_vec", build, args.rows + args.preload),
-            ("serve_vec", serve, args.preload),
-        ):
-            server.ready(name, count)
-            for path in paths:
-                for key, row in json.loads(path.read_bytes())["inserts"].items():
-                    actual = server.request(
-                        f"/{name}/documents/{key}?fields=label,_embeddings"
-                    )
-                    if (
-                        actual.get("label") != key
-                        or actual.get("_embeddings", {}).get(name)
-                        != row["_embeddings"][name]
-                    ):
-                        raise RuntimeError(f"restart vector or label mismatch at {key}")
-                    receipt["verified_rows"] += 1
+        verify_rows(server, build, serve, args, receipt)
         if not (
             receipt["nonroot_splits"]
             or (
@@ -1423,6 +1628,11 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--stop-after-ack", action="store_true")
+    origin.add_argument(
+        "--crash-after-ack",
+        action="store_true",
+        help="SIGKILL this synthetic child immediately after the last acknowledgement and verify recovery",
+    )
     parser.add_argument("--profile-reads", action="store_true")
     parser.add_argument("--read-burst", type=int, choices=(1, 8), default=1)
     parser.add_argument("--read-start-after-batches", type=int, default=0)
@@ -1433,6 +1643,8 @@ if __name__ == "__main__":
         limit = getattr(args, metric + "_ms")
         if limit is not None and not (math.isfinite(limit) and limit > 0):
             parser.error("latency budgets must be finite positive milliseconds")
+    if args.crash_after_ack and (args.verify_replacement or args.stop_after_ack):
+        parser.error("crash recovery requires a separate trial")
     if args.stop_after_ack and (args.verify_replacement or args.prepare_only):
         parser.error("shutdown diagnosis requires a separate write trial")
     if min(args.rows, args.preload, args.batch, args.dims, args.timeout) < 1:

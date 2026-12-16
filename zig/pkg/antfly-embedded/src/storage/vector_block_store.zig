@@ -5142,6 +5142,8 @@ fn runPositionalReadBatchProfiled(
         next: std.atomic.Value(usize) = .init(0),
         manager: ?*resource_manager_mod.ResourceManager,
         class: IoBudget.Class,
+        control: IoBudget.Request,
+        helper_canceled: std.atomic.Value(bool) = .init(false),
         wait_io: std.Io,
         profiled: bool,
         cold_mapped: bool,
@@ -5155,14 +5157,19 @@ fn runPositionalReadBatchProfiled(
             defer if (work.profiled) {
                 _ = work.worker_wall_ns.fetchAdd(time.monotonicNs() - start, .monotonic);
             };
-            try work.drain();
+            // Group workers may finish with error.Canceled independently
+            // of their parent. A claimed slot is not proof of a completed read.
+            work.drain() catch {
+                work.helper_canceled.store(true, .release);
+                return error.Canceled;
+            };
         }
 
         fn drain(work: *@This()) std.Io.Cancelable!void {
             while (true) {
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
-                var permit = try IoBudget.acquireFor(work.manager, work.class, work.wait_io);
+                var permit = try IoBudget.acquireControlled(work.manager, work.class, work.wait_io, work.control);
                 defer permit.release();
                 if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
                     // Only hint after real reads crossed the adaptive latency
@@ -5174,7 +5181,7 @@ fn runPositionalReadBatchProfiled(
             }
         }
     };
-    var work: Work = .{ .class = io_class, .wait_io = io, .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
+    var work: Work = .{ .control = IoBudget.request, .class = io_class, .wait_io = io, .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
     var group = std.Io.Group.init;
     // Drain all tasks even if the caller is cancelled while doing its share:
     // request buffers and the stack-owned queue must never escape this call.
@@ -5200,6 +5207,7 @@ fn runPositionalReadBatchProfiled(
     const join_start = if (stats != null) time.monotonicNs() else 0;
     if (stats) |p| p.caller_ns += join_start - caller_start;
     try group.await(io);
+    if (work.helper_canceled.load(.acquire)) return error.Canceled;
     if (stats) |p| {
         p.join_ns += time.monotonicNs() - join_start;
         p.worker_wall_ns += work.worker_wall_ns.load(.monotonic);
@@ -5284,6 +5292,44 @@ test "storage.vector_block_store read dispatch profiling preserves request owner
         if (manager.dense_read_single_helper) try std.testing.expect(stats.helpers <= 1);
         try std.testing.expectEqual(@as(u32, 0), manager.denseReadTaskStats().active);
     }
+}
+
+test "storage.vector_block_store bounded read workers process every request once or propagate helper-only cancellation" {
+    var runtime = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer runtime.deinit();
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_read_extra_task_limit = 1 });
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    manager.dense_read_inline = false;
+    manager.dense_read_adaptive = false;
+    const Context = struct {
+        owner: std.Thread.Id,
+        canceled: std.atomic.Value(bool) = .init(false),
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.owner == std.Thread.getCurrentId()) return false;
+            self.canceled.store(true, .release);
+            return true;
+        }
+        fn run(self: *@This(), value: *u8) std.Io.Cancelable!void {
+            const time = @import("antfly_platform").time;
+            const start = time.monotonicNs();
+            while (!self.canceled.load(.acquire)) {
+                if (time.monotonicNs() -| start > std.time.ns_per_s * 3) return error.Canceled;
+                time.yieldBriefly();
+            }
+            value.* = 1;
+        }
+    };
+    var ctx = Context{ .owner = std.Thread.getCurrentId() };
+    const Budget = resource_manager_mod.StorageIo;
+    const old = Budget.request;
+    defer Budget.request = old;
+    Budget.request = .{ .cancel = .{ .ptr = &ctx, .is_cancelled = Context.stop } };
+    var values: [32]u8 = @splat(0);
+    try std.testing.expectError(error.Canceled, runPositionalReadBatch(u8, &ctx, runtime.io(), &values, Context.run, &manager));
+    try std.testing.expect(ctx.canceled.load(.acquire));
+    try std.testing.expectEqual(0, manager.denseReadTaskStats().active);
 }
 
 test "storage.vector_block_store bounded read workers process every request once with unavailable lanes" {
