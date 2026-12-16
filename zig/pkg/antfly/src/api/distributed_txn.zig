@@ -2558,7 +2558,10 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
     var budget = catalog.budget(null);
     budget.cancellation = cancellation;
     const producer = try contract.transactionProducer(tables);
-    for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
+    for (tables) |table| {
+        if (table.source_admission != null) return error.UnsupportedOperation;
+        if (table.graph_preparation != null and table.trigger_receipts.len == 0) return error.SqlTriggerContextRequired;
+    }
     var reserved_tables = std.StringHashMapUnmanaged(void).empty;
     defer reserved_tables.deinit(alloc);
     var participants = std.ArrayListUnmanaged(ParticipantTxn).empty;
@@ -2664,7 +2667,6 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             try budget.checkpointIndex(item_index);
             const group_id = routing.resolveGroupForKey(transform.key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            if (table.graph_preparation != null) participant.graph_preparation = table.graph_preparation;
             try participant.transforms.append(alloc, transform);
         }
         for (table.graph_writes, 0..) |write, item_index| {
@@ -2672,7 +2674,6 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             const key = if (write.owner_document.len != 0) write.owner_document else if (write.owner.len != 0) write.owner else write.source;
             const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            participant.graph_preparation = table.graph_preparation;
             try participant.graph_writes.append(alloc, write);
         }
         for (table.graph_deletes, 0..) |delete, item_index| {
@@ -2680,7 +2681,6 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             const key = if (delete.owner_document.len != 0) delete.owner_document else if (delete.owner.len != 0) delete.owner else delete.source;
             const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            participant.graph_preparation = table.graph_preparation;
             try participant.graph_deletes.append(alloc, delete);
         }
         for (table.integrity, 0..) |operation, item_index| {
@@ -2801,7 +2801,6 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         for (groups.values()) |index| {
             const participant = &participants.items[index];
             if (participant.topology_epoch != topology_epoch) return error.TopologyChanged;
-            participant.graph_preparation = table.graph_preparation;
             if (participant.row_policy_principal_proof.len != 0 and
                 (!std.mem.eql(u8, participant.row_policy_principal_proof, table.row_policy_principal_proof) or
                     !std.mem.eql(u8, participant.row_policy_database, table.row_policy_database) or
@@ -2873,6 +2872,11 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                         // prepared receipt set to this exact owner range.
                         minter.receipts_digest = try @import("antfly_local_sources").sql_catalog.trigger_handoff.receiptsDigest(alloc, participant.trigger_receipts);
                         participant.route_fence.?.admission_trigger_minter = minter;
+                        participant.graph_preparation = table.graph_preparation;
+                    } else if (table.graph_preparation != null and
+                        (participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0))
+                    {
+                        return error.SqlTriggerContextRequired;
                     }
                 }
             }
@@ -4691,12 +4695,13 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     if (req.req.completion_ordinary_producer and req.req.completion_legacy_producer) return error.InvalidTxnRequest;
     const producer: TransactionProducer = if (req.req.completion_ordinary_producer) .ordinary else if (req.req.completion_legacy_producer) .legacy_cdc else .unlabelled;
     if (producer != .unlabelled and (req.req.external_decision_owner != null or req.req.publication_capture != null or
-        req.req.document_revision_handoff != null or req.req.trigger_receipts.len != 0)) return error.InvalidTxnRequest;
+        req.req.document_revision_handoff != null)) return error.InvalidTxnRequest;
     if (req.req.publication_capture != null) {
         try requirePublicationPrepare(alloc, req);
         return encodeWrappedNativePrepare(alloc, req, "publication-prepare-v1");
     }
     if (req.req.document_revision_handoff != null) return encodeDocumentRevisionPrepare(alloc, req);
+    // The signed native payload carries its own validated producer marker.
     if (req.req.trigger_receipts.len != 0) return encodeTriggerPrepare(alloc, req);
     if (req.req.graph_preparation != null) return error.InvalidTxnRequest;
     try validateRestorePlan(req.req.restore_staging_scope, req.req.restore_staging_plan_id);
@@ -11032,7 +11037,7 @@ test "SQL relation lifetime lock refresh preserves exact row trigger authority a
     try std.testing.expectError(error.SqlTriggerContextRequired, preparation.attachLocks(a, spec, admission));
 }
 
-test "SQL relation lifetime local participant seals trigger effects before actual native prepare encoding" {
+test "distributed txn SQL relation lifetime local participant seals trigger effects before actual native prepare encoding" {
     var region = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer region.deinit();
     const a = region.allocator();
@@ -11075,6 +11080,18 @@ test "SQL relation lifetime local participant seals trigger effects before actua
     missing.route_fence.?.admission_trigger_minter = null;
     try std.testing.expectError(error.SqlTriggerContextRequired, worker.worker().prepareGroup(a, 11, "docs", missing));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+
+    var ordinary = request;
+    ordinary.req.completion_ordinary_producer = true;
+    const sealed = try sealTriggerPrepare(a, 11, ordinary);
+    defer sealed.deinit(a);
+    const bytes = try encodeTxnPrepareRequest(a, sealed.request);
+    defer a.free(bytes);
+    var received = try parseTxnPrepareRequest(a, bytes);
+    defer freeTxnPrepareRequest(a, &received);
+    try std.testing.expect(received.req.completion_ordinary_producer);
+    try std.testing.expect(!received.req.completion_legacy_producer);
+    try local.sql_catalog.trigger_native_admission.verify(a, fixture.view, received.req.asBatch(received.txn_id, received.topology_epoch), "actual-local-user-key", "local-issuer", @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), false);
 }
 
 test "distributed txn prepare retains signed graph mutations and normalized rows" {

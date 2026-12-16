@@ -17508,7 +17508,7 @@ pub const ApiHttpServer = struct {
         if (self.sharedApiIo()) |io| preparation_request.fanout_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io);
         const raw_api = @import("sql/triggers/raw.zig");
         const protocol = @import("../metadata/topology_protocol.zig");
-        var raw = raw_api.Owner.create(self, alloc, preparation_request, tables, protocol.current_version >= protocol.sql_table_triggers_version) catch |err| return raw_api.captureFailure(.method_create, err);
+        var raw = raw_api.Owner.create(self, alloc, preparation_request, tables, protocol.current_version >= protocol.sql_table_triggers_version) catch |err| return precommitIntegrityPreparationError(raw_api.captureFailure(.method_create, err));
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;

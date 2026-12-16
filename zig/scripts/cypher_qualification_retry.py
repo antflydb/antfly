@@ -101,6 +101,13 @@ def retry_allowed(status, content, *, path, body=None, read_only=False):
         return False
     if status == 503 and failure.get("write_outcome") == "not_started":
         return True
+    if (
+        status == 503
+        and path.endswith("/batch")
+        and failure.get("code") == "transaction_precommit_read_unavailable"
+        and failure.get("retryable") is True
+    ):
+        return True
     sql_path = path == "/sql" or (
         path.startswith("/sql/prepared/") and path.endswith("/execute")
     )

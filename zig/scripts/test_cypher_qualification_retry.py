@@ -201,6 +201,25 @@ class QualificationRetryTests(unittest.TestCase):
             )
         )
 
+    def test_batch_retry_requires_a_definite_precommit_read_rejection(self):
+        payload = {"code": "transaction_precommit_read_unavailable", "retryable": True}
+        self.assertTrue(
+            retry_allowed(503, json.dumps(payload), path="/tables/docs/batch")
+        )
+        self.assertFalse(
+            retry_allowed(503, "write unavailable", path="/tables/docs/batch")
+        )
+        self.assertFalse(
+            retry_allowed(
+                503,
+                json.dumps({**payload, "retryable": False}),
+                path="/tables/docs/batch",
+            )
+        )
+        self.assertFalse(
+            retry_allowed(503, json.dumps(payload), path="/graphs/g/query")
+        )
+
     def test_only_opted_in_idle_sql_reads_restart(self):
         for status, code in ((503, "53300"), (409, "40001")):
             payload = {"code": code, "retryable": True, "transaction_status": "idle"}
