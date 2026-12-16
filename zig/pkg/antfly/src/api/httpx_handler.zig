@@ -1552,7 +1552,8 @@ pub const AntflyApiHandler = struct {
         const wire = @import("logical_replication_capture_worker.zig");
         const path = ctx.request.uri.path;
         const snapshot_route = @import("../metadata/replication_initialization_attestation.zig").route;
-        if (!std.mem.eql(u8, path, snapshot_route) and
+        const credential_route = @import("replication_subscription_capture.zig").Credential.route;
+        if (!std.mem.eql(u8, path, snapshot_route) and !std.mem.eql(u8, path, credential_route) and
             (!std.mem.startsWith(u8, path, routes.internal_groups_prefix) or
                 !(std.mem.endsWith(u8, path, wire.suffix) or std.mem.endsWith(u8, path, @import("replication_source_apply_attestation.zig").route_suffix)))) return;
         const raw = ctx.header(wire.budget_header) orelse {
@@ -2121,6 +2122,8 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").collection_suffix, httpx.Handler.bind(self, internalGroupPublicationCollection));
         try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").outbox_page_suffix, httpx.Handler.bind(self, internalGroupPublicationOutboxPage));
         try server.post(@import("../metadata/replication_initialization_attestation.zig").route, httpx.Handler.bind(self, internalReplicationSnapshotAttestation));
+        const credential = @import("replication_subscription_capture.zig").Credential;
+        try server.post(credential.route, httpx.Handler.bind(self, internalSubscriptionCredential));
         try server.post(table_prefix ++ @import("replication_source_apply_attestation.zig").route_suffix, httpx.Handler.bind(self, internalGroupReplicationReceipt));
         try server.postResponseStreaming(table_prefix ++ routes.documents_suffix, httpx.Handler.bind(self, internalGroupScan));
         try server.post(table_prefix ++ "/retained-read", httpx.Handler.bind(self, internalRetainedRead));
@@ -3455,6 +3458,26 @@ pub const AntflyApiHandler = struct {
             },
             .failure => |failure| return textResponse(ctx, failure.status, failure.message),
         }
+    }
+
+    fn internalSubscriptionCredential(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer service.deinit(self.api_server.alloc);
+        if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid credential check deadline");
+        const wire = @import("replication_subscription_capture.zig").Credential;
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "credential check required");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "credential check too large");
+        const parsed = std.json.parseFromSlice(wire.Check, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid credential check");
+        defer parsed.deinit();
+        const allowed = self.api_server.checkLocalSubscriptionCredential(parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+            error.Forbidden => textResponse(ctx, 403, "credential authority refused"),
+            error.Canceled => textResponse(ctx, 408, "credential check canceled"),
+            error.DeadlineExceeded => textResponse(ctx, 504, "credential check deadline exceeded"),
+            else => textResponse(ctx, 503, "credential authority unavailable"),
+        };
+        return ctx.json(allowed);
     }
 
     fn internalReplicationSnapshotAttestation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

@@ -65856,6 +65856,9 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         }
         if (std.mem.startsWith(u8, row.key, subscription_prefix) or std.mem.startsWith(u8, row.key, publication_prefix))
             required_version = @max(required_version, topology_protocol.sql_replication_catalog_version);
+        if (std.mem.startsWith(u8, row.key, subscription_prefix) and
+            try @import("../schema_reader_wire.zig").requiresSubscriptionCredentialIssuerState(alloc, row.value))
+            required_version = @max(required_version, topology_protocol.subscription_credential_issuer_version);
         if (try policyInstallAddress(row.key)) |address| {
             if (address.group != group_id) return error.InvalidMetadataSnapshot;
             if (sql_policies.requiresSchemaPairDecoder(row.value)) required_version = @max(required_version, topology_protocol.coupled_schema_policy_version);

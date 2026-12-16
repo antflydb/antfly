@@ -1975,9 +1975,26 @@ def test_distributed_connected_subscription_resumes_after_cold_majorities(
     pg_cdc_source,
     three_by_three_backup_cluster,
 ):
+    _exercise_connected_subscription(three_by_three_backup_cluster, pg_cdc_source)
+
+
+@_replication_backends(auth_enabled=True, shared_document_artifacts=True)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.postgres_integration
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_PG_PASSWORD_AUTH") != "1",
+    reason="requires a PostgreSQL test DSN with password authentication",
+)
+def test_distributed_connected_subscription_recovers_with_credential_issuer(
+    pg_cdc_source,
+    three_by_three_backup_cluster,
+):
+    _exercise_connected_subscription(three_by_three_backup_cluster, pg_cdc_source)
+
+
+def _exercise_connected_subscription(cluster, pg_cdc_source):
     from test_cdc import _pg_dsn, _psql_scalar_best_effort, _run_psql
 
-    cluster = three_by_three_backup_cluster
     cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     table = pg_cdc_source["table_name"]
@@ -1987,6 +2004,8 @@ def test_distributed_connected_subscription_resumes_after_cold_majorities(
     _run_psql(f"CREATE PUBLICATION {publication} FOR TABLE {table}")
 
     with requests.Session() as session:
+        if cluster.auth_enabled:
+            session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
         def ddl(origin, statement, *, diagnostic_label=None):
             result = _execute_distributed_sql(
@@ -1998,25 +2017,30 @@ def test_distributed_connected_subscription_resumes_after_cold_majorities(
                 )
 
         ddl(writer, f"CREATE TABLE {table} (id TEXT PRIMARY KEY, name TEXT, tier TEXT)")
+        subscription_options = (
+            "" if cluster.auth_enabled else " WITH (password_required = false)"
+        )
         ddl(
             writer,
             f"CREATE SUBSCRIPTION {subscription} CONNECTION '{connection}' "
-            f"PUBLICATION {publication} WITH (password_required = false)",
+            f"PUBLICATION {publication}{subscription_options}",
             diagnostic_label=f"CREATE SUBSCRIPTION {subscription}",
         )
 
-        def expect_rows(origin, expected):
-            def matches():
-                result = _execute_distributed_sql(
-                    cluster,
-                    session,
-                    origin,
-                    f"SELECT name FROM {table} ORDER BY id",
-                    restart_read_snapshot=True,
-                )
-                return result["rows"] == expected
+        def rows_match(origin, expected):
+            result = _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                f"SELECT name FROM {table} ORDER BY id",
+                restart_read_snapshot=True,
+            )
+            return result["rows"] == expected
 
-            assert wait_until(matches, timeout_s=60), cluster.debug_logs()
+        def expect_rows(origin, expected):
+            assert wait_until(lambda: rows_match(origin, expected), timeout_s=60), (
+                cluster.debug_logs()
+            )
 
         expect_rows(writer, [["Alice"]])
         _run_psql(
@@ -2029,8 +2053,16 @@ def test_distributed_connected_subscription_resumes_after_cold_majorities(
         cluster.restart_cold_majority(metadata=False, voters=(1, 2))
         survivor = cluster.data_api_urls[1]
         _run_psql(f"DELETE FROM {table} WHERE id = 'user-2'")
+        if cluster.auth_enabled:
+            expect_rows(survivor, [["streamed"], ["second"]])
+            assert not wait_until(
+                lambda: rows_match(survivor, [["streamed"]]), timeout_s=5
+            ), "subscription applied WAL without its credential issuer"
+            cluster.restart_crashed_node(metadata=False, index=0)
+
         expect_rows(survivor, [["streamed"]])
-        ddl(survivor, f"DROP SUBSCRIPTION {subscription}")
+        drop_origin = writer if cluster.auth_enabled else survivor
+        ddl(drop_origin, f"DROP SUBSCRIPTION {subscription}")
         assert wait_until(
             lambda: (
                 _psql_scalar_best_effort(

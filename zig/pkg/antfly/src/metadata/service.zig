@@ -5055,6 +5055,7 @@ pub fn sqlReplicationCatalogDecoder(markers: @import("schema_reader_wire.zig").C
     if (markers.contains(.quepaxa_prefix) and (markers.contains(.sql_publication_collection_ack) or markers.contains(.sql_publication_advance)))
         return metadata_topology_protocol.quepaxa_logical_publication_version;
     if (markers.contains(.sql_subscription_ddl)) {
+        if (markers.contains(.subscription_credential_issuer)) return metadata_topology_protocol.subscription_credential_issuer_version;
         return if (markers.contains(.subscription_apply)) metadata_topology_protocol.sql_subscription_apply_version else metadata_topology_protocol.sql_replication_catalog_version;
     }
     if (markers.contains(.sql_publication_slot_control)) {

@@ -95,6 +95,7 @@ pub const SubscriptionChangeIntent = struct {
         if (mutation.source_json.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
         const intent = try std.json.parseFromSliceLeaky(SubscriptionChangeIntent, a, mutation.source_json, .{});
         try intent.actor.validate();
+        if (intent.actor.credential_issuer_node != null) return error.InvalidCatalogMutation;
         switch (mutation.action) {
             .alter => if (intent.enabled == null or intent.if_exists) return error.InvalidCatalogMutation,
             .drop => if (intent.enabled != null) return error.InvalidCatalogMutation,
@@ -104,10 +105,27 @@ pub const SubscriptionChangeIntent = struct {
     }
 };
 
-pub fn subscriptionRequiresApply(a: A, mutation: domain.Mutation) !bool {
-    if (mutation.action == .create) return (try SubscriptionCreateIntent.decode(a, mutation)).options.connect;
+pub const SubscriptionFeatures = struct {
+    apply: ?bool = null,
+    credential_issuer: ?bool = null,
+
+    pub fn decoderVersion(self: SubscriptionFeatures) u16 {
+        const protocol = @import("../../metadata/topology_protocol.zig");
+        if (self.credential_issuer orelse false) return protocol.subscription_credential_issuer_version;
+        return if (self.apply orelse false) protocol.sql_subscription_apply_version else protocol.sql_replication_catalog_version;
+    }
+};
+
+pub fn subscriptionFeatures(a: A, mutation: domain.Mutation) !SubscriptionFeatures {
+    if (mutation.action == .create) {
+        const intent = try SubscriptionCreateIntent.decode(a, mutation);
+        return .{
+            .apply = if (intent.options.connect) true else null,
+            .credential_issuer = if (intent.execution_actor.credential_issuer_node != null) true else null,
+        };
+    }
     _ = try SubscriptionChangeIntent.decode(a, mutation);
-    return true;
+    return .{ .apply = true };
 }
 
 pub const Request = struct {

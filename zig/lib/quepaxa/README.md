@@ -250,9 +250,11 @@ The matched public SQL suite exercises empty and table-backed publications,
 relation writes, and catalog receipts across a cold restart. The connected
 subscription case uses a PostgreSQL publisher to check initial copy,
 streamed writes, recovery after cold metadata and data majorities, and
-upstream slot cleanup. The subscription case runs with Antfly authentication
-disabled. Authenticated recovery still depends on the original managed
-credential being available to the catalog worker.
+upstream slot cleanup. With Antfly authentication enabled, the recovered worker
+checks the retained credential against its original issuer's live user store.
+New upstream work pauses while that issuer is unavailable. Run the authenticated
+case with `ANTFLY_E2E_PG_PASSWORD_AUTH=1` and a PostgreSQL test DSN that uses
+password authentication.
 [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py)
 
 When the compacted cut contains a decision for a slot, the voter drops bytes

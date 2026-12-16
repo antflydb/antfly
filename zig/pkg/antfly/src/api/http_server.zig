@@ -6571,6 +6571,37 @@ pub const ApiHttpServer = struct {
         return error.GroupLeaderUnavailable;
     }
 
+    const SubscriptionCredential = @import("replication_subscription_capture.zig").Credential;
+
+    pub fn checkLocalSubscriptionCredential(self: *ApiHttpServer, request: SubscriptionCredential.Check, context: api_operation.RequestContext) !bool {
+        try context.ensureActive();
+        if (request.issuer_node == 0 or request.issuer_node != self.localSessionNodeId()) return error.Forbidden;
+        const manager = self.cfg.user_manager orelse return error.Forbidden;
+        return manager.sqlRetainedCredentialPermits(request.instance, request.credential, request.resource, request.privileges);
+    }
+
+    pub fn verifySubscriptionCredential(self: *ApiHttpServer, request: SubscriptionCredential.Check, input: api_operation.RequestContext) !void {
+        if (!input.setting_admin) return error.Forbidden;
+        const context = try input.platformDeadline();
+        if (request.issuer_node == self.localSessionNodeId()) {
+            if (!try self.checkLocalSubscriptionCredential(request, context)) return error.Forbidden;
+            return;
+        }
+
+        const endpoint = (try self.resolveSqlPeerEndpoint(request.issuer_node, context)) orelse return error.GroupLeaderUnavailable;
+        defer self.alloc.free(endpoint);
+
+        var client = @import("http_client.zig").ApiHttpClient.init(self.alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
+        const bound = PublicationCaptureWorker.max_budget_ms;
+        const timeout = @min(bound, (try context.remainingTimeoutMs()) orelse bound);
+        if (timeout == 0) return error.DeadlineExceeded;
+        var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+        const allowed = try client.fetchInternalControlReceipt(bool, endpoint, SubscriptionCredential.route, SubscriptionCredential.max_request_bytes, request, timeout, &cancellation);
+        try context.ensureActive();
+        if (!allowed) return error.Forbidden;
+    }
+
     fn permitPublicationCoordinator(self: *const ApiHttpServer) bool {
         if (!self.mutationBackgroundExecutionPermitted() or self.sql_command_upkeep_closing.load(.acquire)) return false;
         if (self.cfg.deployment_mode == .standalone) return self.cfg.publication_capture_driver != null;

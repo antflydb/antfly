@@ -217,8 +217,8 @@ pub fn prepareSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (request.request.mutation.kind == .subscription) {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const requires_apply = try @import("replication/logical_replication.zig").subscriptionRequiresApply(scratch.allocator(), request.request.mutation);
-        const version = if (requires_apply) protocol.sql_subscription_apply_version else protocol.sql_replication_catalog_version;
+        const features = try @import("replication/logical_replication.zig").subscriptionFeatures(scratch.allocator(), request.request.mutation);
+        const version = features.decoderVersion();
         try @import("../metadata/service.zig").ensureSqlReplicationCatalogCapabilityWithContext(svc, context, version);
         const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, version);
         try svc.ensureLinearizableReadWithContext(context);
@@ -249,8 +249,9 @@ pub fn mutateSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operati
     if (command.sql_subscription_ddl != null) {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const requires_apply = try @import("replication/logical_replication.zig").subscriptionRequiresApply(scratch.allocator(), command.mutation);
-        if (command.sql_subscription_ddl.?.subscription_apply != (if (requires_apply) @as(?bool, true) else null))
+        const features = try @import("replication/logical_replication.zig").subscriptionFeatures(scratch.allocator(), command.mutation);
+        const ddl = command.sql_subscription_ddl.?;
+        if (ddl.subscription_apply != features.apply or ddl.subscription_credential_issuer != features.credential_issuer)
             return error.InvalidCatalogMutation;
         try @import("../metadata/service.zig").ensureSqlReplicationCatalogCapabilityWithContext(svc, context, catalog.subscriptionDecoderVersion(command));
     }

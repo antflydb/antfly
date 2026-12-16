@@ -227,11 +227,11 @@ pub fn validate(command: Command) !void {
 }
 
 pub fn subscriptionDecoderVersion(command: Command) u16 {
-    const protocol = @import("../metadata/topology_protocol.zig");
-    return if (command.sql_subscription_ddl.?.subscription_apply orelse false)
-        protocol.sql_subscription_apply_version
-    else
-        protocol.sql_replication_catalog_version;
+    const features: @import("replication/logical_replication.zig").SubscriptionFeatures = .{
+        .apply = command.sql_subscription_ddl.?.subscription_apply,
+        .credential_issuer = command.sql_subscription_ddl.?.subscription_credential_issuer,
+    };
+    return features.decoderVersion();
 }
 pub fn publicationAdvanceCommand(request: @import("replication/installation.zig").Command) Command {
     return .{ .expected_revision = 0, .mutation = .{ .kind = .publication, .action = .alter, .name = "publication_capture" }, .sql_publication_advance = request };
@@ -282,12 +282,12 @@ pub fn prepareSubscriptionDdl(alloc: A, store: anytype, group: u64, preparation:
         return error.InvalidCatalogMutation;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const requires_apply = try @import("replication/logical_replication.zig").subscriptionRequiresApply(arena.allocator(), request.mutation);
+    const features = try @import("replication/logical_replication.zig").subscriptionFeatures(arena.allocator(), request.mutation);
     const cut = try store.systemCatalogAdmission(arena.allocator(), group, request.mutation);
     const command: Command = .{
         .expected_revision = cut.meta.revision,
         .mutation = request.mutation,
-        .sql_subscription_ddl = .{ .subscription_apply = if (requires_apply) true else null },
+        .sql_subscription_ddl = .{ .subscription_apply = features.apply, .subscription_credential_issuer = features.credential_issuer },
         .sql_catalog_admission = .{
             .request = .{ .nonce = preparation.nonce, .head = cut.meta.sequence_outcome_head orelse 0, .command_fence = preparation.command_fence },
             .incarnation = cut.incarnation,

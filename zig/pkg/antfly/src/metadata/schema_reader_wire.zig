@@ -199,6 +199,24 @@ pub fn requiresReplicatedSubscriptionDecoder(bytes: []const u8) bool {
         (requiresMarker(bytes, "replication_advance") or requiresMarker(bytes, "replication_ack_publish") or requiresMarker(bytes, "replication_checkpoint"));
 }
 
+pub fn requiresSubscriptionCredentialIssuerState(alloc: std.mem.Allocator, bytes: []const u8) !bool {
+    const SubscriptionRecord = struct { source_json: []const u8 = "null" };
+    const record = try std.json.parseFromSlice(SubscriptionRecord, alloc, bytes, .{ .ignore_unknown_fields = true });
+    defer record.deinit();
+    if (std.mem.eql(u8, record.value.source_json, "null")) return false;
+    return requiresMarker(record.value.source_json, "credential_issuer_node");
+}
+
+test "SQL logical replication native catalog checkpoint gates retained credential issuer" {
+    const a = std.testing.allocator;
+    try std.testing.expect(!try requiresSubscriptionCredentialIssuerState(a,
+        \\{"kind":"subscription","source_json":"{\"actor\":{\"credential\":\"session\"}}"}
+    ));
+    try std.testing.expect(try requiresSubscriptionCredentialIssuerState(a,
+        \\{"kind":"subscription","source_json":"{\"actor\":{\"credential\":\"session\",\"credential_issuer_node\":4}}"}
+    ));
+}
+
 pub fn requiresSqlSubscriptionApplyState(bytes: []const u8) bool {
     return requiresMarker(bytes, "replication_source") or requiresMarker(bytes, "provider_export") or requiresMarker(bytes, "provider_preflight_identity");
 }
@@ -235,6 +253,7 @@ pub const CatalogMarker = enum {
     quepaxa_prefix,
     sql_subscription_ddl,
     subscription_apply,
+    subscription_credential_issuer,
     sql_publication_slot_control,
     finish_subscription_disable,
     finish_subscription_drop,

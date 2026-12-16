@@ -522,6 +522,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.sql_publication_slot_control_version and
                     required_version != topology_protocol.sql_subscription_apply_version and
                     required_version != topology_protocol.replicated_subscription_version and
+                    required_version != topology_protocol.subscription_credential_issuer_version and
                     required_version != topology_protocol.sql_document_view_indexes_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and

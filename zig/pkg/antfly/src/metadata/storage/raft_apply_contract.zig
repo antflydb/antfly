@@ -294,11 +294,16 @@ pub const SystemCatalogCommand = struct {
     sql_catalog_admission: ?@import("../../system_catalog/catalog_mutations.zig").Admission = null,
     sql_subscription_ddl: ?struct {
         subscription_apply: ?bool = null,
+        subscription_credential_issuer: ?bool = null,
 
         pub fn jsonStringify(self: @This(), writer: anytype) !void {
-            if (self.subscription_apply) |connected|
-                return writer.write(.{ .subscription_apply = connected });
             try writer.beginObject();
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                if (@field(self, field)) |value| {
+                    try writer.objectField(field);
+                    try writer.write(value);
+                }
+            }
             try writer.endObject();
         }
     } = null,
