@@ -403,21 +403,40 @@ test "QuePaxa persists payload and initial consensus transition together" {
 }
 
 test "QuePaxa commits the predecessor decision and next vote in one transaction" {
+    try verifyGroupedPredecessorVote(false);
+    try verifyGroupedPredecessorVote(true);
+}
+
+fn voteContent(comptime Log: type, windowed: bool, nonce: u64, bytes: []const u8) Log.PeerProtocol.Content {
+    const request = if (windowed) Log.windowedRequest(0, nonce) else nonce;
+    return .{
+        .value = if (windowed) Log.windowedDigest(request, bytes) else Log.digest(request, bytes),
+        .request = request,
+        .bytes = bytes,
+    };
+}
+
+fn verifyGroupedPredecessorVote(windowed: bool) !void {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, WAL);
-    const config: Log.Config = .{ .node = 2, .group = 5, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    const config: Log.Config = .{
+        .node = 2,
+        .group = 5,
+        .epoch = 1,
+        .members = .{ 1, 2, 3 },
+        .ordered_membership = true,
+        .incarnation = if (windowed) @as([32]u8, @splat(23)) else null,
+    };
     const path = "/quepaxa/replicas/node-2/votes";
     const cmd = struct {
         fn request(index: u64, value: u256) Log.Request {
             return .{ .slot = .{ .group = 5, .configuration = 1, .index = index }, .step = 4, .proposal = .{ .priority = 1, .author = 0, .value = value } };
         }
-        fn content(id: u128, bytes: []const u8) Log.PeerProtocol.Content {
-            return .{ .value = Log.digest(id, bytes), .request = id, .bytes = bytes };
-        }
     };
-    const first = cmd.content(11, "insert");
-    const second = cmd.content(12, "update");
-    const third = cmd.content(13, "another update");
+    const first = voteContent(Log, windowed, 11, "insert");
+    const second = voteContent(Log, windowed, 12, "update");
+    const third = voteContent(Log, windowed, 13, "another update");
+    const fourth = voteContent(Log, windowed, 14, "delete");
 
     for ([_]bool{ false, true }) |no_sync| {
         var device = @import("wal").storage_sim.ModeledDevice.init(a);
@@ -463,13 +482,30 @@ test "QuePaxa commits the predecessor decision and next vote in one transaction"
         _ = try log.recordWithPredecessor(1, cmd.request(3, third.value), third, second.value);
         try std.testing.expectEqual(@as(u64, 2), log.committed);
         try std.testing.expectEqual(third.value, (try log.recordedValue(try log.slot(3))).?);
+
+        const separate_commits = wal.statsSnapshot().physical_commits;
+        try log.learnFrom(1, try log.slot(3), third.value);
+        _ = try log.recordWithContent(cmd.request(4, fourth.value), fourth);
+        try std.testing.expectEqual(separate_commits + 2, wal.statsSnapshot().physical_commits);
     }
 }
 
 test "QuePaxa full or torn WAL rejects a grouped vote and preserves the acknowledged prefix" {
+    try verifyGroupedVoteWithStorageFault(false);
+    try verifyGroupedVoteWithStorageFault(true);
+}
+
+fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, WAL);
-    const config: Log.Config = .{ .node = 2, .group = 5, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    const config: Log.Config = .{
+        .node = 2,
+        .group = 5,
+        .epoch = 1,
+        .members = .{ 1, 2, 3 },
+        .ordered_membership = true,
+        .incarnation = if (windowed) @as([32]u8, @splat(23)) else null,
+    };
     const path = "/quepaxa/replicas/node-2/full-wal";
     const Command = struct {
         fn vote(index: u64, content: Log.PeerProtocol.Content) Log.Request {
@@ -479,14 +515,10 @@ test "QuePaxa full or torn WAL rejects a grouped vote and preserves the acknowle
                 .proposal = .{ .priority = 1, .author = 0, .value = content.value },
             };
         }
-
-        fn payload(id: u128, bytes: []const u8) Log.PeerProtocol.Content {
-            return .{ .value = Log.digest(id, bytes), .request = id, .bytes = bytes };
-        }
     };
-    const first = Command.payload(1, "insert");
-    const second = Command.payload(2, "update");
-    const third = Command.payload(3, "delete");
+    const first = voteContent(Log, windowed, 1, "insert");
+    const second = voteContent(Log, windowed, 2, "update");
+    const third = voteContent(Log, windowed, 3, "delete");
     const second_vote = Command.vote(2, second);
     const third_vote = Command.vote(3, third);
 

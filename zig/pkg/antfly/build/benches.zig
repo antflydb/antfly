@@ -332,6 +332,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("bench/consensus/wal_recovery_test.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
