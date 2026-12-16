@@ -13616,6 +13616,21 @@ fn collectSearchQueryResolvedDocSetAlloc(
 /// A published statement can only claim predicates that are entirely
 /// resolved against its pinned index. Missing coverage must never broaden
 /// an inclusion or silently remove an exclusion.
+/// Resolve the parent predicate once. The native ordinal producer intersects
+/// posting candidates without scanning unrelated members or sharing doc nums.
+pub fn pinnedParentOrdinals(alloc: Allocator, req: types.SearchRequest, parent: *const PinnedTextSource, json: []const u8) !doc_set.ResolvedDocSet {
+    var eligible = try pinnedTextPredicate(alloc, req, parent, json);
+    defer eligible.deinit();
+    var ordinals = roaring.RoaringBitmap.init(alloc);
+    errdefer ordinals.deinit();
+    var iter = eligible.bitmap.iterator();
+    while (iter.next()) |doc| {
+        try checkSearchRequestDeadline(req);
+        try ordinals.add(try parent.snapshot.docOrdinal(doc) orelse return error.UnsupportedQueryRequest);
+    }
+    return .{ .ordinal_bitmap = ordinals };
+}
+
 pub fn pinnedTextPredicate(alloc: Allocator, req: types.SearchRequest, source: *const PinnedTextSource, json: []const u8) !IndexedTextPredicate {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

@@ -18388,6 +18388,16 @@ pub const IndexManager = struct {
         return .refreshed;
     }
 
+    /// A scalar text asset has one logical output, independent of the input
+    /// field or template used by its producer. Unqualified indexes retain
+    /// the legacy source-field projection.
+    /// Caller holds catalog_mutex while resolving the producer and selector.
+    pub fn selectsScalarAssetTextLocked(self: *IndexManager, name: []const u8, key: []const u8) bool {
+        const entry = self.textIndexEntry(name) orelse return false;
+        const field = textIndexSelectedFieldForKey(entry, key) orelse return false;
+        return std.mem.eql(u8, field, "text");
+    }
+
     pub fn textIndexEntry(self: *IndexManager, name: ?[]const u8) ?*TextIndex {
         // An empty name selects the default, as null does: named text lists
         // without their own index carry "" through the wire.

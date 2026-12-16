@@ -60594,12 +60594,15 @@ pub const DB = struct {
         txn: docstore_mod.DocStore.Txn,
         schema: ?schema_registry_mod.SchemaView,
         source: db_query_search.PinnedTextSource,
+        parent_source: ?db_query_search.PinnedTextSource = null,
+        asset: ?[]const u8 = null,
         generation: u64,
         revision: u64,
         target: u64,
         request: types.SearchRequest,
 
         fn release(self: *@This()) void {
+            if (self.parent_source) |*scope| scope.deinit();
             self.source.deinit();
             self.txn.abort();
             if (self.schema) |*schema| schema.release();
@@ -60614,12 +60617,30 @@ pub const DB = struct {
             if (name) |n| if (!std.mem.eql(u8, n, source.name)) return error.IndexNotFound;
             return try source.clone();
         }
-        fn chunk(_: ?*anyopaque, _: Allocator, _: ?[]const u8) anyerror!bool {
-            return false;
+        fn chunk(ctx: ?*anyopaque, _: Allocator, _: ?[]const u8) anyerror!bool {
+            return from(ctx).asset != null;
+        }
+        fn parent(ctx: ?*anyopaque, a: Allocator, hit: types.SearchHit) anyerror![]u8 {
+            const name = from(ctx).asset orelse return error.UnsupportedQueryRequest;
+            if (!internal_keys.matchesAssetArtifactName(hit.id, name)) return error.UnsupportedQueryRequest;
+            return (try internal_keys.decodeDocumentComponentAlloc(a, hit.id)) orelse error.InvalidChunkArtifact;
+        }
+        fn attachAsset(self: *@This(), a: Allocator, hit: *types.SearchHit, name: []const u8) !void {
+            if (hit.chunk_hits.len != 0 or hit.stored_data == null) return error.IndexRebuilding;
+            const key = try internal_keys.artifactNamedPrefixAlloc(a, hit.id, "asset", name);
+            errdefer a.free(key);
+            const raw = try @import("artifact_chunk_generation.zig").readMember(a, &self.txn, key) orelse return error.IndexRebuilding;
+            const bytes = try std.json.Stringify.valueAlloc(a, .{ .@"$" = raw }, .{});
+            errdefer a.free(bytes);
+            const children = try a.alloc(types.ChunkHit, 1);
+            errdefer a.free(children);
+            children[0] = .{ .id = key, .score = hit.score, .distance = hit.distance, .stored_data = bytes, .artifact_ref = try artifact_ids.decodeArtifactRefAlloc(a, key) };
+            hit.chunk_hits = children;
         }
         fn predicate(ctx: ?*anyopaque, alloc: Allocator, view: *const index_mod.IndexSnapshot, json: []const u8) anyerror!?db_query_search.IndexedTextPredicate {
             const statement = from(ctx);
             if (view != statement.source.snapshot) return error.UnsupportedQueryRequest;
+            if (statement.parent_source != null) return error.UnsupportedQueryRequest;
             return try db_query_search.pinnedTextPredicate(alloc, statement.request, &statement.source, json);
         }
         fn all(ctx: ?*anyopaque, gen: ?u64) anyerror!bool {
@@ -60640,7 +60661,8 @@ pub const DB = struct {
             return db_query_result_shape.postprocessTextSearchResult(a, request, raw, chunked, .{
                 .ctx = ctx,
                 .is_visible = DenseSnapshotExecutor.visible,
-                .resolve_parent_id = DenseSnapshotExecutor.parent,
+                .resolve_parent_id = parent,
+                .load_many_parent_stored = many,
                 .load_parent_stored = DenseSnapshotExecutor.parentStored,
                 .load_stored = DenseSnapshotExecutor.stored,
                 .load_many_projected_stored = many,
@@ -60648,7 +60670,7 @@ pub const DB = struct {
         }
     };
 
-    // Admit only primary text with a complete visibility proof. No callback
+    // Admit only text readers with a complete visibility proof. No callback
     // may consult mutable index state after releasing the acquisition fence.
     fn searchPublishedPrimaryText(self: *DB, a: Allocator, req: types.SearchRequest) !SearchWithCapturedRequestResult {
         const direct = db_query_search.simpleTextQuery(req.query);
@@ -60656,7 +60678,7 @@ pub const DB = struct {
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
             req.dense != null or (direct == null and req.query != .match_all) or req.doc_filter_bindings.len != 0 or
             req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
-            req.primary_text_index_name != null or req.offset != 0) return error.UnsupportedQueryRequest;
+            req.offset != 0) return error.UnsupportedQueryRequest;
         var shape = req;
         shape.read_mode = .published;
         shape.minimum_revision = null;
@@ -60680,9 +60702,8 @@ pub const DB = struct {
         // afterimage from the worker. TextStatement.many reads it from the
         // same transaction as a projected hit. Keep the actual request intact.
         if (req.include_all_fields and req.fields.len == 0) shape.include_stored = false;
-        // For a primary text index every hit already represents one source.
-        // There are no child matches to hydrate. beginTextStatement rejects
-        // chunk and artifact indexes before this shape can execute.
+        // A primary hit is already one group. The scalar asset path loads its
+        // single matching child separately from the same statement transaction.
         if (req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and
             req.hierarchy_grouped_matches and req.return_mode == .parent_with_chunks and !req.hierarchy_match_include_all_fields)
         {
@@ -60715,6 +60736,16 @@ pub const DB = struct {
             }
             scoped.include_stored = false;
         }
+        var parent_filter: doc_set.ResolvedDocFilter = .{};
+        defer parent_filter.deinit(a);
+        if (reader.parent_source) |*scope| {
+            if (!try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+            if (request.filter_query_json.len != 0) parent_filter.include = try db_query_search.pinnedParentOrdinals(a, request, scope, request.filter_query_json);
+            if (request.exclusion_query_json.len != 0) parent_filter.exclude = try db_query_search.pinnedParentOrdinals(a, request, scope, request.exclusion_query_json);
+            scoped.filter_query_json = "";
+            scoped.exclusion_query_json = "";
+            scoped.resolved_doc_filter = &parent_filter;
+        }
         scoped.index_name = reader.source.name;
         scoped.full_text_queries = &.{};
         if (direct == null) scoped.full_text = term;
@@ -60735,13 +60766,24 @@ pub const DB = struct {
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(request);
         if (project) try self.hydrateFieldProjection(a, request, &result, .{ .txn = &reader.txn, .schema = reader.schema });
-        try externalizeSearchResultArtifactIds(a, &result);
+
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.ranked = platform_time.monotonicNs();
         };
         result.read_revision = reader.revision;
         result.target_revision = reader.target;
-        if (reader.source.selected_field) |field| result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+        if (reader.asset) |name| {
+            for (result.hits) |*hit| {
+                try db_query_search.checkSearchRequestDeadline(request);
+                try reader.attachAsset(a, hit, name);
+            }
+            result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{
+                .type = "full_text",
+                .sources = .{.{ .artifact = name, .field = "text" }},
+                .enrichments = .{.{ .name = name, .kind = "asset", .content_type = "text/plain" }},
+            }, .{});
+        } else if (reader.source.selected_field) |field| result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+        try externalizeSearchResultArtifactIds(a, &result);
         return .{ .request = request, .result = result };
     }
 
@@ -60753,13 +60795,61 @@ pub const DB = struct {
         };
         if (ttlDurationNs(self) != 0) return error.UnsupportedQueryRequest;
         if (try @import("privacy_read.zig").capture(self, arena.allocator()) != null) return error.UnsupportedQueryRequest;
+        const ranked = self.core.textIndexEntry(selected) orelse return error.UnsupportedQueryRequest;
+        const name = ranked.config.name;
+        if (!try self.core.textIndexIsChunkBacked(a, name)) {
+            if (req.primary_text_index_name) |primary| if (!std.mem.eql(u8, name, primary)) return error.UnsupportedQueryRequest;
+            return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
+        }
+        // A single plain-text asset has exactly one posting document per
+        // source. Its parent ordinals are shared, its document numbers are not.
+        if (!req.hierarchy_grouped_matches or req.return_mode != .parent_with_chunks or req.max_chunks_per_parent == 0 or
+            !req.include_stored or req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or
+            ranked.source_artifact_names.len != 1 or ranked.source_selected_fields.len != 1 or
+            !std.mem.eql(u8, ranked.source_selected_fields[0] orelse "", "text") or ranked.isPrivacyProjection()) return error.UnsupportedQueryRequest;
+        const asset = ranked.source_artifact_names[0];
+        const config = self.core.index_manager.getEnrichment(.asset, asset) orelse return error.UnsupportedQueryRequest;
+        if (!std.mem.eql(u8, config.content_type, "text/plain")) return error.UnsupportedQueryRequest;
+        var producer = try asset_producer_mod.parseProducerConfig(arena.allocator(), config.producer_json);
+        defer producer.deinit(arena.allocator());
+        if (!asset_producer_mod.supportsScalarTextProjection(producer.type, config.content_type)) return error.UnsupportedQueryRequest;
+        const runtime = self.enrichment_runtime orelse return error.UnsupportedQueryRequest;
+        var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .{ .asset = runtime.appliedSequence() });
+        errdefer statement.release();
+        statement.asset = try arena.allocator().dupe(u8, asset);
+        if (req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) {
+            var primary = req.primary_text_index_name;
+            if (primary == null) {
+                for (self.core.index_manager.text_indexes.items) |*candidate| {
+                    if (!candidate.coversPrimaryDocuments() or candidate.isPrivacyProjection()) continue;
+                    if (primary != null) return error.UnsupportedQueryRequest;
+                    primary = candidate.config.name;
+                }
+            }
+            const parent_entry = self.core.textIndexEntry(primary orelse return error.UnsupportedQueryRequest) orelse return error.UnsupportedQueryRequest;
+            if (!parent_entry.coversPrimaryDocuments() or try self.core.textIndexIsChunkBacked(a, parent_entry.config.name)) return error.UnsupportedQueryRequest;
+            var scope = try self.captureTextReaderLocked(a, arena, req, parent_entry.config.name, .match_all, .{ .parent = statement.revision });
+            defer scope.release();
+            if (scope.revision != statement.revision or scope.generation != statement.generation) return error.IndexRebuilding;
+            statement.parent_source = try scope.source.clone();
+        }
+        return statement;
+    }
+
+    const TextReaderFrontier = union(enum) {
+        primary,
+        asset: u64,
+        parent: u64,
+    };
+
+    fn captureTextReaderLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: TextReaderFrontier) !TextStatement {
         const request = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return error.UnsupportedQueryRequest;
         if (!doc_identity.allVisibleFromSummary(summary, request.identity_read_generation)) return error.UnsupportedQueryRequest;
         const entry = self.core.textIndexEntry(selected) orelse return error.UnsupportedQueryRequest;
         const name = try arena.allocator().dupe(u8, entry.config.name);
         try self.failIfIndexQuarantined(name);
-        if (entry.source_artifact_names.len != 0 or entry.chunk_name != null or try self.core.textIndexIsChunkBacked(a, name)) return error.UnsupportedQueryRequest;
+
         try self.proveTextQueryAccessPaths(a, name, term);
         var seq = self.core.nextDerivedSequence();
         // Pin first. The worker advances its watermark before publishing
@@ -60780,7 +60870,16 @@ pub const DB = struct {
             .instance = entry.instance_id,
         };
         const pressured = self.core.index_manager.textCutPressure();
-        if (applied < seq and !pressured)
+        // Index replay alone cannot certify a generated payload. During
+        // enrichment lag keep the last completed statement and ask the
+        // parent reader for that exact revision. Never pin a pre-enrichment
+        // primary transaction for later publication with generated postings.
+        const can_refresh = switch (frontier) {
+            .primary => true,
+            .asset => |through| through >= seq,
+            .parent => |wanted| wanted == seq,
+        };
+        if (frontier == .primary and applied < seq and !pressured)
             entry.requestCut(self.core.index_manager.alloc, self.core.store, binding, seq, request.identity_read_generation.?, applied);
         const reuse = if (cached) |cut| !pressured and cut.revision == seq and
             cut.identity == request.identity_read_generation.? and std.meta.eql(binding, cut.binding) and
@@ -60790,7 +60889,7 @@ pub const DB = struct {
         // only with its own journal sequence and an unchanged text writer.
         var fresh: ?docstore_mod.DocStore.Txn = null;
         defer if (fresh) |*read| read.abort();
-        const acquired = !reuse and applied == seq and entry.apply_mutex.tryLock();
+        const acquired = can_refresh and !reuse and applied == seq and entry.apply_mutex.tryLock();
         defer if (acquired) entry.apply_mutex.unlock();
         if (acquired) {
             fresh = try self.core.store.beginReadTxn();
@@ -60804,6 +60903,8 @@ pub const DB = struct {
         const previous = if (fresh == null) cached orelse return error.IndexRebuilding else null;
         var resolved = request;
         if (previous) |cut| {
+            if (frontier == .asset and cut.revision > frontier.asset) return error.IndexRebuilding;
+            if (frontier == .parent and cut.revision != frontier.parent) return error.IndexRebuilding;
             if (seq -| cut.revision > index_manager_mod.IndexManager.max_text_cut_lag or pressured) {
                 entry.retireCutBefore(cut.revision +| 1);
                 return error.IndexRebuilding;
@@ -136785,6 +136886,127 @@ test "published text query pins no readers after admission timeout or cancellati
         const expected: anyerror = if (cancel) error.Cancelled else error.Timeout;
         try std.testing.expectEqual(expected, waiter.outcome orelse return error.ReaderUnexpectedSuccess);
     }
+}
+
+test "published text query pins artifact source and parent scope" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("published-artifact");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .enrichment = .{ .owner_id = "worker", .enable_without_producers = true } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "parents", .kind = .full_text, .config_json = "{}" });
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addIndex(.{ .name = "unit_text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\",\"field\":\"text\"}]}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "doc:drop", .value = "{\"body\":\"alpha alpha alpha\",\"source_id\":\"other\",\"doc_type\":\"source_item\"}" },
+        .{ .key = "doc:wrong", .value = "{\"body\":\"alpha alpha\",\"source_id\":\"wanted\",\"doc_type\":\"other\"}" },
+        .{ .key = "doc:keep", .value = "{\"body\":\"alpha launch\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"metadata\":{\"label\":\"before\"}}" },
+    }, .sync_level = .enrichments });
+    try db.runUntilIdle();
+    const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc:keep", "asset", "units");
+    defer a.free(key);
+    const raw = try db.core.store.get(a, key);
+    defer a.free(raw);
+    try std.testing.expectEqualStrings("alpha launch", raw);
+    const contract = @import("../../api/query_contract.zig");
+    var public = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"unit_text","full_text_search":{"query":"alpha"},"fields":["source","permissions","metadata","content.mime_type"],"filter_query":{"bool":{"filter":[{"term":{"path":"/source_id","value":"wanted"}},{"term":{"path":"/doc_type","value":"source_item"}}]}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":3,"fields":["$","provenance"]}}},"consistency":{"mode":"published"}}
+    );
+    defer public.deinit(a);
+    const request = public.req;
+    for ([_][]const u8{ "_all", "text" }) |field| {
+        var baseline = try db.search(a, .{ .index_name = "unit_text", .full_text = .{ .match = .{ .field = field, .text = "alpha" } }, .limit = 10, .include_stored = false });
+        defer baseline.deinit();
+        try std.testing.expectEqual(@as(usize, 3), baseline.hits.len);
+    }
+    const Scenario = struct {
+        db: *DB,
+        request: types.SearchRequest,
+        captured: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        outcome: anyerror!void = undefined,
+        timed_out: bool = false,
+
+        fn pause(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captured.set(std.testing.io);
+            self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } }) catch {
+                self.timed_out = true;
+            };
+        }
+        fn read(self: *@This()) void {
+            DB.test_snapshot_before_scoring = .{ .ctx = self, .pause = pause };
+            defer DB.test_snapshot_before_scoring = null;
+            self.outcome = verify(self.db, self.request, "before", "alpha launch");
+        }
+        fn verify(database: *DB, query: types.SearchRequest, label: []const u8, text: []const u8) !void {
+            var result = try database.search(a, query);
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            try std.testing.expectEqualStrings("doc:keep", result.hits[0].id);
+            try std.testing.expect(result.read_revision != null);
+            var response = try contract.encodeQueryResponses(a, "docs", query, .{}, result);
+            defer response.deinit(a);
+            try std.testing.expect(std.mem.indexOf(u8, response.json, label) != null);
+            try std.testing.expect(std.mem.indexOf(u8, response.json, text) != null);
+            try std.testing.expect(std.mem.indexOf(u8, response.json, "doc:drop") == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+            defer parsed.deinit();
+            const entry = parsed.value.object.get("responses").?.array.items[0].object;
+            const projection = entry.get("consistency").?.object.get("config").?.object;
+            try std.testing.expectEqualStrings("units", projection.get("sources").?.array.items[0].object.get("artifact").?.string);
+            try std.testing.expectEqualStrings("text/plain", projection.get("enrichments").?.array.items[0].object.get("content_type").?.string);
+        }
+    };
+    const wire = try @import("../../api/query_execution_contract.zig").encodeQueryRequest(a, request);
+    defer a.free(wire);
+    var worker = try contract.parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    try Scenario.verify(&db, worker.req, "before", "alpha launch");
+    for ([_]bool{ false, true }) |exclude| {
+        var empty = request;
+        if (exclude) {
+            empty.exclusion_query_json = request.filter_query_json;
+        } else {
+            empty.filter_query_json = "{\"term\":{\"path\":\"/source_id\",\"value\":\"missing\"}}";
+        }
+        var none = try db.search(a, empty);
+        defer none.deinit();
+        try std.testing.expectEqual(@as(usize, 0), none.hits.len);
+        try std.testing.expect(none.read_revision != null);
+    }
+    var reader = Scenario{ .db = &db, .request = request };
+    const thread = try std.Thread.spawn(.{}, Scenario.read, .{&reader});
+    {
+        defer thread.join();
+        defer reader.release.set(std.testing.io);
+        try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try db.batch(.{ .writes = &.{
+            .{ .key = "doc:keep", .value = "{\"body\":\"alpha replacement\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"metadata\":{\"label\":\"after\"}}" },
+        }, .sync_level = .enrichments });
+        try db.runUntilIdle();
+    }
+    try std.testing.expect(!reader.timed_out);
+    try reader.outcome;
+    try Scenario.verify(&db, request, "after", "alpha replacement");
+    const published = db.core.nextDerivedSequence();
+    {
+        try std.testing.expect(try db.executor.pauseWorker("unit_text"));
+        defer db.executor.resumeWorker("unit_text");
+        try db.batch(.{ .writes = &.{
+            .{ .key = "doc:keep", .value = "{\"body\":\"alpha final\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"metadata\":{\"label\":\"final\"}}" },
+        }, .sync_level = .write });
+        try Scenario.verify(&db, request, "after", "alpha replacement");
+        var lag = try db.search(a, request);
+        defer lag.deinit();
+        try std.testing.expectEqual(published, lag.read_revision.?);
+        try std.testing.expect(lag.target_revision.? > published);
+    }
+    try db.runUntilIdle();
+    try Scenario.verify(&db, request, "final", "alpha final");
 }
 
 test "published text query pins public source projection across worker transport" {

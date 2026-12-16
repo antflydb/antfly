@@ -322,7 +322,8 @@ pub fn collectTextDocumentWritesForIndex(
         if (!replayDocumentKeyInRange(byte_range, doc.key)) continue;
         if (!documentTargetsTextIndex(doc, index_name, chunk_backed)) continue;
         if (trust_inline and doc.cleaned_value != null) {
-            const projected = try textualAssetFullTextProjectionAlloc(
+            const projected = try textualAssetProjectionForIndexAlloc(
+                index_name,
                 alloc,
                 index_manager,
                 doc.key,
@@ -426,7 +427,8 @@ pub fn collectTextDocumentWritesForIndex(
             result.missing_required += 1;
             continue;
         };
-        const projected = try textualAssetFullTextProjectionAlloc(
+        const projected = try textualAssetProjectionForIndexAlloc(
+            index_name,
             alloc,
             index_manager,
             item.doc_key,
@@ -516,6 +518,16 @@ pub fn textualAssetFullTextProjectionAlloc(
     key: []const u8,
     raw: []const u8,
 ) !?[]u8 {
+    return textualAssetProjectionForIndexAlloc(null, alloc, index_manager, key, raw);
+}
+
+fn textualAssetProjectionForIndexAlloc(
+    index_name: ?[]const u8,
+    alloc: Allocator,
+    index_manager: *index_manager_mod.IndexManager,
+    key: []const u8,
+    raw: []const u8,
+) !?[]u8 {
     const name_body = internal_keys.assetArtifactNameBody(key) orelse return null;
     var name_buffer_storage: [256]u8 align(@alignOf(std.c.max_align_t)) = undefined;
     var name_buffer: std.heap.BufferFirstAllocator = .init(&name_buffer_storage, alloc);
@@ -528,13 +540,17 @@ pub fn textualAssetFullTextProjectionAlloc(
         try name_scratch.ensureTotalCapacityPrecise(name_alloc, name_body.len);
         break :blk try internal_keys.decodeBodyIntoList(&name_scratch, name_alloc, name_body);
     };
+    index_manager.catalog_mutex.lockShared();
+    defer index_manager.catalog_mutex.unlockShared();
     const enrichment = index_manager.getEnrichment(.asset, name) orelse return null;
     // The lookup borrows its name only for the call; release spill storage
     // before allocating the projected value.
     name_scratch.clearAndFree(name_alloc);
     if (assetContentTypeIsJson(enrichment.content_type)) return null;
 
-    const field = if (enrichment.source_field.len > 0) enrichment.source_field else "text";
+    const scalar_text = index_name != null and std.mem.eql(u8, enrichment.content_type, "text/plain") and
+        index_manager.selectsScalarAssetTextLocked(index_name.?, key);
+    const field = if (!scalar_text and enrichment.source_field.len > 0) enrichment.source_field else "text";
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.append(alloc, '{');
