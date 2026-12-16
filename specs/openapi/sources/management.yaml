@@ -2071,6 +2071,17 @@
           }
         }
       },
+      "ShardFreshness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["group_id", "read_revision", "target_revision", "caught_up"],
+        "properties": {
+          "group_id": { "type": "integer", "format": "uint64", "minimum": 1 },
+          "read_revision": { "type": "integer", "format": "uint64" },
+          "target_revision": { "type": "integer", "format": "uint64" },
+          "caught_up": { "type": "boolean" }
+        }
+      },
       "ReadFreshness": {
         "type": "object",
         "additionalProperties": false,
@@ -2101,6 +2112,11 @@
           },
           "method": {
             "type": "string"
+          },
+          "shard_freshness": {
+            "type": "array",
+            "description": "Independent revision counters for a distributed statement. Replaces scalar freshness.",
+            "items": { "$ref": "#/components/schemas/ShardFreshness" }
           },
           "freshness": {
             "$ref": "#/components/schemas/ReadFreshness",

@@ -490,6 +490,35 @@ func TestRankedPublishedRead(t *testing.T) {
 		}
 		proof := map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 103}
 		freshness := map[string]any{"target_revision": 105, "caught_up": false}
+		if n >= 6 {
+			second := map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 8}
+			other := map[string]any{"group_id": 23, "consistency": second, "freshness": map[string]any{"target_revision": 8, "caught_up": true}}
+			result := map[string]any{"status": 200, "hits": map[string]any{"hits": []any{}}, "shard_reads": []any{
+				map[string]any{"group_id": 19, "consistency": proof, "freshness": freshness}, other,
+			}}
+			switch n {
+			case 7:
+				other["group_id"] = 19
+			case 8:
+				other["group_id"] = 0
+			case 9:
+				delete(second, "config")
+			case 10:
+				second["index"] = "wrong"
+			case 11:
+				second["read_revision"] = 7
+			case 12:
+				result["freshness"] = freshness
+			case 13:
+				result["shard_reads"] = []any{}
+			case 14:
+				result["status"] = 206
+			case 15:
+				second["config"] = map[string]any{"type": "full_text", "field": "secret"}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"responses": []any{result}})
+			return
+		}
 		switch n {
 		case 2:
 			delete(proof, "read_revision")
@@ -504,7 +533,7 @@ func TestRankedPublishedRead(t *testing.T) {
 	}))
 	defer native.Close()
 	p := PublishedTextClient{&Publisher{Endpoint: native.URL}}
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 15; i++ {
 		out, err := SearchIndexed(t.Context(), p, b, SearchRequest{Mode: "full_text", Text: "replication", Limit: 5, Matches: 1})
 		require.Equal(t, int32(i), calls.Load())
 		if i == 1 {
@@ -517,6 +546,16 @@ func TestRankedPublishedRead(t *testing.T) {
 			require.Equal(t, uint64(103), page.Freshness.ReadRevision)
 			require.Equal(t, uint64(105), page.Freshness.TargetRevision)
 			require.False(t, page.Freshness.CaughtUp)
+		} else if i == 6 {
+			require.NoError(t, err)
+			page, err := indexedPage(out, SearchRequest{Mode: "full_text", Limit: 5}, nil, "")
+			require.NoError(t, err)
+			require.Nil(t, page.Freshness)
+			require.Equal(t, "published", page.Consistency)
+			require.Equal(t, []management.ShardFreshness{
+				{GroupId: 19, ReadRevision: 103, TargetRevision: 105},
+				{GroupId: 23, ReadRevision: 8, TargetRevision: 8, CaughtUp: true},
+			}, page.ShardFreshness)
 		} else {
 			require.Error(t, err)
 			require.Empty(t, out)

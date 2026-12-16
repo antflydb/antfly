@@ -240,8 +240,9 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 		response
 		Responses []response
 		Info      struct {
-			Consistency string
-			Freshness   *management.ReadFreshness
+			Consistency    string
+			Freshness      *management.ReadFreshness
+			ShardFreshness []management.ShardFreshness `json:"shard_freshness"`
 		} `json:"source_search"`
 	}
 	if len(raw) > 8<<20 || json.Unmarshal(raw, &env) != nil || len(env.Responses) > 1 {
@@ -253,7 +254,7 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 	if env.Hits.Hits == nil || len(env.Hits.Hits) > r.Limit {
 		return RankedPage{}, fmt.Errorf("invalid ranked hits")
 	}
-	page := RankedPage{Method: r.Mode, Consistency: env.Info.Consistency, Freshness: env.Info.Freshness, Truncated: env.Hits.Total.Value > uint64(len(env.Hits.Hits)) || env.Hits.Total.Relation == "gte"}
+	page := RankedPage{Method: r.Mode, Consistency: env.Info.Consistency, Freshness: env.Info.Freshness, ShardFreshness: env.Info.ShardFreshness, Truncated: env.Hits.Total.Value > uint64(len(env.Hits.Hits)) || env.Hits.Total.Relation == "gte"}
 	var allowed []bool
 	if viewer != nil {
 		items := make([]ViewerItem, len(env.Hits.Hits))

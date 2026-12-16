@@ -65,6 +65,7 @@ type RankedQuery struct {
 	RequireSnapshot bool
 }
 type RankedPage struct {
+	ShardFreshness      []management.ShardFreshness
 	Freshness           *management.ReadFreshness
 	Hits                []management.RankedHit
 	Method, Consistency string
@@ -327,6 +328,7 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	o.Method = p.Method
 	o.Consistency = p.Consistency
 	o.Freshness = p.Freshness
+	o.ShardFreshness = p.ShardFreshness
 	o.Status = "ok"
 	o.Truncated = p.Truncated
 	return p, o

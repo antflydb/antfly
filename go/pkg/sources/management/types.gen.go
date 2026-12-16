@@ -759,9 +759,12 @@ type RankedOutcome struct {
 	Method      string         `json:"method,omitempty,omitzero"`
 	ObservedAt  int            `json:"observed_at"`
 	RetryAfter  int            `json:"retry_after,omitempty,omitzero"`
-	SourceId    string         `json:"source_id"`
-	Status      string         `json:"status"`
-	Truncated   bool           `json:"truncated,omitempty,omitzero"`
+
+	// ShardFreshness Independent revision counters for a distributed statement. Replaces scalar freshness.
+	ShardFreshness []ShardFreshness `json:"shard_freshness,omitempty,omitzero"`
+	SourceId       string           `json:"source_id"`
+	Status         string           `json:"status"`
+	Truncated      bool             `json:"truncated,omitempty,omitzero"`
 }
 
 // RankedRequest defines model for RankedRequest.
@@ -931,6 +934,14 @@ type SemanticRetrieval struct {
 
 // SemanticRetrievalQueryInputs defines model for SemanticRetrieval.QueryInputs.
 type SemanticRetrievalQueryInputs string
+
+// ShardFreshness defines model for ShardFreshness.
+type ShardFreshness struct {
+	CaughtUp       bool   `json:"caught_up"`
+	GroupId        uint64 `json:"group_id"`
+	ReadRevision   uint64 `json:"read_revision"`
+	TargetRevision uint64 `json:"target_revision"`
+}
 
 // Source defines model for Source.
 type Source struct {

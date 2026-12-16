@@ -23,9 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
 // SearchRequest intentionally has no arbitrary native query/template override.
@@ -342,24 +345,10 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	// Unretained relevance results cannot prove authoritative absence.
 	meta := map[string]any{"source_id": binding.ID, "stream": selected.Name, "index": indexName, "mode": request.Mode, "purpose": selected.Purpose, "generated": selected.Generated, "consistency": consistency}
 	if published {
-		var proof struct {
-			Mode   string         `json:"mode"`
-			Index  string         `json:"index"`
-			Config map[string]any `json:"config"`
-			Read   *uint64        `json:"read_revision"`
-		}
-		var freshness struct {
-			Target   *uint64 `json:"target_revision"`
-			CaughtUp *bool   `json:"caught_up"`
-		}
-		if json.Unmarshal(result["consistency"], &proof) != nil || json.Unmarshal(result["freshness"], &freshness) != nil || proof.Mode != "published" || proof.Index != indexName || proof.Read == nil || freshness.Target == nil || freshness.CaughtUp == nil || *proof.Read > *freshness.Target || *freshness.CaughtUp != (*proof.Read == *freshness.Target) {
-			return nil, fmt.Errorf("missing or incompatible published read evidence")
-		}
-		if err := checkNativeStream(*selected, nativeSearchIndex{Config: proof.Config}, false); err != nil {
+		if err := publishedMetadata(result, *selected, indexName, meta); err != nil {
 			return nil, err
 		}
 		meta["consistency"] = "published"
-		meta["freshness"] = map[string]any{"read_revision": *proof.Read, "target_revision": *freshness.Target, "caught_up": *freshness.CaughtUp}
 	}
 	metadata, err := json.Marshal(meta)
 	if err != nil {
@@ -367,6 +356,67 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	}
 	envelope["source_search"] = metadata
 	return json.Marshal(envelope)
+}
+
+type publishedObservation struct {
+	GroupID uint64 `json:"group_id"`
+	Proof   struct {
+		Mode   string         `json:"mode"`
+		Index  string         `json:"index"`
+		Config map[string]any `json:"config"`
+		Read   *uint64        `json:"read_revision"`
+	} `json:"consistency"`
+	Freshness struct {
+		Target   *uint64 `json:"target_revision"`
+		CaughtUp *bool   `json:"caught_up"`
+	} `json:"freshness"`
+}
+
+func (o publishedObservation) validate(stream SearchStream, index string) error {
+	p, f := o.Proof, o.Freshness
+	if p.Mode != "published" || p.Index != index || p.Read == nil || f.Target == nil || f.CaughtUp == nil || *p.Read > *f.Target || *f.CaughtUp != (*p.Read == *f.Target) {
+		return fmt.Errorf("missing or incompatible published read evidence")
+	}
+	return checkNativeStream(stream, nativeSearchIndex{Config: p.Config}, false)
+}
+
+// A distributed read has independent counters. Never turn these into a
+// scalar revision or let one valid group attest to another group's stream.
+func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, index string, meta map[string]any) error {
+	raw, distributed := result["shard_reads"]
+	if !distributed {
+		var o publishedObservation
+		if json.Unmarshal(result["consistency"], &o.Proof) != nil || json.Unmarshal(result["freshness"], &o.Freshness) != nil {
+			return fmt.Errorf("invalid published read evidence")
+		}
+		if err := o.validate(stream, index); err != nil {
+			return err
+		}
+		meta["freshness"] = management.ReadFreshness{ReadRevision: *o.Proof.Read, TargetRevision: *o.Freshness.Target, CaughtUp: *o.Freshness.CaughtUp}
+		return nil
+	}
+	var observations []publishedObservation
+	var status int
+	if result["consistency"] != nil || result["freshness"] != nil || json.Unmarshal(result["status"], &status) != nil || status != 200 || json.Unmarshal(raw, &observations) != nil || len(observations) == 0 {
+		return fmt.Errorf("invalid distributed published read evidence")
+	}
+	seen := make(map[uint64]bool, len(observations))
+	shards := make([]management.ShardFreshness, 0, len(observations))
+	for _, o := range observations {
+		if o.GroupID == 0 || seen[o.GroupID] {
+			return fmt.Errorf("invalid published group identity")
+		}
+		seen[o.GroupID] = true
+		if err := o.validate(stream, index); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(o.Proof.Config, observations[0].Proof.Config) {
+			return fmt.Errorf("inconsistent published projections")
+		}
+		shards = append(shards, management.ShardFreshness{GroupId: o.GroupID, ReadRevision: *o.Proof.Read, TargetRevision: *o.Freshness.Target, CaughtUp: *o.Freshness.CaughtUp})
+	}
+	meta["shard_freshness"] = shards
+	return nil
 }
 
 // SearchConsistency reports what the response actually observed, not a blanket
