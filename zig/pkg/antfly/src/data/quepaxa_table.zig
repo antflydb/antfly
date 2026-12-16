@@ -2502,7 +2502,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // The mutation is already durable. Honor the routed deadline
             // while waiting for its projection so a forwarding peer can
             // return the committed-pending outcome before the transport ends.
-            const visibility: VisibilityWait = .{
+            const visibility: @import("visibility_wait.zig").VisibilityWait = .{
                 .clock = if (fence.admission_deadline_ns != null) clock else .{},
                 .cancellation = cancellation,
             };
@@ -4017,34 +4017,6 @@ const ConsensusWait = struct {
         else
             remaining;
         return .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(wait_ns) } };
-    }
-};
-
-const VisibilityWait = struct {
-    clock: catalog.RoutingBudget,
-    cancellation: types.CancellationToken,
-
-    fn token(self: *const VisibilityWait) types.CancellationToken {
-        return .{ .ptr = self, .is_cancelled_fn = isCancelled };
-    }
-
-    fn isCancelled(ptr: *const anyopaque) bool {
-        const self: *const VisibilityWait = @ptrCast(@alignCast(ptr));
-        return self.cancellation.isCancelled() or self.clock.cancellation.isCancelled() or self.expired();
-    }
-
-    fn expired(self: VisibilityWait) bool {
-        const deadline = self.clock.deadline_ns orelse return false;
-        return self.clock.nowNs() >= deadline;
-    }
-
-    fn classify(self: VisibilityWait, err: anyerror) anyerror {
-        return switch (err) {
-            error.Canceled, error.Cancelled, error.EnrichmentWaitCanceled => if (self.expired()) error.EnrichmentWaitTimeout else error.EnrichmentWaitCanceled,
-            error.Timeout => error.EnrichmentWaitTimeout,
-            error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.EnrichmentWorkerFailed => err,
-            else => error.RaftBatchWriteOutcomeUnknown,
-        };
     }
 };
 

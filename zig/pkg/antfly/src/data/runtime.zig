@@ -24258,17 +24258,20 @@ pub const DataServer = struct {
                         .table_name = table_name,
                     }) catch return error.RaftBatchWriteOutcomeUnknown;
                 }
+                // The forwarded admission budget excludes the response
+                // reserve. Let the caller learn that apply succeeded even
+                // when index visibility needs more time.
+                var visibility_clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+                if (route.received_forwarded_request) visibility_clock.deadline_ns = route.admission_deadline_ns;
+                const visibility: @import("visibility_wait.zig").VisibilityWait = .{
+                    .clock = visibility_clock,
+                    .cancellation = route.visibility_cancellation,
+                };
                 if (comptime linked_storage) {
                     const owner_source = try self.ensureKernelOwnerSource();
-                    owner_source.waitForCurrentSyncGroupLocalWithCancellation(group_id, table_name, proposal_req.sync_level, route.visibility_cancellation) catch |err| {
-                        switch (err) {
-                            error.EnrichmentWaitCanceled,
-                            error.EnrichmentWaitTimeout,
-                            error.EnrichmentRetryInProgress,
-                            error.EnrichmentWorkerFailed,
-                            => return err,
-                            else => {},
-                        }
+                    owner_source.waitForCurrentSyncGroupLocalWithCancellation(group_id, table_name, proposal_req.sync_level, visibility.token()) catch |err| {
+                        const failure = visibility.classify(err);
+                        if (failure != error.RaftBatchWriteOutcomeUnknown) return failure;
                         std.log.warn("data raft batch outcome unknown after proposal group_id={} index={} phase=sync_visibility err={s}", .{
                             group_id,
                             index,
@@ -24294,15 +24297,9 @@ pub const DataServer = struct {
                     }
                 } else {
                     const sync_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
-                    sync_source.syncReplicatedBatchGroupLocalWithCancellation(alloc, group_id, table_name, proposal_req.sync_level, route.visibility_cancellation) catch |err| {
-                        switch (err) {
-                            error.EnrichmentWaitCanceled,
-                            error.EnrichmentWaitTimeout,
-                            error.EnrichmentRetryInProgress,
-                            error.EnrichmentWorkerFailed,
-                            => return err,
-                            else => {},
-                        }
+                    sync_source.syncReplicatedBatchGroupLocalWithCancellation(alloc, group_id, table_name, proposal_req.sync_level, visibility.token()) catch |err| {
+                        const failure = visibility.classify(err);
+                        if (failure != error.RaftBatchWriteOutcomeUnknown) return failure;
                         std.log.warn("data raft batch outcome unknown after proposal group_id={} index={} phase=sync_visibility err={s}", .{
                             group_id,
                             index,

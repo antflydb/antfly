@@ -1,0 +1,46 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Bound the visibility wait for an already-applied shard write.
+const types = @import("antfly_local_sources").storage_db_types;
+const catalog = @import("../api/table_catalog.zig");
+
+pub const VisibilityWait = struct {
+    clock: catalog.RoutingBudget,
+    cancellation: types.CancellationToken,
+
+    pub fn token(self: *const VisibilityWait) types.CancellationToken {
+        return .{ .ptr = self, .is_cancelled_fn = isCancelled };
+    }
+
+    fn isCancelled(ptr: *const anyopaque) bool {
+        const self: *const VisibilityWait = @ptrCast(@alignCast(ptr));
+        return self.cancellation.isCancelled() or self.clock.cancellation.isCancelled() or self.expired();
+    }
+
+    fn expired(self: VisibilityWait) bool {
+        const deadline = self.clock.deadline_ns orelse return false;
+        return self.clock.nowNs() >= deadline;
+    }
+
+    pub fn classify(self: VisibilityWait, err: anyerror) anyerror {
+        return switch (err) {
+            error.Canceled, error.Cancelled, error.EnrichmentWaitCanceled => if (self.expired()) error.EnrichmentWaitTimeout else error.EnrichmentWaitCanceled,
+            error.Timeout => error.EnrichmentWaitTimeout,
+            error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.EnrichmentWorkerFailed => err,
+            else => error.RaftBatchWriteOutcomeUnknown,
+        };
+    }
+};

@@ -507,6 +507,68 @@ def test_cross_table_context_sources_follow_source_changes(
     assert not echo_generator.errors, echo_generator.errors
 
 
+def test_forwarded_enrichment_wait_reports_committed_pending(
+    three_by_three_backup_cluster, echo_generator, monkeypatch
+):
+    cluster = three_by_three_backup_cluster
+    table = f"forwarded_visibility_{uuid4().hex[:8]}"
+    base = cluster.data_api_urls[0]
+    with requests.Session() as client:
+        _create_cluster_table_when_admitted(cluster, client, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        _, groups = topology
+        (group,) = groups
+        enrichment = _enrichment(echo_generator, {})
+        del enrichment["context_sources"]
+        registered = client.put(
+            f"{base}/tables/{table}/artifacts/brief/enrichment",
+            json=enrichment,
+            timeout=30,
+        )
+        assert registered.ok, registered.text
+        _batch_cluster_docs_when_writable(
+            cluster, client, table, inserts={"warm": {"body": "warm"}}
+        )
+        assert wait_until(lambda: echo_generator.calls_for("warm"), timeout_s=60)
+
+        release = threading.Event()
+        original_reply = echo_generator.reply
+
+        def blocked_reply(body):
+            assert release.wait(timeout=20), "test did not release the generator"
+            return original_reply(body)
+
+        monkeypatch.setattr(echo_generator, "reply", blocked_reply)
+        leader = cluster.wait_for_group_leader(group)
+        follower = next(
+            index
+            for index, node in enumerate(cluster.data_node_ids)
+            if node != int(leader["leader_store_id"])
+        )
+        follower_url = cluster.data_api_urls[follower]
+        try:
+            response = client.post(
+                f"{follower_url}/tables/{table}/batch",
+                headers={"X-Antfly-Timeout-Ms": "2500"},
+                json={
+                    "inserts": {"pending": {"body": "blocked"}},
+                    "sync_level": "enrichments",
+                },
+                timeout=10,
+            )
+            assert response.status_code == 202, (response.text, cluster.debug_logs())
+            assert response.json()["status"] == "committed_pending"
+        finally:
+            release.set()
+        row = client.get(f"{base}/tables/{table}/documents/pending", timeout=10)
+        row.raise_for_status()
+        assert row.json()["body"] == "blocked"
+
+
 def test_distributed_context_source_admission(stateful_api, echo_generator):
     suffix = uuid4().hex[:8]
     left = f"ctx_left_{suffix}"
