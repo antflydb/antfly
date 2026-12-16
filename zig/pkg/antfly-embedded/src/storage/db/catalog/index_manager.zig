@@ -2876,6 +2876,7 @@ pub const IndexManager = struct {
         // the current cuts forward. These references own no new snapshots.
         cohort_cut: ?HybridCut = null,
         cohort_until: std.atomic.Value(u64) = .init(0),
+        text_cohort_revision: std.atomic.Value(u64) = .init(0),
 
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -6862,6 +6863,23 @@ pub const IndexManager = struct {
                 cut.binding.schema != first.binding.schema or cut.binding.version != first.binding.version) return;
         }
         if (slots.items.len < 2) return;
+        // A mixed request needs one exchange for the text and vector
+        // slots. A faster component must not evict its previous partner.
+        const VectorSlot = struct { entry: *DenseIndex, pair: ?HybridCut };
+        var vectors: std.ArrayListUnmanaged(VectorSlot) = .empty;
+        defer {
+            for (vectors.items) |*slot| if (slot.pair) |*pair| pair.release(slot.entry);
+            vectors.deinit(self.alloc);
+        }
+        const primary = slots.items[0].cut.?;
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) != revision) continue;
+            vectors.ensureUnusedCapacity(self.alloc, 1) catch return;
+            const pair = entry.acquireStatement(null) orelse return;
+            vectors.appendAssumeCapacity(.{ .entry = entry, .pair = pair });
+            if (pair.text.revision != revision or pair.text.identity != primary.identity or pair.text.binding.root != primary.binding.root or
+                pair.text.binding.schema != primary.binding.schema or pair.text.binding.version != primary.binding.version) return;
+        }
         while (!self.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.cohort_mutex.unlock();
         if (self.textCutPressure()) return;
@@ -6870,6 +6888,18 @@ pub const IndexManager = struct {
             while (!entry.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer entry.cut_mutex.unlock();
             if (entry.cut != slot.cut) return;
+        }
+        for (vectors.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            if (entry.hybrid_cut == null or entry.hybrid_cut.?.text != slot.pair.?.text) return;
+        }
+        for (vectors.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            std.mem.swap(?HybridCut, &slot.pair, &entry.cohort_cut);
         }
         for (slots.items) |*slot| {
             const entry = slot.entry;
@@ -6898,6 +6928,7 @@ pub const IndexManager = struct {
             slots.deinit(self.alloc);
         }
         for (self.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) == text.revision) continue;
             const until = entry.cohort_until.load(.acquire);
             if (until == 0 or until < text.revision) continue;
             slots.ensureUnusedCapacity(self.alloc, 1) catch return;

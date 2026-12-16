@@ -33252,10 +33252,11 @@ fn implementationTests() type {
                 try std.testing.expectError(error.UnsupportedQueryRequest, tryStatementAggregations(&database, a, base));
                 try std.testing.expect(db_mod.DB.test_statement_reduction_error == null);
             }
-            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0, repeated: bool = false };
+            const Case = struct { text: bool, vector: bool, total: f64, count_only: bool = false, offset: u32 = 0, repeated: bool = false, multiple_text: bool = false };
             for ([_]Case{
                 .{ .text = true, .vector = false, .total = 5 },
-                .{ .text = true, .vector = false, .repeated = true, .total = 105 },
+                .{ .text = true, .vector = false, .multiple_text = true, .total = 105 },
+                .{ .text = true, .vector = true, .repeated = true, .multiple_text = true, .total = 105 },
                 .{ .text = true, .vector = false, .total = 5, .count_only = true },
                 .{ .text = true, .vector = false, .offset = 1, .total = 5 },
                 .{ .text = true, .vector = true, .offset = 1, .total = 105 },
@@ -33277,7 +33278,7 @@ fn implementationTests() type {
                     req.include_stored = false;
                     req.include_all_fields = false;
                 }
-                if (case.repeated and !case.vector) {
+                if (case.multiple_text) {
                     req.full_text = null;
                     req.full_text_queries = &.{
                         .{ .name = "first", .index_name = "text", .query = base.full_text.? },

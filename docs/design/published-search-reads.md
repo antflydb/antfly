@@ -29,7 +29,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify the pending primary enrollment race and repeat mixed reads on both engines.
 - [x] Verify standalone multi-vector capture on both engines during replay, with key filtering, aggregation, offsets and minimum revisions.
 - [x] Verify named primary text indexes on one owner, including skewed replay, deletion, slow readers and aggregate pages.
-- [ ] Cover mixed multi-text and vector queries, distributed multi-text statistics, field projections, highlights, unit grouping, background statistics and joins with compatible readers.
+- [x] Verify mixed multi-text and vector search on a single owner, both replay orders and multiple named lists in API responses.
+- [ ] Cover distributed multi-text statistics, field projections, highlights, unit grouping, background statistics and joins with compatible readers.
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [ ] Verify candidate limits, allocation failures and cleanup of partially built results.
@@ -740,3 +741,30 @@ sums both lists (105) on implicit and explicit reads. The first API
 fixture used the English stop word “other” and returned 5 on both
 branches. Changing the indexed and queried term to “handbook” exercised
 the intended second match without changing the expected sum.
+
+## Mixed full-text indexes and vector lists
+
+At main `dffde9393f` and v0.3.x `2c3590a8a4`, the multi-text admission
+check explicitly excluded vector lists. A mixed statement now requests
+one document frontier. The last worker to reach the requested revision
+can install the participating text and vector references under the same
+short mutex. Component readers remain independently reference counted.
+A partial acquisition is released before trying the previous compatible
+set. This selection happens before scoring and never retries execution.
+The aggregation pass merges all matching text rows with each original
+vector window and deduplicates keys before reducing.
+
+The regression adds a fourth document worth 11 that only vector search
+can find. With a text worker paused the sum stays 23, then reaches 26.
+With the vector worker paused the two text indexes advance to revision
+3, while reads stay at revision 2 with sum 26. When vector replay
+finishes it must publish revision 3 before the next query, which must
+return 34. The older captured reader checks the original sum after the
+first update and deletion.
+
+Both branches passed 44 storage tests and four ranked API cases.
+With `--suite-filter "published text query pins multiple text indexes"`,
+each branch passed 25 repetitions of the four text-only and mixed
+regressions. The API test uses two named text lists and two vector
+lists over one vector index. Implicit and explicit requests report
+consistency and deduplicate the three rows into a sum of 105.
