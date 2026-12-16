@@ -61372,6 +61372,7 @@ pub const DB = struct {
 
     const ListStats = []const @FieldType(types.SearchRequest, "distributed_text_stats");
     const HybridStatement = struct {
+        retain_lists: bool = false,
         text_list_stats: ListStats = &.{},
         window: ?*VectorAggregationWindow = null,
         text_execution: ?db_query_search.SearchTextQueryExecutor = null,
@@ -61410,12 +61411,20 @@ pub const DB = struct {
         }
         fn fuse(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, sets: []const NamedResultSet) anyerror!types.SearchResult {
             const statement = from(ctx);
-            if (statement.text_execution == null) return db_query_graph.fuseNamedSets(a, req, sets, .{
+            var page = req;
+            if (statement.retain_lists) {
+                // Component windows were already applied. Preserve every
+                // candidate and raw score until global ranking is complete.
+                page.limit = 0;
+                page.offset = 0;
+                for (sets) |set| page.limit = std.math.add(u32, page.limit, std.math.cast(u32, set.hits.len) orelse return error.QueryCandidateBudgetExceeded) catch return error.QueryCandidateBudgetExceeded;
+            }
+            if (statement.text_execution == null) return db_query_graph.fuseNamedSets(a, page, sets, .{
                 .ctx = if (statement.primary) |*primary| primary else return error.UnsupportedQueryRequest,
                 .load_projected_document = DenseSnapshotExecutor.parentStored,
                 .load_projected_documents = DenseSnapshotExecutor.projectedMany,
             });
-            return db_query_graph.fuseNamedSets(a, req, sets, .{
+            return db_query_graph.fuseNamedSets(a, page, sets, .{
                 .ctx = statement.text_execution.?.ctx,
                 .load_projected_document = DenseSnapshotExecutor.parentStored,
                 .load_projected_documents = TextStatement.many,
@@ -61450,6 +61459,7 @@ pub const DB = struct {
     }
 
     pub const RankedStatement = struct {
+        retain_lists: bool = false,
         owner_range: types.ByteRange,
         reader: TextStatement,
         arena: std.heap.ArenaAllocator,
@@ -61460,6 +61470,7 @@ pub const DB = struct {
         policy: ?row_policy_gate_mod.Gate.Lease = null,
         aggregates: []const aggregations_mod.SearchAggregationRequest,
         temporal: ?@import("../query.zig").TemporalProjection = null,
+        temporal_decline: @import("../../api/query_execution_contract.zig").TemporalDecline = .scan_missing_temporal_index,
         constraints: []const aggregations_mod.FixedConstraint = &.{},
 
         scope: ?doc_set.ResolvedDocFilter = null,
@@ -61468,7 +61479,7 @@ pub const DB = struct {
             try statement.validateCurrent();
             const projection = statement.temporal orelse {
                 if (statement.constraints.len == 0 or shards != null) return error.UnsupportedQueryRequest;
-                return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_missing_temporal_index, .{});
+                return std.json.Stringify.valueAlloc(a, statement.temporal_decline, .{});
             };
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
@@ -61686,20 +61697,34 @@ pub const DB = struct {
             try reader.db.enforcePortableRuntimeGate();
             const temporal = statement.constraints.len != 0;
             const req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
+            if (req.index_name != null) return error.UnsupportedQueryRequest;
+            const contract = @import("../../api/query_contract.zig");
+            // A remote pin can serve multiple folds. Charge predicate
+            // buffers, scope and boundaries to each execution, not the pin.
+            var scan_arena = std.heap.ArenaAllocator.init(a);
+            defer scan_arena.deinit();
+            const arena = scan_arena.allocator();
+            const positive = try contract.statementRowFilterAlloc(arena, req.filter_query_json, req.filter_text, false);
+            const negative = try contract.statementRowFilterAlloc(arena, req.exclusion_query_json, req.exclusion_text, true);
+            const Matcher = db_query_graph.PreparedPatternFilter;
+            var include = if (positive.len != 0) try Matcher.init(a, positive) else null;
+            defer if (include) |*plan| plan.deinit();
+            var exclude = if (negative.len != 0) try Matcher.init(a, negative) else null;
+            defer if (exclude) |*plan| plan.deinit();
+            // Only key membership, identity visibility and range ownership
+            // are ordinal predicates. Match the remaining clauses against
+            // the exact canonical bytes used by the reducer.
             var visibility = req;
-            if (temporal) {
-                // The normalized range is evaluated on each canonical document
-                // below. Never discard another predicate or a named projection.
-                if (req.index_name != null or statement.constraints.len != 1 or statement.constraints[0].time_range == null)
-                    return error.UnsupportedQueryRequest;
-                visibility.filter_query_json = "";
-                visibility.filter_text = null;
-            }
-            const arena = statement.arena.allocator();
+            visibility.filter_query_json = "";
+            visibility.filter_text = null;
+            visibility.exclusion_query_json = "";
+            visibility.exclusion_text = null;
             const scope = try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range);
             const Scan = struct {
                 pin: *RankedStatement,
                 filter: doc_set.ResolvedDocFilter,
+                positive: ?*const Matcher,
+                negative: ?*const Matcher,
                 limit: usize,
                 hits: std.ArrayListUnmanaged(types.SearchHit) = .empty,
                 alloc: Allocator,
@@ -61720,7 +61745,8 @@ pub const DB = struct {
                     if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) return .@"continue";
                     const docs = try loadStoredSearchDocumentsManyAt(view.db, temp, &.{id}, null, .{ .txn = &view.txn, .schema = view.schema });
                     const doc = docs[0] orelse return error.CatalogGenerationChanged;
-                    if (collector.pin.constraints.len != 0 and !try aggregations_mod.matchesStatementTimeRange(temp, doc, collector.pin.constraints)) return .@"continue";
+                    if (collector.positive) |plan| if (!try plan.matchesStored(temp, id, doc)) return .@"continue";
+                    if (collector.negative) |plan| if (try plan.matchesStored(temp, id, doc)) return .@"continue";
                     if (collector.hits.items.len >= collector.limit) return error.QueryCandidateBudgetExceeded;
                     try collector.hits.ensureUnusedCapacity(collector.alloc, 1);
                     const owned = try collector.alloc.dupe(u8, id);
@@ -61729,7 +61755,15 @@ pub const DB = struct {
                     return .@"continue";
                 }
             };
-            var collector = Scan{ .pin = statement, .limit = req.limit, .filter = scope, .alloc = a, .scratch = .init(a) };
+            var collector = Scan{
+                .pin = statement,
+                .limit = req.limit,
+                .filter = scope,
+                .positive = if (include) |*plan| plan else null,
+                .negative = if (exclude) |*plan| plan else null,
+                .alloc = a,
+                .scratch = .init(a),
+            };
             defer collector.scratch.deinit();
             errdefer {
                 for (collector.hits.items) |*hit| hit.deinit(a);
@@ -61846,7 +61880,11 @@ pub const DB = struct {
                 if (per_list.len != 0) return error.InvalidQueryRequest;
                 return statement.primaryRows(a);
             }
-            if (!reader.request.hierarchy_grouped_matches and reader.request.hierarchy_group_level != .unit) return statement.searchComponents(a, per_list);
+            if (!reader.request.hierarchy_grouped_matches and reader.request.hierarchy_group_level != .unit) {
+                statement.retain_lists = statement.aggregates.len == 0;
+                defer statement.retain_lists = false;
+                return statement.searchComponents(a, per_list);
+            }
             if (per_list.len != 1 or reader.peers.len != 0) return error.UnsupportedQueryRequest;
             try db_query_search.checkSearchRequestDeadline(reader.request);
             try reader.db.enforcePortableRuntimeGate();
@@ -61965,7 +62003,7 @@ pub const DB = struct {
         try db_query_search.checkSearchRequestDeadline(req);
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         if ((req.read_mode != null and req.read_mode != .published) or req.minimum_revision != null or req.distributed_text_stats.len != 0 or
-            req.dense_queries.len != 0) return error.UnsupportedQueryRequest;
+            (req.dense_queries.len != 0 and (req.aggregations_json.len != 0 or req.count_only or req.limit == 0))) return error.UnsupportedQueryRequest;
         _ = try self.statementFenceSequence(fence);
         // A pending policy publication invalidates delayed statistics and
         // pages. A raw write lease would only drain and never report it.
@@ -62262,7 +62300,10 @@ pub const DB = struct {
         errdefer arena.deinit();
         const temporal_contract = @import("../../api/query_execution_contract.zig");
         const constraints = if (fence != null) try temporal_contract.temporalStatementConstraints(arena.allocator(), req) else null;
-        if (constraints != null) shape.filter_text = null;
+        if (fence != null and direct == null and req.full_text_queries.len == 0 and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and temporal_contract.supportsPrimaryRowFilters(req)) {
+            shape.filter_text = null;
+            shape.exclusion_text = null;
+        }
         if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
         const named = if (req.full_text_queries.len > 0) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
@@ -62286,11 +62327,12 @@ pub const DB = struct {
         if (hybrid and !self.beginPublishedDenseSearch()) return error.IndexRebuilding;
         errdefer if (hybrid) self.endPublishedDenseSearch();
         var projection: ?@import("../query.zig").TemporalProjection = null;
+        var decline: @import("../../api/query_execution_contract.zig").TemporalDecline = .scan_missing_temporal_index;
         var reader = if (primary) blk: {
             // Zero scoring components. Use the same native primary, schema,
             // identity and policy ownership as a ranked statement.
-            if ((constraints == null and (!req.include_stored or !req.include_all_fields or req.filter_query_json.len != 0 or req.limit == 0 or req.index_name != null)) or
-                req.fields.len != 0 or req.exclusion_query_json.len != 0 or
+            if ((constraints == null and (!req.include_stored or !req.include_all_fields or req.limit == 0 or req.index_name != null)) or
+                req.fields.len != 0 or !temporal_contract.supportsPrimaryRowFilters(req) or
                 req.highlight != null or req.primary_text_index_name != null or
                 (req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
                 req.index_alias_fences.len != 0 or req.offset != 0 or
@@ -62307,15 +62349,22 @@ pub const DB = struct {
                 aggregations_mod.resolveTemporalAlgebraicIndex(self.core.index_manager, req.index_name)
             else
                 null;
-            if (constraints != null and entry == null and (req.index_name != null or constraints.?.len != 1))
+            if (constraints != null and entry == null and req.index_name != null)
                 return error.UnsupportedQueryRequest;
-            if (entry) |idx| if (!idx.apply_mutex.tryLock()) return error.IndexRebuilding;
-            defer if (entry) |idx| idx.apply_mutex.unlock();
+            // The accelerator is optional. Keep its lock through primary
+            // capture when available, never wait for replay under a fence.
+            const locked = if (entry) |idx| idx.apply_mutex.tryLock() else false;
+            defer if (locked) entry.?.apply_mutex.unlock();
             if (entry) |idx| {
-                if (idx.index.hasErrors() or !idx.index.plannerLifecycleReady() or self.core.nextDerivedSequence() != seq or
+                if (!locked or idx.index.hasErrors() or !idx.index.plannerLifecycleReady()) {
+                    decline = .scan_temporal_index_not_ready;
+                } else if (self.core.nextDerivedSequence() != seq or
                     !try @import("../query.zig").algebraicIndexFreshEnoughForName(arena.allocator(), idx.config.name, self))
-                    return error.IndexRebuilding;
-                projection = try @import("../query.zig").TemporalProjection.capture(arena.allocator(), idx.index);
+                {
+                    decline = .scan_stale_temporal_index;
+                } else {
+                    projection = try @import("../query.zig").TemporalProjection.capture(arena.allocator(), idx.index);
+                }
             }
             var txn = try self.core.store.beginReadTxn();
             errdefer txn.abort();
@@ -62361,7 +62410,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .temporal = projection, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {
@@ -62460,18 +62509,20 @@ pub const DB = struct {
         var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
         const window = if (hybrid and aggregates.len != 0) &neighbors else null;
         var result = if (multi_text and !hybrid) blk: {
-            var composition = HybridStatement{ .text_execution = execution, .vectors = &.{}, .text_list_stats = list_stats };
+            var composition = HybridStatement{ .retain_lists = statement.retain_lists, .text_execution = execution, .vectors = &.{}, .text_list_stats = list_stats };
             break :blk try composition.run(a, combined);
         } else if (hybrid) blk: {
             if (metrics_only) break :blk try db_query_search.searchTextQuery(a, selection, term, execution);
             for (statement.vectors) |*pin| try pin.prepareReader();
-            var composition: HybridStatement = .{ .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .control = .{ .cancellation = request.cancellation, .deadline_ns = request.execution_deadline_ns }, .snapshot = &statement.vectors[0] } };
+            var composition: HybridStatement = .{ .retain_lists = statement.retain_lists, .text_list_stats = list_stats, .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .control = .{ .cancellation = request.cancellation, .deadline_ns = request.execution_deadline_ns }, .snapshot = &statement.vectors[0] } };
             break :blk try composition.run(a, combined);
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();
         // Fusion owns its hits and the reduction window copied every key.
         // The remaining passes use only the immutable text and primary views.
-        statement.releaseVector();
+        // A retained shard can be evaluated again under the same pin.
+        // Keep its original vector view until the owner releases it.
+        if (!statement.retain_lists) statement.releaseVector();
         try db_query_search.checkSearchRequestDeadline(request);
         if (aggregates.len != 0) {
             if (builtin.is_test) try checkStatementReductionFailure();

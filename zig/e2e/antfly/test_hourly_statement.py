@@ -15,10 +15,10 @@
 
 """Regress #2164 with per-prefix distributions that change every batch."""
 
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
-import time
 
 import pytest
 import requests
@@ -133,7 +133,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         result = api.batch_write(name, inserts=outliers, sync_level="full_index")
         assert result["status"] == "committed" and result["inserted"] == 2
 
-    def read(session, keys="h", restrict=bounded):
+    def read(session, keys="h", restrict=bounded, *, compound=False, proof=None):
         payload = {
             "limit": 0,
             "count": True,
@@ -157,6 +157,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 "inclusive_end": False,
             }
             payload["query"] = {"bool": {"filter": [span]}}
+        if compound:
+            # All fixture rows carry this value. Force the equivalent exact
+            # path with two additional row predicates on the same table.
+            payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
+            payload["exclusion_query"] = {"term": {"path": "/other", "value": hours[1]}}
         response = session.post(api.url + table + "/query", json=payload, timeout=180)
         if response.status_code != 200:
             return (f"http_{response.status_code}",)
@@ -176,6 +181,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             for item in observations:
                 observed = item["consistency"]
                 freshness = item["freshness"]
+                if proof is not None:
+                    proof[item["group_id"]] = observed["read_revision"]
                 if (
                     observed["mode"] != "published"
                     or observed["read_revision"] > freshness["target_revision"]
@@ -190,7 +197,10 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             desired = expected if key == "h" else {hours[0]: n}
             errors.extend(histogram_errors(key, buckets, desired))
         route = result.get("profile", {}).get("aggregation_execution")
-        if restrict and mode == "bounded_scan":
+        if compound:
+            if not str(route).startswith("scan"):
+                errors.append(f"unexpected_{route}")
+        elif restrict and mode == "bounded_scan":
             if route != "scan_missing_temporal_index":
                 errors.append(f"unexpected_{route}")
         elif restrict and route != "materialized_temporal":
@@ -203,6 +213,13 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             or str(outcome[0]).startswith("scan_")
         )
 
+    if mode == "indexed" and shards > 1:
+        accelerated, scanned = {}, {}
+        indexed = read(api.s, restrict=True, proof=accelerated)
+        assert indexed == ("materialized_temporal",), indexed
+        exact = read(api.s, restrict=True, compound=True, proof=scanned)
+        assert successful(exact), exact
+        assert len(scanned) == shards and scanned == accelerated
     if mode == "distributed":
         control = read(api.s, restrict=False)
         assert control in (("http_422",), ("query_422",)) or successful(control), (

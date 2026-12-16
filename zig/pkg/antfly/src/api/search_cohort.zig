@@ -60,10 +60,13 @@ pub const Frontier = struct {
                 complete = false;
                 continue;
             }
-            for ([_]u64{ p.table_id, p.group_id, p.topology_epoch, if (p.schema_version) |v| v else std.math.maxInt(u64), p.identity_generation }) |v| {
+            for ([_]u64{ p.table_id, p.group_id, p.topology_epoch, if (p.schema_version) |v| v else std.math.maxInt(u64) }) |v| {
                 observed.update(std.mem.asBytes(&v));
                 target.update(std.mem.asBytes(&v));
             }
+            observed.update(std.mem.asBytes(&p.identity_generation));
+            const fenced_identity = p.target_identity_generation orelse p.identity_generation;
+            target.update(std.mem.asBytes(&fenced_identity));
             observed.update(&p.range_digest.?);
             target.update(&p.range_digest.?);
             observed.update(&p.publication.?);
@@ -108,7 +111,12 @@ pub const Frontier = struct {
     }
 };
 
+const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+
 pub const Options = struct {
+    /// Only the storage coordinator enables replay alignment. A null
+    /// history is valid, including on the first query after failover.
+    replay_budget: ?RoutingBudget = null,
     frontier: ?*Frontier = null,
     table_id: u64,
     topology_epoch: u64,
@@ -130,6 +138,9 @@ pub const Proof = struct {
     read_revision: u64,
     target_revision: u64,
     identity_generation: u64,
+    // The primary visible at the fence can have a different ordinal
+    // generation from a previously published text cut.
+    target_identity_generation: ?u64 = null,
     range_digest: ?[32]u8 = null,
     publication: ?[16]u8 = null,
 
@@ -139,7 +150,9 @@ pub const Proof = struct {
             self.read_revision > self.target_revision) return error.CatalogGenerationChanged;
         // A lagging reader is safe on one shard, but individual older cuts
         // need a shared transaction frontier before they can be combined.
-        if (self.read_revision < self.target_revision and opts.frontier == null) return error.IndexRebuilding;
+        if (self.read_revision == self.target_revision and self.identity_generation != (self.target_identity_generation orelse self.identity_generation))
+            return error.CatalogGenerationChanged;
+        if (self.read_revision < self.target_revision and opts.frontier == null and opts.replay_budget == null) return error.IndexRebuilding;
     }
 };
 
@@ -284,19 +297,96 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     try opts.check();
     releaseFences(fences, &held);
-    if (opts.frontier) |frontier| try frontier.verify(readers, opts);
+    if (opts.frontier) |frontier| {
+        frontier.verify(readers, opts) catch |err| {
+            if (err != error.IndexRebuilding) return err;
+            try alignAtFence(Pin, alloc, participants, readers, opts);
+        };
+    } else if (opts.replay_budget != null) {
+        try alignAtFence(Pin, alloc, participants, readers, opts);
+    }
     try opts.check();
     return .{ .alloc = alloc, .readers = readers };
+}
+
+/// The validated, overlapping fences establish one exact primary vector.
+/// A later pin can join that cut only at the *original* target, even if
+/// newer writes committed in the meantime. Never combine arbitrary local
+/// watermarks. The previous cohort remains owned until each swap succeeds.
+fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), readers: []Reader(Pin), opts: Options) !void {
+    const budget = opts.replay_budget orelse return error.IndexRebuilding;
+    var pending: usize = 0;
+    for (readers) |entry| {
+        if (entry.proof.read_revision == entry.proof.target_revision) continue;
+        if (entry.proof.publication == null or entry.proof.range_digest == null) return error.IndexRebuilding;
+        pending += 1;
+    }
+    if (pending == 0) return;
+    const targets = try alloc.alloc(u64, readers.len);
+    defer alloc.free(targets);
+    for (targets, readers) |*target, entry| target.* = entry.proof.target_revision;
+    var delay: u64 = std.time.ns_per_ms;
+    // The request deadline and an independent attempt bound both apply.
+    // Retain at most one extra reader while replacing a lagging component.
+    for (0..128) |_| {
+        try opts.check();
+        budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
+        var wait = delay;
+        if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
+        if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
+        if (wait > 0) try budget.sleepNs(wait);
+        delay = @min(delay * 2, 25 * std.time.ns_per_ms);
+        for (participants, readers, targets) |part, *entry, target| {
+            if (entry.proof.read_revision == target) continue;
+            try opts.check();
+            budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
+            try part.admit(part.ctx);
+            var replacement = try repin(Pin, alloc, part, opts);
+            var transferred = false;
+            defer if (!transferred) replacement.value.deinit();
+            const next = replacement.proof;
+            const prior = entry.proof;
+            if (next.publication == null or next.range_digest == null or
+                !std.mem.eql(u8, &next.publication.?, &prior.publication.?) or
+                !std.mem.eql(u8, &next.range_digest.?, &prior.range_digest.?) or
+                next.schema_version != prior.schema_version or next.target_revision < target or next.read_revision > target)
+                return error.IndexRebuilding;
+            if (next.read_revision != target) continue;
+            if (next.identity_generation != (prior.target_identity_generation orelse prior.identity_generation))
+                return error.IndexRebuilding;
+            entry.value.deinit();
+            entry.* = replacement;
+            transferred = true;
+            pending -= 1;
+        }
+        if (pending == 0) return;
+    }
+    return error.IndexRebuilding;
+}
+
+fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options) !Reader(Pin) {
+    var pinned: ?Reader(Pin) = null;
+    errdefer if (pinned) |*entry| entry.value.deinit();
+    const fence = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
+    defer fence.release_fn(fence.ptr);
+    try opts.check();
+    pinned = try part.pin(part.ctx, alloc, fence);
+    try pinned.?.proof.check(opts, part.group_id);
+    try fence.validate_fn(fence.ptr);
+    try opts.check();
+    return pinned.?;
 }
 
 const Fixture = struct {
     frontier: ?*Frontier = null,
     changed: enum { none, missing, replaced, identity, bounds } = .none,
+    width: usize = 2,
     admitted: usize = 0,
     held: usize = 0,
     pinned: usize = 0,
     validated: usize = 0,
     signal: std.atomic.Value(bool) = .init(false),
+    alignment: enum { none, recover, overtake, replace, cancel, lost } = .none,
     fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
 
     const options: Options = .{ .table_id = 7, .topology_epoch = 8, .schema_version = 9 };
@@ -313,6 +403,9 @@ const Fixture = struct {
     const Owner = struct {
         state: *Fixture,
         id: u64,
+        initial: ?u64 = null,
+        lag: u64 = 1,
+        delayed: usize = 0,
 
         fn get(ptr: *anyopaque) *@This() {
             return @ptrCast(@alignCast(ptr));
@@ -324,15 +417,25 @@ const Fixture = struct {
         }
         fn capture(ptr: *anyopaque, _: std.mem.Allocator) !?Fence {
             const state = get(ptr).state;
-            try std.testing.expectEqual(2, state.admitted);
+            if (state.validated >= state.width) {
+                try std.testing.expect(state.alignment != .none);
+                try std.testing.expectEqual(0, state.held);
+            } else try std.testing.expectEqual(state.width, state.admitted);
             if (state.fault == .busy and state.held == 1) return null;
             state.held += 1;
             return .{ .ptr = ptr, .release_fn = release, .validate_fn = validate };
         }
         fn validate(ptr: *anyopaque) !void {
             const state = get(ptr).state;
-            try std.testing.expectEqual(2, state.held);
-            try std.testing.expectEqual(2, state.pinned);
+            if (state.validated >= state.width) {
+                try std.testing.expectEqual(1, state.held);
+                try std.testing.expectEqual(state.width + 1, state.pinned);
+                state.validated += 1;
+                if (state.alignment == .lost) return error.ReadUnavailable;
+                return;
+            }
+            try std.testing.expectEqual(state.width, state.held);
+            try std.testing.expectEqual(state.width, state.pinned);
             state.validated += 1;
             if (state.fault == .lost and state.validated == 2) return error.ReadUnavailable;
         }
@@ -343,8 +446,9 @@ const Fixture = struct {
             const owner = get(ptr);
             const state = owner.state;
             try std.testing.expectEqual(ptr, fence.ptr);
-            try std.testing.expectEqual(2, state.held);
-            const revision = owner.id * 123;
+            const reacquiring = state.validated >= state.width;
+            try std.testing.expectEqual(@as(usize, if (reacquiring) 1 else state.width), state.held);
+            const revision = owner.initial orelse owner.id * 123;
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
             proof.publication = @splat(@intCast(owner.id));
             proof.range_digest = @splat(@intCast(owner.id));
@@ -363,8 +467,34 @@ const Fixture = struct {
                 .cancel => state.signal.store(true, .release),
                 else => {},
             };
+            if (state.alignment != .none) {
+                proof.target_revision += owner.lag;
+                proof.target_identity_generation = proof.target_revision + 1000;
+                proof.identity_generation = proof.read_revision + 1000;
+                if (reacquiring) {
+                    // The primary moved on. Only the previous exact target
+                    // can join the first acquisition.
+                    if (owner.delayed == 0) {
+                        proof.read_revision += owner.lag;
+                    } else {
+                        owner.delayed -= 1;
+                    }
+                    proof.target_revision += 1;
+                    proof.identity_generation = proof.read_revision + 1000;
+                    proof.target_identity_generation = proof.target_revision + 1000;
+                    switch (state.alignment) {
+                        .overtake => {
+                            proof.read_revision += 1;
+                            proof.identity_generation = proof.target_identity_generation.?;
+                        },
+                        .replace => proof.publication = @splat(0xaa),
+                        .cancel => state.signal.store(true, .release),
+                        else => {},
+                    }
+                }
+            }
             state.pinned += 1;
-            return .{ .value = .{ .state = state, .revision = revision }, .proof = proof };
+            return .{ .value = .{ .state = state, .revision = proof.read_revision }, .proof = proof };
         }
         fn participant(self: *@This(), from: []const u8, to: ?[]const u8) Participant(Pin) {
             return .{ .ctx = self, .group_id = self.id, .start_key = from, .end_key = to, .admit = admit, .capture = capture, .pin = pin };
@@ -461,14 +591,18 @@ test "retained read client search cohort remembers fenced primaries through repl
         .topology_epoch = 8,
         .read_revision = 1,
         .target_revision = 2,
-        .identity_generation = 4,
+        .identity_generation = 3,
+        .target_identity_generation = 4,
         .publication = @splat(@intCast(n)),
         .range_digest = @splat(@intCast(n)),
     } };
     // No evidence for [1,1]. The validated primary fences prove [2,2]
     // even though neither index has caught up.
     try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-    for (&rows) |*row| row.proof.read_revision = 2;
+    for (&rows) |*row| {
+        row.proof.read_revision = 2;
+        row.proof.identity_generation = 4;
+    }
     for (3..64) |step| {
         for (&rows) |*row| row.proof.target_revision = step;
         try frontier.verify(&rows, opts);
@@ -530,4 +664,56 @@ test "retained read client search cohort never splices lagging owners from two a
     try std.testing.expectError(error.IndexRebuilding, cold.verify(&rows, opts));
     for (&rows) |*row| row.proof.read_revision = row.proof.target_revision;
     try cold.verify(&rows, opts);
+}
+
+test "retained read client search cohort aligns exact targets after releasing fences without history" {
+    const a = std.testing.allocator;
+    for ([_]@FieldType(Fixture, "alignment"){ .recover, .overtake, .replace, .cancel, .lost }) |mode| {
+        var state = Fixture{ .alignment = mode };
+        var left = Fixture.Owner{ .state = &state, .id = 10 };
+        var right = Fixture.Owner{ .state = &state, .id = 4 };
+        var opts = Fixture.options;
+        opts.replay_budget = .init(null);
+        opts.cancellation = .fromAtomic(&state.signal);
+        const attempt = acquire(Fixture.Pin, a, &.{ left.participant("", "m"), right.participant("m", null) }, opts);
+        switch (mode) {
+            .recover => {
+                var cohort = try attempt;
+                defer cohort.deinit();
+                try std.testing.expectEqual(1231, (try cohort.reader(10)).revision);
+                try std.testing.expectEqual(493, (try cohort.reader(4)).revision);
+                try std.testing.expectEqual(4, state.validated);
+            },
+            .overtake, .replace => try std.testing.expectError(error.IndexRebuilding, attempt),
+            .cancel => try std.testing.expectError(error.Cancelled, attempt),
+            .lost => try std.testing.expectError(error.ReadUnavailable, attempt),
+            .none => unreachable,
+        }
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(0, state.pinned);
+    }
+}
+
+test "retained read client search cohort converges skewed owners or releases a stalled cohort" {
+    for ([_]bool{ false, true }) |stalled| {
+        var state = Fixture{ .alignment = .recover, .width = 3 };
+        var a = Fixture.Owner{ .state = &state, .id = 1, .initial = 103, .lag = 2, .delayed = 1 };
+        var b = Fixture.Owner{ .state = &state, .id = 2, .initial = 206 };
+        var c = Fixture.Owner{ .state = &state, .id = 3, .initial = 305, .lag = 4, .delayed = if (stalled) 500 else 2 };
+        var opts = Fixture.options;
+        const clock = RoutingBudget.init(null);
+        opts.replay_budget = .init(if (stalled) clock.nowNs() + 20 * std.time.ns_per_ms else null);
+        const attempt = acquire(Fixture.Pin, std.testing.allocator, &.{ a.participant("", "j"), b.participant("j", "q"), c.participant("q", null) }, opts);
+        if (stalled) {
+            try std.testing.expectError(error.IndexRebuilding, attempt);
+        } else {
+            var pins = try attempt;
+            defer pins.deinit();
+            for ([_]u64{ 105, 207, 309 }, 1..) |revision, id| try std.testing.expectEqual(revision, (try pins.reader(id)).revision);
+            // Three initial pins and 2 + 1 + 3 independent replacements.
+            try std.testing.expectEqual(9, state.validated);
+        }
+        try std.testing.expectEqual(0, state.pinned);
+        try std.testing.expectEqual(0, state.held);
+    }
 }

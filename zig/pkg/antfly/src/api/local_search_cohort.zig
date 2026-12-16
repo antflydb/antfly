@@ -70,6 +70,7 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
             if (raw != fence.ptr or self.held == null) return error.CatalogGenerationChanged;
             const target = try self.db.statementFenceSequence(&self.held.?);
             self.target = target;
+            const target_identity = try self.db.currentIdentityReadGenerationForRequest(null);
             const statement = try self.db.captureRankedStatementAtFence(alloc, self.request.*, &self.held.?);
             return .{ .value = statement, .proof = .{
                 .table_id = self.table_id,
@@ -79,6 +80,7 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
                 .target_revision = target,
                 .schema_version = statement.schemaVersion(),
                 .identity_generation = statement.identity(),
+                .target_identity_generation = target_identity,
                 .publication = statement.publicationId(),
                 .range_digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(statement.owner_range.start, statement.owner_range.end),
             } };
