@@ -135,4 +135,26 @@ pub fn rankedAggregation() !void {
     try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, page_meta.aggregation_results[0].value_json.?));
     try std.testing.expectEqual(1, meta.aggregation_results.len);
     try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+
+    // The two sources reuse ordinal numbers. The deleted left row must
+    // still participate, and the right owner's excluded match must not.
+    req.aggregations_json =
+        \\{"all":{"type":"significant_terms","field":"body"},"matching":{"type":"significant_terms","field":"body","background_filter":{"match":{"body":"archive"}}}}
+    ;
+    var background_meta: query_api.QueryResponseMeta = .{};
+    defer background_meta.deinit(alloc);
+    var background = try @import("table_reads.zig").executeRankedCohort(alloc, &ids, req, &ranked, &background_meta);
+    defer background.deinit();
+    try std.testing.expectEqual(0, background.hits.len);
+    try std.testing.expectEqual(2, background_meta.aggregation_results.len);
+    for (background_meta.aggregation_results) |metric| {
+        const all = std.mem.eql(u8, metric.name, "all");
+        const metadata = try std.json.parseFromSlice(std.json.Value, alloc, metric.metadata_json.?, .{});
+        defer metadata.deinit();
+        try std.testing.expectEqual(@as(i64, 2), metadata.value.object.get("fg_doc_count").?.integer);
+        try std.testing.expectEqual(@as(i64, if (all) 4 else 2), metadata.value.object.get("bg_doc_count").?.integer);
+        try std.testing.expectEqual(1, metric.buckets.len);
+        try std.testing.expectEqual(@as(?i64, 2), metric.buckets[0].bg_count);
+        try std.testing.expectEqual(@as(?f64, if (all) 1 else 0), metric.buckets[0].score);
+    }
 }

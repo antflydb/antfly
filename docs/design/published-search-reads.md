@@ -24,6 +24,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify a single fenced statement across statistics, scoring, hydration and metrics on two writable resident owners. Main `cf4dbcb198` and v0.3.x `d0608b629f` passed the focused two-DB test and ten additional repetitions each. The test captures unequal sequences, releases all fences, deletes one hit and updates another before scoring. It verifies equal global scores, per-shard revisions and the sum before and after paging. Both aggregation suites passed 21 cases during implementation.
 - [x] Qualify restricted document statistics, projected pages and count-only aggregation in the same two-owner test. Each branch passed the focused build and 20 repetitions. The test excludes a second match before statistics and scoring, projects away the metric input and checks that count-only and projected responses retain the same sum.
 - [x] Check agreement on the indexed field across two resident owners and include the projection and explicit index name in each group observation. Main and v0.3.x passed the two query contract cases and the two-owner test in `antfly-api-ranked-cohort-test`.
+- [x] Combine scoped significant-term populations and scores on fenced resident text owners. Both branches passed 35 storage tests, the stripped ranked cohort target and ten additional two-owner runs with no leaks or logged errors.
+- [x] Recheck Lake frontiers with `zig build lake-text-frontier-test -Dstrip=true -j1`. Main `1c3b38c083` and v0.3.x `985b61bb6b` passed 39 local and 136 API cases each. The hybrid reduction fixture simulates its component hits.
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
@@ -65,7 +67,17 @@ owned term allocation and continuous replay, each branch then passed 20
 sequential rounds of eight tests. Across the 320 cases no errors were logged,
 no reader timed out and the allocator reported no leaks.
 
-Distributed reduction of significant terms remains outside this test.
+For resident distributed execution, each participating statement lends
+its own immutable text reader, field analyzers and resolved scope. A reduction
+visits one local bitmap at a time and sums counts for each candidate term.
+It computes one score after merging counts. Document numbers are never
+compared between shards. Incompatible analyzers fail the operation. The
+two-owner regression pins both readers, deletes one matching row and
+updates another. The excluded row contributes to neither population. The
+whole visible background has four rows, two matches and a JLH score of one.
+The analyzed subset has two rows, two matches and a score of zero. Both
+cases request no returned documents. This covers local resident groups.
+Cross-process acquisition and Lake background readers remain open.
 
 ### Native statement ownership
 
@@ -108,6 +120,9 @@ evidence, or missing projection rejects the response without a retry. Sources
 passes the separate observations as `shard_freshness` to clients. Nectar
 `21f83cb` displays the number of lagging shards and rejects other sources'
 outcomes. All 23 hosted tests passed, as did TypeScript checking.
+On main `07321254d1` the full Go Sources package passed. The grepaf target
+`zig build grep-unit -Dgrep-test-filter="ranked freshness" -Dstrip=true -j1`
+passed 50 tests including independent counters and duplicate group rejection.
 The v0.3.x branch has no corresponding federated client. These local proofs
 do not enable negotiation for unsupported deployments.
 
