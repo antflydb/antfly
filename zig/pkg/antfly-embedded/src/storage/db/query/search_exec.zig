@@ -222,6 +222,8 @@ pub const NativeTieOrder = struct {
 pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?LogicalSourceReader;
 
 pub const SearchTextQueryExecutor = struct {
+    storage_manager: ?*@import("../../resource_manager.zig").ResourceManager = null,
+    storage_io: ?std.Io = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
@@ -17575,24 +17577,35 @@ pub fn searchTextQuery(
         }
 
         const execute_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var result = if (effective_req.count_only)
-            try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
-        else
-            try search_mod.execute(alloc, snapshot, .{
-                .doc_num_predicate = doc_predicate,
-                .query = search_query,
-                .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
-                .k = if (collect_window_candidates) candidate_limit else paging.limit,
-                .offset = if (collect_window_candidates) 0 else paging.offset,
-                .include_stored = load_stored_in_search_engine,
-                .distributed_text_stats = effective_req.distributed_text_stats,
-                .minimum_competitive_score = effective_req.minimum_competitive_score,
-                .text_navigation_plan = effective_req.text_navigation_plan,
-                .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
-                .filter_doc_nums = native_constraints.filter_doc_nums,
-                .filter_doc_nums_positive = native_constraints.positive_filter,
-                .exclude_doc_nums = native_constraints.exclude_doc_nums,
-            });
+        // Only reserve the native posting scan. External predicates can
+        // re-enter storage, and hydration has separate bounded permits.
+        var result = scan: {
+            const Budget = @import("../../resource_manager.zig").StorageIo;
+            var permit = if (doc_predicate == null and effective_req.native_text_tie_rank == null and text_source.logical_tie_rank == null)
+                try Budget.acquireFor(executor.storage_manager, Budget.current, executor.storage_io)
+            else
+                Budget.Lease{};
+            defer permit.release();
+            try checkSearchRequestDeadline(effective_req);
+            break :scan if (effective_req.count_only)
+                try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
+            else
+                try search_mod.execute(alloc, snapshot, .{
+                    .doc_num_predicate = doc_predicate,
+                    .query = search_query,
+                    .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
+                    .k = if (collect_window_candidates) candidate_limit else paging.limit,
+                    .offset = if (collect_window_candidates) 0 else paging.offset,
+                    .include_stored = load_stored_in_search_engine,
+                    .distributed_text_stats = effective_req.distributed_text_stats,
+                    .minimum_competitive_score = effective_req.minimum_competitive_score,
+                    .text_navigation_plan = effective_req.text_navigation_plan,
+                    .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
+                    .filter_doc_nums = native_constraints.filter_doc_nums,
+                    .filter_doc_nums_positive = native_constraints.positive_filter,
+                    .exclude_doc_nums = native_constraints.exclude_doc_nums,
+                });
+        };
         defer result.deinit();
         if (collect_score_timing) execute_ns += platform_time.monotonicNs() - execute_start_ns;
 
@@ -19151,6 +19164,10 @@ fn searchDenseInternal(
             hbc_cache_pressured,
             hbc_cache_residency_permille,
         );
+        if (entry.index.resource_manager) |manager| {
+            if (manager.conservative_exact and entry.index.leann == null and entry.index.hasExternalVectorLoader())
+                guardSpeculativeExact(&route, route_costs, effective_native_filter_candidate_count);
+        }
         // Only the standalone fixture installs this thread-local control.
         if (builtin.is_test) if (passage_route) |mode| {
             if (entry.index.leann != null or entry.leann_transient or passage_verify_hbc) return error.InvalidRouteControl;
@@ -19626,6 +19643,42 @@ const DenseSearchRoute = struct {
     estimated_exact_work_ns: u64 = 0,
     estimated_hbc_work_ns: u64 = 0,
 };
+
+// A cold HBC wave can inflate the moving average before any of the
+// concurrent callers completes an exact scan. Avoid multiplying the I/O
+// footprint on the strength of a slow HBC sample or a tiny exact probe.
+// Preserve initial routing and scans supported by a comparable observation.
+fn guardSpeculativeExact(route: *DenseSearchRoute, cost: hbc_mod.HBCIndex.DenseRouteCostSnapshot, candidates: u64) void {
+    if (!route.exact_native_filter or cost.hbc_observations == 0 or
+        candidates <= cost.last_exact_candidates *| 2 or
+        route.estimated_exact_storage_bytes <= route.estimated_hbc_storage_bytes *| 2) return;
+    route.exact_native_filter = false;
+    route.name = "hbc";
+    route.reason = "hbc_unproven_exact_amplification";
+}
+
+test "dense search route avoids speculative broad reads after a cold HBC pause" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .quantized_score_ns_per_candidate = 100_000,
+        .hbc_observations = 8,
+        .last_route = .hbc,
+        .last_exact_candidates = 8,
+        .exact_observations = 1,
+        .exact_artifact_read_decode_ns_per_vector = 200,
+    };
+    const control = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(control.exact_native_filter);
+    var guarded = control;
+    guardSpeculativeExact(&guarded, costs, 8192);
+    try std.testing.expect(!guarded.exact_native_filter);
+    var narrow = denseSearchRouteWithCosts(true, 8, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    guardSpeculativeExact(&narrow, costs, 8);
+    try std.testing.expect(narrow.exact_native_filter);
+    costs.last_exact_candidates = 8192;
+    var supported = control;
+    guardSpeculativeExact(&supported, costs, 8192);
+    try std.testing.expect(supported.exact_native_filter);
+}
 
 const DenseRouteResolvedCosts = struct {
     filter_scan_ns_per_candidate: u64,

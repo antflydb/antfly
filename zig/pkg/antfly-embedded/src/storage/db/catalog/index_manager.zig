@@ -3073,6 +3073,8 @@ pub const IndexManager = struct {
                 return self.getManySorted(store, keys, values);
             const txn = try self.getTxn(store);
             const owned = try alloc.alloc(?[]u8, keys.len);
+            var permit = try resource_manager_mod.StorageIo.acquireFor(self.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.context.manager.io);
+            defer permit.release();
             try txn.getManySortedOwnedScoped(alloc, keys, owned);
             for (owned, values) |value, *raw| raw.* = value;
             self.raw_batch_reads += 1;
@@ -3117,6 +3119,8 @@ pub const IndexManager = struct {
             if (self.txn_override) |txn| {
                 if (debug_timing) txn_opened = false;
                 const read_start_ns = if (debug_timing) platform_time.monotonicNs() else 0;
+                var permit = try resource_manager_mod.StorageIo.acquireFor(self.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.context.manager.io);
+                defer permit.release();
                 try txn.getManySorted(miss_keys[0..miss_count], miss_values);
                 if (debug_timing and miss_count >= 32) {
                     std.log.debug(
@@ -3129,6 +3133,8 @@ pub const IndexManager = struct {
                 const txn = try self.getTxn(store);
                 txn_opened = !had_txn;
                 const read_start_ns = if (debug_timing) platform_time.monotonicNs() else 0;
+                var permit = try resource_manager_mod.StorageIo.acquireFor(self.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.context.manager.io);
+                defer permit.release();
                 try txn.getManySorted(miss_keys[0..miss_count], miss_values);
                 if (debug_timing and miss_count >= 32) {
                     std.log.debug(
@@ -19942,6 +19948,8 @@ pub const IndexManager = struct {
             while (start < ids.len) {
                 const end = start + @min(values.len, ids.len - start);
                 const batch = values[0 .. end - start];
+                var permit = try resource_manager_mod.StorageIo.acquireFor(self.source.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.source.context.manager.io);
+                defer permit.release();
                 try readDenseOrdinalMappings(alloc, txn, self.entry.config.name, ordinals[start..end], batch);
                 for (ids[start..end], batch) |*id, raw| {
                     const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
@@ -27288,7 +27296,7 @@ pub const IndexManager = struct {
         const snap = entry.persistent.acquireSnapshot();
         defer snap.release();
         if (snap.segments.len < 2) return null;
-        const pressure = snap.segments.len > activeTextMergePolicy().max_segments_per_tier;
+        const pressure = snap.segments.len >= text_backfill_compact_segment_threshold;
         // Recheck before touching deletion maps or reserving buffers.
         // Preserve the pending bit and let a producer at its cap run.
         // Even a continuously busy device must not starve consolidation.
@@ -54709,6 +54717,46 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
         var result = try db.searchDenseProfiledWithCapturedRequest(alloc, .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .document_authority_mode = req.document_authority_mode, .document_authority_group = req.document_authority_group }, dense);
         defer result.profiled.result.deinit();
         try std.testing.expectEqualStrings(expected_route, result.profiled.profile.search_route);
+    }
+    if (text_scope) {
+        const Probe = struct {
+            db: *DB,
+            calls: usize = 0,
+            unlocked: bool = false,
+            invalidate: bool = false,
+            fn pause(ctx: *anyopaque) void {
+                const probe: *@This() = @ptrCast(@alignCast(ctx));
+                probe.calls += 1;
+                probe.unlocked = probe.db.core.tryLockApplyExclusive();
+                if (probe.unlocked) probe.db.core.unlockApplyExclusive();
+                if (probe.invalidate) {
+                    var mutation = probe.db.core.snapshot_replay_admission.acquireMutation();
+                    mutation.release();
+                }
+            }
+        };
+        var hybrid = req;
+        hybrid.index_name = "text";
+        hybrid.full_text = .{ .term = .{ .field = "body", .term = "original" } };
+        hybrid.filter_doc_ids = &.{"doc:a"};
+        hybrid.filter_doc_ids_positive = true;
+        var baseline = try db.searchWithExecutionContext(alloc, hybrid, .{ .max_parallelism = 1 });
+        defer baseline.deinit();
+        try std.testing.expectEqual(1, baseline.hits.len);
+        resources.hybrid_query_snapshot = true;
+        defer resources.hybrid_query_snapshot = false;
+        for ([_]bool{ false, true }) |change| {
+            var probe = Probe{ .db = &db, .invalidate = change };
+            DB.test_snapshot_before_scoring = .{ .ctx = &probe, .pause = Probe.pause };
+            defer DB.test_snapshot_before_scoring = null;
+            var result = try db.searchWithExecutionContext(alloc, hybrid, .{ .max_parallelism = 1 });
+            defer result.deinit();
+            try std.testing.expectEqual(1, probe.calls);
+            try std.testing.expect(probe.unlocked);
+            try std.testing.expectEqual(1, result.hits.len);
+            try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
+            try std.testing.expectEqual(baseline.hits[0].score, result.hits[0].score);
+        }
     }
     if (with_scope) {
         // Exercise the production scoped default with the broad experiment off.
