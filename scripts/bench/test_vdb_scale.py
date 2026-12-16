@@ -125,6 +125,28 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual(rec["publication_wait_ms"]["max"], 3)
             self.assertNotIn("rebase", rec["stages_ms"])
 
+    def test_schedule_accepts_reordering_and_rejects_partial_results(self):
+        from vdb_scale import serving_counts
+
+        samples = [
+            {"i": 2, "skip": True},
+            {"i": 0, "ms": 20},
+            {"i": 1, "error": "read"},
+        ]
+        self.assertEqual(
+            serving_counts(samples), {"arrivals": 3, "skips": 1, "errors": 1}
+        )
+        with self.assertRaisesRegex(ValueError, "final scheduled arrival"):
+            serving_counts(samples, 1.51)
+        self.assertEqual(serving_counts(samples, 1.5)["arrivals"], 3)
+        for bad in [
+            samples[:2],
+            [samples[1]] * 2,
+            [{"i": 0, "ms": 4, "error": "read"}],
+        ]:
+            with self.assertRaises(ValueError):
+                serving_counts(bad)
+
     def test_mixed_document(self):
         r = row(987, "abc")
         self.assertEqual(r["_embeddings"], {"vec": "abc"})

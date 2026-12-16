@@ -245,6 +245,24 @@ def checkpoint_summary(path):
     }
 
 
+def serving_counts(samples, duration=0):
+    """Validate the finished slots, including out-of-order completions."""
+    if len(samples) * 0.5 < duration:
+        raise ValueError("serving stopped before the final scheduled arrival")
+    seen = set()
+    counts = {"arrivals": len(samples), "skips": 0, "errors": 0}
+    for sample in samples:
+        slot = sample["i"]
+        if type(slot) is not int or not 0 <= slot < len(samples) or slot in seen:
+            raise ValueError("incomplete or repeated serving schedule")
+        seen.add(slot)
+        if sum(key in sample for key in ("ms", "error", "skip")) != 1:
+            raise ValueError("ambiguous serving outcome")
+        counts["skips"] += int("skip" in sample)
+        counts["errors"] += int("error" in sample)
+    return counts
+
+
 def arm_args(arm):
     if arm == "shipping":
         return []
@@ -393,7 +411,7 @@ def run(a):
     samples = []
     writes = []
 
-    def serve():
+    def serve(start_time):
         def probe(i, due):
             try:
                 ids = search("serve", q[i % 32][0])
@@ -414,7 +432,7 @@ def run(a):
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             pending = []
-            due = clock()
+            due = start_time
             i = 0
             while not stop_read.wait(max(0, due - clock())):
                 for f in pending.copy():
@@ -431,10 +449,26 @@ def run(a):
 
     witnesses = {}
 
+    sample_cursor = 0
+
     def record(rec):
-        # Sample the latest acknowledged witness within the indexed row count.
-        # The count selects a probe only. Membership comes from public search.
+        nonlocal sample_cursor
         if rec["table"] == "replacement":
+            # The scheduler only appends finished results. Outstanding slots
+            # can still finish out of order, so validate continuity at drain.
+            if worker.done():
+                worker.result()
+                raise RuntimeError("serving ended during ingestion")
+            completed = samples[sample_cursor:]
+            sample_cursor += len(completed)
+            rec["serving_completed"] = {
+                "slots": len(completed),
+                "errors": sum("error" in s for s in completed),
+                "skips": sum("skip" in s for s in completed),
+                "ms": summary([s["ms"] for s in completed if "ms" in s]),
+            }
+            # Sample the latest acknowledged witness within the indexed row count.
+            # The count selects a probe only. Membership comes from public search.
             upper = rec["dense"].get("total_indexed", 0)
             n = max((n for n in witnesses if n <= upper), default=0)
             if n:
@@ -587,10 +621,10 @@ def run(a):
         ).hexdigest()
         receipt["warm_before"] = warm()
         receipt["baseline"] = sample()
-        worker = threading.Thread(target=serve)
-        worker.start()
+        scheduler = ThreadPoolExecutor(max_workers=1)
+        t = clock()
+        worker = scheduler.submit(serve, t)
         try:
-            t = clock()
             last, packed = load("replacement", a.rows)
             receipt["rows_per_s"] = a.rows / (clock() - t)
             last_sample = 0
@@ -630,20 +664,21 @@ def run(a):
 
             receipt["catchup_s"] = wait(caught_up, 7200)
         finally:
+            ended = clock()
             stop_read.set()
-            worker.join()
+            scheduler.shutdown(wait=True)
             receipt["writes_ms"] = summary(writes)
             receipt["measured_read_rate"] = sum("ms" in s for s in samples) / (
                 clock() - t
             )
             (root / "writes_ms.json").write_text(json.dumps(writes))
+            (root / "reads.json").write_text(json.dumps(samples))
+            receipt["scheduled_seconds"] = ended - t
+            worker.result()
             receipt.update(
-                arrivals=len(samples),
-                skips=sum("skip" in s for s in samples),
-                errors=sum("error" in s for s in samples),
+                **serving_counts(samples, ended - t),
                 search_ms=summary([s["ms"] for s in samples if "ms" in s]),
             )
-            (root / "reads.json").write_text(json.dumps(samples))
             save()
         if not lexical("replacement", last) or last not in search(
             "replacement", packed
