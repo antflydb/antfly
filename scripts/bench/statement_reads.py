@@ -32,10 +32,11 @@ RESOURCES = (
     "lite_docstore_snapshot_cache",
     "lsm_wal_retention",
     "lsm_compaction_work",
+    "search_aggregation_working_set",
 )
 
 
-def parse(log, rate):
+def parse(log, rate, buckets=False):
     cases = {}
     if "1 passed; 0 skipped; 0 failed; 0 leaked" not in log or "[err]" in log:
         raise ValueError("expected one clean statement test")
@@ -69,6 +70,9 @@ def parse(log, rate):
             peak = int(fields[f"{name}_peak"])
             if name != "ledger" and peak < int(fields[f"{name}_live"]):
                 raise ValueError(f"invalid peak for {name} {labels}")
+            if name == "search_aggregation_working_set":
+                if int(fields[f"{name}_live"]) or (buckets and not peak):
+                    raise ValueError(f"unexpected aggregation usage {labels}")
             row[name] = peak
         if not locked and row["mismatches"]:
             raise ValueError(f"native mismatch {labels}")
@@ -88,6 +92,11 @@ def main():
     parser.add_argument(
         "--rate", type=int, default=200, help="writes/sec, 0 for unpaced ingestion"
     )
+    parser.add_argument(
+        "--buckets",
+        action="store_true",
+        help="verify a payload terms bucket on every read",
+    )
     args = parser.parse_args()
     if args.rounds < 1 or args.rate < 0:
         parser.error("rounds must be positive and rate must be nonnegative")
@@ -97,6 +106,10 @@ def main():
         ANTFLY_BENCH_STATEMENT="1",
         ANTFLY_STATEMENT_WRITES_PER_SECOND=str(args.rate),
     )
+    if args.buckets:
+        env["ANTFLY_STATEMENT_BUCKETS"] = "1"
+    else:
+        env.pop("ANTFLY_STATEMENT_BUCKETS", None)
     datasets = []
     for index in range(args.rounds):
         path = args.directory / f"round-{index + 1}.log"
@@ -113,7 +126,7 @@ def main():
                 stderr=subprocess.STDOUT,
                 check=True,
             )
-        datasets.append(parse(path.read_text(), args.rate))
+        datasets.append(parse(path.read_text(), args.rate, args.buckets))
 
     print(
         "engine workload executor qps p99_ms actual_wps wait_p99_us "

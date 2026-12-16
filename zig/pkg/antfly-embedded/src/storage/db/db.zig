@@ -138575,7 +138575,7 @@ test "published text query pins one document generation under continuous replay"
             }
         }
 
-        fn query(database: *DB, locked: bool) !types.SearchResult {
+        fn query(database: *DB, locked: bool, buckets: bool) !types.SearchResult {
             const req: types.SearchRequest = .{
                 .index_name = "text",
                 .full_text = .{ .match = .{ .field = "state", .text = "selected" } },
@@ -138583,6 +138583,10 @@ test "published text query pins one document generation under continuous replay"
                 .include_all_fields = false,
                 .fields = &.{"payload"},
                 .limit = 2,
+                .aggregations_json = if (buckets)
+                    \\{"values":{"type":"terms","field":"payload"}}
+                else
+                    "",
             };
             if (!locked) return database.search(a, req);
             try database.lockApplySharedForPortableRuntime();
@@ -138590,12 +138594,22 @@ test "published text query pins one document generation under continuous replay"
             if (DB.statement_trace) |trace| trace.admitted = platform_time.monotonicNs();
             const stamped = try database.searchRequestAtCurrentIdentityGeneration(req);
             if (DB.statement_trace) |trace| trace.captured = platform_time.monotonicNs();
-            const result = try database.searchLockedWithExecutionContext(a, stamped, .{});
+            var result = try database.searchLockedWithExecutionContext(a, stamped, .{});
+            errdefer result.deinit();
+            if (buckets and result.statement_aggregations.len == 0) {
+                // This fixture has a complete window and projects the sole
+                // bucket field. Reduce inside the baseline's apply lease.
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const requests = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(scratch.allocator(), req.aggregations_json);
+                try DB.TextStatement.reduce(database, requests, stamped, result, .{}, &result);
+            }
             if (DB.statement_trace) |trace| trace.ranked = platform_time.monotonicNs();
             return result;
         }
     };
     const bench = platform.env.getenv("ANTFLY_BENCH_STATEMENT") != null;
+    const buckets = !bench or platform.env.getenv("ANTFLY_STATEMENT_BUCKETS") != null;
     const rate = if (platform.env.getenv("ANTFLY_STATEMENT_WRITES_PER_SECOND")) |raw| try std.fmt.parseInt(u32, raw, 10) else 0;
     inline for (.{ false, true }) |lite| {
         for ([_]bool{ false, true }) |mixed| {
@@ -138629,7 +138643,7 @@ test "published text query pins one document generation under continuous replay"
                 );
                 try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
                 try Harness.write(&database, false, true);
-                var seed = try Harness.query(&database, locked);
+                var seed = try Harness.query(&database, locked, buckets);
                 const initial = seed.read_revision;
                 seed.deinit();
                 var writer = Harness{ .database = &database, .interval_ns = if (rate == 0) 0 else std.time.ns_per_s / rate };
@@ -138663,7 +138677,7 @@ test "published text query pins one document generation under continuous replay"
                     for (samples) |*sample| {
                         const before = platform_time.monotonicNs();
                         if (before - start > 45 * std.time.ns_per_s) return error.StatementBenchmarkTimeout;
-                        var result = Harness.query(&database, locked) catch |err| {
+                        var result = Harness.query(&database, locked, buckets) catch |err| {
                             std.debug.print("statement failed lite={} locked={} writes={d} observed={d} peak_lag={d} err={s}\n", .{ lite, locked, writer.commits.load(.acquire), observed, max_lag, @errorName(err) });
                             return err;
                         };
@@ -138697,7 +138711,12 @@ test "published text query pins one document generation under continuous replay"
                         defer obj.deinit();
                         const expected: []const u8 = if (locked or (observed - initial.?) % 2 == 0) "one" else "two";
                         const payload = obj.value.object.get("payload").?.string;
-                        if (!std.mem.eql(u8, "selected", payload) or (!locked and !std.mem.eql(u8, expected, result.hits[0].id))) {
+                        const matching_bucket = if (buckets) blk: {
+                            if (result.statement_aggregations.len != 1) return error.MissingStatementAggregation;
+                            const values = result.statement_aggregations[0].buckets;
+                            break :blk values.len == 1 and values[0].count == 1 and std.mem.eql(u8, values[0].key_json, "\"selected\"");
+                        } else true;
+                        if (!matching_bucket or !std.mem.eql(u8, "selected", payload) or (!locked and !std.mem.eql(u8, expected, result.hits[0].id))) {
                             if (!locked and mismatches < 3) std.debug.print("mixed statement lite={} read={d} initial={?d} target={?d} expected={s} got={s} body={s}\n", .{ lite, observed, initial, result.target_revision, expected, result.hits[0].id, payload });
                             mismatches += 1;
                         }
@@ -138711,6 +138730,11 @@ test "published text query pins one document generation under continuous replay"
                     try database.executor.waitForIndexes(database.core.nextDerivedSequence(), &.{"text"});
                 }
                 const caught_up = platform_time.monotonicNs();
+                if (buckets) {
+                    const usage = resources.sliceStats(.search_aggregation_working_set);
+                    try std.testing.expectEqual(0, usage.used_bytes);
+                    try std.testing.expect(usage.peak_bytes > 0 and usage.peak_bytes <= usage.hard_limit_bytes);
+                }
                 if (bench) {
                     const stats = database.snapshotTextMergeStats();
                     try std.testing.expect(stats.enabled);
@@ -138720,7 +138744,7 @@ test "published text query pins one document generation under continuous replay"
                     // are independent high water marks, not additive totals.
                     const ledger = resources.snapshot();
                     std.debug.print("ledger_peak={d} ", .{ledger.memory.peak_bytes});
-                    inline for ([_]resource_manager_mod.Slice{ .full_text_statement_visibility, .full_text_segment_residency, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
+                    inline for ([_]resource_manager_mod.Slice{ .full_text_statement_visibility, .full_text_segment_residency, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work, .search_aggregation_working_set }) |slice| {
                         const charge = ledger.slices[@backingInt(slice)];
                         std.debug.print("{s}_peak={d} {s}_live={d} ", .{ @tagName(slice), charge.peak_bytes, @tagName(slice), charge.used_bytes });
                     }
