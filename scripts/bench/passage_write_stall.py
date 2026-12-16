@@ -28,6 +28,8 @@ from pathlib import Path
 import random
 import re
 import resource
+import select
+import stat
 import shutil
 import signal
 import socket
@@ -138,6 +140,8 @@ def checkpoint_profile(lines):
         starts={},
         published=0,
         published_bytes=0,
+        trimmed_row_bytes=0,
+        trim_reports=0,
         full_rewrites=0,
         canceled=0,
         failures=0,
@@ -164,8 +168,18 @@ def checkpoint_profile(lines):
                         prefixes.append(prefix)
                 elif "dense posting checkpoint published " in line:
                     written = int(fields["bytes"])
-                    if written < 0 or fields["kind"] not in ("full", "delta"):
+                    if written < 0 or fields["kind"] not in (
+                        "full",
+                        "delta",
+                        "compact_deltas",
+                    ):
                         raise ValueError
+                    if "trimmed_row_bytes" in fields:
+                        trimmed = int(fields["trimmed_row_bytes"])
+                        if trimmed < 0:
+                            raise ValueError
+                        posting["trim_reports"] += 1
+                        posting["trimmed_row_bytes"] += trimmed
                     posting["published"] += 1
                     posting["published_bytes"] += written
                     posting["full_rewrites"] += fields["kind"] == "full"
@@ -599,7 +613,15 @@ class Server:
             else:
                 self.process.terminate()
         try:
-            code = self.process.wait(timeout=self.args.timeout)
+            if not crash and event["running"]:
+                # Read counters before wait() reaps the process. A signal
+                # failure or an unsupported kernel still uses normal wait.
+                final_io = terminal_io(self, started + self.args.timeout)
+                if final_io is not None:
+                    event["process_io"] = final_io
+            code = self.process.wait(
+                timeout=max(0, self.args.timeout - (time.monotonic() - started))
+            )
             if not event["running"] or code != (-signal.SIGKILL if crash else 0):
                 raise RuntimeError(
                     f"server exited unexpectedly at shutdown (code {code})"
@@ -1071,6 +1093,63 @@ def server_io(server):
     }
 
 
+def terminal_io(server, deadline):
+    """Linux keeps task accounting for an exited child until the parent reaps it."""
+    child = server.process
+    if not hasattr(os, "pidfd_open") or not isinstance(child, subprocess.Popen):
+        return None
+    try:
+        fd = os.pidfd_open(child.pid)
+        try:
+            watcher = select.poll()
+            watcher.register(fd, select.POLLIN)
+            remaining = min(max(deadline - time.monotonic(), 0), 86400)
+            if watcher.poll(math.ceil(remaining * 1000)):
+                return server_io(server)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return None
+
+
+def stopped_storage(db):
+    """Count regular files once per inode, without warming payloads."""
+    seen = set()
+    classes = {}
+    for path in db.rglob("*"):
+        info = path.lstat()
+        key = (info.st_dev, info.st_ino)
+        if not stat.S_ISREG(info.st_mode) or key in seen:
+            continue
+        seen.add(key)
+        category = {".afpw": "posting_wal", ".afps": "posting_segments"}.get(
+            path.suffix, "other"
+        )
+        bucket = classes.setdefault(
+            category, dict(files=0, logical_bytes=0, allocated_bytes=0)
+        )
+        bucket["files"] += 1
+        bucket["logical_bytes"] += info.st_size
+        bucket["allocated_bytes"] += info.st_blocks * 512
+    return classes
+
+
+def posting_lifetimes(first, second):
+    """Use separate process profiles so reused lock and checkpoint IDs never alias."""
+    fields = (
+        "published",
+        "published_bytes",
+        "trimmed_row_bytes",
+        "trim_reports",
+        "full_rewrites",
+        "canceled",
+        "failures",
+        "incomplete",
+    )
+    return {k: first["posting"][k] + second["posting"][k] for k in fields}
+
+
 def database_digest(db):
     digest = hashlib.sha256()
     files = 0
@@ -1261,6 +1340,7 @@ def run(args):
             "DEFER_AGE_REPACK",
             "BATCH_ROW_REPACK",
             "DEFER_STATUS_RUN_FLUSH",
+            "TRIM_ROW_DELTA",
             "DENSE_APPLY_BUDGET",
             "DEFER_SOURCE_CAPTURE",
         )
@@ -1558,10 +1638,13 @@ def run(args):
             and initial["root_node"] == final["root_node"]
         )
         server.stop()
+        receipt["storage_at_shutdown"] = stopped_storage(root / "db")
+        restart_offset = None
         # Lock IDs may be reused by the restarted process.
         if (root / "server.log").is_file():
             with (root / "server.log").open() as stream:
                 receipt["checkpoint_profile"] = checkpoint_profile(stream)
+                restart_offset = stream.tell()
         server.start(wait_for_catalog=False)
         receipt["restart_probes"] = {}
         last_batch = json.loads(build[-1].read_bytes())["inserts"]
@@ -1583,6 +1666,14 @@ def run(args):
         if not reads or any(r["error"] for r in reads):
             raise RuntimeError("serving read failed or missed its scheduled arrival")
         server.stop()
+        receipt["storage_after_restart"] = stopped_storage(root / "db")
+        if restart_offset is not None:
+            with (root / "server.log").open() as stream:
+                stream.seek(restart_offset)
+                receipt["restart_checkpoint_profile"] = checkpoint_profile(stream)
+            receipt["posting_lifetimes"] = posting_lifetimes(
+                receipt["checkpoint_profile"], receipt["restart_checkpoint_profile"]
+            )
         receipt["complete"] = True
     except Exception as exc:
         receipt["error"] = str(exc)

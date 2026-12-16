@@ -40,11 +40,52 @@ from passage_write_stall import (
     check_budgets,
     measure_warm,
     checkpoint_profile,
+    stopped_storage,
+    posting_lifetimes,
     probe_restart,
     prepare,
     verify_replacement,
     write_trace,
 )
+
+
+class LifecycleCostTest(unittest.TestCase):
+    def test_storage_accounts_once_for_each_retained_inode(self):
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp)
+            (db / "segment-3.afps").write_bytes(b"segments")
+            (db / "segment-4.afps").hardlink_to(db / "segment-3.afps")
+            (db / "wal-5.afpw").write_bytes(b"wal")
+            (db / "link").symlink_to(db / "wal-5.afpw")
+            (db / "state").write_bytes(b"metadata")
+            snapshot = stopped_storage(db)
+            self.assertEqual(snapshot["posting_segments"]["logical_bytes"], 8)
+            self.assertEqual(snapshot["posting_wal"]["logical_bytes"], 3)
+            self.assertEqual(snapshot["other"]["files"], 1)
+
+    def test_restart_publication_and_cancel_remain_visible(self):
+        publication = "dense posting checkpoint published generation=2 sequence=7 bytes=1024 kind=delta"
+        before = checkpoint_profile(
+            [
+                publication,
+                "dense posting checkpoint background build failed generation=3 err=Canceled",
+            ]
+        )
+        after = checkpoint_profile(
+            [
+                publication.replace(
+                    "kind=delta", "kind=compact_deltas trimmed_row_bytes=0"
+                ),
+                publication.replace("kind=delta", "kind=full trimmed_row_bytes=0"),
+            ]
+        )
+        total = posting_lifetimes(before, after)
+        self.assertEqual(total["published_bytes"], 3072)
+        self.assertEqual(total["trim_reports"], 2)
+        self.assertEqual(total["full_rewrites"], 1)
+        self.assertEqual(total["canceled"], 1)
+        self.assertEqual(total["incomplete"], 0)
+        self.assertEqual(before["posting"]["published"], 1)
 
 
 class ExhaustiveRecallTest(unittest.TestCase):
