@@ -339,6 +339,7 @@ class Server:
         self.seen_counter = False
         self.leaf_splits = 0
         self.incomplete_split_logs = 0
+        self.shutdown_events = []
         self.sequence_floor = None
         self.process = None
 
@@ -449,15 +450,25 @@ class Server:
     def stop(self):
         if self.process is None:
             return
-        if self.process.poll() is None:
+        started = time.monotonic()
+        event = {"pid": self.process.pid, "running": self.process.poll() is None}
+        self.shutdown_events.append(event)
+        if event["running"]:
             self.process.terminate()
         try:
-            self.process.wait(timeout=self.args.timeout)
+            code = self.process.wait(timeout=self.args.timeout)
+            if not event["running"] or code:
+                raise RuntimeError(
+                    f"server exited unexpectedly at shutdown (code {code})"
+                )
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
             raise RuntimeError("graceful shutdown timed out")
         finally:
+            event.update(
+                seconds=time.monotonic() - started, code=self.process.returncode
+            )
             self.thread.join()
             self.process = None
 
@@ -512,7 +523,21 @@ def serving_query(server, body):
     ids = [hit["_id"] for hit in hits]
     if len(set(ids)) != len(ids):
         raise RuntimeError("duplicate serving hit")
-    return hashlib.sha256(encoded(ids)).hexdigest()
+    profile = result.get("responses", [result])[0].get("profile") or {}
+    dense = profile.get("dense_search") or {}
+    return dict(
+        counters={
+            k: v
+            for k, v in dense.items()
+            if (
+                type(v) is int
+                and k.startswith(("hbc_", "resolved_", "native_filter_", "exact_"))
+            )
+            or k in ("search_route", "route_reason")
+        },
+        ordered=hashlib.sha256(encoded(ids)).hexdigest(),
+        members=[hashlib.sha256(encoded(key)).hexdigest() for key in ids],
+    )
 
 
 def verify_replacement(server, seed, last, baseline, rows, receipt):
@@ -690,15 +715,38 @@ def await_ack(future, outstanding, interval=5):
 
 
 def schedule_reads(
-    server, queries, start, stop, records, read_start, arrivals=None, expected=None
+    server,
+    queries,
+    start,
+    stop,
+    records,
+    read_start,
+    arrivals=None,
+    expected=None,
+    burst=1,
 ):
     def read(due, index):
         digest = None
+        details = {}
         sent = time.monotonic()
         try:
-            digest = serving_query(server, queries[index])
-            if expected is not None and digest != expected[index]:
-                raise RuntimeError("serving ranking diverged from preload")
+            observed = serving_query(server, queries[index])
+            digest = observed["ordered"]
+            if observed.get("counters"):
+                details["counters"] = observed["counters"]
+            if expected is not None:
+                reference = expected[index]
+                if isinstance(reference, dict):
+                    previous = reference["members"]
+                    actual = observed["members"]
+                    details.update(
+                        count=len(actual),
+                        overlap=len(set(previous).intersection(actual)),
+                        same_top=actual[0] == previous[0],
+                    )
+                    reference = reference["ordered"]
+                if digest != reference:
+                    raise RuntimeError("serving ranking diverged from preload")
             error = None
         except Exception as exc:
             error = str(exc)
@@ -708,6 +756,7 @@ def schedule_reads(
             "dispatch_delay_ms": (sent - due) * 1000,
             "query_index": index,
             "ordered_ids_sha256": digest,
+            **details,
             "error": error,
         }
 
@@ -715,7 +764,7 @@ def schedule_reads(
     with ThreadPoolExecutor(8) as pool:
         i = 0
         while arrivals is None or i < arrivals:
-            due = read_start + i / 2
+            due = read_start + (i // burst) / 2
             if stop.wait(max(0, due - time.monotonic())):
                 break
             active = []
@@ -811,6 +860,8 @@ def run(args):
             "indexes": ["serve_vec"],
             "limit": 10,
         }
+        if getattr(args, "profile_reads", False):
+            query["profile"] = True
         if args.filtered:
             query["filter_query"] = {"term": row["cohort"], "field": "cohort"}
         queries.append(encoded(query))
@@ -826,7 +877,8 @@ def run(args):
         "payload_distribution": distribution,
         "source_sharing": os.getenv("ANTFLY_EXPERIMENT_SOURCE_SHARING"),
         "vector_metadata": os.getenv("ANTFLY_EXPERIMENT_VECTOR_METADATA"),
-        "read_rate_hz": 2,
+        "read_rate_hz": 2 * getattr(args, "read_burst", 1),
+        "read_burst": getattr(args, "read_burst", 1),
         "read_start_after_batches": args.read_start_after_batches,
         "binary": str(args.binary),
         "binary_sha256": None,
@@ -906,6 +958,8 @@ def run(args):
         expected = None
         if prepare_only:
             expected = [serving_query(server, query) for query in queries]
+            for reference in expected:
+                reference.pop("counters", None)
             server.stop()
             manifest = dict(
                 contract=contract,
@@ -932,6 +986,7 @@ def run(args):
             control_start,
             len(queries),
             expected=expected,
+            burst=receipt["read_burst"],
         )
         if any(r["error"] for r in control_reads):
             raise RuntimeError(
@@ -962,6 +1017,7 @@ def run(args):
                                 reads,
                                 read_start,
                                 expected=expected,
+                                burst=receipt["read_burst"],
                             )
                         body = path.read_bytes()
                         key = "build_vec-" + path.stem
@@ -1031,6 +1087,22 @@ def run(args):
                                     ),
                                 }
                 last_ack = time.monotonic()
+                if getattr(args, "stop_after_ack", False):
+                    # Drain scheduled HTTP traffic, then stop during replay.
+                    # A timing diagnostic can never certify convergence.
+                    stop.set()
+                    if reader is not None:
+                        reader.result()
+                        reader = None
+                    status = server.request("/build_vec/indexes/build_vec")["status"]
+                    receipt["shutdown_probe"] = {
+                        "seconds_after_ack": time.monotonic() - last_ack,
+                        "indexed": status["total_indexed"],
+                        "applied": status["dense_replay_applied_sequence"],
+                        "target": status["dense_replay_target_sequence"],
+                    }
+                    server.stop()
+                    return
                 if getattr(args, "verify_replacement", False):
                     seed = next(
                         iter(json.loads(build[0].read_bytes())["inserts"].values())
@@ -1129,6 +1201,8 @@ def run(args):
         try:
             server.stop()
         finally:
+            if isinstance(server.shutdown_events, list):
+                receipt["shutdown_events"] = server.shutdown_events
             peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
             receipt["peak_server_rss_bytes"] = (
                 peak if sys.platform == "darwin" else peak * 1024
@@ -1242,6 +1316,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--stop-after-ack", action="store_true")
+    parser.add_argument("--profile-reads", action="store_true")
+    parser.add_argument("--read-burst", type=int, choices=(1, 8), default=1)
     parser.add_argument("--read-start-after-batches", type=int, default=0)
     for metric in LATENCY_METRICS:
         parser.add_argument("--" + metric.replace("_", "-") + "-ms", type=float)
@@ -1250,6 +1327,8 @@ if __name__ == "__main__":
         limit = getattr(args, metric + "_ms")
         if limit is not None and not (math.isfinite(limit) and limit > 0):
             parser.error("latency budgets must be finite positive milliseconds")
+    if args.stop_after_ack and (args.verify_replacement or args.prepare_only):
+        parser.error("shutdown diagnosis requires a separate write trial")
     if min(args.rows, args.preload, args.batch, args.dims, args.timeout) < 1:
         parser.error("counts, dimension, and timeout must be positive")
     if not 0 <= args.read_start_after_batches < args.rows // args.batch:

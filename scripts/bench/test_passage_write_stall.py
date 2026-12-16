@@ -24,7 +24,7 @@ import unittest
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 from concurrent.futures import Future
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from passage_write_stall import (
@@ -263,6 +263,31 @@ class LatencyBudgetTest(unittest.TestCase):
 
 
 class OutstandingWriteTest(unittest.TestCase):
+    def test_shutdown_watchdog_exit_is_a_failed_trial(self):
+        server = Server(SimpleNamespace(port=19836, timeout=1))
+        server.process = Mock(pid=11, returncode=1)
+        server.process.poll.return_value = None
+        server.process.wait.return_value = 1
+        server.thread = Mock()
+        with self.assertRaisesRegex(RuntimeError, "code 1"):
+            server.stop()
+        self.assertEqual(server.shutdown_events[0]["code"], 1)
+        self.assertIsNone(server.process)
+        server.stop()
+        self.assertEqual(len(server.shutdown_events), 1)
+
+    def test_burst_shares_one_scheduled_time(self):
+        records = []
+        now = time.monotonic()
+        with patch(
+            "passage_write_stall.serving_query", return_value={"ordered": "expected"}
+        ):
+            schedule_reads(
+                None, [b"{}"], now, threading.Event(), records, now, 8, ["expected"], 8
+            )
+        self.assertEqual(len(records), 8)
+        self.assertTrue(all(r["arrival_s"] == 0 and not r["error"] for r in records))
+
     def test_preload_order_changes_fail_the_scheduled_probe(self):
         hits = [{"_id": "a"}, {"_id": "b"}]
         server = SimpleNamespace(request=lambda *_: {"hits": {"hits": hits}})
@@ -274,6 +299,8 @@ class OutstandingWriteTest(unittest.TestCase):
             server, [b"{}"], now, threading.Event(), records, now, 1, expected
         )
         self.assertIn("ranking diverged", records[0]["error"])
+        self.assertEqual(records[0]["overlap"], 2)
+        self.assertFalse(records[0]["same_top"])
         hits[1] = hits[0]
         with self.assertRaisesRegex(RuntimeError, "duplicate"):
             serving_query(server, b"{}")
