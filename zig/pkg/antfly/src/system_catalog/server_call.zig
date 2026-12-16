@@ -542,7 +542,8 @@ pub const Call = union(enum) {
             .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_write, .sql_graph_preparation_admit => true,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
-            .mutate, .native_memory_create, .sql_catalog_mutate, .sql_type_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,
+            .lake_index_lifecycle_mutate, .native_memory_drop, .setting_mutate, .sql_restore_progress, .sql_restore_reserve => true,
+            .mutate, .native_memory_create, .resolver_authority_mutate, .sql_catalog_mutate, .sql_type_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,
             else => false,
         };
     }
@@ -551,6 +552,7 @@ pub const Call = union(enum) {
         if (self == .transaction_session_read) return false;
         if (self == .transaction_session_compare) return true;
         if (self == .native_memory_drop) return !self.native_memory_drop.prepare;
+        if (self == .resolver_authority_mutate) return true;
         if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
         if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .restore_worker_apply) return true;

@@ -3535,38 +3535,52 @@ pub fn callGraphPreparation(svc: anytype, alloc: std.mem.Allocator, context: ope
     };
 }
 
+pub fn readResolverCatalog(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/resolver_catalog_read.zig").Request) ![]u8 {
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.resolverCatalogRead(alloc, svc.metadata_group_id, request);
+    errdefer alloc.free(bytes);
+    try context.ensureActive();
+    return bytes;
+}
+
+pub fn mutateLakeIndexLifecycle(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, write: @import("../metadata/lake_index_lifecycle.zig").Write) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try @import("../metadata/lake_index_lifecycle.zig").mutateOnService(svc, alloc, write, context);
+    return alloc.dupe(u8, "{}");
+}
+
+pub fn callSqlRestoreControl(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    const control = @import("../metadata/restore_coordinator_control.zig");
+    const metadata_service = @import("../metadata/service.zig");
+    switch (input) {
+        .sql_restore_progress => |command| {
+            try metadata_service.ensureCatalogRestoreDecoderWithContext(svc, context, command.action);
+            try control.acceptCatalogProgress(svc, alloc, command, context);
+            return alloc.dupe(u8, "true");
+        },
+        .sql_restore_reserve => |request| {
+            try metadata_service.ensureCatalogRestoreDecoderWithContext(svc, context, null);
+            var job = try control.reserveCatalog(svc, alloc, request.plan, request.participant, context);
+            defer job.deinit();
+            return std.json.Stringify.valueAlloc(alloc, job.value, .{});
+        },
+        else => unreachable,
+    }
+}
+
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
         .restore_worker_apply, .transaction_session_read, .transaction_session_compare => error.UnsupportedOperation,
-        .sql_population_lineage => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.sqlPopulationLineage(alloc, svc.metadata_group_id, request);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
         .sql_snapshot_cohort => |request| sqlSnapshotCohort(svc, alloc, context, request),
         .resolver_authority_mutate => |write| @import("../metadata/resolver_authority.zig").mutateOnService(svc, alloc, write, context),
-        .resolver_catalog_read => |read| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.resolverCatalogRead(alloc, svc.metadata_group_id, read);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
+        .resolver_catalog_read => |read| readResolverCatalog(svc, alloc, context, read),
         .lake_source_owner_read => |table_id| @import("../metadata/lake_source_owner_view.zig").readOnService(svc, alloc, table_id, context),
         .lake_index_lifecycle_read => |table_id| @import("../metadata/lake_index_lifecycle.zig").readOnService(svc, alloc, table_id, context),
         .lake_index_lifecycle_work => |after| @import("../metadata/lake_index_lifecycle.zig").workOnService(svc, alloc, after, context),
-        .lake_index_lifecycle_mutate => |write| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try @import("../metadata/lake_index_lifecycle.zig").mutateOnService(svc, alloc, write, context);
-            break :blk alloc.dupe(u8, "{}");
-        },
+        .lake_index_lifecycle_mutate => |write| mutateLakeIndexLifecycle(svc, alloc, context, write),
         .setting_snapshot => |scope| settingSnapshotJson(svc, alloc, context, scope),
         .policy_definition_read => |request| policyDefinitionReadJson(svc, alloc, context, request),
         .policy_snapshot => |request| policySnapshotJson(svc, alloc, context, request),
@@ -3651,7 +3665,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => error.UnsupportedOperation,
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .read => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .sql_population_lineage, .export_snapshot, .graph_authority, .read => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);
@@ -3659,38 +3673,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const identity = if (input == .write_validation_revision) try svc.metadataIncarnation() else null;
             break :blk reads.project(store, alloc, svc.metadata_group_id, identity, context, input);
         },
-        .export_snapshot => blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.exportSystemCatalog(alloc, svc.metadata_group_id);
-        },
-        .graph_authority => |request| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk std.json.Stringify.valueAlloc(alloc, try store.graphAuthority(alloc, svc.metadata_group_id, request), .{});
-        },
         .snapshot => snapshotJson(svc, alloc, context),
         .relation_schema_mutate, .relation_description_mutate, .relation_replace => callRelationMutation(svc, alloc, context, input),
         .sql_view_mutate => |request| mutateSqlView(svc, alloc, context, request),
         .sql_lock_mutate, .sql_lock_read, .sql_lock_outcome => callSqlLockAuthority(svc, alloc, context, input),
         .sql_prepared_mutate, .sql_prepared_read, .sql_prepared_outcome => callSqlPrepared(svc, alloc, context, input),
-        .sql_restore_progress => |command| {
-            if (!context.setting_admin) return error.Forbidden;
-            const control = @import("../metadata/restore_coordinator_control.zig");
-            try @import("../metadata/service.zig").ensureCatalogRestoreDecoderWithContext(svc, context, command.action);
-
-            try control.acceptCatalogProgress(svc, alloc, command, context);
-            return alloc.dupe(u8, "true");
-        },
-        .sql_restore_reserve => |request| {
-            if (!context.setting_admin) return error.Forbidden;
-            const control = @import("../metadata/restore_coordinator_control.zig");
-            try @import("../metadata/service.zig").ensureCatalogRestoreDecoderWithContext(svc, context, null);
-
-            var job = try control.reserveCatalog(svc, alloc, request.plan, request.participant, context);
-            defer job.deinit();
-            return std.json.Stringify.valueAlloc(alloc, job.value, .{});
-        },
+        .sql_restore_progress, .sql_restore_reserve => callSqlRestoreControl(svc, alloc, context, input),
         .sql_authorization_mutate,
         .sql_authorization_read,
         .sql_authorization_outcome,

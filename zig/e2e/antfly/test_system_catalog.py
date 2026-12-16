@@ -1812,6 +1812,59 @@ def test_distributed_memory_worker_recovers_on_cold_data_majority(
 
 
 @_replication_backends(auth_enabled=True)
+def test_distributed_sql_login_defaults_survive_cold_catalog(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    initial, reader = cluster.data_api_urls[:2]
+    database = "default_recovery"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def connect(origin):
+            response = session.post(
+                origin + "/sql/connections", json={"database": database}, timeout=10
+            )
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()["connection_id"]
+
+        def timeout(origin, connection):
+            response = session.post(
+                origin + "/sql",
+                json={
+                    "statement": "SELECT current_setting('statement_timeout')",
+                    "connection_id": connection,
+                },
+                timeout=10,
+            )
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()["rows"][0][0]
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        sql(initial, f"CREATE DATABASE {database}")
+        sql(initial, f"ALTER DATABASE {database} SET statement_timeout TO '0ms'")
+        old = connect(initial)
+        assert timeout(initial, old) == "0"
+        sql(initial, f"ALTER DATABASE {database} SET statement_timeout TO '10000ms'")
+        assert timeout(initial, old) == "0"
+        inherited = timeout(reader, connect(reader))
+        assert inherited == "10s"
+
+        sql(
+            initial,
+            f"ALTER ROLE admin IN DATABASE {database} SET statement_timeout TO '15000ms'",
+        )
+        cluster.restart_cold_majority(metadata=True)
+        assert timeout(initial, connect(initial)) == "15s"
+        sql(initial, f"ALTER ROLE admin IN DATABASE {database} RESET statement_timeout")
+        assert timeout(reader, connect(reader)) == inherited
+        sql(reader, f"ALTER DATABASE {database} RESET statement_timeout")
+        assert timeout(reader, connect(reader)) == "0"
+
+
+@_replication_backends(auth_enabled=True)
 def test_distributed_sql_collation_catalog_survives_cold_majority(
     three_by_three_backup_cluster,
 ):

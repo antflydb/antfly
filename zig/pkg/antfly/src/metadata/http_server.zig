@@ -2424,7 +2424,9 @@ pub const MetadataHttpServer = struct {
         context.index_publication_authority = input.isRelationalIndexOwnerCall();
         context.schema_validation_authority = input.isSchemaValidationCall();
         const callback = self.source.vtable.system_catalog orelse return ctx.status(426).text("catalog upgrade required");
-        const identity_reader = if (!input.isMutation())
+        // Existing data servers read the catalog identity headers on resolver
+        // mutations. Keep those headers during rolling data-server upgrades.
+        const identity_reader = if (!input.isMutation() or input == .resolver_authority_mutate)
             self.source.vtable.catalog_identity orelse return ctx.status(426).text("catalog identity upgrade required")
         else
             null;

@@ -188,8 +188,9 @@ fn observeMutation(svc: anytype, a: A, write: Write, receipt: anytype) ![]u8 {
         return error.ResolverCurationConflict;
     }
     var response = result.value;
-    const identity = try svc.catalogIdentity();
-    response.stamp = .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation, .term = receipt.term, .index = receipt.index };
+    const incarnation = (try svc.metadataIncarnation()) orelse return error.MissingMetadataIncarnation;
+    const position = if (comptime @hasDecl(@TypeOf(svc.*), "tableDefinitionApplyPosition")) svc.tableDefinitionApplyPosition(receipt) else receipt;
+    response.stamp = .{ .metadata_group_id = svc.metadata_group_id, .metadata_incarnation = incarnation, .term = position.term, .index = position.index };
     const owned = try std.json.Stringify.valueAlloc(a, response, .{});
     a.free(bytes);
     return owned;

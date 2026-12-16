@@ -28,7 +28,7 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             if (!context.setting_admin) return error.Forbidden;
             if (id == 0) return error.InvalidStoreReporterFence;
         },
-        .sql_catalog_outcome => {
+        .sql_catalog_outcome, .sql_population_lineage => {
             if (!context.setting_admin) return error.Forbidden;
         },
         .sql_trigger_snapshot => |request| {
@@ -61,7 +61,7 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             if (request.sql_principal != null and !context.setting_admin) return error.Forbidden;
             if (request.cursor_bindings.len != 0 and !context.row_policy_install_authority) return error.Forbidden;
         },
-        .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .table_status, .list_tables, .read => {},
+        .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .table_status, .list_tables, .export_snapshot, .graph_authority, .read => {},
         else => return error.UnsupportedOperation,
     }
 }
@@ -87,6 +87,9 @@ pub fn project(
         .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
         .sql_index_annotations => |request| store.getSqlIndexAnnotations(a, group, request),
         .sql_catalog_outcome => |request| store.sqlCatalogOutcome(a, group, request),
+        .sql_population_lineage => |request| store.sqlPopulationLineage(a, group, request),
+        .export_snapshot => store.exportSystemCatalog(a, group),
+        .graph_authority => |request| std.json.Stringify.valueAlloc(a, try store.graphAuthority(a, group, request), .{}),
         .policy_publication_status => |table_id| store.sqlPolicyPublicationStatusJson(a, group, table_id),
         .fk_generation_publication_status => |id| store.fkGenerationPublicationStatusJson(a, group, id),
         .fk_generation_publication_work => |after| store.fkGenerationPublicationWorkJson(a, group, after),

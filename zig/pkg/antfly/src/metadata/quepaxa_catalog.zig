@@ -55,6 +55,8 @@ pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
     const document_views = topology_protocol.sql_document_view_indexes_version;
     return switch (command) {
         .apply_transaction_sessions => topology_protocol.transaction_sessions_version,
+        .reserve_sql_catalog_restore => topology_protocol.sql_catalog_reservation_version,
+        .accept_sql_catalog_progress => topology_protocol.sql_catalog_progress_version,
         .apply_system_catalog => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;

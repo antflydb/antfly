@@ -85,6 +85,7 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const publicationJournal = @import("../system_catalog/replication/decision_journal.zig");
     pub const publicationWorker = @import("../api/logical_replication_capture_worker.zig");
     pub const logicalReplication = @import("../system_catalog/replication/logical_replication.zig");
+    pub const resolverSchemaFingerprint = @import("resolver_authority.zig").schemaFingerprint;
     pub const abandonedNamespaceStep = abandoned_temporary.stepCatalog;
     pub const temporaryNamespace = @import("retirement/scope/temporary_namespace_fixture.zig");
     pub const scopeRetirement = @import("retirement/scope/ledger.zig");
@@ -503,6 +504,8 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
                     required_version != topology_protocol.transaction_sessions_version and
+                    required_version != topology_protocol.sql_catalog_progress_version and
+                    required_version != topology_protocol.source_restore_guard_version and
                     required_version != topology_protocol.index_delivery_version and
                     required_version != topology_protocol.quepaxa_index_receipt_version and
                     required_version != topology_protocol.quepaxa_index_delivery_version and
@@ -919,6 +922,15 @@ fn AdapterFor(comptime Group: type) type {
             if (mutation.mutation.kind == .graph)
                 try session.ensureSubmissionDecoder(request, topology_protocol.graph_definition_version);
             return @import("../system_catalog/operations.zig").mutate(session, a, request, mutation);
+        }
+
+        fn mutateView(session: *CatalogMutation, a: std.mem.Allocator, context: operation.RequestContext, request: @import("../system_catalog/views.zig").Request) ![]u8 {
+            if (!context.setting_admin) return error.Forbidden;
+            try request.mutation.validate();
+            const view = request.mutation.operation;
+            if (view == .publish and view.publish.definition.requiredFormat() >= 3)
+                try session.ensureSubmissionDecoder(context, topology_protocol.sql_document_view_indexes_version);
+            return @import("../system_catalog/operations.zig").mutateSqlView(session, a, context, request);
         }
 
         fn supportsPreparedCatalogMutation(
@@ -1354,6 +1366,8 @@ fn AdapterFor(comptime Group: type) type {
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
+                .sql_restore_progress, .sql_restore_reserve => return retryUnapplied(&session, request, operations.callSqlRestoreControl, .{ a, request, input }),
+                .sql_view_mutate => |view| return retryUnapplied(&session, request, mutateView, .{ a, request, view }),
                 .sql_completion_ready, .sql_completion_reference, .sql_completion_reference_mutate, .fk_publication_completion => return retryUnapplied(&session, request, callSqlPublicationCompletion, .{ a, request, input }),
                 .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => return retryUnapplied(&session, request, callSqlRelationLifecycle, .{ a, request, input }),
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
@@ -1373,6 +1387,13 @@ fn AdapterFor(comptime Group: type) type {
                     return err;
                 },
                 .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
+                .setting_mutate => |change| return retryUnapplied(&session, request, operations.mutateSetting, .{ a, request, change }),
+                .resolver_catalog_read => |query| return operations.readResolverCatalog(&session, a, request, query),
+                .resolver_authority_mutate => |write| return retryUnapplied(&session, request, @import("resolver_authority.zig").mutateOnService, .{ a, write, request }),
+                .lake_source_owner_read => |table_id| return @import("lake_source_owner_view.zig").readOnService(&session, a, table_id, request),
+                .lake_index_lifecycle_read => |table_id| return @import("lake_index_lifecycle.zig").readOnService(&session, a, table_id, request),
+                .lake_index_lifecycle_work => |after| return @import("lake_index_lifecycle.zig").workOnService(&session, a, after, request),
+                .lake_index_lifecycle_mutate => |write| return retryUnapplied(&session, request, operations.mutateLakeIndexLifecycle, .{ a, request, write }),
                 .policy_definition_read => |query| return operations.policyDefinitionReadJson(&session, a, request, query),
                 .policy_snapshot => |query| return operations.policySnapshotJson(&session, a, request, query),
                 .policy_install_snapshot => |query| return operations.policyInstallSnapshotJson(&session, a, request, query),

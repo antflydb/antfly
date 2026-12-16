@@ -4191,6 +4191,64 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer cleanup_proof.deinit();
     try std.testing.expectEqual(.canceling, cleanup_proof.value.progress.?.state);
 
+    {
+        const resolver_table_name = "resolver_catalog_test";
+        try client.createTable(follower_uri, resolver_table_name, "{}");
+        const resolver_query: CatalogCall = .{ .resolver_catalog_read = .{
+            .table_name = resolver_table_name,
+            .projection_names = &.{},
+            .authority_admission = true,
+        } };
+        const resolver_before = try client.readSystemCatalog(follower_uri, resolver_query, 5000, null);
+        defer resolver_before.deinit(a);
+        const ResolverPage = struct {
+            revision: u64,
+            table: antfly.metadata.TableRecord,
+            admission: ?struct { native: bool } = null,
+        };
+        const resolver_parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const resolver_page = try std.json.parseFromSliceLeaky(ResolverPage, tmp, resolver_before.body, resolver_parse_options);
+        try std.testing.expect(resolver_page.admission == null);
+        const resolver_physical = (try survivor.store.tableByName(tmp, group, resolver_table_name)) orelse return error.TableNotFound;
+        const resolver_indexes_json = try std.json.Stringify.valueAlloc(tmp, resolver_physical.indexes_json, .{});
+        var resolver_fingerprint: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(resolver_indexes_json, &resolver_fingerprint, .{});
+        const resolver_activated = try client.forwardSystemCatalog(follower_uri, .{ .resolver_authority_mutate = .{
+            .table_id = resolver_page.table.table_id,
+            .catalog_revision = resolver_page.revision,
+            .schema = try antfly.metadata.quepaxa_catalog_http.TestDriver.resolverSchemaFingerprint(tmp, resolver_physical),
+            .bootstrap = .{ .expected_indexes = resolver_fingerprint },
+        } }, forwarding, false);
+        defer a.free(resolver_activated);
+        const resolver_receipt = try std.json.parseFromSliceLeaky(struct { receipt: bool, stamp: antfly.metadata_api.CatalogMutationStamp }, tmp, resolver_activated, resolver_parse_options);
+        try std.testing.expect(resolver_receipt.receipt);
+        try std.testing.expectEqual(group, resolver_receipt.stamp.metadata_group_id);
+        try std.testing.expect(resolver_receipt.stamp.index > 0);
+        const resolver_after = try client.readSystemCatalog(peer_uri, resolver_query, 5000, null);
+        defer resolver_after.deinit(a);
+        const resolver_published = try std.json.parseFromSliceLeaky(ResolverPage, tmp, resolver_after.body, resolver_parse_options);
+        try std.testing.expect(resolver_published.admission.?.native);
+    }
+    {
+        const lake_write: CatalogCall = .{ .lake_index_lifecycle_mutate = .{
+            .table_id = 0,
+            .expected_revision = 0,
+            .mutation = .{ .retain_query_store = .{
+                .binding = .{ .identity = @splat(4), .locator = .{ .protocol = .filesystem, .bucket = "indexes", .prefix = "", .root = "/artifacts" } },
+                .until_ms = 100,
+            } },
+        } };
+        const lake_retained = try client.forwardSystemCatalog(follower_uri, lake_write, forwarding, true);
+        defer a.free(lake_retained);
+        try std.testing.expectError(error.CatalogGenerationChanged, client.forwardSystemCatalog(peer_uri, lake_write, forwarding, true));
+        const lake_work = try client.readSystemCatalog(peer_uri, .{ .lake_index_lifecycle_work = null }, 5000, null);
+        defer lake_work.deinit(a);
+        const LakeWork = struct { item: struct { table_id: u64, state: struct { stores: []const struct { query_until_ms: u64 } } } };
+        const lake_page = try std.json.parseFromSliceLeaky(LakeWork, tmp, lake_work.body, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(@as(u64, 0), lake_page.item.table_id);
+        try std.testing.expectEqual(@as(u64, 100), lake_page.item.state.stores[0].query_until_ms);
+    }
+
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
     const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});
