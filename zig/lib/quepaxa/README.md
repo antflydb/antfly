@@ -55,7 +55,9 @@ with the same bits retain their receipts. Once the installed checkpoint
 covers both the decision and the expiry boundary, compaction can discard
 the nonce and command bytes. The authenticated record retains the issuing
 index and decision digest for prefix verification and voter catch-up.
-Antfly's public write routes currently use opaque IDs.
+The mounted table write queue accepts an authenticated, incarnation-scoped
+windowed key and returns the durable result for the matching admitted batch.
+Public HTTP routes currently issue opaque IDs.
 
 The paired agent backup's command-history export preserves opaque,
 slot-bound, and windowed identities. The restore path recomputes the

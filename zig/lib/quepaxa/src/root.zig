@@ -27,6 +27,19 @@ pub const ReplicaLog = @import("replica_log.zig").ReplicaLog;
 pub const WalStore = @import("wal_store.zig").WalStore;
 pub const BackupCommand = @import("backup.zig").Command;
 
+/// A host-issued write identity. The host authenticates externally supplied
+/// keys before handing them to an ordered shard.
+pub const WindowedKey = struct {
+    group: u64,
+    incarnation: [32]u8,
+    request: u128,
+
+    pub fn requireScope(self: WindowedKey, group: u64, incarnation: ?[32]u8) !void {
+        if (self.group != group or !std.meta.eql(incarnation, @as(?[32]u8, self.incarnation)))
+            return error.WrongRequestScope;
+    }
+};
+
 pub fn commandDigest(request: u128, data: []const u8) u256 {
     var id: [16]u8 = undefined;
     std.mem.writeInt(u128, &id, request, .little);

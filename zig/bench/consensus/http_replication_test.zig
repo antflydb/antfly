@@ -537,6 +537,42 @@ test "QuePaxa HTTP slot-bound retries recover by position and distinguish identi
     try std.testing.expectEqual(stable, second.log.store.last_lsn);
 }
 
+test "QuePaxa HTTP recovers scoped windowed writes and rejects expired retries" {
+    const base = Log.retry_window_slots - 1;
+    const incarnation: [32]u8 = @splat(21);
+    var cluster: Cluster = undefined;
+    try cluster.initImported(group_id, 31, incarnation, .{ .index = base, .hash = @splat(42) });
+    defer cluster.deinit();
+    const first = &cluster.peers[0];
+    const second = &cluster.peers[1];
+    var rng = std.Random.DefaultPrng.init(33);
+    const random = rng.random();
+    const expired: @import("quepaxa").WindowedKey = .{ .group = group_id, .incarnation = incarnation, .request = Log.windowedRequest(0, 23) };
+    const live: @import("quepaxa").WindowedKey = .{ .group = group_id, .incarnation = incarnation, .request = Log.windowedRequest(base, 24) };
+    const command = "conditional update";
+
+    var wrong = live;
+    wrong.incarnation[0] ^= 1;
+    const before = first.log.store.last_lsn;
+    try std.testing.expectError(error.WrongRequestScope, first.submitWindowedAfter(base, wrong, command, random, 32));
+    try std.testing.expectEqual(before, first.log.store.last_lsn);
+    try std.testing.expectEqual(base + 1, try first.submitWindowedAfter(base, expired, command, random, 32));
+    try std.testing.expectEqual(base + 2, try first.submitWindowedAfter(base + 1, live, command, random, 32));
+
+    cluster.stop(1);
+    try cluster.recover(1);
+    try std.testing.expect(try second.catchUp(0, base + 1));
+    try std.testing.expect(try second.catchUp(0, base + 2));
+    cluster.stop(0);
+    try std.testing.expectError(error.RequestExpired, second.committedWindowedRequest(a, expired));
+    try std.testing.expectError(error.RequestExpired, second.submitWindowedAfter(base + 2, expired, command, random, 32));
+    const original = (try second.committedWindowedRequest(a, live)).?;
+    try std.testing.expectEqual(base + 2, original.index);
+    try std.testing.expectEqual(Log.windowedDigest(live.request, command), original.value);
+    try std.testing.expectEqual(base + 2, try second.submitWindowedAfter(base + 2, live, command, random, 32));
+    try std.testing.expectError(error.RequestConflict, second.submitWindowedAfter(base + 2, live, "different update", random, 32));
+}
+
 test "QuePaxa HTTP sends a predecessor hint with the next vote and retries without it on frame limits" {
     const Wire = Log.PeerProtocol;
     const Http = @import("antfly").raft.transport.http_common;

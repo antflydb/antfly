@@ -18,6 +18,7 @@
 //! Receiver for routed shard mutations produced by ProvisionedTableWriteSource.
 //! The durable group application ID pins the baseline row codec.
 const std = @import("std");
+const WindowedKey = @import("quepaxa").WindowedKey;
 const request_identity = @import("../replication/request_identity.zig");
 const writes = @import("../api/table_writes.zig");
 const catalog = @import("../api/table_catalog.zig");
@@ -349,7 +350,7 @@ pub const TableHost = struct {
         generation: u64,
         reads: ReadSafetyBarrier,
         writes: writes.ReplicatedBatcher,
-        identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!void,
+        identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey) anyerror!void,
         claim_graph_request: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!GraphRequestClaim,
         history_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, HistoryCommand, *?types.OrderedApplyReceipt) anyerror!void,
         work: Work,
@@ -657,11 +658,20 @@ pub const TableHost = struct {
     /// Submit an identified document batch through the mounted shard's normal
     /// admission. Callers scope the identity to their authenticated request.
     pub fn batchIdentified(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) !void {
+        return self.batchWithIdentity(a, fence, table, req, cancellation, .{ .command = id });
+    }
+
+    /// Submit using a key authenticated and scoped by the caller.
+    pub fn batchWindowed(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, key: WindowedKey) !void {
+        return self.batchWithIdentity(a, fence, table, req, cancellation, .{ .windowed = key });
+    }
+
+    fn batchWithIdentity(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, key: RequestKey) !void {
         // A retained voter can briefly have no mount during a cutover. No
         // proposal was dispatched, so return the stable retryable error.
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
-        entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, id) catch |err| return switch (err) {
+        entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, key) catch |err| return switch (err) {
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion, error.UnsupportedWriteGuarantee => error.IdentifiedBatchUnsupported,
             else => err,
         };
@@ -1890,13 +1900,21 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
         }
 
-        fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
+        fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, key: RequestKey) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            if (key == .windowed) try key.windowed.requireScope(self.peer.log.config.group, self.peer.log.config.incarnation);
             var req = incoming;
             req.seed_report = null;
-            const fingerprint = try identifiedFingerprint(a, table, req, id);
-            const identity: RequestIdentity = .{ .id = id, .digest = fingerprint };
+            const fingerprint = try identifiedFingerprint(a, table, req, key.id());
+            const identity: RequestIdentity = .{ .key = key, .digest = fingerprint };
             return self.batchRouted(a, fence, table, req, cancellation, null, null, false, identity, null, null);
+        }
+
+        fn identifiedReceipt(self: *Self, a: std.mem.Allocator, key: RequestKey) !?Peer.CommittedRequest {
+            return switch (key) {
+                .command => |id| self.peer.committedRequest(a, id),
+                .windowed => |windowed| self.peer.committedWindowedRequest(a, windowed),
+            };
         }
 
         fn claimGraphRequest(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!TableHost.GraphRequestClaim {
@@ -2200,7 +2218,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         };
                         try checkActive(source, fence, cancellation, deadline);
                         if (identity) |identified| {
-                            if (try self.peer.committedRequest(a, identified.id)) |original| {
+                            if (try self.identifiedReceipt(a, identified.key)) |original| {
                                 if (original.index > prefix) continue;
                                 try requireOrdinaryRequest(original, identified.digest);
                                 const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
@@ -2308,11 +2326,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const cancellation = quorum.cancellation;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const id = if (work.identity) |identity| identity.id else blk: {
+            const id = if (work.identity) |identity| identity.key.id() else blk: {
                 var random_id: u128 = 0;
                 while (random_id == 0) try self.peer.io.randomSecure(std.mem.asBytes(&random_id));
                 break :blk random_id;
             };
+            const windowed: ?WindowedKey = if (work.identity) |identity| switch (identity.key) {
+                .windowed => |key| key,
+                .command => null,
+            } else null;
             const slot_bound = scoped: {
                 if (work.identity != null) break :scoped false;
                 // History controls recover their typed result by the
@@ -2382,7 +2404,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
                     if (work.identity) |identity| {
-                        if (try self.peer.committedRequest(a, identity.id)) |original| {
+                        if (try self.identifiedReceipt(a, identity.key)) |original| {
                             if (original.index > prefix) continue;
                             // Validate the receipt's routing scope without
                             // applying admission rules for a new mutation.
@@ -2619,6 +2641,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
                     const proposed = if (slot_bound)
                         proposal_wait.runTracked(.row, Peer.submitSlotBoundAfter, .{ self.peer, prefix, @as(u64, @truncate(id)), encoded, random, self.max_rounds }, dispatch_flag)
+                    else if (windowed) |key|
+                        proposal_wait.runTracked(.row, Peer.submitWindowedAfter, .{ self.peer, prefix, key, encoded, random, self.max_rounds }, dispatch_flag)
                     else
                         proposal_wait.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatch_flag);
                     break :blk proposed catch |err| {
@@ -2635,6 +2659,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                                 continue;
                             },
                             error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
+                            error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope => return err,
                             else => {
                                 if (dispatched) {
                                     work.proposal_receipt.?.* = .{ .term = work.work_token.?.configuration, .index = prefix +| 1 };
@@ -2668,6 +2693,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (work.history_control != null) return;
                 const result = (if (slot_bound)
                     self.peer.slotBoundCommandResult(index, @truncate(id), encoded, self.sink)
+                else if (windowed != null)
+                    self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(id, encoded), self.sink)
                 else
                     self.peer.commandResult(index, id, encoded, self.sink)) catch |err| return unknownWriteOutcome(group, index, .result, err);
                 if (result.rejection) |rejection| {
@@ -3397,7 +3424,19 @@ const WriteQueue = struct {
     }
 };
 
-const RequestIdentity = struct { id: u128, digest: request_identity.Digest };
+const RequestKey = union(enum) {
+    command: u128,
+    windowed: WindowedKey,
+
+    fn id(self: RequestKey) u128 {
+        return switch (self) {
+            .command => |request| request,
+            .windowed => |key| key.request,
+        };
+    }
+};
+
+const RequestIdentity = struct { key: RequestKey, digest: request_identity.Digest };
 
 const QueuedRows = struct {
     req: types.BatchRequest,

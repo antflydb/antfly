@@ -25,6 +25,7 @@ const return_export = @import("../replication/return_export.zig");
 const request_identity = @import("../replication/request_identity.zig");
 
 const fs = @import("antfly_runtime_fs").fs_paths;
+const WindowedKey = @import("quepaxa").WindowedKey;
 const Checkpoint = @import("checkpoint.zig").CheckpointedApply;
 const operation = @import("antfly_local_sources").api_operation;
 
@@ -801,7 +802,7 @@ pub fn Peer(comptime Log: type) type {
             try self.log.retain(value, c.request, c.bytes);
         }
 
-        pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
+        pub const Start = Log.ConditionalProposal;
 
         pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
             return self.startAfter(null, request_id, bytes, false);
@@ -1080,6 +1081,18 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
         }
 
+        /// Submit within the authenticated key's original shard and
+        /// incarnation. The log checks expiry at the slot that can execute.
+        pub fn submitWindowedAfter(self: *Self, prefix: u64, key: WindowedKey, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            try self.validateProposalSize(bytes.len);
+            const started = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                break :blk try self.log.proposeWindowedAfter(prefix, key, bytes);
+            };
+            return self.finishAfter(started, Log.windowedDigest(key.request, bytes), random, max_rounds);
+        }
+
         /// Propose an internal command identified by its exact position and
         /// a distinct invocation nonce. A retry never moves to a newer slot.
         pub fn submitSlotBoundAfter(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
@@ -1298,6 +1311,18 @@ pub fn Peer(comptime Log: type) type {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const original = (try self.log.committedRequest(request_id)) orelse return null;
+            return try self.requestWithFingerprint(alloc, original);
+        }
+
+        /// Call after recovering a quorum prefix for authoritative expiry.
+        pub fn committedWindowedRequest(self: *Self, alloc: std.mem.Allocator, key: WindowedKey) !?CommittedRequest {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const original = (try self.log.scopedWindowedReceipt(key)) orelse return null;
+            return try self.requestWithFingerprint(alloc, original);
+        }
+
+        fn requestWithFingerprint(self: *Self, alloc: std.mem.Allocator, original: Log.RequestReceipt) !CommittedRequest {
             return .{
                 .index = original.index,
                 .value = original.value,

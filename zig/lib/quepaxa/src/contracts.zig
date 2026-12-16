@@ -1533,9 +1533,21 @@ test "windowed commands recheck the ordered slot and survive cold compaction" {
 
     const live = Log.windowedRequest(base, 72);
     const live_value = Log.windowedDigest(live, "live");
+    const live_key: qp.WindowedKey = .{ .group = config.group, .incarnation = config.incarnation.?, .request = live };
+    var wrong_scope = live_key;
+    wrong_scope.group += 1;
+    try std.testing.expectError(error.WrongRequestScope, source.proposeWindowedAfter(base, wrong_scope, "live"));
+    wrong_scope = live_key;
+    wrong_scope.incarnation[0] ^= 1;
+    try std.testing.expectError(error.WrongRequestScope, source.scopedWindowedReceipt(wrong_scope));
     const future = Log.windowedRequest(base + 1, 73);
     try std.testing.expectError(error.RequestFromFuture, source.proposeWithPayload(base + 1, Log.windowedDigest(future, "future"), future, "future"));
+    try std.testing.expectError(error.PrefixChanged, source.proposeWindowedAfter(base - 1, live_key, "live"));
+    const proposed = (try source.proposeWindowedAfter(base, live_key, "live")).proposal;
+    try std.testing.expectEqual(base + 1, proposed.slot.index);
     try source.catchUp(2, try source.slot(base + 1), live_value, live, "live");
+    try std.testing.expectEqualDeep(Log.ConditionalProposal{ .committed = base + 1 }, try source.proposeWindowedAfter(base + 1, live_key, "live"));
+    try std.testing.expectError(error.RequestConflict, source.proposeWindowedAfter(base + 1, live_key, "different"));
 
     const next_slot = try source.slot(base + 2);
     try std.testing.expectError(error.RequestExpired, source.recordWithContent(.{

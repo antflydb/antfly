@@ -1785,6 +1785,28 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return .{ .index = first, .value = self.decisionValue(first).? };
         }
 
+        pub fn scopedWindowedReceipt(self: *const Self, key: qp.WindowedKey) !?RequestReceipt {
+            try key.requireScope(self.config.group, self.config.incarnation);
+            return self.committedWindowedRequest(key.request);
+        }
+
+        pub const ConditionalProposal = union(enum) { committed: u64, proposal: Proposal };
+
+        /// Reuse a matching committed result, or retain a proposal at the
+        /// exact next slot of the prefix that authorized a new mutation.
+        pub fn proposeWindowedAfter(self: *Self, prefix: u64, key: qp.WindowedKey, bytes: []const u8) !ConditionalProposal {
+            try key.requireScope(self.config.group, self.config.incarnation);
+            if (self.committed < prefix) return error.PrefixChanged;
+            const value = windowedDigest(key.request, bytes);
+            if (try self.committedWindowedRequest(key.request)) |original| {
+                if (original.value != value) return error.RequestConflict;
+                return .{ .committed = original.index };
+            }
+            if (self.committed != prefix) return error.PrefixChanged;
+            const next_index = try std.math.add(u64, prefix, 1);
+            return .{ .proposal = try self.proposeWithPayload(next_index, value, key.request, bytes) };
+        }
+
         /// Resolve an application's logical retry identity from authenticated
         /// archive metadata or the original payload. Missing legacy metadata
         /// cannot be treated as evidence that a fingerprint was absent.

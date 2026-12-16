@@ -1561,6 +1561,32 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(@as(u16, 200), published.status);
             try std.testing.expectEqualStrings("{\"count\":25}", published.body);
 
+            const Windowed = struct {
+                fn verify(host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica) !void {
+                    const before = try replica.appliedIndex();
+                    const request: qp.WindowedKey = .{
+                        .group = replica.log.config.group,
+                        .incarnation = replica.log.config.incarnation.?,
+                        .request = @TypeOf(replica.log.*).windowedRequest(before, 41),
+                    };
+                    const batch: app.db.types.BatchRequest = .{ .deletes = &.{"z-windowed-absent"}, .sync_level = .write };
+                    try host.batchWindowed(alloc, route, "docs", batch, .none, request);
+                    try host.batchWindowed(alloc, route, "docs", batch, .none, request);
+                    var different = batch;
+                    different.deletes = &.{"zulu"};
+                    try std.testing.expectError(error.RequestConflict, host.batchWindowed(alloc, route, "docs", different, .none, request));
+                    var stale = request;
+                    stale.incarnation[0] ^= 1;
+                    try std.testing.expectError(error.WrongRequestScope, host.batchWindowed(alloc, route, "docs", batch, .none, stale));
+                    try std.testing.expectEqual(before + 1, try replica.appliedIndex());
+                    try replica.peer.mutex.lock(replica.peer.io);
+                    defer replica.peer.mutex.unlock(replica.peer.io);
+                    try std.testing.expectEqual(before + 1, replica.log.committed);
+                }
+            };
+            var windowed_check = try worker_io.concurrent(Windowed.verify, .{ &table_host, a, right_fence, second_replica });
+            try windowed_check.await(worker_io);
+
             {
                 try dir.dir.createDirPath(std.testing.io, "group-85");
                 var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, split_group, cfg.node);
