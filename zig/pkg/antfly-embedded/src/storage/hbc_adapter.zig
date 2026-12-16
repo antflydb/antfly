@@ -54,6 +54,13 @@ fn atomicFetchAddU64(value: *u64, operand: u64, comptime order: std.builtin.Atom
 const backend_erased = @import("backend_erased.zig");
 const backend_types = @import("backend_types.zig");
 const hbc_backend = @import("hbc_backend.zig");
+fn hotPostingLimit() usize {
+    if (builtin.os.tag != .linux or !builtin.link_libc) return 0;
+    const value = std.c.getenv("ANTFLY_EXPERIMENT_HOT_POSTING_MIB") orelse return 0;
+    const mib = std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch return 0;
+    return if (mib <= 256) mib * 1024 * 1024 else 0;
+}
+
 const posting_segment_store_mod = @import("posting_segment_store.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const apply_rw_lock_mod = @import("db/apply_rw_lock.zig");
@@ -3054,10 +3061,12 @@ const ExperimentalPostingReadState = struct {
         // nestedContainerAt borrows from this retained segment. Only its
         // mapped rows can use the same bounded checksum hints as the base.
         const mapped = self.retained_segments[index].isMapped();
+        const hot_limit = hotPostingLimit();
         for (pending) |item| {
             var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
             errdefer directory.deinit();
             directory.mapped_checksum_reads = mapped;
+            if (mapped) directory.enableHotLeaves(hot_limit);
             if (directory.reader.dims != dims or directory.reader.metric != metric or
                 directory.reader.posting_count != 1 or directory.scanBytes(item.id, false) == null)
                 return error.InvalidQuantizedDirectory;
@@ -13373,6 +13382,7 @@ pub const HBCIndex = struct {
             if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
             if (quantized_directory) |*directory| {
                 directory.mapped_checksum_reads = true;
+                directory.enableHotLeaves(hotPostingLimit());
                 if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
                     // Only reserve claims for mappings that support positional reads.
                     // Optional acceleration must never fail generation open.
@@ -18584,7 +18594,7 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
-        const view = try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
+        const view = try self.nativeLeafScanView(try directory.getSearchAt(handle.entry_index, node_id));
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
                 const set = &view.quantized.rabit;
@@ -25172,6 +25182,8 @@ test "native flat admission sums authenticated selected leaf costs" {
     defer alloc.free(base_segment);
     const state = try createTestExperimentalPostingReadState(alloc, &.{base_segment});
     state.quantized_directory = try vectorindex_quantized_directory.VerifiedReader.init(alloc, directory_bytes);
+    state.quantized_directory.?.mapped_checksum_reads = true;
+    state.quantized_directory.?.enableHotLeaves(1024 * 1024);
     state.scan_admission = state.quantized_directory.?.admissionStats();
     const generation = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
     idx.installExperimentalPostingReadGeneration(generation);
@@ -25208,6 +25220,9 @@ test "native flat admission sums authenticated selected leaf costs" {
         const handle = probes[0].native_scan_handle.?;
         const scan = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
         try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, scan.member_ids);
+        const promoted = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
+        try std.testing.expect(scan.member_ids.ptr != promoted.member_ids.ptr);
+        try std.testing.expectEqualSlices(u64, scan.member_ids, promoted.member_ids);
         try std.testing.expectError(error.InvalidQuantizedDirectory, idx.loadNativeLeafScanViewFromHandle(&txn, 22, handle));
         var foreign = handle;
         foreign.generation = &foreign;

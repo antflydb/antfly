@@ -1240,6 +1240,7 @@ pub const VerifiedReader = struct {
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
+    hot: HotLeaves = .{},
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
     pending: []std.atomic.Mutex = &.{},
     active: std.atomic.Value(u32) = .init(0),
@@ -1270,6 +1271,7 @@ pub const VerifiedReader = struct {
     }
 
     pub fn deinit(self: *VerifiedReader) void {
+        self.hot.deinit(self.verification.len);
         self.alloc.free(self.pending);
         if (@import("builtin").is_test) if (self.residency) |*budget| budget.deinit(self.alloc);
         self.alloc.free(self.verification);
@@ -1666,6 +1668,55 @@ pub const VerifiedReader = struct {
         return @import("mapped_checksum_read.zig").advise(self.reader.data[start..end]);
     }
 
+    /// Set before publication. All directories, including those pinned by
+    /// old queries, contend for one process budget. No lock or allocation on
+    /// the normal path. A slot can publish once and dies with its reader.
+    pub fn enableHotLeaves(self: *VerifiedReader, limit: usize) void {
+        if (limit == 0 or !self.mapped_checksum_reads or self.hot.limit != 0) return;
+        self.hot.limit = limit;
+    }
+
+    /// Only search handles count toward promotion. Maintenance and mutation
+    /// reads must neither populate the cache nor copy from it during rebuild.
+    pub fn getSearchAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
+        if (self.hot.limit == 0) return self.getAt(index, posting_id);
+        if (index >= self.verification.len or self.reader.indexId(index) != posting_id)
+            return error.InvalidQuantizedDirectory;
+        const state = self.verification[index].load(.acquire);
+        if (state == corrupt) return error.QuantizedDirectoryChecksumMismatch;
+        // Projection rows are independently authenticated. Never pull the
+        // entire plane into memory for a quantized search.
+        if (self.reader.projectionRange(index).len != 0) return self.getAt(index, posting_id);
+        const slot = self.hot.slot(self.verification.len, index) orelse return self.getAt(index, posting_id);
+        switch (slot.phase.load(.acquire)) {
+            .ready => return slot.value.view,
+            .seen => if (state == valid and slot.phase.cmpxchgStrong(.seen, .copying, .acq_rel, .acquire) == null) {
+                var published = false;
+                defer if (!published) {
+                    slot.phase.store(.seen, .release);
+                };
+                const entry = try self.reader.entryBytes(index);
+                const charge = HotLeaves.entryCharge(entry.len) orelse return self.getAt(index, posting_id);
+                if (!self.hot.reserve(charge)) return self.getAt(index, posting_id);
+                defer if (!published) self.hot.release(charge);
+                slot.value = self.decodeOwnedEntry(std.heap.page_allocator, posting_id, entry) catch |err| switch (err) {
+                    error.OutOfMemory => return self.getAt(index, posting_id),
+                    else => return err,
+                };
+                published = true;
+                slot.phase.store(.ready, .release);
+                return slot.value.view;
+            },
+            .cold => {
+                const result = try self.getAt(index, posting_id);
+                _ = slot.phase.cmpxchgStrong(.cold, .seen, .release, .monotonic);
+                return result;
+            },
+            .copying => {},
+        }
+        return self.getAt(index, posting_id);
+    }
+
     pub fn getAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
         return self.getAtWithAdvice(index, posting_id, false);
     }
@@ -1694,6 +1745,74 @@ pub const VerifiedReader = struct {
             try budget.pin(index + 2, try self.reader.entryBytes(index));
         };
         return view;
+    }
+};
+
+// Anonymous page-backed copies need no mlock privileges. Charge the slot
+// table as well as complete page-rounded allocations before allocating.
+// No pointer returned to a scoring thread is evicted while it is borrowed.
+const HotLeaves = struct {
+    const Counter = std.atomic.Value(usize);
+    var used: Counter = .init(0);
+    const Slot = struct {
+        const Phase = enum(u8) { cold, seen, copying, ready };
+        phase: std.atomic.Value(Phase) = .init(.cold),
+        value: VerifiedReader.OwnedView = undefined,
+    };
+
+    limit: usize = 0,
+    counter: *Counter = &used,
+    slots: std.atomic.Value(?[*]Slot) = .init(null),
+
+    fn entryCharge(len: usize) ?usize {
+        if (len > 1024 * 1024) return null;
+        return rounded(std.mem.alignForward(usize, header_size, entry_alignment) + len + index_entry_size);
+    }
+
+    fn rounded(n: usize) usize {
+        return std.mem.alignForward(usize, n, std.heap.pageSize());
+    }
+
+    fn reserve(self: *HotLeaves, charge: usize) bool {
+        var n = self.counter.load(.monotonic);
+        while (charge <= self.limit -| n) {
+            n = self.counter.cmpxchgWeak(n, n + charge, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
+    fn release(self: *HotLeaves, charge: usize) void {
+        _ = self.counter.fetchSub(charge, .monotonic);
+    }
+
+    fn slot(self: *HotLeaves, count: usize, index: usize) ?*Slot {
+        if (self.slots.load(.acquire)) |ptr| return &ptr[index];
+        if (count > self.limit / @sizeOf(Slot)) return null;
+        const charge = rounded(count * @sizeOf(Slot));
+        if (!self.reserve(charge)) return null;
+        const slots = std.heap.page_allocator.alloc(Slot, count) catch {
+            self.release(charge);
+            return null;
+        };
+        for (slots) |*item| item.phase = .init(.cold);
+        if (self.slots.cmpxchgStrong(null, slots.ptr, .acq_rel, .acquire)) |existing| {
+            std.heap.page_allocator.free(slots);
+            self.release(charge);
+            return &existing.?[index];
+        }
+        return &slots[index];
+    }
+
+    fn deinit(self: *HotLeaves, count: usize) void {
+        const ptr = self.slots.load(.acquire) orelse return;
+        const slots = ptr[0..count];
+        var charge = rounded(slots.len * @sizeOf(Slot));
+        for (slots) |*item| if (item.phase.load(.acquire) == .ready) {
+            charge += rounded(item.value.encoded.len);
+            item.value.deinit();
+        };
+        std.heap.page_allocator.free(slots);
+        self.release(charge);
     }
 };
 
@@ -2702,4 +2821,100 @@ test "ordered posting reads coordinate eight callers and release claims on failu
     source.dir = &successor;
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.readOrdered(alloc, io, &selected, &source));
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getAt(1, 2));
+}
+
+test "hot posting copies share a hard budget across generations and refuse corrupt promotions" {
+    const alloc = std.testing.allocator;
+    const dims = 16;
+    const n = 6;
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    var vectors: [n * dims]f32 = undefined;
+    for (&vectors) |*v| v.* = random.floatNorm(f32);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var set = try q.quantize(&@as([dims]f32, @splat(0.1)), &vectors, n);
+    defer set.deinit(alloc);
+    var ids = [_]u64{ 1, 2, 3, 4, 5, 6 };
+    var writer = try Writer.init(alloc, dims, 2);
+    defer writer.deinit();
+    try writer.appendWithMemberBytes(7, &set, std.mem.sliceAsBytes(&ids));
+    const data = try writer.build();
+    defer alloc.free(data);
+    ids[0] = 100;
+    var next_writer = try Writer.init(alloc, dims, 2);
+    defer next_writer.deinit();
+    try next_writer.appendWithMemberBytes(7, &set, std.mem.sliceAsBytes(&ids));
+    const next = try next_writer.build();
+    defer alloc.free(next);
+    var used: HotLeaves.Counter = .init(0);
+    const limit = 3 * std.heap.pageSize();
+    {
+        var successor = try VerifiedReader.init(alloc, next);
+        defer successor.deinit();
+        successor.hot.counter = &used;
+        successor.mapped_checksum_reads = true;
+        successor.enableHotLeaves(limit);
+        {
+            var old = try VerifiedReader.init(alloc, data);
+            defer old.deinit();
+            old.hot.counter = &used;
+            old.mapped_checksum_reads = true;
+            old.enableHotLeaves(limit);
+            // Maintenance verification must not count as an access.
+            _ = try old.getAt(0, 7);
+            try std.testing.expectEqual(0, used.load(.acquire));
+            const mapped = try old.getSearchAt(0, 7);
+            const Race = struct {
+                start: std.Io.Event = .unset,
+                failed: std.atomic.Value(bool) = .init(false),
+
+                fn run(self: *@This(), reader: *VerifiedReader, expected: View) void {
+                    self.start.waitUncancelable(std.testing.io);
+                    for (0..8) |_| {
+                        const actual = reader.getSearchAt(0, 7) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        if (!std.mem.eql(u64, expected.member_ids, actual.member_ids) or
+                            !std.mem.eql(u64, expected.ex_codes, actual.ex_codes))
+                            self.failed.store(true, .release);
+                    }
+                }
+            };
+            var race: Race = .{};
+            {
+                var threads: [8]std.Thread = undefined;
+                var started: usize = 0;
+                defer {
+                    race.start.set(std.testing.io);
+                    for (threads[0..started]) |thread| thread.join();
+                }
+                for (&threads) |*thread| {
+                    thread.* = try std.Thread.spawn(.{}, Race.run, .{ &race, &old, mapped });
+                    started += 1;
+                }
+            }
+            try std.testing.expect(!race.failed.load(.acquire));
+            const copied = try old.getSearchAt(0, 7);
+            try std.testing.expect(mapped.codes.ptr != copied.codes.ptr);
+            try std.testing.expectEqualSlices(u64, mapped.ex_codes, copied.ex_codes);
+            try std.testing.expectEqualSlices(f32, mapped.ex_factors, copied.ex_factors);
+            try std.testing.expectEqualSlices(u64, mapped.member_ids, copied.member_ids);
+            try std.testing.expectError(error.InvalidQuantizedDirectory, old.getSearchAt(0, 9));
+            const fresh = try successor.getSearchAt(0, 7);
+            try std.testing.expectEqual(100, fresh.member_ids[0]);
+            try std.testing.expectEqual(fresh.codes.ptr, (try successor.getSearchAt(0, 7)).codes.ptr);
+            try std.testing.expectEqual(limit, used.load(.acquire));
+            const retained = try old.getSearchAt(0, 7);
+            try std.testing.expectEqual(copied.codes.ptr, retained.codes.ptr);
+            try std.testing.expectEqual(1, retained.member_ids[0]);
+        }
+        try std.testing.expectEqual(std.heap.pageSize(), used.load(.acquire));
+        next[entry_alignment + entry_header_size] ^= 1;
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getSearchAt(0, 7));
+        try std.testing.expectEqual(std.heap.pageSize(), used.load(.acquire));
+    }
+    try std.testing.expectEqual(0, used.load(.acquire));
 }
