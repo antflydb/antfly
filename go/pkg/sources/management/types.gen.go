@@ -754,13 +754,14 @@ type RankedHit struct {
 
 // RankedOutcome defines model for RankedOutcome.
 type RankedOutcome struct {
-	Consistency string `json:"consistency,omitempty,omitzero"`
-	Method      string `json:"method,omitempty,omitzero"`
-	ObservedAt  int    `json:"observed_at"`
-	RetryAfter  int    `json:"retry_after,omitempty,omitzero"`
-	SourceId    string `json:"source_id"`
-	Status      string `json:"status"`
-	Truncated   bool   `json:"truncated,omitempty,omitzero"`
+	Consistency string         `json:"consistency,omitempty,omitzero"`
+	Freshness   *ReadFreshness `json:"freshness,omitempty"`
+	Method      string         `json:"method,omitempty,omitzero"`
+	ObservedAt  int            `json:"observed_at"`
+	RetryAfter  int            `json:"retry_after,omitempty,omitzero"`
+	SourceId    string         `json:"source_id"`
+	Status      string         `json:"status"`
+	Truncated   bool           `json:"truncated,omitempty,omitzero"`
 }
 
 // RankedRequest defines model for RankedRequest.
@@ -801,6 +802,19 @@ type RankedSource struct {
 	Name     string   `json:"name"`
 	Provider string   `json:"provider"`
 	Status   string   `json:"status"`
+
+	// SyncState Advisory latest refresh state. Does not grant access.
+	SyncState string `json:"sync_state,omitempty,omitzero"`
+
+	// UnavailableFiles Files without a text projection in the published inventory.
+	UnavailableFiles int `json:"unavailable_files,omitempty,omitzero"`
+}
+
+// ReadFreshness defines model for ReadFreshness.
+type ReadFreshness struct {
+	CaughtUp       bool   `json:"caught_up"`
+	ReadRevision   uint64 `json:"read_revision"`
+	TargetRevision uint64 `json:"target_revision"`
 }
 
 // ReconciliationStatus defines model for ReconciliationStatus.

@@ -69,6 +69,8 @@ class FederationTests(unittest.TestCase):
                         "mode": "indexed",
                         "provider": "files",
                         "status": "searchable",
+                        "sync_state": "refreshing",
+                        "unavailable_files": 3,
                     }
                 self.reply(
                     {
@@ -94,7 +96,15 @@ class FederationTests(unittest.TestCase):
                             }
                         ],
                         "outcomes": [
-                            {"source_id": "a", "status": "ok"},
+                            {
+                                "source_id": "a",
+                                "status": "ok",
+                                "freshness": {
+                                    "read_revision": 103,
+                                    "target_revision": 105,
+                                    "caught_up": False,
+                                },
+                            },
                             {
                                 "source_id": "b",
                                 "status": "throttled" if owner.partial else "ok",
@@ -144,6 +154,11 @@ class FederationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout))
 
+    def test_publication_and_refresh_are_independent(self):
+        result = self.cli("sources")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("searchable\trefreshing\t3\tno ranked method", result.stdout)
+
     def test_catalog_and_ranked(self):
         result = self.cli("sources", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -154,6 +169,7 @@ class FederationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Decision", result.stdout)
         self.assertNotIn("\x1b", result.stdout)
+        self.assertIn("revision 103 of 105", result.stderr)
         self.assertIn("Combined ranked results truncated", result.stderr)
         self.assertEqual(
             self.requests[-1],

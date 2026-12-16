@@ -1928,6 +1928,15 @@
           "status": {
             "type": "string"
           },
+          "sync_state": {
+            "type": "string",
+            "description": "Advisory latest refresh state. Does not grant access."
+          },
+          "unavailable_files": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Files without a text projection in the published inventory."
+          },
           "methods": {
             "type": "array",
             "items": {
@@ -2062,6 +2071,16 @@
           }
         }
       },
+      "ReadFreshness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["read_revision", "target_revision", "caught_up"],
+        "properties": {
+          "read_revision": { "type": "integer", "format": "uint64" },
+          "target_revision": { "type": "integer", "format": "uint64" },
+          "caught_up": { "type": "boolean" }
+        }
+      },
       "RankedOutcome": {
         "type": "object",
         "additionalProperties": false,
@@ -2082,6 +2101,10 @@
           },
           "method": {
             "type": "string"
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/ReadFreshness",
+            "x-go-type-skip-optional-pointer": false
           },
           "consistency": {
             "type": "string"

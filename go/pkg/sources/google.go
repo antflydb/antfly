@@ -445,7 +445,7 @@ func (c *GoogleConnector) readWithin(ctx context.Context, client *http.Client, r
 		return nil, err
 	}
 	if len(data) > limit {
-		return nil, fmt.Errorf("%w: source exceeds byte limit", ErrInvalidInput)
+		return nil, ErrSourceByteLimit
 	}
 	if c.ProviderName == ProviderGCS && int64(len(data)) != o.Size {
 		return nil, fmt.Errorf("GCS source length changed")

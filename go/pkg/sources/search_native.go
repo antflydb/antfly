@@ -84,7 +84,8 @@ type nativeIndexStatus struct {
 	Readiness nativeIndexReadiness
 	// Preserve exact revision numbers and the complete per-source fences for
 	// the before/after observation around search and knowledge queries.
-	fence json.RawMessage
+	fence       json.RawMessage
+	incarnation string
 }
 
 func (s *nativeIndexStatus) UnmarshalJSON(raw []byte) error {
@@ -106,12 +107,16 @@ func (s *nativeIndexStatus) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 	*s = nativeIndexStatus{ResolverReplay: wire.ResolverReplay}
+	if len(wire.Incarnation) > 0 {
+		// Unknown legacy shapes cannot prove index continuity.
+		_ = json.Unmarshal(wire.Incarnation, &s.incarnation)
+	}
 	if wire.Milestones == nil {
 		// v0.3.x lake and serverless responses can have only the nested observation.
 		if len(wire.Readiness) == 0 {
 			return nil
 		}
-		s.fence = wire.Readiness
+		s.fence, _ = json.Marshal([]any{wire.Incarnation, wire.Readiness})
 		return json.Unmarshal(wire.Readiness, &s.Readiness)
 	}
 	if wire.State == "" && len(wire.Readiness) > 0 {

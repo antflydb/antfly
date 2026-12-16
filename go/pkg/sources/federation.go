@@ -65,6 +65,7 @@ type RankedQuery struct {
 	RequireSnapshot bool
 }
 type RankedPage struct {
+	Freshness           *management.ReadFreshness
 	Hits                []management.RankedHit
 	Method, Consistency string
 	Truncated           bool
@@ -100,7 +101,7 @@ func (f Federation) resolve(ctx context.Context) ([]SearchTarget, string, error)
 	_ = enc.Encode(f.Scope)
 	for i, t := range targets {
 		s := t.Source
-		if len(s.Methods) > 16 || len(s.Filters) > 32 || len(s.Status) > 64 || s.Id == "" || len(s.Id) > 128 || s.Name == "" || len(s.Name) > 512 || len(s.Provider) > 128 || t.Fence == "" || (s.Mode != "indexed" && s.Mode != "live" && s.Mode != "hybrid") || (i > 0 && s.Id == targets[i-1].Source.Id) {
+		if len(s.SyncState) > 64 || s.UnavailableFiles < 0 || len(s.Methods) > 16 || len(s.Filters) > 32 || len(s.Status) > 64 || s.Id == "" || len(s.Id) > 128 || s.Name == "" || len(s.Name) > 512 || len(s.Provider) > 128 || t.Fence == "" || (s.Mode != "indexed" && s.Mode != "live" && s.Mode != "hybrid") || (i > 0 && s.Id == targets[i-1].Source.Id) {
 			return nil, "", management.Failure(503, "invalid_catalog")
 		}
 		for _, keys := range [][]string{s.Methods, s.Filters} {
@@ -110,6 +111,10 @@ func (f Federation) resolve(ctx context.Context) ([]SearchTarget, string, error)
 				}
 			}
 		}
+		// Refresh progress cannot invalidate a still-authorized publication.
+		// The target fence continues to cover policy and publication changes.
+		s.SyncState = ""
+		s.UnavailableFiles = 0
 		_ = enc.Encode(s)
 		_ = enc.Encode(t.Fence)
 	}
@@ -321,6 +326,7 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	}
 	o.Method = p.Method
 	o.Consistency = p.Consistency
+	o.Freshness = p.Freshness
 	o.Status = "ok"
 	o.Truncated = p.Truncated
 	return p, o

@@ -33,11 +33,13 @@ const Source = struct {
     methods: []const Str = &.{},
     filters: []const Str = &.{},
     last_sync: i64 = 0,
+    sync_state: Str = "",
+    unavailable_files: usize = 0,
 };
 const Page = struct { revision: Str, data: []const Source, next_cursor: Str = "" };
 const Response = struct {
     hits: []const struct { source_id: Str, item_id: Str, title: Str, uri: Str = "", snippet: Str = "", probability: ?f64 = null },
-    outcomes: []const struct { source_id: Str, status: Str, truncated: bool = false, retry_after: u32 = 0, method: Str = "" },
+    outcomes: []const struct { source_id: Str, status: Str, freshness: ?struct { read_revision: u64, target_revision: u64, caught_up: bool } = null, truncated: bool = false, retry_after: u32 = 0, method: Str = "" },
     answer: Str = "",
     answer_status: Str = "",
     partial: bool,
@@ -128,13 +130,24 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     const writer = &output.writer;
     if (o.source_list) {
         if (o.json) try writer.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, rows, .{})}) else {
-            try writer.writeAll("SOURCE\tPROVIDER\tMODE\tSTATUS\n");
-            for (rows) |s| try writer.print("{s}\t{s}\t{s}\t{s}\n", .{ try clean(a, s.name), try clean(a, s.provider), s.mode, try clean(a, s.status) });
+            try writer.writeAll("SOURCE\tPROVIDER\tMODE\tSTATUS\tREFRESH\tUNAVAILABLE FILES\tMETHODS\n");
+            for (rows) |s| {
+                try writer.print("{s}\t{s}\t{s}\t{s}\t{s}\t{d}\t", .{ try clean(a, s.name), try clean(a, s.provider), s.mode, try clean(a, s.status), try clean(a, s.sync_state), s.unavailable_files });
+                for (s.methods, 0..) |method, i| {
+                    if (i != 0) try writer.writeAll(",");
+                    try writer.writeAll(try clean(a, method));
+                }
+                if (s.methods.len == 0 and eq(s.mode, "indexed")) try writer.writeAll("no ranked method");
+                try writer.writeByte('\n');
+            }
         }
         if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
         try stdout.writeStreamingAll(io, output.written());
         if (o.doctor) {
-            for (rows) |s| if (!eq(s.status, "connected") and !eq(s.status, "searchable")) return 2;
+            for (rows) |s| {
+                if (eq(s.mode, "indexed") and s.methods.len == 0) std.debug.print("{s}: configure a ranked search index and sync this source.\n", .{try clean(a, s.name)});
+                if ((!eq(s.status, "connected") and !eq(s.status, "searchable")) or (eq(s.mode, "indexed") and s.methods.len == 0) or s.unavailable_files > 0 or eq(s.sync_state, "failed") or eq(s.sync_state, "partial")) return 2;
+            }
         }
         return 0;
     }
@@ -212,6 +225,9 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         var source_truncated = false;
         for (response.outcomes) |s| {
             source_truncated = source_truncated or s.truncated;
+            if (s.freshness) |f| {
+                if (!f.caught_up) std.debug.print("{s} is catching up (revision {d} of {d}).\n", .{ try clean(a, try label(rows, s.source_id)), f.read_revision, f.target_revision });
+            }
             if (s.retry_after > 0) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
             if (!eq(s.status, "ok") or s.truncated or eq(s.method, "keyword")) std.debug.print("{s}: {s} {s}{s}\n", .{ try clean(a, try label(rows, s.source_id)), try clean(a, s.status), try clean(a, s.method), if (s.truncated) " (truncated)" else "" });
         }

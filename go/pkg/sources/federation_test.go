@@ -415,9 +415,14 @@ func TestRankedGenerationRetry(t *testing.T) {
 	require.NoError(t, err)
 	var revision atomic.Uint64
 	var changes atomic.Int32
+	var retained, replaceIndex atomic.Bool
 	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
-			json.NewEncoder(w).Encode(map[string]any{"config": plan.Indexes[0].Config, "status": map[string]any{"readiness": map[string]any{"queryable": true, "complete": true, "published_revision": revision.Load()}}})
+			incarnation := "g-1"
+			if replaceIndex.Load() {
+				incarnation = fmt.Sprint("g-", revision.Load())
+			}
+			json.NewEncoder(w).Encode(map[string]any{"config": plan.Indexes[0].Config, "status": map[string]any{"incarnation": incarnation, "readiness": map[string]any{"queryable": true, "complete": true, "published_revision": revision.Load()}}})
 			return
 		}
 		if changes.Add(-1) >= 0 {
@@ -428,7 +433,11 @@ func TestRankedGenerationRetry(t *testing.T) {
 			http.Error(w, "unscoped", 400)
 			return
 		}
-		fmt.Fprint(w, `{"responses":[{"status":200,"live_read":true,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"k","_source":{"source":{"uri":"gdrive://adr","path":"Decision record"}},"hierarchy":{"matches":[{"_source":{"$":"first match"}}]}}]}}]}`)
+		mode := `"live_read":true`
+		if retained.Load() {
+			mode = `"remote_snapshot":"retained"`
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,`+mode+`,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"k","_source":{"source":{"uri":"gdrive://adr","path":"Decision record"}},"hierarchy":{"matches":[{"_source":{"$":"first match"}}]}}]}}]}`)
 	}))
 	defer native.Close()
 	until := time.Now().Add(time.Minute).Unix()
@@ -450,6 +459,66 @@ func TestRankedGenerationRetry(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, out.Hits, 1)
 			require.Equal(t, int32(-1), changes.Load())
+		}
+	}
+	retained.Store(true)
+	changes.Store(100)
+	for range 20 {
+		out, err := f.RankedSearch(t.Context(), req)
+		require.NoError(t, err)
+		require.Len(t, out.Hits, 1)
+	}
+	require.Equal(t, int32(80), changes.Load())
+	replaceIndex.Store(true)
+	_, err = f.RankedSearch(t.Context(), req)
+	require.Equal(t, management.Failure(503, "all_sources_failed"), err)
+
+}
+
+func TestRankedPublishedRead(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	var calls atomic.Int32
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var q map[string]json.RawMessage
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || !strings.Contains(string(q["filter_query"]), testSourceID) || string(q["consistency"]) != `{"mode":"published"}` {
+			http.Error(w, "unexpected request", 400)
+			return
+		}
+		proof := map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 103, "target_revision": 105, "caught_up": false}
+		switch n {
+		case 2:
+			delete(proof, "read_revision")
+		case 3:
+			proof["caught_up"] = true
+		case 4:
+			proof["index"] = "wrong"
+		case 5:
+			proof["config"] = map[string]any{"type": "full_text", "field": "secret"}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "consistency": proof, "hits": map[string]any{"hits": []any{}}}}})
+	}))
+	defer native.Close()
+	p := PublishedTextClient{&Publisher{Endpoint: native.URL}}
+	for i := 1; i <= 5; i++ {
+		out, err := SearchIndexed(t.Context(), p, b, SearchRequest{Mode: "full_text", Text: "replication", Limit: 5, Matches: 1})
+		require.Equal(t, int32(i), calls.Load())
+		if i == 1 {
+			require.NoError(t, err)
+			require.Contains(t, string(out), `"consistency":"published"`)
+			require.Contains(t, string(out), `"read_revision":103`)
+			page, err := indexedPage(out, SearchRequest{Mode: "full_text", Limit: 5}, nil, "")
+			require.NoError(t, err)
+			require.NotNil(t, page.Freshness)
+			require.Equal(t, uint64(103), page.Freshness.ReadRevision)
+			require.Equal(t, uint64(105), page.Freshness.TargetRevision)
+			require.False(t, page.Freshness.CaughtUp)
+		} else {
+			require.Error(t, err)
+			require.Empty(t, out)
 		}
 	}
 }
