@@ -283,10 +283,11 @@ def check(image, response, required, rows=0, columns=0):
         "source does not match the submitted image",
     )
     identities = {m["model"]: m["identity"] for m in doc["models"]}
+    roles = ROLES[:2] if len(doc["models"]) == 2 else ROLES
     require(
-        len(doc["models"]) == len(ROLES)
-        and set(identities) == {ALIAS + r for r in ROLES}
-        and len(set(identities.values())) == len(ROLES)
+        len(doc["models"]) == len(roles)
+        and set(identities) == {ALIAS + r for r in roles}
+        and len(set(identities.values())) == len(roles)
         and all(re.fullmatch("[0-9a-f]{64}", v) for v in identities.values()),
         "missing or duplicated reader identity",
     )
@@ -297,7 +298,7 @@ def check(image, response, required, rows=0, columns=0):
         "missing page accounting",
     )
     text = item["text"]
-    markdown_tables(text)
+    markdown = markdown_tables(text)
     require(
         required and all(value.strip() and value in text for value in required),
         "missing expected page content",
@@ -331,7 +332,37 @@ def check(image, response, required, rows=0, columns=0):
             "accept" in actions and any(e["phase"] == "accepted" for e in events),
             "missing fast acceptance",
         )
-    if model != ALIAS + "fast":
+    if len(roles) == 2:
+        require(model in identities, "producer missing from reader definitions")
+        if model == ALIAS + "fast":
+            require(
+                not (grid.rows or markdown or item.get("tables")), "missing table retry"
+            )
+        expected = [("reading", ALIAS + "fast")]
+        if model == ALIAS + "accurate":
+            expected.extend([("decision", "accurate"), ("reading", model)])
+        expected.extend([("decision", "accept"), ("accepted", None)])
+        observed = [
+            (
+                e["phase"],
+                e.get("action")
+                if e["phase"] == "decision"
+                else e.get("model")
+                if e["phase"] == "reading"
+                else None,
+            )
+            for e in events
+            if e["phase"]
+            in ("reading", "decision", "accepted", "unresolved", "verification")
+        ]
+        require(
+            model in identities
+            and observed == expected
+            and usage["physical_model_calls"]
+            == (2 if model == ALIAS + "accurate" else 1),
+            "invalid full-page selection",
+        )
+    elif model != ALIAS + "fast":
         # A verification event is emitted before the verifier runs. A later
         # rejection must invalidate that attempt, even when another model succeeds.
         state = None

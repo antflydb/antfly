@@ -58,6 +58,21 @@ class PilotEvidence(unittest.TestCase):
     def verify(self):
         return check(b"image", self.result, ["footer"], 1, 1)
 
+    def test_two_reader_retry(self):
+        self.result["document"]["models"] = self.result["document"]["models"][:2]
+        with self.assertRaisesRegex(ValueError, "missing table retry"):
+            self.verify()
+        self.result["usage"]["physical_model_calls"] = 2
+        self.result["data"][0]["model"] = ALIAS + "accurate"
+        self.result["events"][1:1] = [
+            {"phase": "decision", "action": "accurate"},
+            {"phase": "reading", "model": ALIAS + "accurate"},
+        ]
+        check(b"image", self.result, ["footer"])
+        del self.result["events"][2]
+        with self.assertRaises(ValueError):
+            check(b"image", self.result, ["footer"])
+
     def test_fast(self):
         self.assertEqual(self.verify()["calls"], 1)
 

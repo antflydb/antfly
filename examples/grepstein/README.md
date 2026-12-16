@@ -254,30 +254,20 @@ Use the serving revision from the response to reproduce a particular benchmark.
 | --- | --- | --- |
 | `document/ocr-fast` | `lightonai/LightOnOCR-3-0.8B:safetensors` | 8192 |
 | `document/ocr-accurate` | `lightonai/LightOnOCR-3-4B:safetensors` | 8192 |
-| `document/ocr-fallback` | `google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0` | 512 |
 
-Also configure `document/ocr-verifier` with a fourth, independent OCR model on
-an inference endpoint you operate. Grepstein submits rasterized pages, so a
-replacement transcript needs independent visual corroboration. Configure the
-verifier's `max_tokens` and the definition's `max_total_tokens` to cover its
-deployment limits.
+The two-reader policy accepts ordinary complete image transcripts from the
+fast reader. It submits incomplete, low-confidence and table pages once more
+to the accurate reader using the original image. A missing table or another
+incomplete read stays unresolved. This is primary reader selection, with no
+claim of independent verification. For known dense datasets select the 4B
+reader directly. Compare cell positions and values with reviewed originals
+before promotion. A consistently missing column can pass structural checks.
 
-For a local run, the aliases can point at a separate Antfly process that
-hosts the configured models. For Cloud, the managed route places 0.8B on the L4
-or A100 write pool, 4B on A100 write, and Gemma 4 on A100 read. The 512-token
-Gemma cap makes that fallback suitable for short pages or crops. For
-longer transcripts, use a separate Gemma deployment with a higher read
-limit and configure the alias and binding to match. Point the qualification
-run at the coordinator through its default endpoint or `--inference-url`.
-The existing 4B profile remains the default until the accuracy and throughput
-comparison passes on the same pages.
-
-For a reproducible local comparison, `lightonocr-coordinator.example.json`
-pins the four reader revisions tested with v0.3.10. Run the coordinator
-from the directory containing `models/` and serve the pinned models on a
-separate local process at `http://127.0.0.1:18971/ai/v1`. The E2B verifier
-and E4B fallback share a model family and can make correlated errors.
-Check the replacement against the original image before promotion.
+New public OCR producers default to `ocr.render.resolution = "model_input"`.
+Existing recipes with no resolution retain `requested_dpi`. Set that explicitly
+for fixed-DPI workflows. A rendering change needs a new recipe and separate
+qualification. To test locally, use `lightonocr-coordinator.example.json`
+with the leaf endpoint at `http://127.0.0.1:18971/ai/v1`.
 
 Save the single-image coordinator response from `/ai/v1/read` privately.
 Check the image digest, reader identities, events and expected literals.
@@ -310,12 +300,12 @@ cells explicitly and escape literal pipes. A short or surplus row is unresolved
 even if generation stopped normally. The offline audit checks flat Markdown
 tables as well as HTML.
 
-For verifier qualification, save the candidate and independent verifier
+For an offline comparison, save the fast and accurate reader
 responses for the **same image or crop**. Run the following offline, repeating
 `--compare` for each matched pair.
 
 ```sh
-python3 check_ocr_pilot.py --compare accurate.json verifier.json
+python3 check_ocr_pilot.py --compare fast.json accurate.json
 ```
 
 The counts distinguish exact text after trimming, identical words with matching
@@ -324,7 +314,9 @@ Incomplete pages, malformed tables and mismatched source hashes when both
 are present count as needing review, even for identical text. The comparison
 is diagnostic. Inspect originals and record the model revisions
 and source hashes separately. Equal words can still hide shifted values. The
-runtime still requires exact text and the existing source and structure checks.
+two-reader policy leaves conflicting complete tables unresolved. A missing,
+truncated or malformed first pass can be replaced by a complete second pass.
+Neither reader serves as an independent verifier.
 
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
