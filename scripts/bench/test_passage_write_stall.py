@@ -266,6 +266,16 @@ class SourceProfileTest(unittest.TestCase):
 
 
 class WarmTest(unittest.TestCase):
+    def test_hot_rows_require_actual_resident_scans(self):
+        from passage_idle_pair import row_cache
+
+        tag = "info: antfly_bench_row_scoring leaves=10 resident="
+        self.assertEqual(
+            row_cache(["unrelated", tag + "0", tag + "8"]), dict(leaves=20, resident=8)
+        )
+        with self.assertRaises(ValueError):
+            row_cache([tag + "11"])
+
     def test_cgroup_pressure_reports_deltas_and_detects_resets(self):
         from passage_idle_pair import pressure, pressure_change
 

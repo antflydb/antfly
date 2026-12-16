@@ -4068,6 +4068,7 @@ const NativePostingRows = struct {
     snapshot: posting_rows.Snapshot,
     members: []const u64,
     owned_members: ?[]u64,
+    hot: vectorindex_quantized_directory.HotRows = .{},
 
     fn create(alloc: Allocator, bytes: []const u8, resolver: anytype) !*NativePostingRows {
         var snapshot = try posting_rows.Snapshot.decode(alloc, bytes, resolver);
@@ -4092,6 +4093,7 @@ const NativePostingRows = struct {
     }
 
     fn destroy(self: *NativePostingRows) void {
+        self.hot.deinit();
         self.snapshot.deinit();
         if (self.owned_members) |members| self.alloc.free(members);
         self.alloc.destroy(self);
@@ -4101,6 +4103,7 @@ const NativePostingRows = struct {
 /// A decode-local interner. Its chunks own independent backing leases, never
 /// a generation reference (which would form a cycle through the row cache).
 const NativePostingRowResolver = struct {
+    mapped: bool = false,
     alloc: Allocator,
     generation: *ExperimentalPostingReadGeneration,
     capture: ?*HBCIndex = null,
@@ -4199,6 +4202,7 @@ const NativePostingRowResolver = struct {
     fn openSegment(self: *@This(), segment: posting_segment_store_mod.RetainedSegment, bytes: []const u8) !*posting_rows.Chunk {
         const alloc = self.alloc;
         const origin = try self.originForChunk(bytes);
+        self.mapped = self.mapped or segment.isMapped();
         const offset = @intFromPtr(bytes.ptr) - @intFromPtr(segment.bytes().ptr);
         var retained = try segment.retain(alloc);
         errdefer retained.deinit(alloc);
@@ -4396,6 +4400,8 @@ const ExperimentalPostingReadGeneration = struct {
         const packed_node = try vectorindex_hbc.decodePackedNodeValue(node.bytes);
         if (!packed_node.header.is_leaf or packed_node.header.parent == 0 or packed_node.ids_bytes.len != staged.members.len * 8) return error.Corrupted;
         for (staged.members, 0..) |id, i| if (std.mem.readInt(u64, packed_node.ids_bytes[i * 8 ..][0..8], .little) != id) return error.Corrupted;
+        if (resolver.mapped and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_HOT_ROW_CHUNKS"))
+            staged.hot = vectorindex_quantized_directory.HotRows.init(hotPostingLimit());
         // All disk reads, decoding and budget admission precede this cache
         // fence. Queries pin the complete owning generation throughout.
         lockAtomic(&self.row_mu);
@@ -19136,6 +19142,25 @@ pub const HBCIndex = struct {
         node_id: u64,
         reason: *vectorindex_search_types.NativeLeafMiss,
     ) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        return self.nativeLeafForRead(txn, node_id, reason, false);
+    }
+
+    pub fn loadNativeSearchLeaf(
+        self: *HBCIndex,
+        txn: anytype,
+        node_id: u64,
+        reason: *vectorindex_search_types.NativeLeafMiss,
+    ) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        return self.nativeLeafForRead(txn, node_id, reason, true);
+    }
+
+    fn nativeLeafForRead(
+        self: *HBCIndex,
+        txn: anytype,
+        node_id: u64,
+        reason: *vectorindex_search_types.NativeLeafMiss,
+        comptime scoring: bool,
+    ) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const immutable_generation = experimentalPostingGenerationFromTxn(txn);
         const generation = immutable_generation orelse self.experimental_posting_mutation_base_generation orelse {
             reason.* = .ineligible;
@@ -19154,11 +19179,16 @@ pub const HBCIndex = struct {
             }
         }
         if (try generation.leafScanViewDiagnosed(node_id, reason)) |view| return try self.nativeLeafScanView(view);
-        if (try generation.rowView(node_id)) |rows| return .{
-            .member_ids = rows.members,
-            .quantized = .{ .rabit = .{} },
-            .row_snapshot = &rows.snapshot,
-        };
+        if (try generation.rowView(node_id)) |rows| {
+            if (scoring and immutable_generation != null) {
+                if (try rows.hot.borrow(&rows.snapshot)) |resident| return resident;
+            }
+            return .{
+                .member_ids = rows.members,
+                .quantized = .{ .rabit = .{} },
+                .row_snapshot = &rows.snapshot,
+            };
+        }
         return null;
     }
 
@@ -33888,6 +33918,9 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             try std.testing.expect(try generation.hasValue(0, .row_chunk));
             var row_count: usize = 0;
             for (1..idx.metadata.node_count + 1) |id| if (try generation.rowView(id)) |rows| {
+                // Enable promotion even for this heap-backed test generation.
+                // Fixture.check exercises both ordinary and filtered scoring.
+                rows.hot = vectorindex_quantized_directory.HotRows.init(1024 * 1024);
                 // A manifest must decline reuse before the protobuf decoder.
                 var split_arena = std.heap.ArenaAllocator.init(alloc);
                 defer split_arena.deinit();
@@ -33907,6 +33940,12 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             };
             try std.testing.expect(row_count > 0);
             try Fixture.check(&idx, &.{});
+            {
+                var diagnostic = try idx.searchProfiledRequest(.{ .query = &Fixture.vector(20), .k = 8 });
+                defer diagnostic.results.deinit();
+                try std.testing.expect(diagnostic.profile.native_row_resident_hits > 0);
+                try std.testing.expectEqual(diagnostic.profile.native_row_scans, diagnostic.profile.native_row_resident_hits);
+            }
             // Compare the same captured prefix before publication. A no-op
             // implementation must fail even if the resulting rankings agree.
             {
