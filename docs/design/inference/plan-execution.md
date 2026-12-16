@@ -1267,3 +1267,16 @@ On host backends the gain is memory:
   the plan's frame already sets (`decoder.pushComputeRegion`,
   `decoder.popComputeRegion`, `decoder.setParallelRowKernels`) stay absent
   under `fallback` too, so labelling a stage no longer costs an eager rerun.
+  So do a forward's own command frames (`commands.beginFrame`,
+  `hasActiveFrame`, `hasSubmittedFrame`, `flushActiveFrame`,
+  `submitAndWaitFrame`, `waitSubmittedFrame`, `cancelFrame`,
+  `setPipelinedFrames`): a plan's segments are already frames, so the
+  forward sees a backend without frames. `commands.submitFrame` and the
+  activation-view handoff stay fallbacks: absent, the first fails and the
+  second would drop views the forward still owns. The decoder slot entries
+  (`ensure/applyLinear`, layer norms) stay fallbacks for unconverted
+  models. A converted model reaches them through rewrite rules instead:
+  `resident-linear`, `linear-add-layer-norm` and `ffn-layer-norm-*`, the
+  fused attention-output and FFN entries eager BERT calls. The stateful
+  regions (`decoder` runtime, `replay`, `speculative`, `audio_execution`,
+  `relative_boundary`) stay fallbacks.

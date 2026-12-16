@@ -7176,7 +7176,8 @@ pub fn decoderRuntimePublishMoeExpertSlotMap(
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
-    if (layer_index >= 32 or expert_to_slot.len == 0 or expert_to_slot.len > 128) return false;
+    const arena = @import("../runtime/moe/expert_slot_arena.zig");
+    if (layer_index >= arena.max_layers or expert_to_slot.len == 0 or expert_to_slot.len > arena.max_experts) return false;
     return antfly_metal_decode_runtime_publish_moe_expert_slot_map(
         runtime,
         layer_index,

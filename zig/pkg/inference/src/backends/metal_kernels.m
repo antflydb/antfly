@@ -358,8 +358,11 @@ static void antfly_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange rang
 // resource objects per token. This table caches wrappers only; it does not
 // copy expert weights or change their demand-paged residency policy.
 #define ANTFLY_METAL_EXPERT_SUBBUFFER_CACHE_CAPACITY 8192u
-#define ANTFLY_METAL_MOE_LAYER_SLOT_CAPACITY 32u
-#define ANTFLY_METAL_MOE_EXPERT_CAPACITY 128u
+// Slot directories and arenas cover Qwen4-class MoE (40 layers, 256 experts).
+#define ANTFLY_METAL_MOE_LAYER_SLOT_CAPACITY 48u
+#define ANTFLY_METAL_MOE_EXPERT_CAPACITY 256u
+// The route-select kernel scores at most this many experts per row.
+#define ANTFLY_METAL_MOE_ROUTE_SELECT_EXPERT_CAPACITY 128u
 #define ANTFLY_METAL_MOE_SLOT_UNMAPPED UINT32_MAX
 // Legacy eager/direct attention addresses slots by layer index. Device-paged
 // KV storage, on the other hand, can outlive a request (prompt/radix cache) and
@@ -62986,7 +62989,7 @@ static int antfly_metal_decode_runtime_select_moe_routes_device_impl(
     const bool optimistic = no_host_output && !device_only;
     if (runtime->moe_route_select_pipeline == nil) return -2;
     if (layer_index >= ANTFLY_METAL_MOE_LAYER_SLOT_CAPACITY ||
-        rows == 0 || num_experts == 0 || num_experts > ANTFLY_METAL_MOE_EXPERT_CAPACITY ||
+        rows == 0 || num_experts == 0 || num_experts > ANTFLY_METAL_MOE_ROUTE_SELECT_EXPERT_CAPACITY ||
         top_k == 0 || top_k > 8 || top_k > num_experts) return -3;
     if (no_host_output &&
         (runtime->active_frame_cb == nil ||

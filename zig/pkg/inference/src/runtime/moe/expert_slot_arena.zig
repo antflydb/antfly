@@ -26,8 +26,10 @@
 
 const std = @import("std");
 
-pub const max_layers: usize = 32;
-pub const max_experts: usize = 128;
+/// Covers Qwen4-class MoE (40 layers, 256 experts); the Metal runtime's
+/// `ANTFLY_METAL_MOE_*_CAPACITY` matches. Slots stay u8.
+pub const max_layers: usize = 48;
+pub const max_experts: usize = 256;
 pub const max_slots: usize = 128;
 pub const max_route_width: usize = 8;
 pub const invalid_expert: u16 = std.math.maxInt(u16);
@@ -339,4 +341,19 @@ test "expert slot arena only checkpoints after every requested layer is full" {
     try std.testing.expect(arena.layersAreFullyPopulated(2));
     try std.testing.expect(!arena.layersAreFullyPopulated(0));
     try std.testing.expect(!arena.layersAreFullyPopulated(max_layers + 1));
+}
+
+test "expert slot arena covers Qwen4-class geometry" {
+    // 40 layers, 256 experts, top 8: experts past 127 and the last layer map.
+    var arena = try ExpertSlotArena.init(16);
+    const route = [_]u32{ 200, 201, 202, 203, 250, 251, 254, 255 };
+    const cold = try arena.observeRoute(39, 256, &route);
+    try std.testing.expect(!cold.all_hit_before_update);
+    try std.testing.expectEqual(@as(usize, 8), cold.miss_count);
+    const warm = try arena.observeRoute(39, 256, &route);
+    try std.testing.expect(warm.all_hit_before_update);
+    var map = @as([max_experts]u32, @splat(std.math.maxInt(u32)));
+    try arena.writeExpertToSlotMap(39, 256, &map);
+    for (route, warm.slots()) |expert, slot| try std.testing.expectEqual(@as(u32, slot), map[expert]);
+    try std.testing.expectError(error.ExpertOutOfRange, arena.observeRoute(39, max_experts + 1, &route));
 }
