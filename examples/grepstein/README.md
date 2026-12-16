@@ -239,10 +239,13 @@ the requested limit before retrying.
 Start with one known incomplete document. For a bounded reprocess job, set
 `selection: incomplete` and restrict the key range. The job limit bounds rows
 scanned per shard per pass. A successful job means the work was accepted.
-The selection applies to documents. Antfly tries to reuse completed pages when
-the source and recipe match. Missing reuse evidence, empty OCR or invalid table
-markup can trigger another read of a previously successful page. Changing the
-model or render policy can rerun every page in a selected PDF.
+The selection applies to documents. For a partial PDF with successful OCR,
+an incomplete-only retry now requires a matching source and extraction recipe
+and verified saved pages. If that evidence is missing, inspect
+`OcrResumeRequiresFullReprocess` before explicitly requesting a full rerun.
+This protects earlier text even if a new classifier would skip OCR. A full
+rerun can replace every page. Older deployments can also rerun successful
+pages during incomplete-only retries.
 
 Before submitting, save the generation and failed page numbers. If the budget
 covers only those pages, hold documents that mix successful and failed OCR.
@@ -252,13 +255,51 @@ the resulting document and cannot establish how many inference calls ran.
 Use the [same-fixture policy benchmark](../../docs/guides/inference-policy-benchmark.md)
 to measure 4096-then-retry versus 8192-first and compare isolated CPU architectures.
 
+#### Read pages with different decoding times
+
+Use the unified Antfly API with durable document storage and a configured
+local reader for long-running page reads. The shared synchronous Cloud
+`/read` endpoint does not expose these jobs.
+
+```sh
+python3 read_ocr_jobs.py --jobs-url "$ANTFLY_API_URL/ai/v1/read/jobs" \
+   --model "$PINNED_READER" --output ./page-results page-*.png
+```
+
+Set `ANTFLY_INFERENCE_TOKEN` for authentication. This writes private review
+files in input order by filename and never modifies the table. Each job owns
+one PNG of at most 8 MiB. Two jobs can run concurrently. A short page frees
+a slot immediately. Use `--workers 1` for a smaller pool. Jobs have a
+600-second deadline by default and a separate output budget of 8192 tokens
+per page. The helper requests cancellation on interruption or timeout after
+receiving a job ID. Check server status after a lost submission response
+before retrying to avoid duplicate charges. Inspect any findings and the
+source image before accepting output. Repeating suffixes on truncated pages
+can indicate either a decoding loop or a genuinely repetitive form.
+
+For a rotated scan or a dense region, inspect the original PNG and create
+a local plan like the following. Use its exact SHA-256 and one to eight
+boxes. Each box gives left, top, exclusive right, exclusive bottom in
+original pixels, then clockwise degrees (0, 90, 180 or 270).
+
+```json
+{"sha256":"<digest>","regions":[[0,0,800,600,90]]}
+```
+
+With Pillow installed, add `--regions plan.json` and pass only that PNG
+(up to 16 MP). Each box creates one billable job. The helper skips the
+full-page read, saves each crop result with its coordinates and returns
+a review-required exit code even when all crops finish. Check reading order,
+omissions and punctuation before accepting any text.
+
 #### Verify a retry
 
 Save the single-document `document_units_v1?detail=raw` responses privately
 before submitting a retry and after publication. Compare them locally with
 `grepstein compare-ocr before.json after.json`. This command makes no requests.
 It reports pages no longer marked failed, still failed and newly failed. It
-exits nonzero for incomplete coverage, a changed extraction fingerprint or
+shows both attempt counts and exits nonzero for changed attempt counts,
+incomplete coverage, a changed extraction fingerprint or
 insufficient evidence. A fingerprint change prevents page reuse even with the
 same source URL. A page disappearing from the failure list does not prove its
 text is accurate. Inspect changed pages before expanding a retry.
@@ -304,6 +345,10 @@ reader directly. Compare cell positions and values with reviewed originals
 before promotion. A consistently missing column can pass structural checks.
 
 New public OCR producers default to `ocr.render.resolution = "model_input"`.
+For a bounded render trial, start with
+`{"resolution":"model_input","dpi":150,"max_dimension":1600,"max_pixels":2000000}`
+under `ocr.render`. Compare small print and grid cells against the original
+before rollout. A successful render alone says nothing about transcription quality.
 Existing recipes with no resolution retain `requested_dpi`. Set that explicitly
 for fixed-DPI workflows. A rendering change needs a new recipe and separate
 qualification. To test locally, use `lightonocr-coordinator.example.json`
@@ -401,7 +446,7 @@ Older backends may omit attribution.
 
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a reader
-reports `ReadOutputTruncated`, Antfly can make up to that many additional
+reports `ReadOutputTruncated` or `DocumentUnresolved`, Antfly can make up to that many additional
 one-image reads for the affected page. It groups visible marks into
 top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
 locates text by accounting for long, thin rulings between cell intersections.

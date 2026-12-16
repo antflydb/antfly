@@ -70,6 +70,11 @@ func TestCompareOCR(t *testing.T) {
 	if result, err := compareOCR(before, changed); err != nil || !result.FingerprintChanged {
 		t.Fatalf("fingerprint change missed: %+v %v", result, err)
 	}
+	*inventory.Attempted = 0
+	setRaw()
+	if result, err := compareOCR(before, changed); err != nil || result.AttemptedBefore != 25 || result.AttemptedAfter != 0 || len(result.NoLongerFailed) != 5 {
+		t.Fatalf("changed OCR coverage missing: %+v %v", result, err)
+	}
 	inventory.Truncated = true
 	setRaw()
 	if _, err := compareOCR(before, changed); err == nil {

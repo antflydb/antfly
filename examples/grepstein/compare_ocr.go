@@ -74,6 +74,8 @@ func (s ocrSnapshot) inventory() (ocrInventory, error) {
 }
 
 type ocrComparison struct {
+	AttemptedBefore    int   `json:"attempted_before"`
+	AttemptedAfter     int   `json:"attempted_after"`
 	FingerprintChanged bool  `json:"fingerprint_changed"`
 	NoLongerFailed     []int `json:"no_longer_failed"`
 	StillFailed        []int `json:"still_failed"`
@@ -97,10 +99,10 @@ func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
 	if after.Refresh == nil || after.Refresh.Requested <= before.Generation {
 		return result, fmt.Errorf("no new published retry after generation %d", before.Generation)
 	}
-	if *old.Attempted != *next.Attempted {
-		return result, fmt.Errorf("OCR attempt count changed, inspect page coverage manually")
-	}
+
 	result = ocrComparison{
+		AttemptedBefore:    *old.Attempted,
+		AttemptedAfter:     *next.Attempted,
 		FingerprintChanged: before.Fingerprint != after.Fingerprint,
 		NoLongerFailed:     []int{}, StillFailed: []int{}, NewlyFailed: []int{},
 		Incomplete: *next.Incomplete,
@@ -138,7 +140,7 @@ func compareOCRCmd(args []string) error {
 	if err := printCorpusJSON(result); err != nil {
 		return err
 	}
-	if result.Incomplete > 0 || result.FingerprintChanged {
+	if result.Incomplete > 0 || result.FingerprintChanged || result.AttemptedBefore != result.AttemptedAfter {
 		return fmt.Errorf("review extraction changes before continuing")
 	}
 	return nil
