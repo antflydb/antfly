@@ -1574,6 +1574,7 @@ pub const Operations = struct {
             error.StaleIndexActivationTarget => return .{ .state = .stale },
             error.OutOfMemory,
             error.ResourceBudgetExceeded,
+            error.ConcurrencyUnavailable,
             error.BackgroundOwnerClosing,
             error.RuntimeStatusPublicationFenced,
             => return error.Unavailable,
@@ -2490,6 +2491,42 @@ fn consumerTests() type {
                     .identity_read_generation = 12345,
                 },
             ));
+        }
+
+        test "typed internal group reads preserve retryable resident storage failures during index activation" {
+            const Source = struct {
+                fn median(_: *anyopaque, _: std.mem.Allocator, _: u64) anyerror!?[]u8 {
+                    return error.UnexpectedTestCall;
+                }
+                fn ready(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u64, _: u32, _: u32) anyerror!bool {
+                    return error.UnexpectedTestCall;
+                }
+                fn activate(_: *anyopaque, _: std.mem.Allocator, _: metadata_mod.IndexActivationTarget) anyerror!metadata_mod.IndexActivationProgress {
+                    return error.ConcurrencyUnavailable;
+                }
+            };
+            const operations: Operations = .{
+                .reads = null,
+                .writes = null,
+                .shard_db_adapter = .{ .ptr = undefined, .vtable = &.{
+                    .fetch_median_key = Source.median,
+                    .schema_index_ready = Source.ready,
+                    .activate_index = Source.activate,
+                } },
+            };
+            const target: metadata_mod.IndexActivationTarget = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = @splat(1),
+                .metadata_epoch = 1,
+                .table_id = 2,
+                .group_id = 7,
+                .identity_namespace = .{ .table_id = 2, .shard_id = 7, .range_id = 7 },
+                .table_name = "docs",
+                .index_name = "search",
+                .indexes_json = "{}",
+                .indexes_digest = @splat(0),
+            };
+            try std.testing.expectError(error.Unavailable, operations.acceptIndexTarget(std.testing.allocator, .{}, 7, target));
         }
 
         test "typed internal group reads preserve retryable resident storage failures" {
