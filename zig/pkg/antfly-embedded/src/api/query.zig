@@ -51,6 +51,7 @@ pub const parseAggregationRequestsJson = query_contract.parseAggregationRequests
 pub const freeAggregationRequests = query_contract.freeAggregationRequests;
 pub const encodeQueryResponses = query_contract.encodeQueryResponses;
 pub const encodeQueryResponsesWithDelivery = query_contract.encodeQueryResponsesWithDelivery;
+pub const encodeValidatedQueryResponses = query_contract.encodeValidatedQueryResponses;
 
 const FakeSemanticResolver = struct {
     fn iface() query_contract.SemanticResolver {

@@ -4665,7 +4665,7 @@ fn writeWireField(w: *std.json.Stringify, comptime name: []const u8, value: anyt
     try w.objectField(name);
     try w.write(value);
 }
-fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req: db_mod.types.SearchRequest, base: anytype, hits: []db_mod.types.SearchHit, delivery: ?@import("query_response.zig").Delivery, delivered: *?usize, projection: ?*const field_projection.Plan) ![]u8 {
+fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req: db_mod.types.SearchRequest, base: anytype, hits: []db_mod.types.SearchHit, delivery: ?@import("query_response.zig").Delivery, delivered: *?usize, projection: ?*const field_projection.Plan, validation: ?DeliveryValidation) ![]u8 {
     var failure: ?anyerror = null;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -4715,6 +4715,7 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         const empty = try alloc.alloc(u8, 0);
         errdefer alloc.free(empty);
         if (req.cancellation) |token| try token.check();
+        if (validation) |guard| try guard.validate();
         try sink.start_fn(sink.ptr, plan.length);
         var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
         output.init(sink);
@@ -4803,6 +4804,30 @@ pub fn encodeQueryResponsesWithDelivery(
     result: db_mod.types.SearchResult,
     delivery: ?@import("query_response.zig").Delivery,
 ) !QueryResponse {
+    return encodeValidatedQueryResponses(alloc, table_name, req, execution_meta, result, delivery, null);
+}
+
+/// Run exactly once at the handoff to the consumer, after potentially
+/// slow hydration, serialization or spill preparation. The producer owns
+/// this callback and keeps the read leases alive through the handoff.
+pub const DeliveryValidation = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque) anyerror!void,
+
+    fn validate(self: @This()) !void {
+        try self.check(self.ptr);
+    }
+};
+
+pub fn encodeValidatedQueryResponses(
+    alloc: std.mem.Allocator,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    execution_meta: QueryResponseMeta,
+    result: db_mod.types.SearchResult,
+    delivery: ?@import("query_response.zig").Delivery,
+    validation: ?DeliveryValidation,
+) !QueryResponse {
     var meta = execution_meta;
     if (req.public_query_started_ns) |started| {
         meta.took_ms = @intCast((platform_time.monotonicNs() -| started) / std.time.ns_per_ms);
@@ -4879,11 +4904,12 @@ pub fn encodeQueryResponsesWithDelivery(
             if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
                 if (sink.hydrator != null) return error.InvalidArgument;
                 if (req.cancellation) |token| try token.check();
+                if (validation) |guard| try guard.validate();
                 target.consume(target.ptr, .{ .result = query_results[0], .encoded_sources = encoded_sources }) catch return error.QueryDeliveryFailed;
                 delivered = 0;
                 break :blk try alloc.alloc(u8, 0);
             };
-            break :blk if (graph_results != null or hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) encodeColumnWire(alloc, graph_results, req, query_results[0], emitted_hits, delivery, &delivered, projection) catch |err| return graph_wire_failure orelse err else try std.json.Stringify.valueAlloc(
+            break :blk if (graph_results != null or hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) encodeColumnWire(alloc, graph_results, req, query_results[0], emitted_hits, delivery, &delivered, projection, validation) catch |err| return graph_wire_failure orelse err else try std.json.Stringify.valueAlloc(
                 alloc,
                 metadata_openapi.QueryResponses{ .responses = query_results },
                 .{ .emit_null_optional_fields = false },
@@ -4920,7 +4946,7 @@ pub fn encodeQueryResponsesWithDelivery(
                 .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,
                 .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
             };
-            break :blk if (hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) try encodeColumnWire(alloc, null, req, query_results[0], emitted_hits, delivery, &delivered, projection) else try std.json.Stringify.valueAlloc(
+            break :blk if (hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) try encodeColumnWire(alloc, null, req, query_results[0], emitted_hits, delivery, &delivered, projection, validation) else try std.json.Stringify.valueAlloc(
                 alloc,
                 metadata_openapi.StatefulQueryResponses{ .responses = query_results },
                 .{ .emit_null_optional_fields = false },
@@ -4928,6 +4954,8 @@ pub fn encodeQueryResponsesWithDelivery(
         },
     };
 
+    errdefer alloc.free(response_json);
+    if (delivered == null) if (validation) |guard| try guard.validate();
     return .{
         .delivered_bytes = delivered,
         .identity_read_generation = result.identity_read_generation orelse req.identity_read_generation,

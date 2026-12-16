@@ -5437,12 +5437,23 @@ pub const ProvisionedTableReadSource = struct {
         var merged = try executeRankedCohort(alloc, groups, req, pins, &meta);
         defer merged.deinit();
         try applyQueryPostProcessing(alloc, req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table));
-        // Siblings can spend time scoring after the first owner replies.
-        // Revalidate every lease before delivering any output.
-        for (pins.readers) |*entry| try entry.value.validateCurrent();
+        const Handoff = struct {
+            cohort: @TypeOf(pins),
+            request: *const db_mod.types.SearchRequest,
+
+            fn validate(raw: *anyopaque) !void {
+                const state: *@This() = @ptrCast(@alignCast(raw));
+                for (state.cohort.readers) |*entry| {
+                    try checkQueryDeadline(state.request.*);
+                    try entry.value.validateCurrent();
+                }
+                try checkQueryDeadline(state.request.*);
+            }
+        };
+        var handoff = Handoff{ .cohort = pins, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
-        return query_api.encodeQueryResponsesWithDelivery(response_alloc, table, req, meta, merged, delivery);
+        return query_api.encodeValidatedQueryResponses(response_alloc, table, req, meta, merged, delivery, .{ .ptr = &handoff, .check = Handoff.validate });
     }
 
     fn queryAttempt(
@@ -32469,6 +32480,14 @@ fn implementationTests() type {
                     inline for (.{ false, true }) |via_host| {
                         const reader = if (via_host) &hosted else source;
                         const Sink = struct {
+                            fn consume(raw: *anyopaque, _: @import("antfly_local_sources").api_query_response.ResultView) !void {
+                                try start(raw, 0);
+                            }
+                            fn hydrate(raw: *anyopaque, _: std.mem.Allocator, _: []db_mod.types.SearchHit) !void {
+                                const revoked: *bool = @ptrCast(raw);
+                                revoked.* = true;
+                            }
+                            fn release(_: *anyopaque, _: []db_mod.types.SearchHit) void {}
                             fn start(raw: *anyopaque, _: usize) !void {
                                 const called: *bool = @ptrCast(raw);
                                 called.* = true;
@@ -32483,7 +32502,28 @@ fn implementationTests() type {
                         try std.testing.expectError(error.CatalogGenerationChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                         try std.testing.expect(!started);
                         second.start_key = "m";
-                        revoke.* = true;
+                        // The first validation can still succeed. Change
+                        // authority while preparing the response on disk.
+                        try std.testing.expect(!revoke.*);
+                        try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), .{
+                            .ptr = &started,
+                            .start_fn = Sink.start,
+                            .write_fn = Sink.write,
+                            .spill_io = std.testing.io,
+                            .consume_columns = true,
+                            .hydrator = .{ .ptr = revoke, .load = Sink.hydrate, .release = Sink.release },
+                        }));
+                        try std.testing.expect(revoke.* and !started);
+                        // A typed consumer must also see no result.
+                        try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), .{
+                            .ptr = &started,
+                            .start_fn = Sink.start,
+                            .write_fn = Sink.write,
+                            .typed_result = .{ .ptr = &started, .consume = Sink.consume },
+                        }));
+                        try std.testing.expect(!started);
+                        // Buffered responses must be discarded on rejection.
+                        try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), null));
                         try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, null, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                         try std.testing.expect(!started);
                         revoke.* = false;

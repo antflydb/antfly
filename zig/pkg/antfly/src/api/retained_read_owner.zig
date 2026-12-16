@@ -177,6 +177,7 @@ pub const Owner = struct {
         const encoded = try std.json.Stringify.valueAlloc(a, .{ .field = field, .stats = stats }, .{});
         errdefer a.free(encoded);
         try lease.validate(time.monotonicNs());
+        try read.validate();
         return encoded;
     }
 
@@ -190,6 +191,7 @@ pub const Owner = struct {
         var encoded = try Query.encodeQueryResponses(a, value.table, value.query.req, .{}, page);
         errdefer encoded.deinit(a);
         try lease.validate(time.monotonicNs());
+        try read.validate();
         return encoded.json;
     }
 
@@ -448,6 +450,7 @@ fn consumerTests() type {
                 captures_closed: usize = 0,
                 ranked_token: CancellationToken = .none,
                 ranked_closed: usize = 0,
+                policy_changed: bool = false,
                 revoke: ?struct { registry: *registry_mod.Registry, scope: registry_mod.Scope } = null,
                 snapshots_closed: usize = 0,
                 cursors_closed: usize = 0,
@@ -472,6 +475,7 @@ fn consumerTests() type {
                 }
                 fn validateRankedFixture(ptr: *anyopaque) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.policy_changed) return error.RowPolicyCatalogChanged;
                     try self.ranked_token.check();
                 }
                 fn field(_: *anyopaque, _: usize) !?[]const u8 {
@@ -561,6 +565,12 @@ fn consumerTests() type {
             const cursor = try owner.open(scope, capture, 1, "", "", .{ .relational_query = .{ .fields = &.{} } }, deadline);
             try registry.close(capture, scope);
             try std.testing.expectEqual(1, fixture.captures_closed);
+            // A valid RPC lease cannot override changed local row policy.
+            // The fixture still returns rows and statistics from its pin.
+            fixture.policy_changed = true;
+            try std.testing.expectError(error.RowPolicyCatalogChanged, owner.rankedStats(scope, ranked, a, 0));
+            try std.testing.expectError(error.RowPolicyCatalogChanged, owner.rankedSearch(scope, ranked, a, &.{&.{}}));
+            fixture.policy_changed = false;
             const encoded_stats = try owner.rankedStats(scope, ranked, a, 0);
             defer a.free(encoded_stats);
             try std.testing.expect(std.mem.indexOf(u8, encoded_stats, "body") != null);
