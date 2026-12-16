@@ -545,18 +545,24 @@ def _create_cluster_table_when_admitted(
         return result
 
     def verify_observed_definition(table):
-        # This fixture currently creates schema/description/shard definitions.
-        # Fail closed if it grows a request option whose response projection we
-        # have not modeled, instead of treating a partial match as admission.
-        assert set(definition) <= {"num_shards", "description", "schema"}, (
-            "cannot reconcile unknown table create with unsupported definition fields"
-        )
+        # An uncertain create requires a complete match against the options
+        # this fixture can observe in the public table definition.
+        assert set(definition) <= {
+            "num_shards",
+            "description",
+            "schema",
+            "tablespace_name",
+        }, "cannot reconcile unknown table create with unsupported definition fields"
         assert table.get("name") == table_name, "observed table name mismatch"
         if "num_shards" in definition:
             assert (
                 isinstance(table.get("shards"), dict)
                 and len(table["shards"]) == definition["num_shards"]
             ), "observed table shard count mismatch"
+        if "tablespace_name" in definition:
+            assert table.get("tablespace_name") == definition["tablespace_name"], (
+                "observed table placement mismatch"
+            )
         assert (table.get("description") or "") == definition.get("description", ""), (
             "observed table description mismatch"
         )
@@ -3439,12 +3445,9 @@ def _create_full_roster_table(
         timeout=30,
     )
     assert space.status_code == 201, (space.status_code, space.text)
-    created = session.post(
-        f"{api_url}/tables/{table}",
-        json={**definition, "tablespace_name": tablespace},
-        timeout=30,
+    _create_cluster_table_when_admitted(
+        cluster, session, table, {**definition, "tablespace_name": tablespace}
     )
-    cluster.table_ids[table] = int(_check_response(created)["table_id"])
 
 
 def _exercise_cold_split_writes(
