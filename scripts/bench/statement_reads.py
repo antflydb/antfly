@@ -25,6 +25,16 @@ import subprocess
 import sys
 
 
+RESOURCES = (
+    "ledger",
+    "full_text_statement_visibility",
+    "full_text_segment_residency",
+    "lite_docstore_snapshot_cache",
+    "lsm_wal_retention",
+    "lsm_compaction_work",
+)
+
+
 def parse(log, rate):
     cases = {}
     if "1 passed; 0 skipped; 0 failed; 0 leaked" not in log or "[err]" in log:
@@ -55,6 +65,11 @@ def parse(log, rate):
                 "rank_p99_us",
             )
         }
+        for name in RESOURCES:
+            peak = int(fields[f"{name}_peak"])
+            if name != "ledger" and peak < int(fields[f"{name}_live"]):
+                raise ValueError(f"invalid peak for {name} {labels}")
+            row[name] = peak
         if not locked and row["mismatches"]:
             raise ValueError(f"native mismatch {labels}")
         if mixed != (row["writes"] > 0):
@@ -102,7 +117,8 @@ def main():
 
     print(
         "engine workload executor qps p99_ms actual_wps wait_p99_us "
-        "rank_p99_us max_lag max_catchup_us total_mismatches"
+        "rank_p99_us max_lag max_catchup_us total_mismatches",
+        *(f"{name}_peak_bytes" for name in RESOURCES),
     )
     for key in sorted(datasets[0]):
         lite, mixed, locked = key
@@ -120,6 +136,7 @@ def main():
             max(r["peak_lag"] for r in rows),
             max(r["catchup_us"] for r in rows),
             sum(r["mismatches"] for r in rows),
+            *(max(r[name] for r in rows) for name in RESOURCES),
         )
 
 

@@ -1018,6 +1018,9 @@ fn composedComponents(buffer: []ComposedComponent, req: types.SearchRequest) []C
 }
 
 pub const ComposedSearchExecutor = struct {
+    /// Statistics are keyed by list position. Two indexes may share a field
+    /// name while assigning different frequencies to exactly the same term.
+    text_list_stats: []const @FieldType(types.SearchRequest, "distributed_text_stats") = &.{},
     ctx: ?*anyopaque,
     /// Optional independent component executions. Results must retain input
     /// order; fusion, graph dependencies and transforms remain on the caller.
@@ -1276,6 +1279,9 @@ pub fn searchComposed(
     executor: ComposedSearchExecutor,
 ) !types.SearchResult {
     resetLastSortRejectionDiagnostic();
+    if (executor.text_list_stats.len != 0 and
+        (executor.text_list_stats.len != req.full_text_queries.len or executor.search_components != null))
+        return error.UnsupportedQueryRequest;
     try validateComposedSortPageOptions(req);
     const bench_query_profile = shouldLogBenchQueryProfile();
     const collect_sort_profile = bench_query_profile or req.profile;
@@ -1403,8 +1409,9 @@ pub fn searchComposed(
             });
         }
     } else {
-        for (shared_req.full_text_queries) |full_text_query| {
-            const text_req = namedTextComponentRequest(try list_filters.request(executor, shared_req, full_text_query.name), full_text_query.index_name, full_text_query.query);
+        for (shared_req.full_text_queries, 0..) |full_text_query, i| {
+            var text_req = namedTextComponentRequest(try list_filters.request(executor, shared_req, full_text_query.name), full_text_query.index_name, full_text_query.query);
+            if (executor.text_list_stats.len != 0) text_req.distributed_text_stats = executor.text_list_stats[i];
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, text_req, full_text_query.query);
             owned_results.appendAssumeCapacity(text_result);

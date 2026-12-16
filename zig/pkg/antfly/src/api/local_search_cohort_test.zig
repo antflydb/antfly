@@ -21,6 +21,8 @@ const sc = @import("search_cohort.zig");
 const Group = @import("local_search_cohort.zig").Group(db_mod.DB, db_mod.types.SearchRequest);
 
 pub fn rankedAggregation() !void {
+    try namedTextLists();
+
     const alloc = std.testing.allocator;
     var left_path = try TestDirectory.init("ranked-cohort-left");
     defer left_path.cleanup();
@@ -156,5 +158,84 @@ pub fn rankedAggregation() !void {
         try std.testing.expectEqual(1, metric.buckets.len);
         try std.testing.expectEqual(@as(?i64, 2), metric.buckets[0].bg_count);
         try std.testing.expectEqual(@as(?f64, if (all) 1 else 0), metric.buckets[0].score);
+    }
+}
+
+fn namedTextLists() !void {
+    const a = std.testing.allocator;
+    var left_dir = try TestDirectory.init("ranked-named-left");
+    defer left_dir.cleanup();
+    var right_dir = try TestDirectory.init("ranked-named-right");
+    defer right_dir.cleanup();
+    var left = try db_mod.DB.open(a, left_dir.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer left.close();
+    var right = try db_mod.DB.open(a, right_dir.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer right.close();
+    for ([_]*db_mod.DB{ &left, &right }) |db| {
+        try db.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+        );
+        for ([_][]const u8{ "alpha", "beta" }) |name| try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    }
+    try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive manual\",\"n\":2}" }}, .sync_level = .full_index });
+    try right.batch(.{ .writes = &.{
+        .{ .key = "b", .value = "{\"body\":\"manual\",\"n\":3}" },
+        .{ .key = "hidden", .value = "{\"body\":\"archive manual\",\"n\":100}" },
+    }, .sync_level = .full_index });
+    const shard: db_mod.types.SearchRequest = .{
+        .full_text_queries = &.{
+            .{ .name = "one", .index_name = "alpha", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
+            .{ .name = "two", .index_name = "beta", .query = .{ .match = .{ .field = "body", .text = "manual" } } },
+        },
+        .highlight = .{},
+        .include_all_fields = true,
+        .include_stored = true,
+        .limit = 100,
+        .filter_doc_ids_positive = true,
+        .filter_doc_ids = &.{ "a", "b" },
+    };
+    const ids = [_]u64{ 21, 34 };
+    var first: Group = .{ .db = &left, .request = &shard, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
+    var second: Group = .{ .db = &right, .request = &shard, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
+    var ranked = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
+    defer ranked.deinit();
+    try std.testing.expect(first.held == null and second.held == null);
+    try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
+    try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":80}" }}, .sync_level = .full_index });
+    // Both lists use body. The second term matches the sole authorized
+    // right-hand row, while the first matches only an excluded row.
+    const right_pin = try ranked.reader(ids[1]);
+    try std.testing.expectError(error.CatalogGenerationChanged, right_pin.componentStats(a, 2));
+    for (0..2) |i| {
+        const stats = try right_pin.componentStats(a, i);
+        defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, stats);
+        try std.testing.expectEqual(1, stats.len);
+        try std.testing.expectEqual(1, stats[0].global_doc_count);
+        try std.testing.expectEqual(1, stats[0].term_doc_freqs.len);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), stats[0].term_doc_freqs[0].doc_freq);
+    }
+    try std.testing.expectError(error.CatalogGenerationChanged, right_pin.searchComponents(a, &.{&.{}}));
+    var req = shard;
+    req.include_all_fields = false;
+    req.fields = &.{"n"};
+    req.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    var meta: query_api.QueryResponseMeta = .{};
+    defer meta.deinit(a);
+    var page = try @import("table_reads.zig").executeRankedCohort(a, &ids, req, &ranked, &meta);
+    defer page.deinit();
+    try std.testing.expectEqual(2, meta.shard_reads.len);
+    try std.testing.expectEqual(2, page.hits.len);
+    try std.testing.expectEqualStrings("{\"type\":\"full_text\",\"field\":\"body\"}", page.read_projection orelse return error.MissingReadProjection);
+    try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+    for (page.hits) |hit| {
+        const both = std.mem.eql(u8, hit.id, "a");
+        try std.testing.expect(both or std.mem.eql(u8, hit.id, "b"));
+        try std.testing.expectEqualStrings(if (both) "{\"n\":2}" else "{\"n\":3}", hit.stored_data.?);
+        try std.testing.expectEqual(1, hit.highlights.len);
+        const fragment = hit.highlights[0].fragments[0];
+        try std.testing.expectEqualStrings(if (both) "archive manual" else "manual", fragment.text);
+        try std.testing.expectEqual(@as(usize, if (both) 2 else 1), fragment.spans.len);
     }
 }

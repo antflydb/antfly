@@ -61081,7 +61081,9 @@ pub const DB = struct {
         }
     };
 
+    const ListStats = []const @FieldType(types.SearchRequest, "distributed_text_stats");
     const HybridStatement = struct {
+        text_list_stats: ListStats = &.{},
         window: ?*VectorAggregationWindow = null,
         text_execution: ?db_query_search.SearchTextQueryExecutor = null,
         vectors: []index_manager_mod.IndexManager.DenseReadSnapshot,
@@ -61136,6 +61138,7 @@ pub const DB = struct {
         fn run(self: *@This(), a: Allocator, req: types.SearchRequest) !types.SearchResult {
             return db_query_search.searchComposed(a, req, .{
                 .ctx = self,
+                .text_list_stats = self.text_list_stats,
                 .search_text_query = textQuery,
                 .search_text = text,
                 .search_dense = vector,
@@ -61289,14 +61292,43 @@ pub const DB = struct {
 
         pub fn textStats(statement: *@This(), a: Allocator) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
-            return db_query_search.collectPinnedSearchRequestTextStats(a, try statement.scopedRequest(false), &statement.reader.source);
+            if (statement.reader.peers.len != 0) return error.UnsupportedQueryRequest;
+            return statement.componentStats(a, 0);
+        }
+
+        fn componentReader(statement: *@This(), i: usize) !*TextStatement {
+            if (i > statement.reader.peers.len) return error.CatalogGenerationChanged;
+            return if (i == 0) &statement.reader else &statement.reader.peers[i - 1];
+        }
+
+        pub fn componentField(statement: *@This(), i: usize) !?[]const u8 {
+            return (try statement.componentReader(i)).source.selected_field;
+        }
+
+        pub fn componentStats(statement: *@This(), a: Allocator, i: usize) !@FieldType(types.SearchRequest, "distributed_text_stats") {
+            const reader = try statement.componentReader(i);
+            var req = try statement.scopedRequest(false);
+            if (statement.reader.peers.len != 0) {
+                req.full_text_queries = req.full_text_queries[i..][0..1];
+                req.index_name = reader.source.name;
+            }
+            return db_query_search.collectPinnedSearchRequestTextStats(a, req, &reader.source);
         }
 
         pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             const db = statement.reader.db;
             try db.enforcePortableRuntimeGate();
-            return db.executeRankedStatement(a, statement, term_stats);
+            if (statement.reader.peers.len != 0 and term_stats.len != 0) return error.UnsupportedQueryRequest;
+            return db.executeRankedStatement(a, statement, term_stats, &.{});
+        }
+
+        pub fn searchComponents(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
+            if (per_list.len != statement.reader.peers.len + 1) return error.CatalogGenerationChanged;
+            if (per_list.len == 1) return statement.search(a, per_list[0]);
+            try db_query_search.checkSearchRequestDeadline(statement.reader.request);
+            try statement.reader.db.enforcePortableRuntimeGate();
+            return statement.reader.db.executeRankedStatement(a, statement, &.{}, per_list);
         }
     };
 
@@ -61325,6 +61357,18 @@ pub const DB = struct {
         target: u64,
         needs_visibility: bool,
     };
+
+    // The publication owner only exchanges pointers under this mutex.
+    // Never call user cancellation hooks while holding the publication lock.
+    fn lockStatementCohort(mutex: *std.atomic.Mutex, req: types.SearchRequest) !void {
+        while (true) {
+            try db_query_search.checkSearchRequestDeadline(req);
+            for (0..32) |_| {
+                if (mutex.tryLock()) return;
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
 
     fn captureStatementVectors(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: *VectorFrontier) ![]VectorPin {
         const manager = self.core.index_manager;
@@ -61402,7 +61446,7 @@ pub const DB = struct {
             defer for (pairs[0..held], entries[0..held]) |*pair, entry| pair.release(entry);
             {
                 if (common) {
-                    while (!manager.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
+                    try lockStatementCohort(&manager.cohort_mutex, req);
                 }
                 defer if (common) manager.cohort_mutex.unlock();
                 for (entries[0..n]) |entry| {
@@ -61453,7 +61497,14 @@ pub const DB = struct {
         for (lists, entries) |list, *entry| {
             if (list.index_name.len == 0 or (list.query != .term and list.query != .phrase and list.query != .match)) return error.UnsupportedQueryRequest;
             entry.* = self.core.textIndexEntry(list.index_name) orelse return error.IndexNotFound;
-            if (!entry.*.coversPrimaryDocuments() or entry.*.isPrivacyProjection()) return error.UnsupportedQueryRequest;
+            const owner = entry.*;
+            if (owner.isPrivacyProjection() or owner.chunk_name != null or owner.source_artifact_names.len != 0) return error.UnsupportedQueryRequest;
+            // A field index may omit rows that lack its field. It is a
+            // valid scorer, but cannot establish a table-wide predicate or
+            // serve as a complete primary partner for vector candidates.
+            if (!owner.coversPrimaryDocuments() and
+                (req.dense_queries.len != 0 or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
+                    try self.core.textIndexIsChunkBacked(a, list.index_name))) return error.UnsupportedQueryRequest;
             _ = entry.*.text_requested.fetchMax(target, .release);
         }
         for (req.dense_queries) |list| {
@@ -61465,7 +61516,7 @@ pub const DB = struct {
             var held: usize = 0;
             defer for (cuts[0..held]) |cut| cut.release();
             if (common) {
-                while (!manager.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
+                try lockStatementCohort(&manager.cohort_mutex, req);
                 defer manager.cohort_mutex.unlock();
                 for (entries) |entry| {
                     cuts[held] = entry.acquireTextCut(true) orelse return error.IndexRebuilding;
@@ -61501,7 +61552,7 @@ pub const DB = struct {
     fn captureRankedStatement(self: *DB, a: Allocator, req: types.SearchRequest, fence: ?*const StatementReadFence) !RankedStatement {
         const direct = db_query_search.simpleTextQuery(req.query);
         const multi_text = req.full_text_queries.len > 1;
-        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0) or req.primary_text_index_name != null or fence != null or req.distributed_text_stats.len != 0 or
+        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0) or req.primary_text_index_name != null or req.distributed_text_stats.len != 0 or
             (req.return_mode != .parent and req.return_mode != .member) or req.profile)) return error.UnsupportedQueryRequest;
         if ((req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
@@ -61616,7 +61667,7 @@ pub const DB = struct {
         return .{ .reader = reader, .arena = arena, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
-    fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
+    fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats) !SearchWithCapturedRequestResult {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const reader = &statement.reader;
@@ -61698,7 +61749,7 @@ pub const DB = struct {
         var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
         const window = if (hybrid and aggregates.len != 0) &neighbors else null;
         var result = if (multi_text and !hybrid) blk: {
-            var composition = HybridStatement{ .text_execution = execution, .vectors = &.{} };
+            var composition = HybridStatement{ .text_execution = execution, .vectors = &.{}, .text_list_stats = list_stats };
             break :blk try composition.run(a, combined);
         } else if (hybrid) blk: {
             if (metrics_only) break :blk try db_query_search.searchTextQuery(a, selection, term, execution);
@@ -61769,7 +61820,14 @@ pub const DB = struct {
                 .sources = .{.{ .artifact = name, .field = "text" }},
                 .enrichments = .{.{ .name = name, .kind = "asset", .content_type = "text/plain" }},
             }, .{});
-        } else if (reader.source.selected_field) |field| result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+        } else if (reader.source.selected_field) |field| {
+            // A single field proof describes a union only when every
+            // participating reader actually selects the same field.
+            for (reader.peers) |*peer| {
+                const other = peer.source.selected_field orelse break;
+                if (!std.mem.eql(u8, field, other)) break;
+            } else result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+        }
         try externalizeSearchResultArtifactIds(a, &result);
         return .{ .request = request, .result = result };
     }
@@ -138189,6 +138247,14 @@ test "published text query pins one document generation under continuous replay"
                     try std.testing.expect(stats.enabled);
                     try std.testing.expectEqual(@as(u64, 0), stats.failed_merges);
                     std.debug.print("segments={d} merges={d} ", .{ stats.active_segments, stats.completed_merges });
+                    // Sample after replay outside the timed interval. These
+                    // are independent high water marks, not additive totals.
+                    const ledger = resources.snapshot();
+                    std.debug.print("ledger_peak={d} ", .{ledger.memory.peak_bytes});
+                    inline for ([_]resource_manager_mod.Slice{ .full_text_statement_visibility, .full_text_segment_residency, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
+                        const charge = ledger.slices[@backingInt(slice)];
+                        std.debug.print("{s}_peak={d} {s}_live={d} ", .{ @tagName(slice), charge.peak_bytes, @tagName(slice), charge.used_bytes });
+                    }
                     std.mem.sort(Harness.Sample, samples, {}, Harness.Sample.less);
                     const percentile = (samples.len * 99 - 1) / 100;
                     const tail = samples[percentile];
@@ -138560,6 +138626,27 @@ test "published text query pins public source projection across worker transport
             }
         }
     }
+}
+
+test "published text query pins respect cancellation and deadline waiting for publication" {
+    const Signal = struct {
+        polls: usize = 0,
+        fn check(raw: *const anyopaque) bool {
+            const signal: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            signal.polls += 1;
+            return signal.polls >= 3;
+        }
+    };
+    var signal: Signal = .{};
+    var mutex: std.atomic.Mutex = .unlocked;
+    try std.testing.expect(mutex.tryLock());
+    try std.testing.expectError(error.Cancelled, DB.lockStatementCohort(&mutex, .{ .cancellation = .{ .ptr = &signal, .is_cancelled_fn = Signal.check } }));
+    try std.testing.expectEqual(3, signal.polls);
+    try std.testing.expectError(error.Timeout, DB.lockStatementCohort(&mutex, .{ .execution_deadline_ns = 0 }));
+    try std.testing.expect(!mutex.tryLock());
+    mutex.unlock();
+    try DB.lockStatementCohort(&mutex, .{});
+    mutex.unlock();
 }
 
 test "published text query pins multiple text indexes on Lite" {
