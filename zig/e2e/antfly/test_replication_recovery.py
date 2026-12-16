@@ -17,6 +17,7 @@
 
 import time
 
+import pytest
 import requests
 import test_backup_restore as backups
 from helpers import wait_until
@@ -82,6 +83,106 @@ def _assert_identified_replay(session, cluster, voter, table, identified_reply):
     )
     assert conflict.status_code == 409, (conflict.text, cluster.debug_logs())
     assert conflict.text == "Idempotency-Key was already used for a different batch"
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend(data_voters=4)],
+    indirect=True,
+)
+def test_windowed_batch_replays_through_nonvoter_after_cold_quorums(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "windowed_batch_recovery"
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        definition = backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        table_id = int(definition["table_id"])
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+        (group,) = (
+            int(shard["group_id"])
+            for shard in snapshot["ranges"]
+            if int(shard["table_id"]) == table_id
+        )
+        placed_nodes = {
+            int(record["local_node_id"])
+            for intent in snapshot["placement_intents"]
+            if int((record := intent["record"])["group_id"]) == group
+        }
+        assert len(placed_nodes) == 3, placed_nodes
+        (gateway_node,) = set(cluster.data_node_ids) - placed_nodes
+        gateway = cluster.data_node_ids.index(gateway_node)
+        members = sorted(cluster.data_node_ids.index(node) for node in placed_nodes)
+        gateway_url = cluster.data_api_urls[gateway]
+        batch_url = f"{gateway_url}/tables/{table}/batch"
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=INITIAL_ROWS
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+
+        old_batch = {
+            "sync_level": "write",
+            "inserts": {"doc:first": {"title": "first windowed intermediate"}},
+        }
+        issued = session.post(
+            batch_url,
+            json=old_batch,
+            headers={"Idempotency-Key": f"issue:{group}"},
+            timeout=30,
+        )
+        assert issued.status_code == 200, (issued.text, cluster.debug_logs())
+        key = issued.json()["idempotency_key"]
+        assert key.startswith("windowed-v1."), issued.json()
+        assert_workload_state(session, gateway_url, table, table_id, rows=INITIAL_ROWS)
+        tampered = key[:-1] + ("0" if key[-1] != "0" else "1")
+        rejected = session.post(
+            batch_url, json=old_batch, headers={"Idempotency-Key": tampered}, timeout=30
+        )
+        assert rejected.status_code == 400, rejected.text
+        headers = {"Idempotency-Key": key}
+        first = withhold_batch_reply(
+            session, gateway_url, table, old_batch, headers=headers
+        )
+        assert first.status_code == 201, (first.text, cluster.debug_logs())
+        assert first.json()["status"] == "committed", first.text
+        newer = withhold_recovery_batch_reply(session, gateway_url, table)
+        assert newer.status_code == 201, (newer.text, cluster.debug_logs())
+        assert newer.json()["status"] == "committed", newer.text
+
+        # Lose one original voter and cold-start the remaining majority and
+        # the gateway on their original disks. The gateway still has no shard.
+        survivors = members[1:]
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        cluster.restart_cold_majority(metadata=False, voters=(*survivors, gateway))
+        assert_workload_state(
+            session,
+            gateway_url,
+            table,
+            table_id,
+            rows=UPDATED_ROWS,
+            deleted_keys=DELETED_KEYS,
+        )
+        for node in (gateway, *survivors):
+            _assert_identified_replay(
+                session, cluster, node, table, (headers, old_batch, first.json())
+            )
+        assert_workload_state(
+            session,
+            gateway_url,
+            table,
+            table_id,
+            rows=UPDATED_ROWS,
+            deleted_keys=DELETED_KEYS,
+        )
 
 
 @backups.both_replication_backends
