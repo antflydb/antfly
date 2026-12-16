@@ -33387,6 +33387,9 @@ pub const ApiHttpServer = struct {
         created_at_ms: u64,
         updated_at_ms: u64,
         expires_at_ms: ?u64,
+        native_manifest_sha256: ?[]const u8,
+        destination_primary_key_policy_id: ?[]const u8,
+        manifest_policy_generation: ?u64,
     };
 
     fn restoreJobViewAlloc(self: *ApiHttpServer, arena: std.mem.Allocator, encoded: []const u8) !RestoreJobView {
@@ -33417,6 +33420,9 @@ pub const ApiHttpServer = struct {
             .scope = state.scope,
             .table_name = if (state.table_name) |table_name| try (try system_catalog.Target.parse(try names.resolve(table_name))).displayNameAlloc(arena) else null,
             .backup_id = try arena.dupe(u8, state.backup_id),
+            .native_manifest_sha256 = if (state.native_backup) |pin| try arena.dupe(u8, &std.fmt.bytesToHex(pin.source.manifest_sha256, .lower)) else null,
+            .destination_primary_key_policy_id = if (state.native_backup) |pin| try arena.dupe(u8, &std.fmt.bytesToHex(pin.destination_policy_id, .lower)) else null,
+            .manifest_policy_generation = if (state.native_backup) |pin| if (pin.manifest_policy) |policy| policy.generation else null else null,
             .phase = state.phase,
             .cancel_requested = state.cancel_requested,
             .durability_pending_table_count = restore_jobs.tableIndexRangeCount(state.durability_pending_table_ranges orelse &.{}),

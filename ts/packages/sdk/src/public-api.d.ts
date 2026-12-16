@@ -13350,10 +13350,10 @@ export interface components {
                  */
                 restore?: "triggered" | "committed";
                 /**
-                 * @description Present when table publication is visible but filesystem durability could not be confirmed.
+                 * @description Table publication durability reported by the restore worker.
                  * @enum {string}
                  */
-                durability?: "pending";
+                durability?: "pending" | "durable";
                 /**
                  * @description Aggregate terminal status for a cluster restore.
                  * @enum {string}
@@ -13388,6 +13388,15 @@ export interface components {
              * @description Unix epoch milliseconds after which this terminal job record and its idempotency key may be removed. Omitted while the job is nonterminal.
              */
             expires_at_ms?: number;
+            /** @description SHA-256 of the native manifest pinned at restore admission. */
+            native_manifest_sha256?: string;
+            /** @description Destination primary key policy pinned at native restore admission. */
+            destination_primary_key_policy_id?: string;
+            /**
+             * Format: uint64
+             * @description Verifier policy generation pinned at signed native restore admission.
+             */
+            manifest_policy_generation?: number;
         };
         RestoreJobList: {
             jobs: components["schemas"]["RestoreJob"][];

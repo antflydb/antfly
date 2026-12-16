@@ -56621,6 +56621,12 @@ pub const RestoreJob = struct {
     updated_at_ms: i64,
     /// Unix epoch milliseconds after which this terminal job record and its idempotency key may be removed. Omitted while the job is nonterminal.
     expires_at_ms: ?i64 = null,
+    /// SHA-256 of the native manifest pinned at restore admission.
+    native_manifest_sha256: ?[]const u8 = null,
+    /// Destination primary key policy pinned at native restore admission.
+    destination_primary_key_policy_id: ?[]const u8 = null,
+    /// Verifier policy generation pinned at signed native restore admission.
+    manifest_policy_generation: ?u64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -56641,6 +56647,9 @@ pub const RestoreJob = struct {
         .{ "created_at_ms", "created_at_ms", false },
         .{ "updated_at_ms", "updated_at_ms", false },
         .{ "expires_at_ms", "expires_at_ms", true },
+        .{ "native_manifest_sha256", "native_manifest_sha256", true },
+        .{ "destination_primary_key_policy_id", "destination_primary_key_policy_id", true },
+        .{ "manifest_policy_generation", "manifest_policy_generation", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -56697,6 +56706,18 @@ pub const RestoreJob = struct {
         try jw.write(self.updated_at_ms);
         if (self.expires_at_ms) |value| {
             try jw.objectField("expires_at_ms");
+            try jw.write(value);
+        }
+        if (self.native_manifest_sha256) |value| {
+            try jw.objectField("native_manifest_sha256");
+            try jw.write(value);
+        }
+        if (self.destination_primary_key_policy_id) |value| {
+            try jw.objectField("destination_primary_key_policy_id");
+            try jw.write(value);
+        }
+        if (self.manifest_policy_generation) |value| {
+            try jw.objectField("manifest_policy_generation");
             try jw.write(value);
         }
         try jw.endObject();
@@ -67366,6 +67387,9 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
             "created_at_ms",
             "updated_at_ms",
             "expires_at_ms",
+            "native_manifest_sha256",
+            "destination_primary_key_policy_id",
+            "manifest_policy_generation",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -67431,6 +67455,9 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
             "created_at_ms",
             "updated_at_ms",
             "expires_at_ms",
+            "native_manifest_sha256",
+            "destination_primary_key_policy_id",
+            "manifest_policy_generation",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }

@@ -30,6 +30,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -828,6 +829,8 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert wait_until(lambda: read(destination), timeout_s=30) == {
                     "value": expected
                 }, cluster.debug_logs()
+                assert restored["job_id"] == job["job_id"]
+                return restored
 
             if cutover_started is not None:
                 aes_key = secrets.token_hex(16)
@@ -1054,6 +1057,27 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     {"version": 1, "copies": [retained_copy(backup_id, publication)]}
                 )
             )
+            audit = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    inventory,
+                    "--antfly",
+                    binary,
+                    "--manifest-openssl-library",
+                    library,
+                    "--native-catalog-keyring",
+                    catalog_ring,
+                    "--archive-keyring",
+                    cluster.backup_shard_keyring,
+                    "--retiring-key",
+                    "unused-recovery-fixture",
+                ],
+                capture_output=True,
+                timeout=45,
+            )
+            assert audit.returncode == 0, (audit.stdout, audit.stderr)
+            audited = json.loads(audit.stdout)
             retained = tmp_path / "retained"
             staged = subprocess.run(
                 [
@@ -1123,15 +1147,115 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert "job_id" not in body
             finally:
                 offline_seal.rename(seal)
-            recover(backup_id, destination_name, new_key, expected=expected_value)
-            repository.rename(tmp_path / "offline")
-            _write_keyring(cluster.backup_restore_keyring, "unrelated")
-            cluster.cold_restart_metadata_voters()
-            cluster.cold_restart_data_voters()
+            monkeypatch.syspath_prepend(str(script.parent))
+            from recovery.drills import document_digest
+            from recovery.native import drill
+            from verify_key_retirement_evidence import LOCAL, match_backup_recovery
+
             target = cluster.data_api_urls[0] + destination_name
-            assert wait_until(lambda: read(target), timeout_s=45) == {
-                "value": expected_value
+
+            def voters():
+                return {
+                    f"{role}-{i}": str(proc.pid)
+                    for role, group in (
+                        ("metadata", cluster.metadata_procs),
+                        ("data", cluster.data_procs),
+                    )
+                    for i, proc in enumerate(group)
+                    if proc.poll() is None
+                }
+
+            def lookup(key):
+                def get():
+                    response = requests.get(
+                        target + "/documents/" + key, auth=auth, timeout=5
+                    )
+                    if response.status_code in (404, 503):
+                        return None
+                    response.raise_for_status()
+                    return response.json(), int(response.headers["X-Antfly-Version"])
+
+                return wait_until(get, timeout_s=45)
+
+            def restart():
+                repository.rename(tmp_path / "offline")
+                _write_keyring(cluster.backup_restore_keyring, "unrelated")
+                cluster.cold_restart_metadata_voters()
+                cluster.cold_restart_data_voters()
+
+            roster = [
+                f"{role}-{i}"
+                for role, group in (
+                    ("metadata", cluster.metadata_procs),
+                    ("data", cluster.data_procs),
+                )
+                for i in range(len(group))
+            ]
+            evidence = drill(
+                identity="disposable",
+                scope_id="local",
+                staged=staged_report,
+                restore=lambda: recover(
+                    backup_id, destination_name, new_key, expected=expected_value
+                ),
+                voters=voters,
+                read=lookup,
+                document_key="row",
+                detach_and_restart=restart,
+            )
+            report = tmp_path / "native.json"
+            report.write_text(json.dumps(evidence))
+            probe = {
+                "report": report.name,
+                "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+                "table_name": "restored",
+                "destination_primary_key_policy_id": new_key,
+                "idempotency_key": f"restore-{backup_id}-{new_key}",
+                "manifest_policy_generation": 1,
+                "voters": roster,
+                "document_key": "row",
+                "document_sha256": document_digest({"value": expected_value}),
             }
+            pin = audited["inventory_sha256"]
+            plan = tmp_path / "plan.json"
+            plan.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "recovery_identity": "disposable",
+                        "scopes": {
+                            "local": {
+                                "inventory": inventory.name,
+                                "inventory_sha256": pin,
+                                "probes": {backup_id: probe},
+                            }
+                        },
+                    }
+                )
+            )
+            receipt = subprocess.run(
+                [
+                    sys.executable,
+                    script.with_name("verify_local_backup_recovery.py"),
+                    plan,
+                    "--antfly",
+                    binary,
+                    "--scratch-dir",
+                    tmp_path,
+                ],
+                timeout=15,
+                capture_output=True,
+            )
+            assert receipt.returncode == 0, (receipt.stderr, evidence, probe)
+            assert match_backup_recovery(
+                {
+                    "recovery_identity": "disposable",
+                    "sha256": hashlib.sha256(receipt.stdout).hexdigest(),
+                },
+                receipt.stdout,
+                {"local": ({"audit": LOCAL, "inventory_sha256": pin}, audited, None)},
+                datetime.now(UTC),
+            ) == {"status": "verified", "copy_count": 1}
             write_and_confirm(target, 11)
             cluster.cold_restart_data_voters()
             assert wait_until(lambda: read(target), timeout_s=45) == {"value": 11}

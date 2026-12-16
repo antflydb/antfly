@@ -1796,7 +1796,7 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
   e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle
 ```
 
-The stripped macOS arm64 Debug CLI `6a465ad1fa81` passed both coordinator
+The stripped macOS arm64 Debug CLI `1e69d79bbc33` passed both coordinator
 cases with [single-generation staging](../docs/reference/backup-preflight.md#stage-a-signed-native-restore)
 and fresh clusters of three metadata and three data voters. In the data
 case the source elected a new data leader before publication. The
@@ -1814,6 +1814,16 @@ survived another cold data restart. These local drills used test keyrings.
 They do not attest cloud identities or the recoverability of other
 generations. Staging reports only the verified copy. A fleet receipt
 requires a restore, cold reopen and data verification.
+
+[Native recovery evidence](../docs/reference/backup-preflight.md#record-native-recovery-evidence)
+binds the original inventory and staged generation to the restore job's
+admitted manifest digest, verifier generation and destination policy.
+The local fleet verifier checks the document digest and version across
+a complete voter restart and retains the controller's observation time.
+Both coordinator tests reconciled a single selected generation against
+an independent retention audit. Neither test establishes full repository
+coverage. The controller must attest isolation and protect the plan and
+evidence.
 
 Qualify routine rotation and signer compromise separately. Before
 re-signing a retained archive after compromise, verify its exact

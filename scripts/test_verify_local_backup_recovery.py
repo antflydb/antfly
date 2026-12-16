@@ -107,3 +107,117 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
     assert run() == 2
     result = capsys.readouterr()
     assert not result.out and "unverified" in result.err
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        (None, None, None),
+        ("report", "scope_id", "other"),
+        ("report", "recovery_identity", "writer"),
+        ("report", "recovered_at", "2999-01-01T00:00:00Z"),
+        ("staged", "inventory_sha256", "a" * 64),
+        ("staged", "ref", "duplicate"),
+        ("staged", "manifest_policy_generation", True),
+        ("job", "manifest_policy_generation", 2),
+        ("job", "destination_primary_key_policy_id", "a" * 32),
+        ("job", "native_manifest_sha256", "f" * 64),
+        ("job", "idempotency_key", "other"),
+        ("job", "table_name", "other"),
+        ("job", "completed_table_count", True),
+        ("job", "durability_pending_table_count", 1),
+        ("job", "result", {"restore": "committed", "durability": "pending"}),
+        ("before", "document_key", "other"),
+        ("after", "document_version", 8),
+        ("after", "document_sha256", "b" * 64),
+        ("after", "processes", {"data": "3"}),
+        ("after", "processes", {"data": "2", "metadata": "4"}),
+        ("after", "processes", {"data": "3", "metadata": "3"}),
+        ("probe", "report_sha256", "b" * 64),
+    ],
+)
+def test_native_recovery_requires_pinned_cold_observations(
+    files, capsys, monkeypatch, section, field, value
+):
+    scope, inventory, row, run = files
+    portable = dict(row, ref="portable")
+    scope["probes"]["portable"] = scope["probes"]["one"]
+    row.update(
+        format="native_repository",
+        path="repository",
+        policy="policy",
+        signature_set="signatures",
+    )
+    pin = write(inventory, {"version": 1, "copies": [portable, row]})
+    recovered = []
+
+    def recover_portable(options, copy, source, probe, observed):
+        recovered.append(copy["ref"])
+
+    monkeypatch.setattr(local, "recover_copy", recover_portable)
+    scope["inventory_sha256"] = pin
+    document = dict(document_key="row", document_sha256="a" * 64)
+    destination = dict(
+        table_name="restored",
+        idempotency_key="restore-1",
+        destination_primary_key_policy_id="b" * 32,
+        manifest_policy_generation=1,
+    )
+    report = dict(
+        version=1,
+        recovery_identity="drill",
+        scope_id="local",
+        recovered_at="2025-01-01T00:00:00Z",
+        staged=dict(
+            version=1,
+            status="staged",
+            inventory_sha256=pin,
+            manifest_sha256=row["sha256"],
+            ref="one",
+            backup_id="signed",
+            manifest_policy_generation=1,
+            verified_object_count=2,
+        ),
+        job=dict(
+            **destination,
+            job_id="123",
+            backup_id="signed",
+            native_manifest_sha256=row["sha256"],
+            scope="table",
+            phase="succeeded",
+            cancel_requested=False,
+            total_table_count=1,
+            published_table_count=1,
+            completed_table_count=1,
+            durability_pending_table_count=0,
+            result=dict(restore="committed", durability="durable"),
+        ),
+        before=dict(
+            **document, document_version=7, processes=dict(data="1", metadata="2")
+        ),
+        after=dict(
+            **document, document_version=7, processes=dict(data="3", metadata="4")
+        ),
+    )
+    if section == "report":
+        report[field] = value
+    elif section and section != "probe":
+        report[section][field] = value
+    probe = scope["probes"]["one"] = dict(
+        **destination,
+        **document,
+        voters=["metadata", "data"],
+        report="native.json",
+        report_sha256=write(inventory.parent / "native.json", report),
+    )
+    if section == "probe":
+        probe[field] = value
+    if section:
+        assert run() == 2
+        assert not capsys.readouterr().out
+    else:
+        assert run() == 0
+        copies = json.loads(capsys.readouterr().out)["copies"]
+        assert [item["source"]["ref"] for item in copies] == ["portable", "one"]
+        assert copies[1]["recovered_at"] == report["recovered_at"]
+    assert recovered == ["portable"]

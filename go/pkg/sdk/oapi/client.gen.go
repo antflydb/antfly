@@ -17264,12 +17264,15 @@ func (e RestoreJobPhase) Valid() bool {
 
 // Defines values for RestoreJobResultDurability.
 const (
+	RestoreJobResultDurabilityDurable RestoreJobResultDurability = "durable"
 	RestoreJobResultDurabilityPending RestoreJobResultDurability = "pending"
 )
 
 // Valid indicates whether the value is a known member of the RestoreJobResultDurability enum.
 func (e RestoreJobResultDurability) Valid() bool {
 	switch e {
+	case RestoreJobResultDurabilityDurable:
+		return true
 	case RestoreJobResultDurabilityPending:
 		return true
 	default:
@@ -44504,6 +44507,9 @@ type RestoreJob struct {
 	CompletedTableCount int64 `json:"completed_table_count"`
 	CreatedAtMs         int64 `json:"created_at_ms"`
 
+	// DestinationPrimaryKeyPolicyId Destination primary key policy pinned at native restore admission.
+	DestinationPrimaryKeyPolicyId string `json:"destination_primary_key_policy_id,omitempty,omitzero"`
+
 	// DurabilityPendingTableCount Number of tables whose generation publication is visible but whose parent-directory durability could not be confirmed.
 	DurabilityPendingTableCount int64 `json:"durability_pending_table_count"`
 
@@ -44517,8 +44523,14 @@ type RestoreJob struct {
 	IdempotencyKey string `json:"idempotency_key,omitempty,omitzero"`
 
 	// JobId Opaque durable restore-job identifier. Clients must not parse it as a number.
-	JobId string          `json:"job_id"`
-	Phase RestoreJobPhase `json:"phase"`
+	JobId string `json:"job_id"`
+
+	// ManifestPolicyGeneration Verifier policy generation pinned at signed native restore admission.
+	ManifestPolicyGeneration uint64 `json:"manifest_policy_generation,omitempty,omitzero"`
+
+	// NativeManifestSha256 SHA-256 of the native manifest pinned at restore admission.
+	NativeManifestSha256 string          `json:"native_manifest_sha256,omitempty,omitzero"`
+	Phase                RestoreJobPhase `json:"phase"`
 
 	// PublishedTableCount Number of table restore intents durably published. Published tables are adopted, not republished, after failover.
 	PublishedTableCount int64 `json:"published_table_count"`
@@ -44532,7 +44544,7 @@ type RestoreJob struct {
 	Result struct {
 		CommittedTableCount int64 `json:"committed_table_count,omitempty,omitzero"`
 
-		// Durability Present when table publication is visible but filesystem durability could not be confirmed.
+		// Durability Table publication durability reported by the restore worker.
 		Durability                  RestoreJobResultDurability `json:"durability,omitempty,omitzero"`
 		DurabilityPendingTableCount int64                      `json:"durability_pending_table_count,omitempty,omitzero"`
 		FailedTableCount            int64                      `json:"failed_table_count,omitempty,omitzero"`
@@ -44564,7 +44576,7 @@ type RestoreJob struct {
 // RestoreJobPhase defines model for RestoreJob.Phase.
 type RestoreJobPhase string
 
-// RestoreJobResultDurability Present when table publication is visible but filesystem durability could not be confirmed.
+// RestoreJobResultDurability Table publication durability reported by the restore worker.
 type RestoreJobResultDurability string
 
 // RestoreJobResultRestore Present for a single-table restore result.

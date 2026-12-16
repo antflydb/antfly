@@ -527,6 +527,42 @@ voters and check known source values. Verify that a new write survives
 another cold restart. Record those results separately for fleet recovery.
 Staging alone provides no cold-recovery receipt or key retirement approval.
 
+### Record native recovery evidence
+
+After the inventory audit, run [the native drill](../../scripts/recovery/native.py)
+in the trusted recovery controller. Pass the staging JSON as `staged`, the
+plan's recovery identity and scope ID, and the known document key. The
+controller supplies four callbacks.
+
+- `restore()` submits the restore with a unique idempotency key, waits for
+  that job ID and returns its terminal JSON from `GET /restore/jobs/{job_id}`.
+- `voters()` maps every expected voter name to a unique process incarnation
+  such as a pod UID. Use host-qualified process start IDs on multiple hosts.
+- `read(key)` returns the document and integer `X-Antfly-Version` from the
+  restored table.
+- `detach_and_restart()` takes the staged repository and archive keys
+  offline and cold restarts every metadata and data voter.
+
+Protect the resulting JSON and pin its exact file digest in the
+[local recovery plan](s3-storage.md). Each native probe supplies
+`report` (path relative to the plan), `report_sha256`, `table_name`,
+`idempotency_key`, `destination_primary_key_policy_id`,
+`manifest_policy_generation`, `voters` (the expected voter names),
+`document_key` and `document_sha256`. Choose the expected values
+independently before recovery. Compute the document digest with
+`recovery.drills.document_digest`. Pin the historical verifier generation
+that signed the selected manifest.
+
+The verifier compares the job's admitted manifest digest with the staging
+report and inventory, checks durable publication and requires the same
+document digest and version across disjoint process incarnations. The
+controller remains responsible for isolation, identity, key detachment
+and authentic observation collection. A file digest only binds those
+observations to the trusted plan. Fleet reconciliation rejects receipts
+that predate the inventory audit.
+
+### Check full repository coverage
+
 For a full local repository retirement check, stage an immutable copy of the
 repository and pass `--require-complete-native-repositories`. Include every
 retained manifest under `manifests/` as a `native_repository` entry. Every

@@ -924,8 +924,10 @@ table after reopening.
 
 Only exit 0 produces a complete local report. Exit 2 withholds all
 receipts, including earlier successes. The timeout applies per copy.
-Native repositories and native primary archives require their own restore
-drills and cause this command to reject the inventory. Where additional
+For a signed `native_repository`, provide the [cold restore observations](backup-preflight.md#record-native-recovery-evidence)
+from an isolated recovery controller. This command verifies that pinned
+report offline and preserves its original recovery timestamp. Standalone
+`native_primary_afe` archives still require a separate drill. Where additional
 scopes require receipts, combine the verified observations under the same
 recovery identity and pin the digest of the complete report before fleet
 verification.

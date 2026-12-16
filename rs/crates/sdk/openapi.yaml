@@ -35550,8 +35550,8 @@ components:
               type: string
               enum:
                 - pending
-              description: Present when table publication is visible but filesystem durability could not
-                be confirmed.
+                - durable
+              description: Table publication durability reported by the restore worker.
             status:
               type: string
               enum:
@@ -35618,6 +35618,18 @@ components:
           format: int64
           description: Unix epoch milliseconds after which this terminal job record and its idempotency
             key may be removed. Omitted while the job is nonterminal.
+        native_manifest_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the native manifest pinned at restore admission.
+        destination_primary_key_policy_id:
+          type: string
+          pattern: ^[0-9a-f]{32}$
+          description: Destination primary key policy pinned at native restore admission.
+        manifest_policy_generation:
+          type: integer
+          format: uint64
+          description: Verifier policy generation pinned at signed native restore admission.
     RestoreJobList:
       type: object
       additionalProperties: false
