@@ -18923,11 +18923,14 @@ pub const ProvisionedTableWriteSource = struct {
                 break;
             }
             _ = self.structural_reconcile_worker_count.fetchAdd(1, .acq_rel);
-            self.structural_reconcile_work_group.concurrent(io, drainStructuralReconcileTask, .{self}) catch |err| {
+            self.structural_reconcile_work_group.concurrent(io, drainStructuralReconcileTask, .{self}) catch {
                 _ = self.structural_reconcile_worker_count.fetchSub(1, .acq_rel);
                 if (started == 0) {
                     self.structural_reconcile_scheduled.store(false, .release);
-                    return err;
+                    // The imported scheduler exposes a single failure. Map it
+                    // here so a foreign Zig error ordinal cannot become a
+                    // terminal index activation failure.
+                    return error.ConcurrencyUnavailable;
                 }
                 break;
             };
