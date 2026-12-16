@@ -1106,6 +1106,25 @@ def server_io(server):
     }
 
 
+def observe_idle(server, seconds):
+    """Do not poll the server during the quiet period or extend the timed load."""
+    before = server_io(server)
+    started = time.monotonic()
+    try:
+        code = server.process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - started
+    else:
+        raise RuntimeError(f"server exited during idle observation ({code})")
+    after = server_io(server)
+    return {
+        "seconds": elapsed,
+        "process_io": {k: after[k] - v for k, v in before.items()}
+        if before and after
+        else None,
+    }
+
+
 def terminal_io(server, deadline):
     """Linux keeps task accounting for an exited child until the parent reaps it."""
     child = server.process
@@ -1354,6 +1373,7 @@ def run(args):
             "BATCH_ROW_REPACK",
             "DEFER_STATUS_RUN_FLUSH",
             "TRIM_ROW_DELTA",
+            "IDLE_ROW_GC",
             "DENSE_APPLY_BUDGET",
             "DEFER_SOURCE_CAPTURE",
         )
@@ -1650,6 +1670,18 @@ def run(args):
             and final["total_nodes"] > initial["total_nodes"]
             and initial["root_node"] == final["root_node"]
         )
+        if seconds := getattr(args, "idle_seconds", 0):
+            receipt["idle_after_catchup"] = observe_idle(server, seconds)
+            # Recheck the final vector and its scope after optional publication.
+            receipt["after_idle_replacement"] = {}
+            verify_replacement(
+                server,
+                seed,
+                last,
+                initial["dense_replay_applied_sequence"],
+                args.preload + args.rows,
+                receipt["after_idle_replacement"],
+            )
         server.stop()
         receipt["storage_at_shutdown"] = stopped_storage(root / "db")
         restart_offset = None
@@ -1863,7 +1895,19 @@ if __name__ == "__main__":
         metavar="ROUNDS",
         help="Measure repeated single and eight-caller waves from a verified preload without ingesting",
     )
+    parser.add_argument(
+        "--idle-seconds",
+        type=int,
+        default=0,
+        help="Observe background consolidation after the timed schedule and before shutdown",
+    )
     args = parser.parse_args()
+    if args.idle_seconds < 0 or (
+        args.idle_seconds and (not args.verify_replacement or args.prepare_only)
+    ):
+        parser.error(
+            "idle observation requires a positive duration and a replacement trial"
+        )
     if args.warm_only is not None and (
         args.warm_only < 1
         or not args.from_preload
