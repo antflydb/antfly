@@ -7856,3 +7856,38 @@ Add `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1` to that arm to isolate soft checkpoin
 The v0.3.x implementation records `status_regular_*` and `status_deferred_*` timings in `checkpoint_profile.checkpoint_ms` for successful status batches. Compare collection, opening the batch, putting records and committing separately. These samples include status writes outside coalesced checkpoints. Main has its own managed progress transaction.
 
 On v0.3.x, `ANTFLY_EXPERIMENT_DEFER_STATUS_RUN_FLUSH=1` allows a successfully installed opportunistic text checkpoint to defer mutable-table conversion during its status commit. The normal WAL durability policy stays in effect. Forced publication, lifecycle completion and close keep their normal flush behavior. Check the following foreground batch and final drain for displaced work before considering a default change.
+
+### Synthetic diagnostics on v0.3.x revision `9882d2d255`
+
+These are local Linux arm64 ReleaseFast measurements with four CPUs, 2 GiB of memory, profiling and no device IOPS cap. The local host also ran builds during the session. Use them to identify work to test on a dedicated device. The later v0.3.x status flush experiment was absent from this binary.
+
+Each order used a fresh preload of 65,536 rows per table, 768 dimensions and seed 721. The insertion workload added 131,072 rows in 1,024 batches while scheduling two cohort-filtered queries per second against the unchanged table. Rows below follow execution order. Search percentiles cover successful scheduled reads during insertion and catch-up. Posting MB counts publications in the first server lifetime. GB written comes from process accounting over the replacement window.
+
+| Arm | Inserts/s | Write p95 ms | Reads | Search p95 / p99 / max ms | Catch-up s | Posting MB | GB written | Peak RSS MiB | Restart document ms |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| Combined 1 | 2,546 | 65.0 | 111 | 38.5 / 88.6 / 117.9 | 3.76 | 482 | 2.76 | 1,615 | 175 |
+| Batched 1 | 2,661 | 62.3 | 103 | 18.6 / 26.0 / 45.2 | 1.92 | 267 | 2.52 | 1,573 | 168 |
+| Defaults 1 | 2,548 | 71.7 | 107 | 152.4 / 190.7 / 293.1 | 1.68 | 155 | 2.36 | 1,652 | 179 |
+| Defaults 2, failed probe | — | 73.0 | 114 | 149.8 / 199.0 / 585.3 | — | — | — | 1,673 | — |
+| Batched 2 | 2,308 | 74.6 | 118 | 31.3 / 46.7 / 58.7 | 1.99 | 247 | 2.54 | 1,608 | 309 |
+| Combined 2 | 1,888 | 115.1 | 145 | 42.6 / 103.6 / 143.9 | 2.70 | 815 | 3.23 | 1,655 | 293 |
+
+Every scheduled serving request completed with its preload ranking. The synthetic L2 oracle credited 200/320 hits in the first preload and 213/320 in the second across 32 serving queries at k = 10. Compare rankings within a preload. Cohort checks exercise filtering only. Qualification still requires authenticated tenant checks.
+
+Defaults 2 acknowledged every batch. Its first filtered replacement probe missed rank one. The final dense worker completed before the query entered the kernel and the text worker logged completion about 27 ms after entry. The targeted lookup, unfiltered lookup and filtered repeat succeeded. This timing is consistent with a lagging cohort bitmap. The probe had checked only dense readiness. The original failure stopped restart verification and left several metrics unavailable.
+
+A separate defaults repeat with the same verified second preload and both readiness checks passed the first filtered and targeted probes. Both indexes were current at the first dense catch-up sample. The repeat did not reproduce the overlap. It ran at 1,945 inserts/s with a write p95 of 93.1 ms. The 141 serving reads had p95 / p99 / maximum of 417 / 841 / 877 ms. Catch-up took 2.78 s and the first document after restart took 401 ms. The run published 316 MB of posting segments, wrote 2.49 GB at the process level and peaked at 1,761 MiB RSS. All six completed trials retrieved the last vector at rank one in the original process and checked all 262,144 labels and vectors after restart.
+
+A separate process-loss trial killed the synthetic server about 0.2 ms after the final acknowledgement. All 16,384 labels and vectors survived. The first document returned at 383 ms. At the recovery sample the posting frontier reported durable, applied and searchable at 96 with consolidation at 32. The operating system stayed up.
+
+Batched runs published three segments each versus nine and 33 in the combined runs. The databases occupied about 17–18% more space than the corresponding combined runs after restart verification. At the last probe, the batched searchable and consolidated sequences were 1537/1455 and 1538/1382. Include the subsequent cost of consolidation before concluding that total work declined.
+
+The separate warm experiment used one shared preload and five rounds per arm. Each width measured 160 requests per arm after a separate initial pass. Every ranking matched. Values show the two observations in execution order within each configuration.
+
+| Arm | Single QPS | Single p95 ms | Eight-caller QPS | Eight-caller p95 ms |
+|---|---|---|---|---|
+| Defaults | 102 / 79 | 11.1 / 19.5 | 285 / 188 | 38.6 / 63.4 |
+| Combined | 103 / 87 | 17.6 / 14.9 | 319 / 234 | 36.5 / 51.4 |
+| Batched | 88 / 99 | 15.7 / 13.1 | 222 / 267 | 49.9 / 45.8 |
+
+Throughput differences changed direction between orders. These runs do not establish the required sub-5% regression bound.
