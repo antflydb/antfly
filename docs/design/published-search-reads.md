@@ -117,6 +117,28 @@ Cross-process acquisition and Lake background readers remain open.
 - [x] Verify the shared client contract locally. Main’s stripped grepaf passed terminal and JSON checks against the Sources HTTP handler and a simulated two-shard response, with one scoped query per invocation. Nectar passed 23 hosted checks. Colony passed 78 distinct fixture checks. See Colony `docs/dev/connected-source-search.md` for revisions and scope. These consumers are shared across engine branches.
 - [ ] Verify grepaf and Nectar use public search and freshness diagnostics. Test Engineering, private Drive, Gmail, Calendar and delegated Slack across users. Separate confirmed production findings from local reproductions.
 
+### Pagination on a pinned statement
+
+- [x] Verify nonzero offsets through the bound API and storage on both branches. All four focused API cases passed on each branch with explicit and implicit text and hybrid pages.
+
+On main `8e98eafd1b` and v0.3.x `bdedf3a4de`, a nonzero offset
+made explicit text reads fail with `UnsupportedQueryRequest`. Implicit
+hybrid reads lost revision metadata. Both branches passed 31 of 35
+storage tests with these regressions added. Simply admitting the offset
+produced the wrong hybrid winner on both engines.
+
+The text retriever and hybrid components now rank a common prefix of
+`offset + limit` with checked arithmetic. The reduction uses that original
+candidate window and all scoped text matches. The statement slices the
+final page once, before highlighting, projection and expansion. The
+prefix check compares actual ranked keys instead of assuming equal scores
+sort alphabetically. Both candidate documents change during a paused
+second-page read. The old page must return its original projection and
+nested sum of 5. The next statement sees the update and sum of 9.
+The storage suite passed 35/35 per branch, including a page beyond
+the end and overflow rejection. This provides single-statement consistency.
+Separate HTTP pages still need a retained snapshot for a stable cursor.
+
 ### Statement admission and execution
 
 The local owner selects the executor before ranking. It can decline an
