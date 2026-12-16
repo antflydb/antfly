@@ -10257,7 +10257,7 @@ pub const DataServer = struct {
         api_server_cfg.native_history_bootstrap_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyBootstrapPageOperation } else null;
         api_server_cfg.native_artifact_history = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = artifactHistoryLocalOperation } else null;
         api_server_cfg.native_split_cut = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
-        api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
+        api_server_cfg.native_merge_cut = if (has_replicated_source_controls) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
         api_server_cfg.native_history_grant = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyGrantOperation } else null;
         api_server_cfg.native_history_resolution = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyResolutionOperation } else null;
@@ -18778,7 +18778,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (authority != .catalog or authority.catalog.route.group_id != group) return error.InvalidCatalogRouteFence;
         const context = try request.platformDeadline();
-        const observed = try self.observeHistoryRouteOwner(group, true, context);
+        const observed = try self.observeHistoryRouteOwner(group, context);
         if (observed.local)
             return localRaftBatchGroupForwarded(self, alloc, authority, group, table, req, forwarding, context);
 
@@ -18792,7 +18792,7 @@ pub const DataServer = struct {
         const peers = try remote.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
         const quepaxa = self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group);
-        const target = if (quepaxa) null else try self.historyRouteTarget(peers, group, true, observed);
+        const target = if (quepaxa) null else try self.historyRouteTarget(peers, group, observed);
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(context.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
@@ -21687,6 +21687,8 @@ pub const DataServer = struct {
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_seal_protocol_version);
             if (command == .scan_dag_handoff_manifest)
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_manifest_scan_protocol_version);
+            if (command == .seal_merge_history)
+                required = @max(required, protocol.batch_online_merge_history_protocol_version);
             if (command == .admit) if (command.admit.dag_enrollment) |enrollment| {
                 required = @max(required, dagMergeBatchProtocolVersion(enrollment, command.admit.scope.fence.namespace, command.admit.scope.receiver_namespace));
             };
@@ -22548,11 +22550,7 @@ pub const DataServer = struct {
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
-        const quepaxa_history = switch (kind) {
-            .merge_cut => false,
-            else => true,
-        };
-        const observed = try self.observeHistoryRouteOwner(group, quepaxa_history, context);
+        const observed = try self.observeHistoryRouteOwner(group, context);
         if (observed.local) return switch (kind) {
             .control => historyControlOperation(self, alloc, fence, table, input, context),
             .page => historyPageOperation(self, alloc, fence, table, input, context),
@@ -22597,9 +22595,9 @@ pub const DataServer = struct {
             .control, .source_plan_control, .source_producer_control, .legacy_terminal_control, .source_scope_control, .source_retirement_control => false,
             else => true,
         };
-        if (quepaxa_history and observation_only and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+        if (observation_only and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
             return readQuePaxaHistory(alloc, &client, peers, observed.node, fence, table, kind, input, context, clock);
-        const target = try self.historyRouteTarget(peers, group, quepaxa_history, observed);
+        const target = try self.historyRouteTarget(peers, group, observed);
         const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
         defer alloc.free(uri);
         return fetchHistoryOperation(&client, uri, fence, table, kind, input, context);
@@ -22662,10 +22660,10 @@ pub const DataServer = struct {
         hosted: bool = false,
     };
 
-    fn observeHistoryRouteOwner(self: *DataServer, group: u64, quepaxa_history: bool, context: antfly.public_api.operation.RequestContext) !HistoryRouteOwner {
-        if (quepaxa_history) if (self.quepaxa_shards) |host| {
+    fn observeHistoryRouteOwner(self: *DataServer, group: u64, context: antfly.public_api.operation.RequestContext) !HistoryRouteOwner {
+        if (self.quepaxa_shards) |host| {
             if (host.route(group) == .mounted) return .{ .local = true, .hosted = true };
-        };
+        }
         try self.lockHistoryRaftOwner(context);
         defer self.data_raft_mutex.unlock();
         const raft = self.data_raft orelse return .{};
@@ -22673,8 +22671,8 @@ pub const DataServer = struct {
         return .{ .local = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = host.leaderId(group), .hosted = host.raftStatus(group) != null };
     }
 
-    fn historyRouteTarget(self: *DataServer, peers: *const ControlReadGeneration, group: u64, quepaxa_history: bool, observed: HistoryRouteOwner) !u64 {
-        if (quepaxa_history and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+    fn historyRouteTarget(self: *DataServer, peers: *const ControlReadGeneration, group: u64, observed: HistoryRouteOwner) !u64 {
+        if (self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
             return peers.quepaxaHistoryProbeVoter(group, observed.node);
         return peers.historyControlLeader(group, observed.node, observed.leader, observed.hosted);
     }
@@ -23134,7 +23132,7 @@ pub const DataServer = struct {
         const original: antfly.public_api.operation.RequestContext = .{ .deadline_ns = original_fence.admission_deadline_ns, .deadline_io = original_fence.admission_deadline_io, .cancellation = original_fence.admission_cancellation };
         var context = try original.platformDeadline();
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        const serving = try self.observeHistoryRouteOwner(intent.owner.group_id, true, context);
+        const serving = try self.observeHistoryRouteOwner(intent.owner.group_id, context);
         if (!serving.local) return error.GroupLeaderUnavailable;
         var authorized = try (@import("../api/source_retirement_authority.zig").Authority{ .catalog_source = self.write_source.catalog, .decision_port = self.historyDecisionPort() }).capture(a, intent, coordinator_locator, context);
         errdefer authorized.deinit();
@@ -23573,7 +23571,7 @@ pub const DataServer = struct {
         try validateIndexOwnerProposal(alloc, group_id, table_name, req, route);
         // This irreversible control requires an authenticated catalog
         // cutover admission. The generic batch route carries no such proof.
-        if (req.online_source) |command| if (command == .seal_dag_handoff or command == .scan_dag_handoff_manifest)
+        if (req.online_source) |command| if (command == .seal_dag_handoff or command == .scan_dag_handoff_manifest or command == .seal_merge_history)
             return error.InvalidOnlineMergeCommand;
         if (req.dag_source_fence) |command| if (command.handoff_import != null or command.authority_handoff != null)
             return error.InvalidOnlineMergeCommand;

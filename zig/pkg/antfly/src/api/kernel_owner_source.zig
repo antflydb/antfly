@@ -4618,12 +4618,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             try self.validateRoutedRead(alloc, fence, group, table_name);
             return error.ChangefeedCapabilityUnsupported;
         }
-        if (proof.quepaxa != null) {
-            switch (kind) {
-                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication, .artifact_history, .split_cut => {},
-                else => return error.ChangefeedCapabilityUnsupported,
-            }
-        } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;
+        if (proof.quepaxa == null and (proof.incarnation == 0 or proof.term == 0)) return error.ReadUnavailable;
         if (comptime kind == .outcome) {
             if (request.entry.term == 0 or request.entry.index == 0) return error.InvalidOrderedApplyReceipt;
             if (request.minimum_applied_index < request.entry.index) return error.InvalidHistoryAdmission;
@@ -4657,7 +4652,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             .merge_cut => blk: {
                 if (request.root_generation != lease.entry.generation) return error.HistoryResynchronizationRequired;
                 const cut = try lease.owner().mergeHistoryCut(alloc, table_name, request, 1);
-                if (cut) |value| if (value.index > proof.applied_index or value.term > proof.term) return error.StorageReadTemporarilyUnavailable;
+                if (cut) |value| {
+                    const epoch = if (proof.quepaxa) |prefix| prefix.configuration else proof.term;
+                    if (value.index > proof.applied_index or value.term > epoch) return error.StorageReadTemporarilyUnavailable;
+                }
                 break :blk cut;
             },
             .artifact_history => blk: {

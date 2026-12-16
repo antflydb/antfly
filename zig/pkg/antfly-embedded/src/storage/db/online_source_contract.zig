@@ -217,6 +217,7 @@ pub const Command = union(enum) {
     acknowledge: struct { scope: Scope, previous: u64, next: u64 },
     release: Scope,
     final_fence: struct { scope: Scope, expected_sequence: u64 },
+    seal_merge_history: struct { scope: Scope, final_cut_digest: [32]u8 },
     seal_dag_handoff: SealDagHandoff,
     scan_dag_handoff_manifest: DagHandoffManifestScan,
     publish_certificate: struct { scope: Scope, certificate: @import("../source_snapshot.zig").Certificate },
@@ -243,6 +244,10 @@ pub const Command = union(enum) {
                 }
             },
             .seal_dag_handoff => |value| try value.validate(),
+            .seal_merge_history => |value| {
+                if (value.scope.authority != .raft or value.scope.fence.role != .merge_source or
+                    std.mem.allEqual(u8, &value.final_cut_digest, 0)) return error.InvalidOnlineSourceCommand;
+            },
             .scan_dag_handoff_manifest => |value| try value.validate(),
             .acknowledge => |value| if (value.next < value.previous) return error.InvalidOnlineSourceCommand,
             .reclaim => |value| if (value.frame_limit == 0 or value.frame_limit > 128 or value.byte_limit == 0 or value.byte_limit > 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand,

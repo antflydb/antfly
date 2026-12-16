@@ -185,12 +185,15 @@ pub const Catalog = struct {
     internal_service_issuer: ?[]const u8,
     require_receiver_cutover_receipt: bool = false,
 
+    pub const HistoryDrain = enum { no_history, unsealed, draining, ready };
+
     pub const VTable = struct {
         current: *const fn (*anyopaque, online.State) anyerror!online.Driver.Current,
         context: *const fn (*anyopaque, Allocator, online.State, operation.RequestContext) anyerror!Context,
         admission: *const fn (*anyopaque, Allocator, state_mod.MergeTransitionRecord, operation.RequestContext) anyerror!Context,
         routes: *const fn (*anyopaque, Allocator, u64, u64, ?u64, operation.RequestContext) anyerror!Routes,
         dag_producers: ?*const fn (*anyopaque, Allocator, online.State, operation.RequestContext) anyerror![]online.DagProducer = null,
+        history_drain: ?*const fn (*anyopaque, Allocator, online.State, []const u8, []const u8, operation.RequestContext) anyerror!HistoryDrain = null,
         admit: *const fn (*anyopaque, Context, online.State, operation.RequestContext) anyerror!void,
         compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
         io: *const fn (*anyopaque) anyerror!std.Io,
@@ -906,6 +909,25 @@ const Adapter = struct {
                 const publication = proof orelse return error.OnlineMergeReceiptMismatch;
                 try publication.validate(previous);
                 bounds.dag_proof = publication;
+            }
+            if (self.catalog.vtable.history_drain) |read| {
+                const alloc = owned.arena.allocator();
+                const group = previous.scope.fence.owner_group_id;
+                const name = owned.context.record.table_contract.table_name;
+                switch (try read(self.catalog.ptr, alloc, previous, name, owned.donor_uri, owned.request)) {
+                    .ready => {},
+                    .draining => return false,
+                    .unsealed, .no_history => {
+                        try self.submit(owned, previous, group, .{ .online_source = .{ .seal_merge_history = .{
+                            .scope = previous.scope,
+                            .final_cut_digest = previous.final_cut_digest,
+                        } } });
+                        switch (try read(self.catalog.ptr, alloc, previous, name, owned.donor_uri, owned.request)) {
+                            .no_history, .ready => {},
+                            .unsealed, .draining => return false,
+                        }
+                    },
+                }
             }
             return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, bounds);
         }

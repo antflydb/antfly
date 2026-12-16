@@ -80,6 +80,7 @@ pub fn Adapter(comptime Group: type) type {
                     .admission = admission,
                     .routes = routes,
                     .dag_producers = dagProducers,
+                    .history_drain = historyDrain,
                     .admit = admit,
                     .compare_and_set = compareAndSet,
                     .io = io,
@@ -165,6 +166,45 @@ pub fn Adapter(comptime Group: type) type {
             const owned = try catalog_http.runCatalogRequest(catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, self.work });
             if (cut == null or !std.meta.eql(cut.?, owned)) return error.PrefixChanged;
             return dagProducerRoster(alloc, &snapshot, state);
+        }
+
+        fn historyDrain(ptr: *anyopaque, alloc: Allocator, state: online.State, name: []const u8, uri: []const u8, request: operation.RequestContext) !driver.Catalog.HistoryDrain {
+            const self = owner(ptr);
+            const table_catalog = @import("../api/table_catalog.zig");
+            const source = catalog_http.catalogSource(self.group);
+            var budget = source.budget(request.deadline_ns);
+            budget.io = request.deadline_io;
+            budget.cancellation = request.cancellation;
+            var routing = (try table_catalog.captureTableRouting(alloc, source, name, budget, true)) orelse return error.OnlineMergeRevisionChanged;
+            defer routing.deinit(alloc);
+            const scope = state.scope;
+            const group = scope.fence.owner_group_id;
+            const route = for (routing.ranges) |range| {
+                if (range.group_id == group) break routing.routeForRange(range);
+            } else return error.OnlineMergeRevisionChanged;
+            if (route.identity_namespace.table_id != scope.fence.namespace.table_id or
+                route.identity_namespace.shard_id != scope.fence.namespace.shard_id or
+                route.identity_namespace.range_id != scope.fence.namespace.range_id)
+                return error.OnlineMergeRevisionChanged;
+            const table = for (routing.snapshot.value.tables) |candidate| {
+                if (candidate.table_id == routing.table_id) break candidate;
+            } else return error.OnlineMergeRevisionChanged;
+            const fence = routing.fenceForRoute(route);
+            var client = ApiHttpClient.init(alloc, self.group.peer.transport);
+            _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
+            const expected = @import("changefeed_control.zig").tableBinding(table);
+            const qualified = client.fetchGroupHistoryOwner(uri, group, name, .{ .version = 1, .expected_table_binding = expected }, fence, request) catch |err| switch (err) {
+                error.ChangefeedCapabilityUnsupported => return .no_history,
+                else => return err,
+            };
+            const cut = (try client.fetchGroupMergeHistoryCut(uri, group, name, .{
+                .namespace = qualified.owner.namespace,
+                .transition = scope.fence.transition_id,
+                .receiver_group = scope.fence.peer_group_id,
+                .root_generation = qualified.owner.root_generation,
+                .require_completion_drain = true,
+            }, fence, request)) orelse return .unsealed;
+            return if (cut.retirementReady()) .ready else .draining;
         }
 
         fn publishAdmission(self: *Self, observed: driver.Context, next: online.State) !void {

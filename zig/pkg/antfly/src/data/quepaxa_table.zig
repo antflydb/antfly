@@ -2796,6 +2796,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // Post-cutover cleanup can then run on a cold majority.
                         const minimum = if (control.* == .merge and req.merge_checkpoint != null and req.merge_checkpoint.?.kind == .accept)
                             protocol.batch_merge_cutover_receipt_protocol_version
+                        else if (control.* == .merge and req.online_source != null and req.online_source.? == .admit)
+                            protocol.batch_online_merge_history_protocol_version
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));

@@ -37047,6 +37047,19 @@ pub const DB = struct {
                 }
             }
             try @import("online_source.zig").stage(&txn, command, applied_index);
+            if (command == .seal_merge_history) {
+                const receipt = opts.ordered_apply_receipt orelse return error.InvalidOnlineSourceCommand;
+                const scope = command.scope();
+                try @import("../committed_history.zig").MergeCut.stageSeal(
+                    &txn,
+                    scope.namespace(),
+                    scope.fence.transition_id,
+                    scope.fence.peer_group_id,
+                    receipt.term,
+                    receipt.index,
+                    self.core.root_generation,
+                );
+            }
             if (req.artifact_catalog) |install| try @import("artifact_reconcile_intent.zig").clear(self.alloc, &txn, install, applied_index);
             if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null)
                 payload = if (req.artifact_catalog != null) try replication_effects_mod.encodeArtifactCatalogMutationRequestAlloc(self.alloc, req, opts.ordered_apply_receipt orelse return error.InvalidArtifactCatalogCommand) else try replication_effects_mod.encodeOnlineSourceMutationRequestAlloc(self.alloc, req, applied_index);

@@ -747,6 +747,110 @@ def test_changefeed_continues_after_manual_shard_split(
         _changefeed_call(client, "DELETE", feed)
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend()],
+    indirect=True,
+)
+def test_changefeed_drains_donor_before_online_merge_publishes(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    base = cluster.data_api_urls[0]
+    feed = cursor = None
+    pending = {"0:feed": {"title": "last donor event"}}
+
+    with requests.Session() as reader:
+        reader.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+
+        def create_feed(owner, writer, table, documents):
+            nonlocal feed, cursor
+            created = _changefeed_call(
+                reader,
+                "POST",
+                f"{base}/changefeeds",
+                headers={"Idempotency-Key": table},
+                json={"tables": [table], "include": "rows"},
+            ).json()
+            feed = f"{base}/changefeeds/{created['id']}"
+            cursor = created["cursor"]
+            backups._batch_cluster_docs_when_writable(
+                owner, writer, table, inserts=pending
+            )
+            documents.update(pending)
+
+        def drain_donor(owner, table_id, donor, receiver, table, _documents):
+            nonlocal cursor
+
+            def cutover():
+                for snapshot in owner.metadata_snapshots(request_timeout_s=2):
+                    if snapshot is None:
+                        continue
+                    ranges = {
+                        int(row["group_id"])
+                        for row in snapshot["ranges"]
+                        if int(row["table_id"]) == table_id
+                    }
+                    assert {donor, receiver} <= ranges, (
+                        "donor retired before its final event was acknowledged",
+                        ranges,
+                    )
+                    for record in snapshot["merge_transitions"]:
+                        if int(record["donor_group_id"]) != donor:
+                            continue
+                        state = record.get("online")
+                        if state and state["phase"] == "cutover":
+                            return state
+                return None
+
+            state = wait_until(cutover, timeout_s=90)
+            assert state, owner.debug_logs()
+            assert feed and cursor
+            page = _next_feed_page(owner, reader, feed, cursor)
+            assert {
+                event["key"]["value"]: event["after"] for event in page.json()["events"]
+            } == pending
+            _restart_data_voters(owner)
+            replay = _feed_page(reader, feed, cursor)
+            assert replay.content == page.content
+            assert (
+                replay.headers["Antfly-Changefeed-Cursor"]
+                == page.headers["Antfly-Changefeed-Cursor"]
+            )
+            cursor = page.headers["Antfly-Changefeed-Cursor"]
+            _changefeed_call(reader, "POST", f"{feed}/ack", json={"cursor": cursor})
+
+            # A feed read advances the donor's durable retirement receipt.
+            def drained_cutover():
+                assert _feed_page(reader, feed, cursor).json()["events"] == []
+                return owner.fully_replicated_topology(table, shard_count=2)
+
+            assert wait_until(drained_cutover, timeout_s=90), owner.debug_logs()
+            return state
+
+        table = backups._exercise_online_document_merge(
+            cluster,
+            before_merge=create_feed,
+            after_accept=drain_donor,
+            request_headers={"X-Antfly-Trusted-Principal": distributed_feed_principal},
+            documents={
+                "0:large": {"title": "donor"},
+                "0:small": {"title": "donor companion"},
+                "8:base": {"title": "receiver"},
+                "z:untouched": {"title": "remaining shard"},
+            },
+        )
+        written = {"0:after": {"title": "now on the receiver"}}
+        backups._batch_cluster_docs_when_writable(
+            cluster, reader, table, inserts=written
+        )
+        page = _next_feed_page(cluster, reader, feed, cursor)
+        assert {
+            event["key"]["value"]: event["after"] for event in page.json()["events"]
+        } == written
+        _changefeed_call(reader, "DELETE", feed)
+
+
 @backups.both_replication_backends
 def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
     distributed_feed_principal, three_by_three_backup_cluster

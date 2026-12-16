@@ -75,7 +75,7 @@ pub const Rewrite = struct {
                 .acknowledge => .acknowledge,
                 .reclaim => .reclaim,
                 .final_fence => .final_fence,
-                .seal_dag_handoff, .scan_dag_handoff_manifest => return error.InvalidOnlineMergeCommand,
+                .seal_dag_handoff, .scan_dag_handoff_manifest, .seal_merge_history => return error.InvalidOnlineMergeCommand,
                 .release => .release,
             };
         } else if (req.relational_topology) |command| {
@@ -203,6 +203,10 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
                 .admit => |admit| if (state.phase != .admit or !std.meta.eql(admit.artifact_catalog, state.artifact_catalog) or !std.meta.eql(admit.dag_enrollment, state.dag_enrollment)) return error.InvalidOnlineMergeCommand,
                 .publish_certificate => if (state.phase != .publish) return error.InvalidOnlineMergeCommand,
                 .final_fence => if (state.phase != .freeze) return error.InvalidOnlineMergeCommand,
+                .seal_merge_history => |seal| {
+                    if (state.phase != .cutover or !std.mem.eql(u8, &seal.final_cut_digest, &state.final_cut_digest))
+                        return error.InvalidOnlineMergeCommand;
+                },
                 .seal_dag_handoff => |seal| {
                     const enrollment = state.dag_enrollment orelse return error.InvalidOnlineMergeCommand;
                     if (state.phase != .cutover or !enrollment.authority().eql(scope.fence.namespace) or

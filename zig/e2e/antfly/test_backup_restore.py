@@ -2963,11 +2963,14 @@ def _exercise_online_document_merge(
     indexes=None,
     documents=None,
     timings=None,
+    request_headers=None,
     offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
     table_name = table_name or f"online_merge_{time.time_ns()}"
     session = requests.Session()
     session.headers.update({"Content-Type": "application/json", "Connection": "close"})
+    if request_headers is not None:
+        session.headers.update(request_headers)
     table_config = {
         "num_shards": 3,
         "description": "online merge admission and receiver receipts",

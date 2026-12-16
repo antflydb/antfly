@@ -719,6 +719,11 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
         .admit => unreachable,
         .seal_dag_handoff => |value| return stageDagHandoffSeal(txn, value, found.slot),
         .scan_dag_handoff_manifest => |value| return stageDagManifestScan(txn, value),
+        .seal_merge_history => |value| {
+            if (progress.phase != .fenced or !std.mem.eql(u8, &progress.cut_digest, &value.final_cut_digest))
+                return error.OnlineSourceScopeChanged;
+            return;
+        },
         .publish_certificate => |value| return stageCertificate(txn, scope, value.certificate),
         .acknowledge => |value| {
             if (progress.phase == .fenced and value.next > progress.through_sequence) return error.RetainedEffectsCursorMismatch;
@@ -803,6 +808,8 @@ test "relational index system online source controls survive LSM reopen with ato
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .limit = retained.max_frame_bytes } } }, .{ .term = 1, .index = 1 });
         try std.testing.expectEqual(@as(u64, 0), (try db.onlineSourceStatus(scope)).start);
         try std.testing.expectEqual(@as(u64, 1), (try db.onlineSourceStatus(scope)).admitted_applied_index);
+        const seal: Command = .{ .seal_merge_history = .{ .scope = scope, .final_cut_digest = @splat(1) } };
+        try std.testing.expectError(error.OnlineSourceScopeChanged, @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = seal }, .{ .term = 1, .index = 2 }));
         {
             var txn = try db.core.store.beginWriteTxn();
             defer txn.abort();
@@ -860,8 +867,21 @@ test "relational index system online source controls survive LSM reopen with ato
         try std.testing.expectEqual(Phase.fenced, cut.phase);
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .final_fence = .{ .scope = scope, .expected_sequence = 1 } } }, .{ .term = 1, .index = 5 });
         try std.testing.expectEqualSlices(u8, &cut.cut_digest, &(try db.onlineSourceStatus(scope)).cut_digest);
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .release = scope } }, .{ .term = 1, .index = 6 });
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .reclaim = .{ .scope = scope, .frame_limit = 1, .byte_limit = 1 } } }, .{ .term = 1, .index = 7 });
+        const seal: Command = .{ .seal_merge_history = .{ .scope = scope, .final_cut_digest = cut.cut_digest } };
+        var stale = seal;
+        stale.seal_merge_history.final_cut_digest[0] ^= 1;
+        const apply = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered;
+        try std.testing.expectError(error.OnlineSourceScopeChanged, apply(&db, .{ .online_source = stale }, .{ .term = 1, .index = 6 }));
+        try apply(&db, .{ .online_source = seal }, .{ .term = 1, .index = 6 });
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const history = @import("../committed_history.zig");
+            try std.testing.expect(try history.MergeCut.admissionFenced(&read));
+            try std.testing.expectEqual(null, try history.MergeCut.load(&read, scope.fence.transition_id));
+        }
+        try apply(&db, .{ .online_source = .{ .release = scope } }, .{ .term = 1, .index = 7 });
+        try apply(&db, .{ .online_source = .{ .reclaim = .{ .scope = scope, .frame_limit = 1, .byte_limit = 1 } } }, .{ .term = 1, .index = 8 });
         // An old admission receipt is still a no-op after release/reclaim;
         // replay must not resurrect the pin or require its removed files.
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 1 });
@@ -870,7 +890,7 @@ test "relational index system online source controls survive LSM reopen with ato
         const state = (try retained.load(&read)).?;
         try std.testing.expectEqual(@as(u64, 0), state.retained_bytes);
         try std.testing.expectEqual(@as(u64, 1), state.reclaimed);
-        try std.testing.expectError(error.OnlineSourceScopeChanged, @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 8 }));
+        try std.testing.expectError(error.OnlineSourceScopeChanged, apply(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 9 }));
     }
 }
 
