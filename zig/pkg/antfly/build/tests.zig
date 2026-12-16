@@ -7091,7 +7091,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const graph_metric_boundary_tests = b.addTest(.{
         .root_module = graph_metric_boundary_mod,
-        .filters = &.{"boundary dispatcher preserves graph metric readiness across runtime units"},
+        .filters = &.{"boundary dispatcher preserves readiness and storage contention across runtime units"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_graph_metric_boundary_tests = b.addRunArtifact(graph_metric_boundary_tests);

@@ -1850,3 +1850,10 @@ ambient load. All four runs had zero native mismatches and zero remaining
 fixture bytes. Peak RSS was 87,293,952 bytes on main and 83,329,024 on
 v0.3.x. Isolate allocator and reader costs in an optimized build before
 changing the resource lifetime contract.
+
+- [x] Run `zig build antfly-graph-metric-default-test -Dstrip=true -j1`
+  from zig on both branches. Each passed seven storage tests, three HTTP
+  cases and the runtime boundary dispatcher case. On v0.3.x the old
+  filter selected no boundary tests. The corrected filter matches the
+  renamed readiness and storage contention test. Both runs verified the
+  case by name with zero skipped or leaked tests.
