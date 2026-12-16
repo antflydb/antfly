@@ -10565,12 +10565,18 @@ For fleet retirement use a version 3 through 7 plan with independent inventory f
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
-repeats the expected digest. For byte-identical local and S3 archives,
-the format, stream ID, outer wrapping key, managed table key assignments
-and reported archive and table ciphers must agree. The verifier compares
-stream IDs and reported ciphers for shared native repository blobs across
-different manifests and independently audited archive copies. Rerun older
-S3 audits that lack the authenticated stream ID in `object_id` before
+repeats the expected digest. The [shared archive verifier](../scripts/recovery/archives.py)
+compares byte-identical local archives, native repository blobs, S3 versions
+and recovered GCS generations. Their format, stream ID, outer wrapping key,
+managed table key assignments, reported ciphers, payload type and byte count
+must agree wherever observed. Older reports can omit payload type and size.
+Pinned cloud restore receipts always supply both. Repeated Lite restores of
+the same archive must yield the same document count, even when their probe
+documents and temporary destination keys differ. S3 storage encryption is
+compared per bucket, object key and version, so separate copies can use
+different KMS settings.
+
+Rerun older S3 audits that lack the authenticated stream ID in `object_id` before
 using them in version 3 through 7 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
 ID and wrapping key. In versions 3 through 7, AWS Backup inventories

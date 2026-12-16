@@ -32,6 +32,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from recovery.archives import (
+    MANAGED_CIPHERS,
+    PLAIN_AFE_PAYLOADS,
+    PRIMARY_CIPHERS,
+    managed_table_inventory,
+    validate_archive_metadata,
+)
 from recovery.evidence import file_generation
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
@@ -68,22 +75,6 @@ from recovery.key_dependency import (
 
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 RETIREMENT_CIPHERS = (*ARCHIVE_CIPHERS, "chacha20-poly1305")
-# The Raft CLI groups evidence by wrapper. SDK receipts flatten the same
-# components into a table record. Keep a single list of required layers.
-PRIMARY_CIPHERS = {
-    "primary_file": {
-        "cipher": "file_cipher",
-        "envelope_cipher": "file_envelope_cipher",
-        "scope_cipher": "file_scope_cipher",
-    },
-    "primary_field": {
-        "cipher": "field_envelope_cipher",
-        "value_cipher": "field_value_cipher",
-    },
-}
-MANAGED_CIPHERS = tuple(
-    field for fields in PRIMARY_CIPHERS.values() for field in fields.values()
-)
 PROJECTION_CIPHERS = {
     "aes256_gcm_artifacts": "aes256-gcm",
     "chacha20_poly1305_artifacts": "chacha20-poly1305",
@@ -167,29 +158,6 @@ PARTIAL_CIPHER_FORMATS = (
     "raft_snapshot",
     "directory_key",
 )
-PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
-
-
-def valid_lite_recovery(proof):
-    """The closed recovery destination was authenticated and fully scanned."""
-    if isinstance(proof, dict):
-        try:
-            EnvelopeDependency.read(proof, "aflite")
-        except (KeyError, ValueError, TypeError):
-            return False
-    return (
-        isinstance(proof, dict)
-        and type(proof.get("documents")) is int
-        and proof["documents"] > 0
-        and isinstance(proof.get("sha256"), str)
-        and re.fullmatch("[0-9a-f]{64}", proof["sha256"]) is not None
-        and isinstance(proof.get("file_id"), str)
-        and re.fullmatch("[0-9a-f]{32}", proof["file_id"]) is not None
-        and proof.get("cipher") in ARCHIVE_CIPHERS
-        and proof.get("envelope_cipher") in ARCHIVE_CIPHERS
-        and isinstance(proof.get("wrapping_key_id"), str)
-        and bool(proof["wrapping_key_id"].strip())
-    )
 
 
 def unique_fields(pairs):
@@ -217,23 +185,6 @@ def native_primary_owner_groups(shards):
             raise ValueError("invalid native primary owner binding")
         groups.add(shard["group_id"])
     return groups
-
-
-def managed_table_inventory(copy):
-    tables = copy.get("tables")
-    ordinary_tables = copy.get("ordinary_tables", [])
-    if (
-        not isinstance(tables, list)
-        or not tables
-        or not isinstance(ordinary_tables, list)
-    ):
-        raise ValueError("managed_afe requires a managed table inventory")
-    names = [*tables, *ordinary_tables]
-    if any(not isinstance(name, str) or not name.strip() for name in names) or len(
-        set(names)
-    ) != len(names):
-        raise ValueError("managed_afe requires unique table names")
-    return sorted(tables), sorted(ordinary_tables)
 
 
 def require_history_pin(copy):
@@ -913,6 +864,7 @@ def raft_directory_ciphers(copy):
 def retained_dependencies(copy, check_ciphers, *, owner=None):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
+    validate_archive_metadata(fmt, copy)
     if "lsm_scope" in copy and not valid_lsm_scope(copy):
         raise ValueError("invalid index LSM scope")
     components = []
@@ -1004,6 +956,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             ) or len(set(paths)) != len(paths):
                 raise ValueError("invalid repository paths")
             for row in wrappers:
+                validate_archive_metadata("afe", row)
                 add(
                     row.get("role"),
                     row["wrapping_key_id"],
@@ -1187,6 +1140,7 @@ def local_dependencies(copy, check_ciphers):
 def s3_dependencies(copy, check_ciphers):
     """S3 reports name the archive suite and managed table list differently."""
     fmt = copy.get("format", "afe")
+    validate_archive_metadata(fmt, copy)
     archive = {
         "format": fmt,
         "wrapping_key_id": copy["wrapping_key_id"],
@@ -1409,6 +1363,8 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
                 "path": obj["logical_path"],
                 "role": obj["role"],
                 "content_sha256": digest,
+                "size_bytes": info.st_size,
+                "payload_format": archive["payload_format"],
                 "wrapping_key_id": key,
                 "stream_id": stream,
             }
@@ -3014,6 +2970,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
         "wrapping_key_id": key,
         "object_id": object_id,
     }
+    if fmt in ("afe", "aflite", "managed_afe"):
+        result["size_bytes"] = initial.st_size
+    if (fmt == "afe" or managed) and report.get("payload_format") is not None:
+        result["payload_format"] = report["payload_format"]
     result.update(suites)
     return retirement_result(args, copy, result)
 

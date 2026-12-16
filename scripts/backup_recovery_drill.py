@@ -23,6 +23,11 @@ import subprocess
 import time
 from pathlib import Path
 
+from recovery.archives import (
+    PLAIN_AFE_PAYLOADS,
+    managed_table_inventory,
+    valid_lite_recovery,
+)
 from recovery.key_dependency import (
     EnvelopeDependency,
     descriptor_fields,
@@ -30,11 +35,8 @@ from recovery.key_dependency import (
 from verify_retained_backup_keys import (
     archive_ciphers,
     managed_dependencies,
-    managed_table_inventory,
-    PLAIN_AFE_PAYLOADS,
     recovery_generation,
     unique_fields,
-    valid_lite_recovery,
 )
 
 

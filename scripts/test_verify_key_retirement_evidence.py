@@ -2166,6 +2166,7 @@ def describe_managed_table(table, generation):
         "field",
         "missing-layer",
         "managed-generation",
+        "size",
         "different-bytes",
         "stream",
         "cipher",
@@ -2183,6 +2184,7 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         ref="offline",
         format="managed_afe",
         expected_sha256=remote["sha256"],
+        size_bytes=remote["size_bytes"],
         object_id=remote["object_id"],
         archive_cipher=remote["cipher"],
         envelope_cipher=remote["envelope_cipher"],
@@ -2217,6 +2219,8 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
     assert reconcile()["status"] == evidence.CLEAR
     if change == "managed-generation":
         describe_managed_table(local["tables"][0], 3)
+    elif change == "size":
+        local["size_bytes"] += 1
     elif change == "stream":
         local["object_id"] = "ee" * 16
     elif change == "cipher":
@@ -2649,6 +2653,8 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         "stream",
         "key",
         "duplicate",
+        "blob-size",
+        "blob-payload",
         "blob-stream",
         "blob-cipher",
         "blob-envelope-cipher",
@@ -2664,6 +2670,8 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
     rows = reports["local"]["copies"]
     shard = dict(
         path="shard-42.afe",
+        size_bytes=256,
+        payload_format="other",
         role="encrypted_shard",
         content_sha256="bb" * 32,
         stream_id="ab" * 16,
@@ -2711,6 +2719,8 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
             **blob,
             expected_sha256=shard["content_sha256"],
             object_id=shard["stream_id"],
+            size_bytes=shard["size_bytes"],
+            payload_format=shard["payload_format"],
             archive_cipher=shard["archive_cipher"],
             envelope_cipher=shard["envelope_cipher"],
             wrapping_key_id=shard["wrapping_key_id"],
@@ -2730,6 +2740,10 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         shard["content_sha256"] = "ba" * 32
     elif change == "duplicate":
         shard["content_sha256"] = catalog["content_sha256"]
+    elif change == "blob-size":
+        rows[-1]["size_bytes"] += 1
+    elif change == "blob-payload":
+        rows[-1]["payload_format"] = "embedded"
     elif change == "blob-stream":
         rows[-1]["object_id"] = "fe" * 16
     elif change == "blob-envelope-cipher":
@@ -4783,11 +4797,7 @@ def test_rolling_recovery_keeps_old_cloud_kms_versions_in_retirement_inventory(
     assert reconcile()["status"] == evidence.UNVERIFIED
 
 
-@pytest.mark.parametrize("managed", [False, True])
-def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
-    rolling_plan, tmp_path, managed
-):
-    plan, reports, document, reconcile = rolling_plan
+def live_gcs_generation(plan, reports, tmp_path, *, size):
     entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.GCS)
     audit = reports["gcs"]
     audit.update(bucket_created_at="2025-04-10T00:00:00Z", bucket_metageneration="17")
@@ -4814,23 +4824,14 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         inventory.read_bytes()
     ).hexdigest()
     source.update(
-        size_bytes=512,
+        size_bytes=size,
         metageneration="2",
         kms_key_name=audit["retiring_keys"][0] + "-new/cryptoKeyVersions/1",
     )
-    local = tmp_path / "local-recovery.json"
-    local.write_text(
-        json.dumps(dict(version=1, recovery_identity="operator", copies=[]))
-    )
-    plan.update(
-        version=5,
-        backup_recovery=dict(
-            path=local.name,
-            sha256=hashlib.sha256(local.read_bytes()).hexdigest(),
-            recovery_identity="operator",
-        ),
-    )
-    assert reconcile()["status"] == evidence.UNVERIFIED
+    return entry, audit, source
+
+
+def pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite_restore):
     receipt = tmp_path / "gcs-recovery.json"
     restore = dict(
         audit="gcs-restore",
@@ -4851,6 +4852,48 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         generation=source["generation"],
         metageneration=source["metageneration"],
         kms_key_name=source["kms_key_name"],
+        archive=archive,
+        lite_restore=lite_restore,
+    )
+    receipt.write_text(json.dumps(restore))
+    entry["archive_recoveries"] = [
+        dict(
+            name=source["name"],
+            generation=source["generation"],
+            archive_size=archive["size_bytes"],
+            archive_sha256=archive["sha256"],
+            document_sha256=lite_restore["document_sha256"],
+            report=receipt.name,
+            report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        )
+    ]
+    return receipt, restore
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
+    rolling_plan, tmp_path, managed
+):
+    plan, reports, document, reconcile = rolling_plan
+    entry, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    local = tmp_path / "local-recovery.json"
+    local.write_text(
+        json.dumps(dict(version=1, recovery_identity="operator", copies=[]))
+    )
+    plan.update(
+        version=5,
+        backup_recovery=dict(
+            path=local.name,
+            sha256=hashlib.sha256(local.read_bytes()).hexdigest(),
+            recovery_identity="operator",
+        ),
+    )
+    assert reconcile()["status"] == evidence.UNVERIFIED
+    receipt, restore = pin_gcs_recovery(
+        tmp_path,
+        entry,
+        audit,
+        source,
         archive=dict(
             size_bytes=512,
             sha256="df" * 32,
@@ -4873,18 +4916,6 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
             ),
         ),
     )
-    receipt.write_text(json.dumps(restore))
-    entry["archive_recoveries"] = [
-        dict(
-            name=source["name"],
-            generation=source["generation"],
-            archive_size=512,
-            archive_sha256="df" * 32,
-            document_sha256="cf" * 32,
-            report=receipt.name,
-            report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
-        )
-    ]
     result = reconcile()
     assert result["status"] == evidence.CLEAR, result
     assert result["fleet"]["backup_recovery"] == dict(
@@ -5282,6 +5313,48 @@ def test_pinned_native_descriptors_replayed_against_each_fleet_inventory(
         verdict()
 
 
+def s3_recovery_receipt(audit, copy, principal, **recovery):
+    managed = "managed_restore" in recovery
+    return dict(
+        audit="s3-managed-restore" if managed else "s3-restore",
+        status="verified",
+        started_at=audit["completed_at"],
+        completed_at=audit["completed_at"],
+        **{
+            k: audit[k]
+            for k in (
+                "region",
+                "bucket",
+                "bucket_owner",
+                "bucket_key_arn",
+                "recovery_role_id",
+            )
+        },
+        recovery_principal=principal,
+        object_key=copy["object_key"],
+        version=copy["version_id"],
+        object_key_arn=copy["kms_key_arn"],
+        object_encryption="aws:kms",
+        verified_recovery_bytes=copy["size_bytes"],
+        archive=dict(
+            **{
+                k: copy[k]
+                for k in (
+                    "size_bytes",
+                    "sha256",
+                    "cipher",
+                    "envelope_cipher",
+                    "wrapping_key_id",
+                    "key_dependency",
+                )
+            },
+            stream_id=copy["object_id"],
+            payload_format="managed_embedded" if managed else "embedded",
+        ),
+        **recovery,
+    )
+
+
 def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
     voter_plan, tmp_path
 ):
@@ -5350,42 +5423,10 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
         in missing["fleet"]["backup_recovery"]["reason"]
     )
     entry["archive_recoveries"] = [pin]
-    report = dict(
-        audit="s3-managed-restore",
-        status="verified",
-        started_at=audit["completed_at"],
-        completed_at=audit["completed_at"],
-        **{
-            k: audit[k]
-            for k in (
-                "region",
-                "bucket",
-                "bucket_owner",
-                "bucket_key_arn",
-                "recovery_role_id",
-            )
-        },
-        recovery_principal=role + "drill",
-        object_key=copy["object_key"],
-        version=copy["version_id"],
-        object_key_arn=copy["kms_key_arn"],
-        object_encryption="aws:kms",
-        verified_recovery_bytes=copy["size_bytes"],
-        archive=dict(
-            **{
-                k: copy[k]
-                for k in (
-                    "size_bytes",
-                    "sha256",
-                    "cipher",
-                    "envelope_cipher",
-                    "wrapping_key_id",
-                    "key_dependency",
-                )
-            },
-            stream_id=copy["object_id"],
-            payload_format="managed_embedded",
-        ),
+    report = s3_recovery_receipt(
+        audit,
+        copy,
+        role + "drill",
         managed_restore=dict(
             checks_sha256=pin["managed_checks_sha256"],
             verified_probe_count=2,
@@ -6170,3 +6211,126 @@ def test_mounted_snapshot_bounds_directory_walk(tmp_path):
     with pytest.raises(ValueError, match="scan limit"):
         evidence.verify_mounted_files(*args, max_entries=1)
     assert evidence.verify_mounted_files(*args, max_entries=2)["checked_entries"] == 2
+
+
+@pytest.fixture
+def pinned_s3_versions(inventories, tmp_path):
+    plan, reports, write, now = inventories
+    entry = next(e for e in plan["scopes"] if e["audit"] == evidence.S3)
+    audit = reports["s3"]
+    principal = "arn:aws:sts::111111111111:assumed-role/recovery/"
+    audit["recovery_principal"] = principal + "inventory"
+    source = audit["copies"][0]
+    inventory_path = tmp_path / entry["inventory"]
+    inventory = json.loads(inventory_path.read_bytes())
+    item = inventory["copies"][0]
+    for row in (source, item):
+        for field in ("tables", "ordinary_tables", "recovery_profile"):
+            del row[field]
+        row["format"] = "afe"
+    del source["managed_tables"]
+    inventory["copies"].append(dict(item, version_id="second"))
+    inventory_path.write_text(json.dumps(inventory))
+    entry["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+        inventory_path.read_bytes()
+    ).hexdigest()
+    source["key_dependency"] = dict(
+        version=1,
+        revision=1,
+        key_version=None,
+        role="backup_stream",
+        scope="antfly/backup-stream-key/v1",
+        member=source["object_id"],
+        key_reference=source["wrapping_key_id"],
+        cipher=source["envelope_cipher"],
+        recovery="restore_and_read",
+    )
+    second = dict(source, version_id="second")
+    audit["copies"].append(second)
+    receipts = []
+    entry["archive_recoveries"] = []
+    for i, copy in enumerate(audit["copies"], 1):
+        pin = dict(
+            object_key=copy["object_key"],
+            version_id=copy["version_id"],
+            document_sha256=f"{i:064x}",
+            report=f"drill-{i}.json",
+        )
+        entry["archive_recoveries"].append(pin)
+        # A fresh recovery file and a different canary are both legitimate.
+        lite = dict(
+            file_id=f"{i:032x}",
+            sha256=f"{i + 5:064x}",
+            documents=12,
+            wrapping_key_id=f"temporary-{i}",
+            cipher="aes256-gcm",
+            envelope_cipher="aes256-gcm",
+        )
+        lite["key_dependency"] = dict(
+            source["key_dependency"],
+            role="file",
+            scope="antfly/lite-file-key/aes256-gcm/v1",
+            member=lite["file_id"],
+            key_reference=lite["wrapping_key_id"],
+            cipher=lite["envelope_cipher"],
+            recovery="cold_reopen_and_read",
+        )
+        receipts.append(
+            s3_recovery_receipt(
+                audit,
+                copy,
+                principal + "restore",
+                lite_restore=dict(
+                    file_key_required=True,
+                    document_sha256=pin["document_sha256"],
+                    file_protection=lite,
+                ),
+            )
+        )
+
+    def verify():
+        for pin, receipt in zip(entry["archive_recoveries"], receipts, strict=True):
+            path = tmp_path / pin["report"]
+            path.write_text(json.dumps(receipt))
+            pin["report_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    return plan, reports, receipts, verify
+
+
+def test_s3_identical_versions_require_consistent_recovery_evidence(pinned_s3_versions):
+    _, reports, receipts, verify = pinned_s3_versions
+    second = reports["s3"]["copies"][1]
+    assert verify()["status"] == evidence.CLEAR
+    receipts[1]["archive"]["payload_format"] = "other"
+    conflict = verify()
+    assert conflict["status"] == evidence.UNVERIFIED
+    assert conflict["fleet"]["unverified_scopes"] == ["s3"]
+    assert "dependency_manifest" not in conflict
+    receipts[1]["archive"]["payload_format"] = "embedded"
+    second["payload_format"] = "other"
+    assert verify()["status"] == evidence.UNVERIFIED
+    second["payload_format"] = "embedded"
+    second["object_encryption"] = "aws:kms:dsse"
+    assert verify()["status"] == evidence.UNVERIFIED
+    receipts[1]["object_encryption"] = second["object_encryption"]
+    assert verify()["status"] == evidence.CLEAR
+    receipts[1]["lite_restore"]["file_protection"]["documents"] += 1
+    assert verify()["status"] == evidence.UNVERIFIED
+
+
+def test_s3_and_gcs_recovery_agree_on_identical_bytes(pinned_s3_versions, tmp_path):
+    plan, reports, receipts, verify = pinned_s3_versions
+    archive = deepcopy(receipts[0]["archive"])
+    lite = deepcopy(receipts[0]["lite_restore"])
+    entry, audit, source = live_gcs_generation(
+        plan, reports, tmp_path, size=archive["size_bytes"]
+    )
+    pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite)
+    assert verify()["status"] == evidence.CLEAR
+    archive["payload_format"] = "other"
+    pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite)
+    result = verify()
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"gcs", "s3"}
+    assert "dependency_manifest" not in result

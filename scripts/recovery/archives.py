@@ -1,0 +1,283 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Provider-independent retained archive and recovery evidence."""
+
+import re
+
+from .key_dependency import (
+    ARCHIVE_CIPHERS,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    EnvelopeDependency,
+    descriptor_fields,
+    evidence_rows,
+    require_descriptors,
+)
+
+# The Raft CLI groups evidence by wrapper. SDK receipts flatten the same
+# components into a table record. Keep a single list of required layers.
+PRIMARY_CIPHERS = {
+    "primary_file": {
+        "cipher": "file_cipher",
+        "envelope_cipher": "file_envelope_cipher",
+        "scope_cipher": "file_scope_cipher",
+    },
+    "primary_field": {
+        "cipher": "field_envelope_cipher",
+        "value_cipher": "field_value_cipher",
+    },
+}
+MANAGED_CIPHERS = tuple(
+    field for fields in PRIMARY_CIPHERS.values() for field in fields.values()
+)
+
+
+PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
+
+
+def valid_lite_recovery(proof):
+    """The closed recovery destination was authenticated and fully scanned."""
+    if isinstance(proof, dict):
+        try:
+            EnvelopeDependency.read(proof, "aflite")
+        except (KeyError, ValueError, TypeError):
+            return False
+    return (
+        isinstance(proof, dict)
+        and type(proof.get("documents")) is int
+        and proof["documents"] > 0
+        and isinstance(proof.get("sha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", proof["sha256"]) is not None
+        and isinstance(proof.get("file_id"), str)
+        and re.fullmatch("[0-9a-f]{32}", proof["file_id"]) is not None
+        and proof.get("cipher") in ARCHIVE_CIPHERS
+        and proof.get("envelope_cipher") in ARCHIVE_CIPHERS
+        and isinstance(proof.get("wrapping_key_id"), str)
+        and bool(proof["wrapping_key_id"].strip())
+    )
+
+
+def managed_table_inventory(copy):
+    tables = copy.get("tables")
+    ordinary_tables = copy.get("ordinary_tables", [])
+    if (
+        not isinstance(tables, list)
+        or not tables
+        or not isinstance(ordinary_tables, list)
+    ):
+        raise ValueError("managed_afe requires a managed table inventory")
+    names = [*tables, *ordinary_tables]
+    if any(not isinstance(name, str) or not name.strip() for name in names) or len(
+        set(names)
+    ) != len(names):
+        raise ValueError("managed_afe requires unique table names")
+    return sorted(tables), sorted(ordinary_tables)
+
+
+def validate_archive_metadata(fmt, row):
+    """Earlier audit reports did not retain the inspector's payload type."""
+    if (
+        fmt in ("afe", "managed_afe", "aflite")
+        and "size_bytes" in row
+        and (type(row["size_bytes"]) is not int or row["size_bytes"] <= 0)
+    ):
+        raise ValueError("invalid archive size")
+    if "payload_format" not in row:
+        return
+    payload = row["payload_format"]
+    if (fmt == "afe" and payload in PLAIN_AFE_PAYLOADS) or (
+        fmt == "managed_afe" and payload == "managed_embedded"
+    ):
+        return
+    raise ValueError("archive payload does not match the retained format")
+
+
+def content_bindings(digest, row):
+    """Names and provider encryption may differ between byte-identical copies."""
+    if "payload_format" in row:
+        yield ("payload_format", digest), row["payload_format"]
+    if "size_bytes" in row:
+        yield ("archive_size", digest), row["size_bytes"]
+
+
+def retained_archive_bindings(copy, fmt, *, local):
+    """Compare all retained observations, including individual repository blobs."""
+    if fmt == "native_repository":
+        members = {}
+        for wrapper in copy["wrappers"]:
+            digest = wrapper["content_sha256"]
+            members[wrapper["path"]] = (digest, wrapper["stream_id"])
+            yield from retained_archive_bindings(
+                dict(wrapper, expected_sha256=digest, object_id=wrapper["stream_id"]),
+                "afe",
+                local=True,
+            )
+        yield copy["expected_sha256"], (fmt, members)
+        return
+    yield from content_bindings(copy["expected_sha256" if local else "sha256"], copy)
+    yield from archive_bindings(copy, fmt, local=local)
+
+
+def archive_bindings(copy, fmt, *, local):
+    """Reconcile identical retained ciphertext across local, S3 and GCS copies."""
+    # S3's storage key, recovery profiles and table enumeration order
+    # may differ across copies. Inner keys and their roles cannot.
+    inner = ()
+    if fmt == "aflite":
+        inner = (copy["object_id"],)
+    elif fmt == "managed_afe":
+        tables = copy["tables" if local else "managed_tables"]
+        inner = (
+            sorted(copy.get("ordinary_tables", [])),
+            sorted(
+                (t["table"], t["file_wrapping_key_id"], t["field_wrapping_key_id"])
+                for t in tables
+            ),
+        )
+    elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        inner = sorted(
+            (p["group_id"], p["envelope_sha256"], p["wrapping_key_id"])
+            for p in copy["native_primaries"]
+        )
+    digest = copy["expected_sha256" if local else "sha256"]
+    yield digest, (fmt, copy["wrapping_key_id"], inner)
+    # Rewrapping may retain the stream ID while changing the digest.
+    # Only compare observations of identical ciphertext.
+    if fmt != "aflite":
+        yield ("stream", digest), copy["object_id"]
+    cipher_field = "archive_cipher" if local else "cipher"
+    if cipher_field in copy:
+        yield ("cipher", digest), copy[cipher_field]
+    if "envelope_cipher" in copy:
+        yield ("envelope_cipher", digest), copy["envelope_cipher"]
+    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        # Match projections and WAL counts by physical shard, independent
+        # of report order. Only the envelope cipher is fixed across
+        # distinct archives that reuse the same directory envelope.
+        if "native_unclassified_artifacts" in copy:
+            yield ("unclassified", digest), copy["native_unclassified_artifacts"]
+        for primary in copy["native_primaries"]:
+            if "envelope_cipher" in primary:
+                yield (
+                    ("envelope_cipher", primary["envelope_sha256"]),
+                    primary["envelope_cipher"],
+                )
+            for field in ("checkpoint_ciphers", "projection_ciphers"):
+                if field in primary:
+                    yield (field, digest, primary["group_id"]), primary[field]
+    if fmt == "managed_afe":
+        for table in tables:
+            if "key_dependencies" in table:
+                # Both members were validated against these values. The
+                # same retained bytes must reopen the same generation.
+                pair = table["key_dependencies"]
+                yield (
+                    ("managed_generation", digest, table["table"]),
+                    (pair["kind"], pair["primary_binding"], table["file_id"]),
+                )
+            for field in MANAGED_CIPHERS:
+                if field in table:
+                    yield (field, digest, table["table"]), table[field]
+
+
+def match_archive_payload(pin, report, copy):
+    archive = report["archive"]
+    managed = "managed_checks_sha256" in pin
+    if (
+        type(archive["size_bytes"]) is not int
+        or type(copy["size_bytes"]) is not int
+        or not archive["size_bytes"] == copy["size_bytes"] == pin["archive_size"]
+        or archive["sha256"] != pin["archive_sha256"]
+        or copy.get("payload_format", archive["payload_format"])
+        != archive["payload_format"]
+        or archive["cipher"] not in ARCHIVE_CIPHERS
+        or archive["envelope_cipher"] not in ARCHIVE_CIPHERS
+        or not re.fullmatch("[0-9a-f]{32}", archive["stream_id"])
+        or not isinstance(archive["wrapping_key_id"], str)
+        or not archive["wrapping_key_id"].strip()
+    ):
+        raise ValueError(
+            "archive recovery differs from inventory, audit or pinned data"
+        )
+    retained = {
+        "format": "managed_afe" if managed else "afe",
+        "expected_sha256": archive["sha256"],
+        "object_id": archive["stream_id"],
+        "wrapping_key_id": archive["wrapping_key_id"],
+        "archive_cipher": archive["cipher"],
+        "envelope_cipher": archive["envelope_cipher"],
+        **descriptor_fields(archive),
+    }
+    if managed:
+        recovery = report["managed_restore"]
+        if (
+            "lite_restore" in report
+            or archive["payload_format"] != "managed_embedded"
+            or not isinstance(recovery, dict)
+            or recovery["checks_sha256"] != pin["managed_checks_sha256"]
+            or type(recovery["verified_probe_count"]) is not int
+            or recovery["verified_probe_count"] != pin["probe_count"]
+            or managed_table_inventory(
+                {
+                    "tables": [
+                        row["table"] for row in evidence_rows(recovery["tables"])
+                    ],
+                    "ordinary_tables": recovery["ordinary_tables"],
+                }
+            )
+            != managed_table_inventory(pin)
+        ):
+            raise ValueError("managed restore differs from pinned checks or tables")
+        retained.update(
+            tables=recovery["tables"], ordinary_tables=recovery["ordinary_tables"]
+        )
+        require_descriptors(retained)
+        return archive, retained, None
+    lite = report["lite_restore"]
+    if (
+        "managed_restore" in report
+        or archive["payload_format"] not in PLAIN_AFE_PAYLOADS
+        or not isinstance(lite, dict)
+        or not valid_lite_recovery(lite.get("file_protection"))
+        or lite["file_key_required"] is not True
+        or lite["document_sha256"] != pin["document_sha256"]
+    ):
+        raise ValueError(
+            "archive recovery differs from inventory, audit or pinned data"
+        )
+    return archive, retained, lite["file_protection"]
+
+
+def recovery_bindings(archive, lite):
+    """Bind receipt observations to authenticated bytes across providers."""
+    digest = archive["sha256"]
+    yield from content_bindings(digest, archive)
+    if lite is None:
+        return
+    yield from (
+        # Repeated restores may use fresh destination keys and check
+        # different canaries. The full scan must count the same rows.
+        (("restored_documents", digest), lite["documents"]),
+        # Reconcile identical Lite bytes with other drills and local
+        # inventories. The drill deletes its temporary destination,
+        # so its wrapping key is not itself a retained dependency.
+        (
+            lite["sha256"],
+            ("aflite", lite["wrapping_key_id"], (lite["file_id"],)),
+        ),
+        (("cipher", lite["sha256"]), lite["cipher"]),
+        (("envelope_cipher", lite["sha256"]), lite["envelope_cipher"]),
+        (("lite_documents", lite["sha256"]), lite["documents"]),
+    )

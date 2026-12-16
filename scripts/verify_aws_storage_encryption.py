@@ -28,6 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from recovery.archives import PLAIN_AFE_PAYLOADS, managed_table_inventory
 from recovery.key_dependency import descriptor_fields
 from backup_recovery_drill import (
     VerificationError,
@@ -43,12 +44,10 @@ from backup_recovery_drill import (
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
     archive_ciphers as authenticated_suites,
-    PLAIN_AFE_PAYLOADS,
     audit_timestamp,
     current_generations,
     load_recovery_profiles,
     managed_dependencies,
-    managed_table_inventory,
     recovery_generation,
     s3_dependencies,
     unique_fields,
@@ -1233,7 +1232,7 @@ def verify_s3_retirement(audit, recover, args):
                 raise VerificationError(
                     "listed archive size differs from the inventory"
                 )
-            read_s3_version(
+            observed_version = read_s3_version(
                 recover,
                 scope,
                 key,
@@ -1299,6 +1298,8 @@ def verify_s3_retirement(audit, recover, args):
                 **copy,
                 **managed_evidence,
                 **descriptor_fields(protection),
+                "payload_format": payload,
+                "object_encryption": observed_version["object_encryption"],
                 "wrapping_key_id": wrapping_key,
                 **suites,
                 "object_id": stream,

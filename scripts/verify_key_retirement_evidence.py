@@ -46,6 +46,13 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from recovery.archives import (
+    archive_bindings,
+    managed_table_inventory,
+    match_archive_payload,
+    recovery_bindings,
+    retained_archive_bindings,
+)
 from recovery.evidence import string_set, timestamp
 from recovery.snapshots import (
     EBS,
@@ -96,7 +103,6 @@ from verify_gcs_retirement import (
     inventory_copies as gcs_inventory,
 )
 from verify_retained_backup_keys import (
-    MANAGED_CIPHERS,
     ARCHIVE_CIPHERS,
     ARTIFACT_ROOTS,
     LAKE_CACHE_EVIDENCE,
@@ -106,7 +112,6 @@ from verify_retained_backup_keys import (
     BACKUP_RECOVERY_CHECKS,
     NATIVE_PRIMARY_AFE_FORMAT,
     ORDINARY_STATE_FORMAT,
-    PLAIN_AFE_PAYLOADS,
     RAFT_ARTIFACT_FIELDS,
     RAFT_DIRECTORY_FORMATS,
     RAFT_DIRECTORY_SCANS,
@@ -123,7 +128,6 @@ from verify_retained_backup_keys import (
     load_destruction_records,
     local_dependencies,
     local_components,
-    managed_table_inventory,
     match_history_pin,
     match_raft_snapshot,
     native_primary_owner_groups,
@@ -135,7 +139,6 @@ from verify_retained_backup_keys import (
     s3_dependencies,
     unique_fields,
     validate_root_evidence,
-    valid_lite_recovery,
     valid_transfer_scope,
 )
 
@@ -613,8 +616,9 @@ def retained_bindings(entry, report, scan):
     local = entry["audit"] == LOCAL
     for copy in report["copies"]:
         if not local:
-            yield ("archive_size", copy["sha256"]), copy["size_bytes"]
             version = (S3, report["bucket"], copy["object_key"], copy["version_id"])
+            if "object_encryption" in copy:
+                yield (*version, "object_encryption"), copy["object_encryption"]
             yield (
                 version,
                 (
@@ -771,22 +775,6 @@ def retained_bindings(entry, report, scan):
                     ),
                 )
             continue
-        if local and fmt == "native_repository":
-            # A manifest fixes its logical paths and blob identities. The
-            # same encrypted blob can also appear under another manifest,
-            # in an offline archive or as an independently audited S3 copy.
-            members = {}
-            for wrapper in copy["wrappers"]:
-                digest = wrapper["content_sha256"]
-                members[wrapper["path"]] = (digest, wrapper["stream_id"])
-                yield digest, ("afe", wrapper["wrapping_key_id"], ())
-                yield ("stream", digest), wrapper["stream_id"]
-                if "archive_cipher" in wrapper:
-                    yield ("cipher", digest), wrapper["archive_cipher"]
-                if "envelope_cipher" in wrapper:
-                    yield ("envelope_cipher", digest), wrapper["envelope_cipher"]
-            yield copy["expected_sha256"], (fmt, members)
-            continue
         if local and (fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS):
             digest = copy["expected_sha256"]
             yield digest, raft_binding(copy)
@@ -801,71 +789,8 @@ def retained_bindings(entry, report, scan):
                     if field in wrapper:
                         yield (field, digest, role, member), wrapper[field]
             continue
-        if fmt not in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
-            continue
-        yield from archive_bindings(copy, fmt, local=local)
-
-
-def archive_bindings(copy, fmt, *, local):
-    """Reconcile identical retained ciphertext across local, S3 and GCS copies."""
-    # S3's storage key, recovery profiles and table enumeration order
-    # may differ across copies. Inner keys and their roles cannot.
-    inner = ()
-    if fmt == "aflite":
-        inner = (copy["object_id"],)
-    elif fmt == "managed_afe":
-        tables = copy["tables" if local else "managed_tables"]
-        inner = (
-            sorted(copy.get("ordinary_tables", [])),
-            sorted(
-                (t["table"], t["file_wrapping_key_id"], t["field_wrapping_key_id"])
-                for t in tables
-            ),
-        )
-    elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
-        inner = sorted(
-            (p["group_id"], p["envelope_sha256"], p["wrapping_key_id"])
-            for p in copy["native_primaries"]
-        )
-    digest = copy["expected_sha256" if local else "sha256"]
-    yield digest, (fmt, copy["wrapping_key_id"], inner)
-    # Rewrapping may retain the stream ID while changing the digest.
-    # Only compare observations of identical ciphertext.
-    if fmt != "aflite":
-        yield ("stream", digest), copy["object_id"]
-    cipher_field = "archive_cipher" if local else "cipher"
-    if cipher_field in copy:
-        yield ("cipher", digest), copy[cipher_field]
-    if "envelope_cipher" in copy:
-        yield ("envelope_cipher", digest), copy["envelope_cipher"]
-    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
-        # Match projections and WAL counts by physical shard, independent
-        # of report order. Only the envelope cipher is fixed across
-        # distinct archives that reuse the same directory envelope.
-        if "native_unclassified_artifacts" in copy:
-            yield ("unclassified", digest), copy["native_unclassified_artifacts"]
-        for primary in copy["native_primaries"]:
-            if "envelope_cipher" in primary:
-                yield (
-                    ("envelope_cipher", primary["envelope_sha256"]),
-                    primary["envelope_cipher"],
-                )
-            for field in ("checkpoint_ciphers", "projection_ciphers"):
-                if field in primary:
-                    yield (field, digest, primary["group_id"]), primary[field]
-    if fmt == "managed_afe":
-        for table in tables:
-            if "key_dependencies" in table:
-                # Both members were validated against these values. The
-                # same retained bytes must reopen the same generation.
-                pair = table["key_dependencies"]
-                yield (
-                    ("managed_generation", digest, table["table"]),
-                    (pair["kind"], pair["primary_binding"], table["file_id"]),
-                )
-            for field in MANAGED_CIPHERS:
-                if field in table:
-                    yield (field, digest, table["table"]), table[field]
+        if fmt in BACKUP_FORMATS:
+            yield from retained_archive_bindings(copy, fmt, local=local)
 
 
 def fleet_status(targets, reports, results):
@@ -1159,6 +1084,11 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             fleet.provider(mode, [report["bucket_key_arn"]], default="bucket")
         matches.append(report["bucket_key_arn"] in keys)
         for copy in copies:
+            if (
+                "object_encryption" in copy
+                and copy["object_encryption"] not in S3_KMS_ALGORITHMS
+            ):
+                raise ValueError("invalid S3 object encryption evidence")
             dependencies = s3_dependencies(copy, bool(ciphers))
             if fleet and (
                 not isinstance(copy["object_key"], str)
@@ -1835,92 +1765,6 @@ def match_gcs_restore(pin, audit, copy, sources, now):
     return match_archive_payload(pin, report, copy)
 
 
-def match_archive_payload(pin, report, copy):
-    archive = report["archive"]
-    managed = "managed_checks_sha256" in pin
-    if (
-        type(archive["size_bytes"]) is not int
-        or type(copy["size_bytes"]) is not int
-        or not archive["size_bytes"] == copy["size_bytes"] == pin["archive_size"]
-        or archive["sha256"] != pin["archive_sha256"]
-        or archive["cipher"] not in ARCHIVE_CIPHERS
-        or archive["envelope_cipher"] not in ARCHIVE_CIPHERS
-        or not re.fullmatch("[0-9a-f]{32}", archive["stream_id"])
-        or not isinstance(archive["wrapping_key_id"], str)
-        or not archive["wrapping_key_id"].strip()
-    ):
-        raise ValueError(
-            "archive recovery differs from inventory, audit or pinned data"
-        )
-    retained = {
-        "format": "managed_afe" if managed else "afe",
-        "expected_sha256": archive["sha256"],
-        "object_id": archive["stream_id"],
-        "wrapping_key_id": archive["wrapping_key_id"],
-        "archive_cipher": archive["cipher"],
-        "envelope_cipher": archive["envelope_cipher"],
-        **descriptor_fields(archive),
-    }
-    if managed:
-        recovery = report["managed_restore"]
-        if (
-            "lite_restore" in report
-            or archive["payload_format"] != "managed_embedded"
-            or not isinstance(recovery, dict)
-            or recovery["checks_sha256"] != pin["managed_checks_sha256"]
-            or type(recovery["verified_probe_count"]) is not int
-            or recovery["verified_probe_count"] != pin["probe_count"]
-            or managed_table_inventory(
-                {
-                    "tables": [
-                        row["table"] for row in evidence_rows(recovery["tables"])
-                    ],
-                    "ordinary_tables": recovery["ordinary_tables"],
-                }
-            )
-            != managed_table_inventory(pin)
-        ):
-            raise ValueError("managed restore differs from pinned checks or tables")
-        retained.update(
-            tables=recovery["tables"], ordinary_tables=recovery["ordinary_tables"]
-        )
-        require_descriptors(retained)
-        return archive, retained, None
-    lite = report["lite_restore"]
-    if (
-        "managed_restore" in report
-        or archive["payload_format"] not in PLAIN_AFE_PAYLOADS
-        or not isinstance(lite, dict)
-        or not valid_lite_recovery(lite.get("file_protection"))
-        or lite["file_key_required"] is not True
-        or lite["document_sha256"] != pin["document_sha256"]
-    ):
-        raise ValueError(
-            "archive recovery differs from inventory, audit or pinned data"
-        )
-    return archive, retained, lite["file_protection"]
-
-
-def record_lite_restore(scan, digest, lite):
-    scan.envelope_bindings.extend(
-        (
-            # Repeated restores may use fresh destination keys and check
-            # different canaries. The full scan must count the same rows.
-            (("restored_documents", digest), lite["documents"]),
-            # Reconcile identical Lite bytes with other drills and local
-            # inventories. The drill deletes its temporary destination,
-            # so its wrapping key is not itself a retained dependency.
-            (
-                lite["sha256"],
-                ("aflite", lite["wrapping_key_id"], (lite["file_id"],)),
-            ),
-            (("cipher", lite["sha256"]), lite["cipher"]),
-            (("envelope_cipher", lite["sha256"]), lite["envelope_cipher"]),
-            (("lite_documents", lite["sha256"]), lite["documents"]),
-        )
-    )
-
-
 def match_s3_restore(pin, audit, copy, sources, now):
     """Compare the archive observed during recovery with the independent S3 audit."""
     report = read_restore_receipt(pin, audit, sources, now)
@@ -1943,6 +1787,8 @@ def match_s3_restore(pin, audit, copy, sources, now):
         or report["version"] != copy["version_id"]
         or report["object_key_arn"] != copy["kms_key_arn"]
         or report["object_encryption"] not in S3_KMS_ALGORITHMS
+        or copy.get("object_encryption", report["object_encryption"])
+        != report["object_encryption"]
         or type(report["verified_recovery_bytes"]) is not int
         or report["verified_recovery_bytes"] != copy["size_bytes"]
     ):
@@ -1960,7 +1806,7 @@ def match_s3_restore(pin, audit, copy, sources, now):
         if pin["probe_count"] < len(tables):
             raise ValueError("missing S3 managed table probes")
         expected.update(tables=tables, ordinary_tables=ordinary)
-    _, retained, lite = match_archive_payload(expected, report, copy)
+    archive, retained, lite = match_archive_payload(expected, report, copy)
     # Both observations must be complete. Reject different table generations,
     # wrapper identities or cipher requirements even for identical ciphertext.
     require_descriptors(copy)
@@ -1973,7 +1819,7 @@ def match_s3_restore(pin, audit, copy, sources, now):
         raise ValueError("S3 restored archive differs from audited dependencies")
     if lite is not None:
         EnvelopeDependency.read(lite, "aflite", required=True)
-    return lite
+    return archive, lite, report["object_encryption"]
 
 
 def match_s3_archives(entry, audit, scan, sources, result, now):
@@ -1986,9 +1832,10 @@ def match_s3_archives(entry, audit, scan, sources, result, now):
             errors.append("unexpected or duplicate S3 restore")
             continue
         try:
-            lite = match_s3_restore(pin, audit, copy, sources, now)
-            if lite is not None:
-                record_lite_restore(scan, copy["sha256"], lite)
+            archive, lite, encryption = match_s3_restore(pin, audit, copy, sources, now)
+            version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
+            scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
+            scan.envelope_bindings.extend(recovery_bindings(archive, lite))
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append(str(error))
             continue
@@ -2053,19 +1900,13 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
         scan.envelope_bindings.extend(
             archive_bindings(retained, retained["format"], local=True)
         )
-        scan.envelope_bindings.extend(
+        scan.envelope_bindings.append(
             (
-                (
-                    ("gcs_archive", audit["bucket"], *gcs_identity(copy)[:3]),
-                    (digest, archive["size_bytes"]),
-                ),
-                (("payload_format", digest), archive["payload_format"]),
-                (("archive_size", digest), archive["size_bytes"]),
+                ("gcs_archive", audit["bucket"], *gcs_identity(copy)[:3]),
+                (digest, archive["size_bytes"]),
             )
         )
-        if lite is None:
-            continue
-        record_lite_restore(scan, digest, lite)
+        scan.envelope_bindings.extend(recovery_bindings(archive, lite))
     if required:
         errors.append("missing GCS generation restore")
     result["archive_recovery_count"] = count

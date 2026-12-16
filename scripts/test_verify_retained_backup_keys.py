@@ -162,6 +162,9 @@ def test_native_backup_audit_checks_signed_manifest_and_every_afe(
     ]
     assert copy["manifest_sha256"] == copy["expected_sha256"]
     assert copy["manifest_policy_generation"] == 1
+    assert all(
+        w["payload_format"] == "other" and w["size_bytes"] > 0 for w in copy["wrappers"]
+    )
     assert copy["scope"] == "archive_wrapping_keys"
     assert copy["verified_object_count"] == 2
     assert [item["role"] for item in copy["wrappers"]] == ["catalog", "encrypted_shard"]
@@ -2058,6 +2061,10 @@ def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
         verified["status"] == "requires_key"
         and verified["wrapping_key_id"] == "historical"
     )
+    if fmt in ("aflite", "afe"):
+        assert verified["size_bytes"] == source.stat().st_size
+    if fmt == "afe":
+        assert verified["payload_format"] == "other"
     assert missing["reason"] == "missing_recovery_configuration"
 
 

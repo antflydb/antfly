@@ -1833,6 +1833,8 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual(report["delete_marker_count"], 1)
             for copy in report["copies"]:
                 self.assertRegex(copy["object_id"], r"^[0-9a-f]{32}$")
+                self.assertIn(copy["payload_format"], ("embedded", "other"))
+                self.assertEqual(copy["object_encryption"], "aws:kms")
             self.assertEqual(
                 report["copies"][0]["required_retiring_keys"], [historical_key]
             )
