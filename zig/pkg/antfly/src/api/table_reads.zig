@@ -9736,7 +9736,7 @@ fn validateRequiredIdentityGenerations(
     }
 }
 
-fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (!queryNeedsDistributedTextStats(req) or req.native_query_cut != null or req.minimum_revision != null or
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
@@ -9761,8 +9761,10 @@ fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest)
         defer query_api.freeAggregationRequests(alloc, requests);
         if (!db_mod.aggregations.supportsStatementDomain(requests, req.full_text_queries.len <= 1)) return null;
         shard.limit = aggregationFullResultBudget();
-        shard.include_stored = true;
-        shard.include_all_fields = true;
+        const numeric = db_mod.aggregations.NumericMetric.supports(requests);
+        shard.include_stored = !numeric;
+        shard.include_all_fields = !numeric;
+        if (numeric) shard.highlight = null;
         shard.fields = &.{};
         shard.count_only = false;
         shard.aggregations_json = "";
@@ -9805,6 +9807,10 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
     var used: usize = 0;
     defer for (results[0..used]) |*result| result.deinit();
     const aggregate = req.aggregations_json.len != 0;
+    const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
+    defer query_api.freeAggregationRequests(alloc, requests);
+    const supports_numeric = db_mod.aggregations.NumericMetric.supports(requests);
+    var numeric = false;
     var total: usize = 0;
     for (group_ids, 0..) |id, i| {
         try checkQueryDeadline(req);
@@ -9813,6 +9819,9 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
         const page = try pin.searchComponents(alloc, terms);
         results[i] = page.result;
         used += 1;
+        const keys_only = aggregate and !page.request.include_stored;
+        if (keys_only and (!supports_numeric or page.request.highlight != null)) return error.UnsupportedQueryRequest;
+        if (i == 0) numeric = keys_only else if (numeric != keys_only) return error.CatalogGenerationChanged;
         if (results[i].read_revision != pin.revision() or results[i].target_revision != pin.revision()) return error.CatalogGenerationChanged;
         if (!std.mem.eql(u8, results[0].read_projection orelse "", results[i].read_projection orelse ""))
             return error.CatalogGenerationChanged;
@@ -9823,12 +9832,27 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
         }
     }
     try checkQueryDeadline(req);
-    var merged = try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (aggregate) 0 else req.offset, if (aggregate) @intCast(total) else req.limit, null);
+    const full_rows = aggregate and !numeric;
+    // Generic merge treats a zero limit as unbounded. Metrics-only
+    // requests have already proved the exact domain on every owner.
+    var merged = if (numeric and (req.count_only or req.limit == 0))
+        db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
+    else
+        try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(total) else req.limit, null);
     errdefer merged.deinit();
-    if (aggregate) {
+    if (numeric) {
+        if (merged.total_hits_relation != .exact or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
+        var page = try db_mod.DB.RankedStatement.NumericPage.init(alloc, requests, merged.hits);
+        defer page.deinit();
+        for (group_ids, results) |id, *shard| {
+            try checkQueryDeadline(req);
+            try (try ranked.reader(id)).foldNumericPage(req, requests, shard, &page);
+        }
+        try checkQueryDeadline(req);
+        meta.aggregation_results = try page.finish(requests);
+        if (req.include_stored or req.highlight != null) try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
+    } else if (aggregate) {
         if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
-        const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
-        defer query_api.freeAggregationRequests(alloc, requests);
         if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null)
             meta.aggregation_execution = "scan";
         // Borrow the same local domains used for scoring. Acquiring

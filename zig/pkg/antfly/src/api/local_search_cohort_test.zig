@@ -182,7 +182,7 @@ fn namedTextLists() !void {
         .{ .key = "b", .value = "{\"body\":\"manual\",\"n\":3}" },
         .{ .key = "hidden", .value = "{\"body\":\"archive manual\",\"n\":100}" },
     }, .sync_level = .full_index });
-    const shard: db_mod.types.SearchRequest = .{
+    var req: db_mod.types.SearchRequest = .{
         .full_text_queries = &.{
             .{ .name = "one", .index_name = "alpha", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
             .{ .name = "two", .index_name = "beta", .query = .{ .match = .{ .field = "body", .text = "manual" } } },
@@ -194,6 +194,13 @@ fn namedTextLists() !void {
         .filter_doc_ids_positive = true,
         .filter_doc_ids = &.{ "a", "b" },
     };
+    req.include_all_fields = false;
+    req.fields = &.{"n"};
+    req.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    const shard = (try @import("table_reads.zig").rankedShardRequest(a, req)) orelse return error.UnsupportedQueryRequest;
+    try std.testing.expect(!shard.include_stored and shard.highlight == null);
     const ids = [_]u64{ 21, 34 };
     var first: Group = .{ .db = &left, .request = &shard, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
     var second: Group = .{ .db = &right, .request = &shard, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
@@ -215,12 +222,6 @@ fn namedTextLists() !void {
         try std.testing.expectEqual(@as(u32, @intCast(i)), stats[0].term_doc_freqs[0].doc_freq);
     }
     try std.testing.expectError(error.CatalogGenerationChanged, right_pin.searchComponents(a, &.{&.{}}));
-    var req = shard;
-    req.include_all_fields = false;
-    req.fields = &.{"n"};
-    req.aggregations_json =
-        \\{"total":{"type":"sum","field":"n"}}
-    ;
     var meta: query_api.QueryResponseMeta = .{};
     defer meta.deinit(a);
     var page = try @import("table_reads.zig").executeRankedCohort(a, &ids, req, &ranked, &meta);
@@ -238,4 +239,46 @@ fn namedTextLists() !void {
         try std.testing.expectEqualStrings(if (both) "archive manual" else "manual", fragment.text);
         try std.testing.expectEqual(@as(usize, if (both) 2 else 1), fragment.spans.len);
     }
+    req.limit = 1;
+    req.offset = 1;
+    var next_meta: query_api.QueryResponseMeta = .{};
+    defer next_meta.deinit(a);
+    var next_page = try @import("table_reads.zig").executeRankedCohort(a, &ids, req, &ranked, &next_meta);
+    defer next_page.deinit();
+    try std.testing.expectEqual(1, next_page.hits.len);
+    try std.testing.expectEqualStrings(page.hits[1].id, next_page.hits[0].id);
+    try std.testing.expectEqualStrings(page.hits[1].stored_data.?, next_page.hits[0].stored_data.?);
+    try std.testing.expectEqual(1, next_page.hits[0].highlights.len);
+    try std.testing.expectEqualStrings("5", next_meta.aggregation_results[0].value_json.?);
+    req.offset = 0;
+    req.include_stored = false;
+    req.fields = &.{};
+    for ([_]bool{ true, false }) |highlight| {
+        if (!highlight) req.highlight = null;
+        var key_meta: query_api.QueryResponseMeta = .{};
+        defer key_meta.deinit(a);
+        var keys = try @import("table_reads.zig").executeRankedCohort(a, &ids, req, &ranked, &key_meta);
+        defer keys.deinit();
+        try std.testing.expectEqual(1, keys.hits.len);
+        try std.testing.expect(keys.hits[0].stored_data == null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(highlight)), keys.hits[0].highlights.len);
+        try std.testing.expectEqualStrings("5", key_meta.aggregation_results[0].value_json.?);
+        if (!highlight) {
+            const Page = db_mod.DB.RankedStatement.NumericPage;
+            var duplicates = [_]db_mod.types.SearchHit{ keys.hits[0], keys.hits[0] };
+            try std.testing.expectError(error.CatalogGenerationChanged, Page.init(a, &.{}, &duplicates));
+            var pending = try Page.init(a, &.{}, keys.hits);
+            defer pending.deinit();
+            try std.testing.expectError(error.CatalogGenerationChanged, pending.finish(&.{}));
+        }
+    }
+    var no_page: query_api.QueryResponseMeta = .{};
+    defer no_page.deinit(a);
+    req.count_only = true;
+    req.limit = 0;
+    var count = try @import("table_reads.zig").executeRankedCohort(a, &ids, req, &ranked, &no_page);
+    defer count.deinit();
+    try std.testing.expectEqual(0, count.hits.len);
+    try std.testing.expectEqual(2, count.total_hits);
+    try std.testing.expectEqualStrings("5", no_page.aggregation_results[0].value_json.?);
 }

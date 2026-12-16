@@ -50621,6 +50621,10 @@ pub const DB = struct {
         // Ranking and fusion still own the bounded candidate keys. Only a
         // small batch of primary bodies is live while reducing scalar metrics.
         fn reduceNumeric(db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult) !void {
+            return foldNumeric(db, pinned, req, requests, candidates, result, null);
+        }
+
+        fn foldNumeric(db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult, page: ?*RankedStatement.NumericPage) !void {
             const Budget = resource_manager_mod.BudgetedAllocator;
             // Reuse a caller's admission, including through an arena. A
             // nested budget would charge the same scratch pages twice.
@@ -50633,19 +50637,19 @@ pub const DB = struct {
                 null;
             defer if (budget) |*owner| owner.deinit();
             const working = if (budget) |*owner| owner.allocator() else result.alloc;
-            reduceNumericBatches(working, db, pinned, req, requests, candidates, result) catch |err| {
+            reduceNumericBatches(working, db, pinned, req, requests, candidates, result, page) catch |err| {
                 if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return error.ResourceBudgetExceeded;
                 return err;
             };
         }
 
-        fn reduceNumericBatches(a: Allocator, db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult) !void {
+        fn reduceNumericBatches(a: Allocator, db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult, page: ?*RankedStatement.NumericPage) !void {
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
             try db_query_search.checkSearchRequestDeadline(req);
-            const metrics = try a.alloc(aggregations_mod.NumericMetric, requests.len);
-            defer a.free(metrics);
-            @memset(metrics, .{});
+            const metrics = if (page) |shared| shared.metrics else try a.alloc(aggregations_mod.NumericMetric, requests.len);
+            if (page == null) @memset(metrics, .{});
+            defer if (page == null) a.free(metrics);
             var keys: [32][]const u8 = undefined;
             var offset: usize = 0;
             while (offset < candidates.len) {
@@ -50662,13 +50666,15 @@ pub const DB = struct {
                 if (builtin.is_test) {
                     if (test_numeric_batches) |*count| count.* += 1;
                 }
-                for (rows) |row| {
+                for (rows, 0..) |row, i| {
                     try db_query_search.checkSearchRequestDeadline(req);
                     const stored = row orelse return error.IndexRebuilding;
+                    if (page) |shared| try shared.retain(req, keys[i], stored);
                     for (metrics, requests) |*metric, request| try metric.add(body_alloc, request.field, stored);
                 }
                 offset += group.len;
             }
+            if (page != null) return;
             const buckets = try aggregations_mod.NumericMetric.results(result.alloc, requests, metrics);
             errdefer aggregations_mod.deinitResults(result.alloc, buckets);
             try db_query_search.checkSearchRequestDeadline(req);
@@ -51048,6 +51054,67 @@ pub const DB = struct {
         fn componentReader(statement: *@This(), i: usize) !*TextStatement {
             if (i > statement.reader.peers.len) return error.CatalogGenerationChanged;
             return if (i == 0) &statement.reader else &statement.reader.peers[i - 1];
+        }
+
+        /// Coordinator state is proportional to the returned page, not
+        /// the number of candidate documents. Shards supply keys in route
+        /// order and borrow their own pinned transactions for reduction.
+        pub const NumericPage = struct {
+            const Winner = struct { hit: *types.SearchHit, seen: bool = false };
+            alloc: Allocator,
+            metrics: []aggregations_mod.NumericMetric,
+            winners: std.StringHashMapUnmanaged(Winner) = .empty,
+            selected: std.ArrayListUnmanaged(types.SearchHit) = .empty,
+            remaining: usize,
+            pub fn init(a: Allocator, requests: []const aggregations_mod.SearchAggregationRequest, hits: []types.SearchHit) !NumericPage {
+                const metrics = try a.alloc(aggregations_mod.NumericMetric, requests.len);
+                @memset(metrics, .{});
+                var page = NumericPage{ .alloc = a, .metrics = metrics, .remaining = hits.len };
+                errdefer page.deinit();
+                for (hits) |*hit| {
+                    const slot = try page.winners.getOrPut(a, hit.id);
+                    if (slot.found_existing or hit.stored_data != null or hit.highlights.len != 0) return error.CatalogGenerationChanged;
+                    slot.value_ptr.* = .{ .hit = hit };
+                }
+                return page;
+            }
+            pub fn deinit(page: *NumericPage) void {
+                page.alloc.free(page.metrics);
+                page.winners.deinit(page.alloc);
+                page.selected.deinit(page.alloc);
+            }
+            fn retain(page: *NumericPage, req: types.SearchRequest, key: []const u8, stored: []const u8) !void {
+                const winner = page.winners.getPtr(key) orelse return;
+                if (winner.seen) return error.CatalogGenerationChanged;
+                if (req.highlight != null) try page.selected.ensureUnusedCapacity(page.alloc, 1);
+                if (req.include_stored or req.highlight != null)
+                    winner.hit.stored_data = try page.alloc.dupe(u8, stored);
+                if (req.highlight != null) page.selected.appendAssumeCapacity(winner.hit.*);
+                winner.seen = true;
+                page.remaining -= 1;
+            }
+            pub fn finish(page: *NumericPage, requests: []const aggregations_mod.SearchAggregationRequest) ![]aggregations_mod.SearchAggregationResult {
+                if (page.remaining != 0) return error.CatalogGenerationChanged;
+                return aggregations_mod.NumericMetric.results(page.alloc, requests, page.metrics);
+            }
+        };
+
+        pub fn foldNumericPage(statement: *@This(), req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, shard: *types.SearchResult, page: *NumericPage) !void {
+            const reader = &statement.reader;
+            if (reader.asset != null or reader.revision != shard.read_revision or requests.len != page.metrics.len) return error.CatalogGenerationChanged;
+            page.selected.clearRetainingCapacity();
+            try TextStatement.foldNumeric(reader.db, .{ .txn = &reader.txn, .schema = reader.schema }, req, requests, shard.hits, shard, page);
+            if (req.highlight == null or page.selected.items.len == 0) return;
+            // The temporary slice borrows each winning hit. Transfer any
+            // newly attached highlights even if a later attachment fails.
+            var projected = types.SearchResult{ .alloc = page.alloc, .hits = page.selected.items, .total_hits = @intCast(page.selected.items.len) };
+            defer for (projected.hits) |hit| {
+                page.winners.get(hit.id).?.hit.highlights = hit.highlights;
+            };
+            var source = req;
+            source.include_stored = true;
+            source.include_all_fields = true;
+            try reader.highlight(source, statement.term, &projected);
         }
 
         pub fn componentField(statement: *@This(), i: usize) !?[]const u8 {

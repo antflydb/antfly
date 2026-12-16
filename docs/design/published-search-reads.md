@@ -48,6 +48,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Recheck Lake frontiers with `zig build lake-text-frontier-test -Dstrip=true -j1`. Main `1c3b38c083` and v0.3.x `985b61bb6b` passed 39 local and 136 API cases each. The hybrid reduction fixture simulates its component hits.
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [x] Bound numeric reduction body batches on primary, vector and composed statement paths. Verify page output, metrics-only requests, cancellation and missing values.
+- [x] Qualify resident numeric reduction without collecting every stored body. Verify projected highlights, offset, count-only and full-domain totals.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
 ### Scoped background regression
@@ -906,7 +907,7 @@ keys, ranking buffers and the requested page have separate lifetimes.
 
 This bounds extra numeric hydration on the supported embedded paths.
 It does not remove the full candidate budget, stream bucket aggregations
-or bound complete distributed or Lake row collections. A document can
+or bound nonnumeric distributed or Lake row collections. A document can
 be large enough to exhaust the scratch allowance by itself.
 
 At main `364766bbc5` and v0.3.x `b71f867dce`, adding the batch counter
@@ -918,3 +919,29 @@ cancellation in the second batch, rejection under a full reservation,
 zero outstanding scratch charges and successful recovery. Both branches
 passed 45 storage cases, four ranked API cases and ten repetitions of
 12 numeric, vector and hybrid storage cases per branch.
+
+### Resident numeric reduction
+
+Each owner scores the complete bounded domain using the coordinated
+term statistics. For a numeric-only request the coordinator merges the
+ranked keys to select the requested page. It keeps the original per-shard
+candidate lists through reduction. Every owner then reads its keys in
+batches through the same pinned transaction. Only a returned key needs
+its stored body copied to the response allocator. Its original owner
+attaches highlights before the coordinator applies field projection.
+
+The accumulator sees rows in route order and within each route in shard
+ranking order. Floating-point sums can differ in the last bits from a
+global score-order fold. Metrics-only requests skip page construction.
+Missing page rows or repeated ownership of a returned key fail the
+request. The full-result budget limits total candidate count. This
+still retains scored keys and does not generalize to arbitrary buckets.
+
+Both branches passed the four ranked API cases with two named lists
+and two owners. The eligible values were 2 and 3. Filtering excluded 100.
+After pinning, one owner deleted its row and the other replaced 3 with
+80. Full, offset, keys-only and count-only queries all reported 5.
+Keys-only pages copy bodies only when needed to produce highlights.
+The ownership check tracks each page key separately from the payload.
+Duplicate and missing winners failed closed. The initial pagination
+case also passed twelve additional runs per branch.
