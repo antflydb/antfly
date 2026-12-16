@@ -43393,6 +43393,7 @@ pub const DB = struct {
                 .score = hit.score,
             };
         }
+        try row_policy_lease.checkCurrent();
         return .{
             .hits = hits,
             .total_hits = result.total_hits,
@@ -55051,6 +55052,13 @@ pub const DB = struct {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         defer row_policy_lease.release();
+        var page = try self.executeAdmittedDenseProfile(alloc, req, accounting);
+        errdefer page.result.deinit();
+        try row_policy_lease.checkCurrent();
+        return page;
+    }
+
+    fn executeAdmittedDenseProfile(self: *DB, alloc: Allocator, req: types.SearchRequest, accounting: *QueryRecoveryAccounting) !SearchWithDenseProfileResult {
         try self.enforcePortableRuntimeGate();
         if (self.async_context.resource_manager) |manager| manager.beginForegroundQuery();
         defer if (self.async_context.resource_manager) |manager| manager.finishForegroundQuery();
@@ -55275,6 +55283,23 @@ pub const DB = struct {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         defer row_policy_lease.release();
+        // The visibility lease spans every executor, including legacy
+        // fallback and vector paths. A policy change during scoring must
+        // discard the owned page before exposing it to an API adapter.
+        var page = try self.executeAdmittedSearch(alloc, req, exec_ctx, accounting, statement_only);
+        errdefer page.result.deinit();
+        try row_policy_lease.checkCurrent();
+        return page;
+    }
+
+    fn executeAdmittedSearch(
+        self: *DB,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        exec_ctx: types.ExecutionContext,
+        accounting: *QueryRecoveryAccounting,
+        statement_only: bool,
+    ) !SearchWithCapturedRequestResult {
         if (self.async_context.resource_manager) |manager| manager.beginForegroundQuery();
         defer if (self.async_context.resource_manager) |manager| manager.finishForegroundQuery();
         // Keep degraded requests out of catalog/apply lock queues. Revalidate
@@ -58667,10 +58692,13 @@ pub const DB = struct {
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
-        return try db_query_search.collectSearchRequestTextStats(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), .{
+        const values = try db_query_search.collectSearchRequestTextStats(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), .{
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
         });
+        errdefer @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, values);
+        try row_policy_lease.checkCurrent();
+        return values;
     }
 
     pub fn preflightSearchRequest(self: *DB, alloc: Allocator, req: types.SearchRequest, max_work: u32) !db_query_search.RuntimePreflightSummary {
@@ -58711,7 +58739,10 @@ pub const DB = struct {
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
-        return try self.collectPlanningStatsLocked(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), max_work, exec_ctx);
+        const summary = try self.collectPlanningStatsLocked(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), max_work, exec_ctx);
+        errdefer summary.deinit(alloc);
+        try row_policy_lease.checkCurrent();
+        return summary;
     }
 
     fn collectPlanningStatsLocked(
@@ -58774,11 +58805,14 @@ pub const DB = struct {
             try consumers.append(consumer_arena.allocator(), entry.config.name);
         }
         _ = try @import("privacy_read.zig").requireConsumersPublishedWithBudget(self, alloc, .{ .privacy_policy_version = privacy_policy_version }, consumers.items, null);
-        return try db_query_search.collectExplicitTextStats(alloc, requests, .{
+        const values = try db_query_search.collectExplicitTextStats(alloc, requests, .{
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
             .load_many_stored = loadStoredSearchDocumentManyCallback,
         });
+        errdefer @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, values);
+        try row_policy_lease.checkCurrent();
+        return values;
     }
 
     pub fn collectExplicitBackgroundTextStats(
@@ -58807,10 +58841,13 @@ pub const DB = struct {
             try consumers.append(consumer_arena.allocator(), entry.config.name);
         }
         _ = try @import("privacy_read.zig").requireConsumersPublishedWithBudget(self, alloc, .{ .privacy_policy_version = privacy_policy_version }, consumers.items, null);
-        return try db_query_search.collectExplicitBackgroundTextStats(alloc, requests, .{
+        const values = try db_query_search.collectExplicitBackgroundTextStats(alloc, requests, .{
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
         });
+        errdefer @import("background_text_stats.zig").deinitAll(alloc, values);
+        try row_policy_lease.checkCurrent();
+        return values;
     }
 
     fn rangeProjectionCurrentCallback(ctx: ?*anyopaque, alloc: Allocator, index_name: []const u8) anyerror!bool {
@@ -59895,6 +59932,19 @@ pub const DB = struct {
     ) !ProfiledDenseSearchWithCapturedRequestResult {
         var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         defer row_policy_lease.release();
+        var page = try self.executeAdmittedDenseRequest(alloc, req, dense, accounting);
+        errdefer page.profiled.result.deinit();
+        try row_policy_lease.checkCurrent();
+        return page;
+    }
+
+    fn executeAdmittedDenseRequest(
+        self: *DB,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        dense: types.DenseKnnQuery,
+        accounting: *QueryRecoveryAccounting,
+    ) !ProfiledDenseSearchWithCapturedRequestResult {
         try self.enforcePortableRuntimeGate();
         if (self.async_context.resource_manager) |manager| manager.beginForegroundQuery();
         defer if (self.async_context.resource_manager) |manager| manager.finishForegroundQuery();
@@ -61413,7 +61463,7 @@ pub const DB = struct {
 
         pub fn validateCurrent(statement: *const @This()) !void {
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
-            if (statement.policy) |*lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            if (statement.policy) |*lease| try lease.checkCurrent();
         }
 
         pub fn revision(statement: *const @This()) u64 {
@@ -61775,6 +61825,13 @@ pub const DB = struct {
 
     /// Fanout must own all participating statement fences at the same time.
     /// Local sequence numbers need not agree. Each must match its own fence.
+    pub fn captureRankedReadAtFence(self: *DB, a: Allocator, fence: *const StatementReadFence, input: @import("../statement_read_fence.zig").RankedInput) !@import("../statement_read_fence.zig").RankedRead {
+        if (comptime storage_engine.enabled) {
+            return storage_engine.call("captureRankedReadAtFence", .{ self, a, fence.handle orelse return error.InvalidArgument, input });
+        }
+        return @import("../statement_read_fence.zig").RankedRead.capture(a, self, fence, input);
+    }
+
     pub fn captureRankedStatementAtFence(self: *DB, a: Allocator, req: types.SearchRequest, fence: *const StatementReadFence) !RankedStatement {
         if (comptime storage_engine.enabled) return error.UnsupportedQueryRequest;
         try db_query_search.checkSearchRequestDeadline(req);
@@ -61784,7 +61841,7 @@ pub const DB = struct {
         _ = try self.statementFenceSequence(fence);
         // A pending policy publication invalidates delayed statistics and
         // pages. A raw write lease would only drain and never report it.
-        var lease = self.local_execution.row_policy_gate.enterRawRead() catch return error.RowPolicyUnsupported;
+        var lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         errdefer lease.release();
         var statement = try self.captureRankedStatement(a, req, fence);
         statement.policy = lease;

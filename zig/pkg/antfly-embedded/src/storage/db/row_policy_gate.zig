@@ -148,6 +148,12 @@ pub const Gate = struct {
         /// them to drain; a stale read must never emit a late unfiltered page.
         read_phase: ?catalog.RowPolicyPhase = null,
 
+        pub fn checkCurrent(self: *const Lease) !void {
+            // The common raw read has no wall-clock expiry.
+            const now: i64 = if (self.expires_at_seconds != null) @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)) else 0;
+            return self.checkAt(now);
+        }
+
         pub fn checkAt(self: *const Lease, now_seconds: i64) !void {
             if (self.released) return error.RowPolicyCatalogChanged;
             if (self.read_phase) |phase| if (self.gate.currentPhase() != phase) return error.RowPolicyCatalogChanged;
@@ -198,8 +204,7 @@ pub const Gate = struct {
     /// not a caller-side post-filter. Report this as unsupported rather than
     /// suggesting that supplying an authentication token alone would help.
     pub fn enterUnsupportedSearch(self: *Gate) !Lease {
-        if (self.currentPhase() != .disabled) return error.RowPolicyUnsupported;
-        return self.enterRaw() catch return error.RowPolicyUnsupported;
+        return self.enterRawRead() catch return error.RowPolicyUnsupported;
     }
 
     /// A trusted front end captures one immutable policy/setting view, bound
