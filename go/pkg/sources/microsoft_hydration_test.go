@@ -18,7 +18,10 @@ package sources
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -343,4 +346,76 @@ func TestM365DirectNormalizationResume(t *testing.T) {
 	fixture.itemDenied = map[string]bool{"file": true}
 	_, err = resumed.Read(t.Context(), r, item)
 	require.Error(t, err)
+}
+
+func TestMicrosoftAcquisitionHandlesDownloadRevisionChange(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		direct        bool
+		keepsChanging bool
+		streams       bool
+		partialRescan bool
+	}{
+		{name: "direct", direct: true},
+		{name: "staged"},
+		{name: "continual changes", direct: true, keepsChanging: true},
+		{name: "streamed revision", streams: true},
+		{name: "partial recovery", direct: true, partialRescan: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := microsoftChunkFixture(t, 3)
+			c := f.connector
+			c.MicrosoftDirectHydration = tc.direct
+			if tc.streams {
+				c.OnAcquired = func(context.Context, Inventory) error { return nil }
+			}
+			seen := map[string]int{}
+			f.contents = map[string]string{}
+			base := c.DownloadTransport
+			c.DownloadTransport = microsoftTestTransport(func(req *http.Request) (*http.Response, error) {
+				id := strings.TrimPrefix(req.URL.Path, "/download/")
+				seen[id]++
+				if seen[id] == 1 || tc.keepsChanging {
+					payload := fmt.Sprintf("provider representation %d", seen[id])
+					item := f.items[id]
+					file := *item.File
+					file.Hashes.QuickXorHash = microsoftQuickXor([]byte(payload))
+					item.File = &file
+					item.Size = int64(len(payload))
+					item.ETag = payload
+					f.items[id] = item
+					f.contents[id] = payload
+				}
+				if tc.partialRescan {
+					f.partial = true
+				}
+				return base.RoundTrip(req)
+			})
+			inv, err := c.Enumerate(t.Context(), f.request)
+			if tc.keepsChanging || tc.streams {
+				var changed *RevisionChangedError
+				require.ErrorAs(t, err, &changed)
+				require.Empty(t, inv.Objects)
+				return
+			}
+			if tc.partialRescan {
+				require.Error(t, err)
+				require.False(t, inv.Authoritative)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, inv.Authoritative)
+			require.Len(t, inv.Objects, 3)
+			for _, item := range inv.Objects {
+				id := configString(item.Metadata, "file_id")
+				require.Equal(t, 2, seen[id])
+				expected, err := microsoftContentRevision(f.items[id])
+				require.NoError(t, err)
+				require.Equal(t, expected, item.Metadata["content_revision"])
+				data, err := c.Read(t.Context(), f.request, item)
+				require.NoError(t, err)
+				require.Equal(t, f.contents[id], string(data))
+			}
+		})
+	}
 }
