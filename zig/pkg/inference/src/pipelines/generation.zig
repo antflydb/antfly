@@ -2566,6 +2566,10 @@ const PlainKvDecode = struct {
     next_slot: usize = 0,
     /// A pipelined step declined; this sequence takes ordinary steps.
     pipeline_declined: bool = false,
+    /// The last pipelined step's forward ran unguided, so its final
+    /// segment was not framed and could not stage the token; the next
+    /// step, guided by it, can.
+    pipeline_unguided: bool = false,
 
     const Pending = struct {
         /// The token after the first `length` ids, on the device.
@@ -6308,9 +6312,15 @@ pub const NativeGenerationPipeline = struct {
         if (greedy and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| return .{ .token = token };
             // A model whose steps cannot hand their token over on the device
-            // (a quantized embedding table the backend cannot gather from a
-            // device index) declines every step the same way.
-            plain.pipeline_declined = true;
+            // (a table the backend cannot gather from a device index)
+            // declines every step the same way. A step whose forward was
+            // still unguided only declines itself.
+            if (plain.pipeline_unguided) {
+                plain.pipeline_unguided = false;
+            } else {
+                debugGenerationStage("plain kv pipeline declined for the sequence", .{});
+                plain.pipeline_declined = true;
+            }
         }
         // An unpipelined step waits for its frame; one in flight finishes first.
         plain.drain(&self.cb);
@@ -6422,10 +6432,12 @@ pub const NativeGenerationPipeline = struct {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             plan.beginStep(plan_mod.key("gpt-plain-token-step", &.{}), length - 1, length);
+            const guided_before = plan.stats.guided_forwards;
             const failure: anyerror = blk: {
                 const step_input: gpt_arch.StepInput = .{ .tensor = plan.adoptAs(source, 1) catch |err| break :blk err };
                 defer forward.free(step_input.tensor);
                 const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx) catch |err| break :blk err) orelse {
+                    debugGenerationStage("plain kv pipeline declined: no device token at length={d}", .{length});
                     plan.abandon();
                     _ = plan.takeTokenStaged();
                     return null;
@@ -6445,6 +6457,8 @@ pub const NativeGenerationPipeline = struct {
                 if (!plan.takeTokenStaged()) {
                     // The token's frame did not carry the copy (the step ran
                     // unframed); this step cannot be pipelined.
+                    plain.pipeline_unguided = plan.stats.guided_forwards == guided_before;
+                    debugGenerationStage("plain kv pipeline declined: token not staged at length={d} unguided={}", .{ length, plain.pipeline_unguided });
                     plan.waitSubmitted() catch {};
                     self.cb.free(token);
                     return null;
@@ -6456,6 +6470,7 @@ pub const NativeGenerationPipeline = struct {
             _ = plan.takeTokenStaged();
             if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
             if (failure == error.PlanDiverged and attempt == 0) continue;
+            debugGenerationStage("plain kv pipelined step failed at length={d}: {s}", .{ length, @errorName(failure) });
             return failure;
         }
     }

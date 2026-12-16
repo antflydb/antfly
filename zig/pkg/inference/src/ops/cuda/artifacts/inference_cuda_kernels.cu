@@ -10369,6 +10369,7 @@ extern "C" __global__ void antfly_quantize_gated_f32_q8_1_rows(
 
 
 
+// tile-codegen:begin quant_cuda.q4_q8.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template <unsigned int COLS, unsigned int WARPS, bool Checked = true, bool FullTile = false>
 __device__ __forceinline__ void antfly_store_q4_0_cols_warp_sum_warps(
     float* dst,
@@ -10400,6 +10401,7 @@ __device__ __forceinline__ void antfly_store_q4_0_cols_warp_sum_warps(
         }
     }
 }
+// tile-codegen:end quant_cuda.q4_q8.0 family
 
 // tile-codegen:begin projection.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
@@ -10597,6 +10599,7 @@ extern "C" __global__ void antfly_linear_q4_0_f32_tile4_w4(ANTFLY_CUDA_QUANT_LIN
 // tile-codegen:end quant_cuda.q4_0_tile.0 family
 
 // Packed-input MMV traversal; callers retain their exact shared arrays and epilogues.
+// tile-codegen:begin quant_cuda.q4_q8.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template<unsigned int Cols>
 __device__ __forceinline__ void antfly_q4_0_q8_1_cols_partial(
     float (&acc)[Cols], const unsigned char* q8_input, const unsigned char* weight,
@@ -10630,6 +10633,7 @@ __device__ __forceinline__ void antfly_q4_0_q8_1_cols_partial(
         }
     }
 }
+// tile-codegen:end quant_cuda.q4_q8.1 family
 
 // tile-codegen:begin quant_cuda.q4_0_tile.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
@@ -12199,6 +12203,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_nobias_f32_tile4_w4(ANTFLY_CU
 }
 // tile-codegen:end projection.direct.9 family
 
+// tile-codegen:begin quant_cuda.q4_q8.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template<unsigned int Warps>
 __device__ __forceinline__ void antfly_q4_0_pair_q8_1_tile4_impl(
     float* dst_a,
@@ -12256,6 +12261,7 @@ __device__ __forceinline__ void antfly_q4_0_pair_q8_1_tile4_impl(
     }
     antfly_store_q4_0_cols_warp_sum_warps<4u, Warps>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
+// tile-codegen:end quant_cuda.q4_q8.2 family
 
 // tile-codegen:begin quant_cuda.q4_0_projections.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_pair_nobias_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {

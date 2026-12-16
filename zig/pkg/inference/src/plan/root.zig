@@ -290,12 +290,15 @@ pub fn stats_requested() bool {
 
 pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
-    std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
+    std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
     if (plan.declined_error) |err| {
         std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
     }
     if (plan.relaunch_blocked) |op| {
         std.log.info("plan: last segment kept from relaunch by {s} ({d} with changing host data)", .{ @tagName(op), stats.unstable_frames });
+    }
+    for (plan.eager_by_op, 0..) |calls, at| {
+        if (calls != 0) std.log.info("plan: segment break {s} x{d}", .{ @tagName(@as(compute.Op, @fromBackingInt(@intCast(at)))), calls });
     }
 }
 

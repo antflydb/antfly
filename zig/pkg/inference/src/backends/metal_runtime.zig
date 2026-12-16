@@ -38,7 +38,7 @@ const turboquant = @import("../runtime/kv/turboquant.zig");
 const io_compat = @import("../io/compat.zig");
 const kernel_jit_profile_output = @import("../kernel_jit_profile_output.zig");
 const workload_profile_policy = @import("../workload_profile_policy.zig");
-const a4b_feature_flags = @import("../util/a4b_feature_flags.zig");
+const resident_experts = @import("../util/resident_experts.zig");
 
 // Qualification evidence is valid only for the exact generated candidate,
 // handwritten baseline, and backend-specific qualification implementation.
@@ -2629,47 +2629,7 @@ pub fn decoderRuntimeQuantEmbeddingLookupDeviceToken(
     const layout = packedQuantBlockLayout(kind) orelse return null;
     if (dim == 0 or dim % layout.values_per_block != 0) return null;
     const rows = quantizedEmbeddingRows(storage, dim) orelse return null;
-    _ = rows;
-
-    const source_bytes = storage.raw_bytes;
-    const mapped_forced = quantMappedWeightsForced();
-    const mapped_span = if (!quantMappedWeightsDisabled()) mappedQuantRawSpan(storage, source_bytes, @alignOf(u16)) else null;
-    var prepared = false;
-    if (mapped_span) |span| {
-        incrementRuntimeQuantMappedAttempts(self);
-        const mapped_started_at = monotonicNowNs();
-        const mapped_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table_no_copy_region(
-            runtime,
-            @backingInt(format),
-            span.base_ptr,
-            span.base_len,
-            span.weight_offset,
-            span.weight_len,
-            quantizedEmbeddingRows(storage, dim) orelse return null,
-            dim,
-        );
-        addRuntimeQuantMappedPrepareNanos(self, monotonicNowNs() - mapped_started_at);
-        if (mapped_rc == 0) {
-            prepared = true;
-        } else {
-            incrementRuntimeQuantMappedFallbacks(self);
-        }
-    } else if (mapped_forced) {
-        incrementRuntimeQuantMappedFailures(self);
-        return null;
-    }
-    if (!prepared) {
-        if (mapped_forced) return null;
-        const prep_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table(
-            runtime,
-            @backingInt(format),
-            source_bytes.ptr,
-            source_bytes.len,
-            quantizedEmbeddingRows(storage, dim) orelse return null,
-            dim,
-        );
-        if (prep_rc != 0) return null;
-    }
+    if (!prepareQuantEmbeddingTable(self, runtime, storage, format, rows, dim, false)) return null;
 
     const shape = [_]i32{ 1, @intCast(dim) };
     var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
@@ -2677,6 +2637,44 @@ pub fn decoderRuntimeQuantEmbeddingLookupDeviceToken(
     const lookup_rc = antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device_token(
         runtime,
         @backingInt(format),
+        dim,
+        scale,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, lookup_rc);
+}
+
+/// Rows of a quantized embedding table at ids held in the device tensor
+/// `ids` (non-negative i32), such as a token the previous step chose
+/// on the device. The caller bounds the ids below the table's rows.
+pub fn decoderRuntimeQuantEmbeddingLookupIds(
+    self: anytype,
+    storage: *const QuantizedStorage,
+    ids: MetalTensor,
+    total: usize,
+    dim: usize,
+    scale: f32,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (!ids.isDevice() or ids.elemCount() != total) return null;
+    const kind = quantizedRuntimeLinearKind(storage);
+    const format = metalQuantFormatForKind(kind);
+    if (format == .unsupported) return null;
+    const layout = packedQuantBlockLayout(kind) orelse return null;
+    if (total == 0 or dim == 0 or dim % layout.values_per_block != 0) return null;
+    const rows = quantizedEmbeddingRows(storage, dim) orelse return null;
+    if (!prepareQuantEmbeddingTable(self, runtime, storage, format, rows, dim, false)) return null;
+    const shape = [_]i32{ @intCast(total), @intCast(dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, total * dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const lookup_rc = antfly_metal_decode_runtime_quant_embedding_lookup_prepared_ids(
+        runtime,
+        @backingInt(format),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        total,
         dim,
         scale,
         output.deviceHandle(),
@@ -2761,6 +2759,36 @@ fn decoderRuntimeQuantEmbeddingLookupImpl(
         null;
     defer if (output) |*owned| owned.deinit();
 
+    if (!prepareQuantEmbeddingTable(self, runtime, storage, format, rows, dim, disable_mapping)) return null;
+
+    if (output == null) output = try MetalTensor.deviceAllocate(runtime, total * dim * @sizeOf(f32), .private, &shape);
+    const lookup_rc = antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device(
+        runtime,
+        @backingInt(format),
+        ids_u32.ptr,
+        total,
+        dim,
+        scale,
+        output.?.deviceHandle(),
+        output.?.deviceByteOffset(),
+    );
+    if (lookup_rc != 0) return null;
+    const result = output.?;
+    output = null;
+    return result;
+}
+
+/// Make `storage` the runtime's prepared quantized embedding table: mapped
+/// in place where the weights allow it, else copied.
+fn prepareQuantEmbeddingTable(
+    self: anytype,
+    runtime: *RawMetalDecodeRuntime,
+    storage: *const QuantizedStorage,
+    format: MetalQuantFormat,
+    rows: usize,
+    dim: usize,
+    disable_mapping: bool,
+) bool {
     const source_bytes = storage.raw_bytes;
     const mapped_forced = !disable_mapping and quantMappedWeightsForced();
     const mapped_span = if (!disable_mapping and !quantMappedWeightsDisabled()) mappedQuantRawSpan(storage, source_bytes, @alignOf(u16)) else null;
@@ -2786,10 +2814,10 @@ fn decoderRuntimeQuantEmbeddingLookupImpl(
         }
     } else if (mapped_forced) {
         incrementRuntimeQuantMappedFailures(self);
-        return null;
+        return false;
     }
     if (!prepared) {
-        if (mapped_forced) return null;
+        if (mapped_forced) return false;
         const prep_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table(
             runtime,
             @backingInt(format),
@@ -2798,24 +2826,9 @@ fn decoderRuntimeQuantEmbeddingLookupImpl(
             rows,
             dim,
         );
-        if (prep_rc != 0) return null;
+        if (prep_rc != 0) return false;
     }
-
-    if (output == null) output = try MetalTensor.deviceAllocate(runtime, total * dim * @sizeOf(f32), .private, &shape);
-    const lookup_rc = antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device(
-        runtime,
-        @backingInt(format),
-        ids_u32.ptr,
-        total,
-        dim,
-        scale,
-        output.?.deviceHandle(),
-        output.?.deviceByteOffset(),
-    );
-    if (lookup_rc != 0) return null;
-    const result = output.?;
-    output = null;
-    return result;
+    return true;
 }
 
 fn quantizedEmbeddingRows(storage: *const QuantizedStorage, dim: usize) ?usize {
@@ -15512,7 +15525,7 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 
 pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
-pub extern fn antfly_metal_decode_runtime_set_a4b_high_memory(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
+pub extern fn antfly_metal_decode_runtime_set_resident_experts(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
 /// Apple MPS picks its internal contraction per GPU. Callers that reproduce
 /// MPS arithmetic exactly use this; schedule selection must not.
 pub fn isM4Max() bool {
@@ -21432,6 +21445,7 @@ pub extern fn antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_decode_runtime_quant_embedding_lookup_prepared_ids(runtime: ?*RawMetalDecodeRuntime, format: u32, ids_handle: ?*anyopaque, ids_offset: usize, total: usize, dim: usize, scale: f32, output_handle: ?*anyopaque, output_offset: usize) c_int;
 pub extern fn antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device_token(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
@@ -27089,7 +27103,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     in_dim: usize,
     out_dim: usize,
     reuse_published_mapping: bool,
-    a4b_resident: bool,
+    experts_resident: bool,
 ) !?PackedMoeLinearDescriptor {
     if (preparedBindingRetired(self, .linear, slot)) return null;
     const runtime = self.raw_decode_runtime orelse return null;
@@ -27132,8 +27146,8 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     // The resident A4B qualification lane can publish the complete GGUF mmap
     // as one Metal allocation. Every packed expert slot then binds an offset
     // into that allocation, preserving the mmap as the only source of truth.
-    const model_buffer_requested = a4b_feature_flags.highMemoryFeatureEnabledFor(
-        a4b_resident,
+    const model_buffer_requested = resident_experts.featureFor(
+        experts_resident,
         "ANTFLY_METAL_ENABLE_A4B_MODEL_BUFFER",
         "ANTFLY_METAL_DISABLE_A4B_MODEL_BUFFER",
     );

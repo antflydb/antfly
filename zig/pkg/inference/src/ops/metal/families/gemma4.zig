@@ -320,7 +320,7 @@ pub fn prepareA4bMoeLayer(
 ) !bool {
     if (cb.kind() != .metal) return false;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!metal_compute_mod.a4bHighMemoryFeatureFor(
+    if (!metal_compute_mod.residentExpertsFeatureEnabled(
         self,
         "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
         "ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE",
@@ -1338,6 +1338,7 @@ fn a4bFusedHeadsAttention(
     self: *MetalCompute,
     request: *const ops.DecoderRuntimeDecodeRequest,
     layer: *const ops.DecoderRuntimeLayerSpec,
+    layer_index: usize,
     q: MetalTensor,
     k: MetalTensor,
     v: MetalTensor,
@@ -1389,12 +1390,16 @@ fn a4bFusedHeadsAttention(
             return .{ .handle = t.deviceHandle().?, .byte_offset = t.deviceByteOffset(), .byte_len = t.deviceByteLen() };
         }
     };
+    const kv_position = attention.total_sequence_len - 1;
+    // One fused dispatch: Q/K/V head norms with RoPE and the paged KV write.
+    self.beginA4bRooflineOp(request, .q_head_norm_rope, layer_index, kv_position, &.{ 1, @intCast(request.num_attention_heads + 2 * layer.kv_heads), @intCast(layer.head_dim) }, rooflineF32Bytes((request.num_attention_heads + 2 * layer.kv_heads) * layer.head_dim, 2));
     const pages = (try owner.tryWritePrefillHeads(storage, write, ref.of(k), ref.of(v), &transforms)) orelse {
         self.retireTemporaryWorkspaceValue(&query);
         return fusedCacheDecline("store-write");
     };
     defer pages.deinit();
     defer self.retireTemporaryWorkspaceValue(&query);
+    self.beginA4bRooflineOp(request, .paged_attention, layer_index, kv_position, &.{ 1, @intCast(request.num_attention_heads), @intCast(attention.kv_sequence_len), @intCast(layer.head_dim) }, rooflineMul(&.{ attention.kv_sequence_len, layer.kv_heads, layer.head_dim, 2, @sizeOf(f16) }));
     const output = (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self.provider_impl, .{
         .q = query,
         .slot = pages.slot,
@@ -1437,7 +1442,7 @@ pub fn runActiveA4bMoeLayerDeviceMt(
     const kv_position = attention.total_sequence_len - 1;
     if (raw_heads) |heads| {
         try residual.retainForActiveFrame();
-        if (try a4bFusedHeadsAttention(self, request, layer, q, k orelse return null, v orelse return null, attention, heads)) |fused_out| {
+        if (try a4bFusedHeadsAttention(self, request, layer, layer_index, q, k orelse return null, v orelse return null, attention, heads)) |fused_out| {
             var attn_out = fused_out;
             defer self.retireTemporaryWorkspaceValue(&attn_out);
             const output = (try self.finishA4bMoeLayerFromAttentionOutputMt(request, layer, layer_index, kv_position, attn_out, residual, ple, output_scale_value)) orelse return null;

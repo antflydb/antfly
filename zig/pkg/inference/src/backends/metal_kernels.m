@@ -2511,8 +2511,8 @@ typedef struct antfly_metal_decode_runtime {
     // frames): single rows reduce across a SIMD group instead of one lane.
     bool parallel_row_kernels;
     bool parallel_row_kernels_forced;
-    // The model on this runtime was loaded with every A4B expert resident.
-    bool a4b_high_memory;
+    // The model on this runtime has every routed expert resident.
+    bool resident_experts;
     // Route-slot buffers saved while caller tensors stand in for them
     // (antfly_metal_decode_runtime_bind_moe_routes).
     id<MTLBuffer> moe_routes_saved_buffers[2];
@@ -4632,39 +4632,39 @@ static bool antfly_metal_a4b_expert_run_matmul_enabled(void) {
 }
 
 // The high-memory A4B bundle belongs to the runtime whose model was loaded
-// with every expert resident (antfly_metal_decode_runtime_set_a4b_high_memory),
+// with every expert resident (antfly_metal_decode_runtime_set_resident_experts),
 // so other models in the process keep their own kernels. The raw-prompt
 // qualification lane (thread-local request) and the environment also enable
 // it; ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH rolls it back.
-static bool antfly_metal_a4b_high_memory_for(const antfly_metal_decode_runtime *runtime) {
+static bool antfly_metal_resident_experts_for(const antfly_metal_decode_runtime *runtime) {
     static int enabled = -1, disabled = -1;
     if (enabled < 0) {
         enabled = antfly_metal_env_flag_truthy(getenv("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"));
         disabled = antfly_metal_env_flag_truthy(getenv("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"));
     }
-    return (antfly_metal_resident_decode_request || (runtime != NULL && runtime->a4b_high_memory) || enabled) && !disabled;
+    return (antfly_metal_resident_decode_request || (runtime != NULL && runtime->resident_experts) || enabled) && !disabled;
 }
 
 // One bundle feature for `runtime`; each call site caches its own switches.
-#define ANTFLY_METAL_A4B_FEATURE(runtime, enable_name, disable_name) ({ \
+#define ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, enable_name, disable_name) ({ \
     static int antfly_a4b_enable_ = -1, antfly_a4b_disable_ = -1; \
     if (antfly_a4b_enable_ < 0) { \
         antfly_a4b_enable_ = antfly_metal_env_flag_truthy(getenv(enable_name)); \
         antfly_a4b_disable_ = antfly_metal_env_flag_truthy(getenv(disable_name)); \
     } \
-    ((antfly_metal_a4b_high_memory_for(runtime) || antfly_a4b_enable_) && !antfly_a4b_disable_); })
+    ((antfly_metal_resident_experts_for(runtime) || antfly_a4b_enable_) && !antfly_a4b_disable_); })
 
 static void antfly_metal_refresh_concurrent_planned_dispatch_policy(antfly_metal_decode_runtime *runtime);
 
 // The runtime-wide defaults the A4B bundle changes. Runs at creation and
 // again when the runtime's model turns out to be resident A4B; it only fills
 // choices the environment left open.
-static void antfly_metal_apply_a4b_runtime_policy(antfly_metal_decode_runtime *runtime) {
+static void antfly_metal_apply_resident_experts_policy(antfly_metal_decode_runtime *runtime) {
     // The high-memory schedule is a default for otherwise unconfigured
     // workloads. An explicit global override still takes precedence in
     // the selector, including when several workloads share a descriptor.
     if (runtime->q4_0_mmv_variant_override == ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO &&
-        antfly_metal_a4b_high_memory_for(runtime)) {
+        antfly_metal_resident_experts_for(runtime)) {
         for (unsigned workload = 0; workload < ANTFLY_METAL_Q4_0_MMV_WORKLOAD_COUNT; ++workload) {
             if (runtime->q4_0_mmv_workload_variant_overrides[workload] == ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO) {
                 runtime->q4_0_mmv_workload_variant_overrides[workload] = ANTFLY_METAL_Q4_0_MMV_VARIANT_NR4_NSG4;
@@ -4680,29 +4680,29 @@ static void antfly_metal_apply_a4b_runtime_policy(antfly_metal_decode_runtime *r
     runtime->q4_0_pair_activation_fusion_enabled =
         (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION")) ||
          runtime->apple_simdgroup_device ||
-         ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_FUSION",
+         ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_FUSION",
              "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_FUSION")) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION")) &&
         !antfly_metal_env_flag_truthy(getenv("ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_FUSION"));
     if (runtime->q4_0_pair_activation_mmv_variant_override ==
             ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT_AUTO &&
-        ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_NR4_NSG2",
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_NR4_NSG2",
             "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_NR4_NSG2"))
     {
         runtime->q4_0_pair_activation_mmv_variant_override =
             ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT_NR4_NSG2;
     }
     runtime->a4b_concurrent_hazard_requested =
-        ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_CONCURRENT_HAZARD",
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_CONCURRENT_HAZARD",
             "ANTFLY_METAL_DISABLE_A4B_CONCURRENT_HAZARD");
     antfly_metal_refresh_concurrent_planned_dispatch_policy(runtime);
 }
 
 // Called by the owner of a runtime whose model holds every A4B expert.
-void antfly_metal_decode_runtime_set_a4b_high_memory(antfly_metal_decode_runtime *runtime, bool enabled) {
-    if (runtime == NULL || runtime->a4b_high_memory == enabled) return;
-    runtime->a4b_high_memory = enabled;
-    antfly_metal_apply_a4b_runtime_policy(runtime);
+void antfly_metal_decode_runtime_set_resident_experts(antfly_metal_decode_runtime *runtime, bool enabled) {
+    if (runtime == NULL || runtime->resident_experts == enabled) return;
+    runtime->resident_experts = enabled;
+    antfly_metal_apply_resident_experts_policy(runtime);
 }
 
 static const char *antfly_metal_q4_0_mmv_variant_name(antfly_metal_q4_0_mmv_variant variant) {
@@ -25622,7 +25622,7 @@ static bool antfly_metal_pipelined_decode_frame_enabled(antfly_metal_decode_runt
             getenv("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"))) return false;
     return antfly_metal_env_flag_truthy(
                getenv("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME")) ||
-        antfly_metal_a4b_high_memory_for(runtime) ||
+        antfly_metal_resident_experts_for(runtime) ||
         antfly_metal_pipelined_decode_frame_device_default() != 0 ||
         (runtime != NULL && runtime->lightonocr3_projections_enabled);
 }
@@ -25640,7 +25640,7 @@ static bool antfly_metal_a4b_decode_gqa_split_enabled(const antfly_metal_decode_
             getenv("ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT"))) return false;
     return antfly_metal_env_flag_truthy(
                getenv("ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT")) ||
-        antfly_metal_a4b_high_memory_for(runtime) ||
+        antfly_metal_resident_experts_for(runtime) ||
         antfly_metal_pipelined_decode_frame_device_default() != 0;
 }
 
@@ -26609,7 +26609,7 @@ static id<MTLComputeCommandEncoder> antfly_metal_scoped_compute_encoder_for(
     {
         if (runtime->active_planned_compute_encoder == nil &&
             runtime->planned_compute_barrier_suppression_depth != 0 &&
-            ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
+            ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
                 "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE"))
         {
             size_t region = runtime->active_compute_region;
@@ -33241,7 +33241,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
             } else if (descriptor->rows == 1 && !use_f16_input &&
                 descriptor->in_dim == 2816u && descriptor->out_dim == 262144u &&
                 descriptor->values_per_block == 256u &&
-                ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NBODD",
+                ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NBODD",
                     "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NBODD")) {
                 const bool use_nr8_nsg1 =
                     antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR8_NSG1")) &&
@@ -33250,7 +33250,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
                     antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR6_NSG1")) &&
                     !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR6_NSG1"));
                 const bool use_nr4_nsg1 = !use_nr8_nsg1 && !use_nr6_nsg1 &&
-                    ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG1",
+                    ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG1",
                         "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1");
                 const bool use_nr4_nsg2 = !use_nr8_nsg1 && !use_nr6_nsg1 && !use_nr4_nsg1 &&
                     antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG2")) &&
@@ -39333,7 +39333,7 @@ static bool antfly_metal_rms_norm_rows_reduce_preferred(
         small_rows_enabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE")) &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE"));
     }
-    if (ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
+    if (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
             "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM")) {
         return rows >= 1u && rows <= 32u && hidden_size >= 128u;
     }
@@ -39369,7 +39369,7 @@ static bool antfly_metal_a4b_simd4_rms_norm_rows_preferred(
         (hidden_size == 1024u || hidden_size == 128u) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS")) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARALLEL_NORM"))) return true;
-    const int enabled = ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
+    const int enabled = ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
         "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM") ? 1 : 0;
     // The qualified long-prompt profile can exercise the same SIMD reduction
     // on wide prefill rows. Keep the changed FP32 summation order opt-in.
@@ -40469,7 +40469,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->concurrent_planned_dispatch_environment_enabled;
         runtime->concurrent_planned_dispatch_force_disabled =
             antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH"));
-        antfly_metal_apply_a4b_runtime_policy(runtime);
+        antfly_metal_apply_resident_experts_policy(runtime);
         runtime->optional_dummy_buffer = antfly_observe_metal_buffer([device newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
         if (runtime->optional_dummy_buffer == nil) {
             antfly_metal_decode_runtime_destroy(runtime);
@@ -40828,14 +40828,14 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
                 !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) ||
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED")) && runtime->rms_norm_generated_pipeline == nil) ||
-            (ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
+            (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
                 "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM") &&
                 (runtime->rms_norm_rows_simd4_reduce_pipeline == nil ||
                  runtime->rms_norm_add_scale_simd4_pipeline == nil)) ||
-            (ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
+            (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
                 "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS") &&
                 runtime->rms_norm_rows_triple_simd4_reduce_pipeline == nil) ||
-            (ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
+            (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
                 "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION") &&
                 runtime->parallel_ffn_post_residual_simd4_pipeline == nil) ||
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_Q4_0_MM_SG_ALIGNED")) &&
@@ -40879,14 +40879,14 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
                 !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) fprintf(stderr, " e2b_flash_prefill_hd256");
             if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED")) && runtime->rms_norm_generated_pipeline == nil) fprintf(stderr, " generated_rms_norm");
-            if (ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
+            if (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
                     "ANTFLY_METAL_DISABLE_A4B_PARALLEL_RMS_NORM") &&
                 (runtime->rms_norm_rows_simd4_reduce_pipeline == nil ||
                  runtime->rms_norm_add_scale_simd4_pipeline == nil)) fprintf(stderr, " a4b_parallel_rms_norm");
-            if (ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
+            if (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
                     "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS") &&
                 runtime->rms_norm_rows_triple_simd4_reduce_pipeline == nil) fprintf(stderr, " a4b_parallel_ffn_norms");
-            if (ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
+            if (ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
                     "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION") &&
                 runtime->parallel_ffn_post_residual_simd4_pipeline == nil) fprintf(stderr, " a4b_parallel_ffn_post_fusion");
             if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_Q4_0_MM_SG_ALIGNED")) &&
@@ -43135,6 +43135,76 @@ int antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device(
         }
         antfly_metal_set_compute_pipeline(encoder, (pipeline));
         antfly_metal_bind_three_buffers(encoder, runtime->generic_embedding_table_buffer, runtime->generic_embedding_buffer_offset, ids_slice.buffer, ids_slice.offset, output_buffer, output_offset, &params, sizeof(params));
+        const size_t total_values = total * dim;
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(total_values, 1, 1), MTLSizeMake(antfly_metal_thread_width(pipeline, total_values), 1, 1));
+        if (!planned_encoder) [encoder endEncoding];
+        if (frame_owned) {
+            antfly_metal_commit(command_buffer);
+            antfly_metal_wait(command_buffer);
+            return command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -11;
+        }
+        return 0;
+    }
+}
+
+// The prepared quantized table's rows at `total` ids held in a device buffer
+// (a token a previous step chose on the device), so the step that consumes
+// it never reads the id back to the host. Ids must be below the table's rows.
+int antfly_metal_decode_runtime_quant_embedding_lookup_prepared_ids(
+    antfly_metal_decode_runtime *runtime,
+    uint32_t format,
+    void *ids_handle,
+    size_t ids_offset,
+    size_t total,
+    size_t dim,
+    float scale,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || ids_handle == NULL || output_handle == NULL) return -1;
+    id<MTLComputePipelineState> pipeline = antfly_metal_decode_runtime_quant_get_rows_pipeline(runtime, format);
+    if (pipeline == nil) return -2;
+    if (runtime->generic_embedding_table_buffer == nil) return -3;
+    size_t values_per_block = 0;
+    size_t bytes_per_block = 0;
+    if (!antfly_metal_quant_format_block_layout(format, &values_per_block, &bytes_per_block)) return -4;
+    if (total == 0 || dim == 0 || values_per_block == 0 || dim % values_per_block != 0 || dim != runtime->generic_embedding_dim) return -5;
+    if (runtime->generic_embedding_rows == 0) return -6;
+    @autoreleasepool {
+        id<MTLBuffer> ids_buffer = (__bridge id<MTLBuffer>)ids_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        const size_t ids_bytes = total * sizeof(uint32_t);
+        const size_t output_bytes = total * dim * sizeof(float);
+        if (ids_offset > ids_buffer.length || ids_bytes > ids_buffer.length - ids_offset) return -7;
+        if (output_offset > output_buffer.length || output_bytes > output_buffer.length - output_offset) return -7;
+        antfly_metal_quant_rows_params params = {
+            .total = (uint32_t)total,
+            .dim = (uint32_t)dim,
+            .source_rows = (uint32_t)runtime->generic_embedding_rows,
+            .row_offset = 0,
+            .scale = scale,
+        };
+        const bool frame_owned = (runtime->active_frame_cb == nil);
+        id<MTLCommandBuffer> command_buffer = frame_owned
+            ? antfly_metal_new_command_buffer(runtime->queue, __func__)
+            : runtime->active_frame_cb;
+        if (command_buffer == nil) return -9;
+        id<MTLComputeCommandEncoder> encoder = frame_owned ? nil : runtime->active_planned_compute_encoder;
+        const BOOL planned_encoder = (encoder != nil);
+        if (!planned_encoder) {
+            encoder = antfly_metal_tracked_compute_command_encoder_for(command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_EMBEDDING);
+            if (encoder == nil) return -10;
+        }
+        antfly_metal_planned_encoder_range accesses[3];
+        if (antfly_metal_planned_range_make(runtime->generic_embedding_table_buffer, runtime->generic_embedding_buffer_offset, runtime->generic_embedding_table_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -10) != 0 ||
+            antfly_metal_planned_range_make(ids_buffer, ids_offset, ids_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -10) != 0 ||
+            antfly_metal_planned_range_make(output_buffer, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -10) != 0 ||
+            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -10) != 0)
+        {
+            return -10;
+        }
+        antfly_metal_set_compute_pipeline(encoder, (pipeline));
+        antfly_metal_bind_three_buffers(encoder, runtime->generic_embedding_table_buffer, runtime->generic_embedding_buffer_offset, ids_buffer, ids_offset, output_buffer, output_offset, &params, sizeof(params));
         const size_t total_values = total * dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total_values, 1, 1), MTLSizeMake(antfly_metal_thread_width(pipeline, total_values), 1, 1));
         if (!planned_encoder) [encoder endEncoding];
@@ -47348,7 +47418,7 @@ static int antfly_metal_encode_argmax_reduce_on_encoder(
 ) {
     if (runtime == NULL || encoder == nil || partial_values == nil || partial_ids == nil || output == nil) return failure_code;
     const bool use_a4b_tg = partial_count == 256u &&
-        ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_ARGMAX_TG",
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_ARGMAX_TG",
             "ANTFLY_METAL_DISABLE_A4B_ARGMAX_TG");
     id<MTLComputePipelineState> pipeline = use_a4b_tg
         ? runtime->argmax_logits_reduce_tg_pipeline
@@ -53677,7 +53747,7 @@ static bool antfly_metal_batch_resident_experts(
     const bool a4b_projection = (in_dim == 2816u && out_dim == 704u) ||
         (in_dim == 704u && out_dim == 2816u);
     return runtime->mapped_model_buffer != nil && a4b_projection && routes >= 128u && routes <= 256u &&
-        ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_BATCH_RESIDENT_EXPERTS", "ANTFLY_METAL_DISABLE_A4B_BATCH_RESIDENT_EXPERTS");
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_BATCH_RESIDENT_EXPERTS", "ANTFLY_METAL_DISABLE_A4B_BATCH_RESIDENT_EXPERTS");
 }
 
 typedef struct {
@@ -62285,7 +62355,7 @@ int antfly_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         num_experts == 128u && top_k == 8u && gate_source_out_dim == 1408u &&
         up_source_out_dim == 1408u && down_source_out_dim == 2816u &&
         gate_row_offset == 0u && up_row_offset == 704u && down_row_offset == 0u &&
-        ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_SPECIALIZED_ID",
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_SPECIALIZED_ID",
             "ANTFLY_METAL_DISABLE_A4B_SPECIALIZED_ID");
     if (use_a4b_specialized_id &&
         (runtime->q4_0_id_a4b_gate_up_pipeline == nil || runtime->q4_0_id_a4b_down_pipeline == nil)) return -17;
@@ -62910,10 +62980,10 @@ static int antfly_metal_decode_runtime_select_moe_routes_device_impl(
         (grouped_route_override == NULL || antfly_metal_env_flag_enabled(grouped_route_override));
     const bool use_a4b_route_select_tg =
         (rows == 1u || grouped_prefill_routes) && num_experts == 128u && top_k == 8u &&
-        ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_TG",
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_TG",
             "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_TG");
     const bool use_a4b_route_select_register = use_a4b_route_select_tg &&
-        ANTFLY_METAL_A4B_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER",
+        ANTFLY_METAL_RESIDENT_EXPERTS_FEATURE(runtime, "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER",
             "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER");
     const bool use_a4b_route_select_register_v2 = use_a4b_route_select_register &&
         antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER_V2")) &&
@@ -82281,7 +82351,7 @@ static int antfly_metal_dispatch_quant_matmul_none(antfly_metal_provider *provid
             runtime.q4_0_mmv_portfolio_disabled = source_runtime->q4_0_mmv_portfolio_disabled;
             runtime.q4_0_small_reduce_disabled = source_runtime->q4_0_small_reduce_disabled;
             runtime.defaulted_row_gemv_disabled = source_runtime->defaulted_row_gemv_disabled;
-            runtime.a4b_high_memory = source_runtime->a4b_high_memory;
+            runtime.resident_experts = source_runtime->resident_experts;
             runtime.q4_0_mmv_trace_enabled = source_runtime->q4_0_mmv_trace_enabled;
             runtime.q4_0_mmv_trace_emitted = source_runtime->q4_0_mmv_trace_emitted;
             runtime.q4_0_mmv_trace_workload_mask = source_runtime->q4_0_mmv_trace_workload_mask;

@@ -763,9 +763,10 @@ second is guided. Six test forwards over two keys run in 13 segments.
 resident envelope on machines with at least 32 GiB (16 GiB budget, every
 expert mapped, the streamed envelope's 512 MB KV reservation; requests admit
 their own KV on top, so a larger reservation refused ~3k-token prompts).
-The model's own runtime is marked resident when its provider is created
-(`antfly_metal_decode_runtime_set_a4b_high_memory`), and the high-memory
-kernel bundle follows that mark rather than a process flag. A server that
+The model's own runtime is marked as having its routed experts resident when
+its provider is created (`antfly_metal_decode_runtime_set_resident_experts`,
+`gpt.Config.resident_experts`), and the kernel properties that pay only with
+resident experts follow that mark rather than a process flag. A server that
 loads E2B and A4B together gives E2B the same hash and speed before and
 after A4B arrives. On an M4 Max:
 

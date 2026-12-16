@@ -731,7 +731,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         prompt_tokens,
         @intCast(@max(opts.max_tokens, 1)),
     );
-    const a4b_flags = @import("util/a4b_feature_flags.zig");
+    const a4b_flags = @import("util/resident_experts.zig");
     const previous_resident_request = a4b_flags.resident_decode_request;
     const resident_decode = if (comptime build_options.enable_metal)
         backend_kind == .metal and kv_dtype == .f16 and opts.mode == .eager and
@@ -1037,6 +1037,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 
     var kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
     if (explicit_partition_backend == .pjrt or (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model)) kv_pool_config.store_cpu_bytes = false;
+    // As the server's resident Metal pools: the device KV is the only copy.
+    // A host mirror would read rows a planned frame has not run yet, and
+    // a pipelined step writes one row past the host's block table.
+    if (backend_kind == .metal and @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, kv_dtype)) kv_pool_config.store_cpu_bytes = false;
     kv_pool_config.demand_paged_host_blocks = backend_kind == .cuda;
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
@@ -6721,7 +6725,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
         opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
             admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
             gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
-            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabledFor(gpt_config.a4b_resident) and metal_runtime.appleSimdgroupDeviceDefault() and
+            @import("util/resident_experts.zig").fastPathFor(gpt_config.resident_experts) and metal_runtime.appleSimdgroupDeviceDefault() and
             graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
     else
         false;
@@ -6805,7 +6809,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Larger requests can grow their backing incrementally. The automatic
     // reservation is bounded by the largest qualified F16 resident request.
     const requested_capacity = std.math.add(usize, prompt_ids.len, configured_max_tokens) catch 0;
-    const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/a4b_feature_flags.zig").resident_decode_request and
+    const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/resident_experts.zig").resident_decode_request and
         !allow_swa_ring and prompt_ids.len > prefill_chunk_size and
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", requested_capacity <= 3750 + 512))
         requested_capacity

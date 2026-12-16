@@ -16,7 +16,7 @@
 const build_options = @import("build_options");
 const std = @import("std");
 const platform = @import("antfly_platform");
-const a4b_feature_flags = @import("../util/a4b_feature_flags.zig");
+const resident_experts = @import("../util/resident_experts.zig");
 const backends = @import("../backends/backends.zig");
 const decoder_bitnet_runtime = @import("../backends/decoder_bitnet_runtime.zig");
 const decoder_gated_runtime = @import("../backends/decoder_gated_runtime.zig");
@@ -2232,13 +2232,13 @@ fn envFlag(name: [:0]const u8) bool {
 fn pipelinedDecodeFrameEnabledForFlags(
     enable_requested: bool,
     disable_requested: bool,
-    a4b_high_memory_requested: bool,
+    resident_experts_requested: bool,
     qualified_a4b: bool,
     prepared_a4b: bool,
 ) bool {
     if (disable_requested) return false;
     if (!qualified_a4b) return enable_requested;
-    return prepared_a4b and (enable_requested or a4b_high_memory_requested);
+    return prepared_a4b and (enable_requested or resident_experts_requested);
 }
 
 fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
@@ -2247,7 +2247,7 @@ fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
     return pipelinedDecodeFrameEnabledForFlags(
         platform.env.getenvBool("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
         platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
-        a4b_feature_flags.highMemoryFastPathEnabledFor(gpt_config.a4b_resident),
+        resident_experts.fastPathFor(gpt_config.resident_experts),
         qualified_a4b,
         qualified_a4b and gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
     );
@@ -2611,7 +2611,7 @@ fn runtimePrefill(
     const reserve_prompt_backing = request.kv_backing_capacity_hint > request.seq_len and
         request.seq_len == request.query_seq_len and !request.allow_swa_ring and
         request.attention_mode == .paged_prefill and request.prepared_rows == null and
-        request.kv_only and !request.force_host_logits and a4b_feature_flags.resident_decode_request and
+        request.kv_only and !request.force_host_logits and resident_experts.resident_decode_request and
         gemma4_runtime.isQualifiedA4bArchitecture(decoder_config);
     const metal_kv_storage = @import("../backends/metal_kv_storage.zig").MetalKvStorage;
     if (reserve_prompt_backing)

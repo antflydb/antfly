@@ -30,11 +30,11 @@ fn cachedEnvBool(comptime name: [*:0]const u8) bool {
     return value;
 }
 
-pub fn highMemoryFastPathEnabledForValues(enable: bool, disable: bool) bool {
+pub fn fastPathForValues(enable: bool, disable: bool) bool {
     return enable and !disable;
 }
 
-pub fn highMemoryFeatureEnabledForValues(
+pub fn featureForValues(
     umbrella: bool,
     enable: bool,
     disable: bool,
@@ -45,31 +45,31 @@ pub fn highMemoryFeatureEnabledForValues(
 // The standalone Metal CLI scopes this to one admitted synchronous request.
 pub threadlocal var resident_decode_request: bool = false;
 
-/// For one model: `resident` is that model's own resident A4B config (the
-/// loader sets `gpt.Config.a4b_resident`); there is no process-wide switch.
-pub fn highMemoryFastPathEnabledFor(resident: bool) bool {
-    return highMemoryFastPathEnabledForValues(
+/// For one model: `resident` is that model's `gpt.Config.resident_experts`,
+/// set by the loader; there is no process-wide switch.
+pub fn fastPathFor(resident: bool) bool {
+    return fastPathForValues(
         resident_decode_request or resident or cachedEnvBool("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"),
         cachedEnvBool("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"),
     );
 }
 
-pub fn highMemoryFeatureEnabledFor(
+pub fn featureFor(
     resident: bool,
     comptime enable_name: [*:0]const u8,
     comptime disable_name: [*:0]const u8,
 ) bool {
-    return highMemoryFeatureEnabledForValues(
-        highMemoryFastPathEnabledFor(resident),
+    return featureForValues(
+        fastPathFor(resident),
         cachedEnvBool(enable_name),
         cachedEnvBool(disable_name),
     );
 }
 
 test "A4B high-memory feature flags preserve disable precedence" {
-    try std.testing.expect(highMemoryFastPathEnabledForValues(true, false));
-    try std.testing.expect(!highMemoryFastPathEnabledForValues(true, true));
-    try std.testing.expect(highMemoryFeatureEnabledForValues(true, false, false));
-    try std.testing.expect(highMemoryFeatureEnabledForValues(false, true, false));
-    try std.testing.expect(!highMemoryFeatureEnabledForValues(true, true, true));
+    try std.testing.expect(fastPathForValues(true, false));
+    try std.testing.expect(!fastPathForValues(true, true));
+    try std.testing.expect(featureForValues(true, false, false));
+    try std.testing.expect(featureForValues(false, true, false));
+    try std.testing.expect(!featureForValues(true, true, true));
 }

@@ -19,6 +19,7 @@ const program = @import("../../native_program.zig");
 const Dot = @import("antfly_tile").native_projection.Dot;
 const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
 const row_schedules = @import("../../q4_q8_schedule.zig");
+const q4_q8 = @import("antfly_tile").q4_q8_projection;
 
 pub const attention = .{
     .attention_sum_separate = @import("row_statistics.zig").native_stages.attention_sum_separate,
@@ -184,41 +185,9 @@ pub const projection = .{
     .q4q8_pair_warp_routed = pairWarp("cols", "8u", true),
     .pair_result_row_warps = pairResult("Warps", "0", "dst[row * out_dim + col]"),
     .pair_result_routed = pairResult("8u", "0u", "dst[(size_t)route * out_dim + col]"),
-    .pair_projection_tile =
-    \\    unsigned int global = blockIdx.x;
-    \\    unsigned int row = global / tiles_per_row;
-    \\    if (row >= rows) return;
-    \\    unsigned int tile_local = global - row * tiles_per_row;
-    \\    unsigned int projection = tile_local / tiles;
-    \\    unsigned int col_tile = (tile_local - projection * tiles) * cols;
-    \\    const unsigned char* weight = projection == 0u ? weight_a : weight_b;
-    \\    float* dst = projection == 0u ? dst_a : dst_b;
-    ,
-    .q4_q8_pair_dot =
-    \\    unsigned int iqs = (tid & 1u) * 2u;
-    \\    for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
-    \\        const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
-    \\#include "../kernels/q4_q8_half_block_load.cuh"
-    \\
-    \\        #pragma unroll
-    \\        for (unsigned int c = 0u; c < cols; ++c) {
-    \\            unsigned int col = col_tile + c;
-    \\            if (col < out_dim) {
-    \\                const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-    \\                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-    \\            }
-    \\        }
-    \\    }
-    ,
-    .qkv_projection_tile =
-    \\    unsigned int q_tiles = (q_out_dim + cols - 1u) / cols;
-    \\    unsigned int kv_tiles = (kv_out_dim + cols - 1u) / cols;
-    \\    unsigned int tiles_per_row = q_tiles + kv_tiles * 2u;
-    \\    unsigned int global = blockIdx.x;
-    \\    unsigned int row = global / tiles_per_row;
-    \\    if (row >= rows) return;
-    \\    unsigned int tile = global - row * tiles_per_row;
-    ,
+    .pair_projection_tile = q4_q8.pair_tile,
+    .q4_q8_pair_dot = q4_q8.checked_column_dot,
+    .qkv_projection_tile = q4_q8.qkv_tile,
     .q4k_biased_dot =
     \\    unsigned int row_blocks = in_dim / 256u;
     \\    float acc = bias[col];
@@ -235,28 +204,7 @@ pub const projection = .{
         \\{{result}}
         \\            }
     , .{ .result = pairResult("4u", "0", "dst[row * out_dim + col]") }),
-    .qkv_planes =
-    \\    const unsigned char* weight;
-    \\    float* dst;
-    \\    unsigned int out_dim;
-    \\    unsigned int col_tile;
-    \\    if (tile < q_tiles) {
-    \\        weight = weight_q;
-    \\        dst = dst_q;
-    \\        out_dim = q_out_dim;
-    \\        col_tile = tile * cols;
-    \\    } else if (tile < q_tiles + kv_tiles) {
-    \\        weight = weight_k;
-    \\        dst = dst_k;
-    \\        out_dim = kv_out_dim;
-    \\        col_tile = (tile - q_tiles) * cols;
-    \\    } else {
-    \\        weight = weight_v;
-    \\        dst = dst_v;
-    \\        out_dim = kv_out_dim;
-    \\        col_tile = (tile - q_tiles - kv_tiles) * cols;
-    \\    }
-    ,
+    .qkv_planes = q4_q8.qkv_planes,
     .q6_suppressed_selection =
     \\                    #pragma unroll
     \\                    for (unsigned int w = 0u; w < 8u; ++w) {
@@ -283,139 +231,10 @@ pub const projection = .{
 
 // Publication precision and storage remain properties of the static schedule.
 
-const q4q8_pair_dot =
-    \\{{indent}}const unsigned char* gate_bp = weight_gate + ({{index_cast}}col * row_blocks + block) * 18u;
-    \\{{indent}}const unsigned char* up_bp = weight_up + ({{index_cast}}col * row_blocks + block) * 18u;
-    \\{{indent}}gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-    \\{{indent}}up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-;
-
-/// Original two-plane warp publication; barriers stay with each caller.
-/// Routed storage retains const temporaries and its unsigned loop literal.
-pub fn pairWarp(comptime cols: []const u8, comptime warps: []const u8, comptime routed: bool) []const u8 {
-    return program.render(
-        \\    #pragma unroll
-        \\    for (unsigned int c = {{zero}}; c < {{cols}}; ++c) {
-        \\        {{qualifier}}float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
-        \\        {{qualifier}}float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
-        \\        if (lane == 0u && warp < {{warps}}) {
-        \\            gate_partial[c][warp] = gate_sum;
-        \\            up_partial[c][warp] = up_sum;
-        \\        }
-        \\    }
-    , .{ .cols = cols, .warps = warps, .zero = if (routed) "0u" else "0", .qualifier = if (routed) "const " else "" });
-}
-
-/// Ordered warp-partial fold and fused activation/publication. Bounds and
-/// output index width belong to the schedule binding, outside this phase.
-pub fn pairResult(comptime warps: []const u8, comptime zero: []const u8, comptime destination: []const u8) []const u8 {
-    return program.render(
-        \\                float gate_y = 0.0f;
-        \\                float up_y = 0.0f;
-        \\                #pragma unroll
-        \\                for (unsigned int w = {{zero}}; w < {{warps}}; ++w) {
-        \\                    gate_y += gate_partial[c][w];
-        \\                    up_y += up_partial[c][w];
-        \\                }
-        \\                {{destination}} = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
-    , .{ .warps = warps, .zero = zero, .destination = destination });
-}
-
-// Preserve the array extents, lane reductions, and full/tail paths of each schedule.
-const q4q8_rows =
-    \\    #pragma unroll
-    \\    for (unsigned int r = 0u; r < rows_per_block; ++r) {
-    \\        #pragma unroll
-    \\        for (unsigned int c = 0u; c < cols; ++c) acc[r][c] = 0.0f;
-    \\    }
-    \\
-    \\    unsigned int iqs = (tid & 1u) * 2u;
-    \\    for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
-    \\        float q8_d[{{array_rows}}];
-    \\        int q8_low0[{{array_rows}}];
-    \\        int q8_high0[{{array_rows}}];
-    \\        int q8_low1[{{array_rows}}];
-    \\        int q8_high1[{{array_rows}}];
-    \\        unsigned int q8_base0 = iqs * 4u;
-    \\        unsigned int q8_base1 = q8_base0 + 4u;
-    \\        #pragma unroll
-    \\        for (unsigned int r = 0u; r < rows_per_block; ++r) {
-    \\            unsigned int row = row_base + r;
-    \\            if (row < rows) {
-    \\                const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
-    \\                unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-    \\                q8_d[r] = antfly_half_to_float(q8_d_h);
-    \\                const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-    \\                q8_low0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0);
-    \\                q8_high0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-    \\                q8_low1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1);
-    \\                q8_high1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
-    \\            } else {
-    \\                q8_d[r] = 0.0f;
-    \\                q8_low0[r] = 0;
-    \\                q8_high0[r] = 0;
-    \\                q8_low1[r] = 0;
-    \\                q8_high1[r] = 0;
-    \\            }
-    \\        }
-    \\
-    \\        if (full_tile) {
-    \\            #pragma unroll
-    \\            for (unsigned int c = 0u; c < cols; ++c) {
-    \\                unsigned int col = col_tile + c;
-    \\                const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-    \\                #pragma unroll
-    \\                for (unsigned int r = 0u; r < rows_per_block; ++r) {
-    \\                    if (row_base + r < rows) {
-    \\                        acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
-    \\                    }
-    \\                }
-    \\            }
-    \\        } else {
-    \\            #pragma unroll
-    \\            for (unsigned int c = 0u; c < cols; ++c) {
-    \\                unsigned int col = col_tile + c;
-    \\                if (col < out_dim) {
-    \\                    const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-    \\                    #pragma unroll
-    \\                    for (unsigned int r = 0u; r < rows_per_block; ++r) {
-    \\                        if (row_base + r < rows) {
-    \\                            acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
-    \\                        }
-    \\                    }
-    \\                }
-    \\            }
-    \\        }
-    \\    }
-    \\
-    \\    #pragma unroll
-    \\    for (unsigned int r = 0u; r < rows_per_block; ++r) {
-    \\        #pragma unroll
-    \\        for (unsigned int c = 0u; c < cols; ++c) {
-    \\            float sum = antfly_device_warp_reduce_sum(acc[r][c]);
-    \\            if (lane == 0u && warp < {{warp_count}}u) warp_partial[r][c][warp] = sum;
-    \\        }
-    \\    }
-    \\    __syncthreads();
-    \\    if (tid == 0u) {
-    \\        #pragma unroll
-    \\        for (unsigned int r = 0u; r < rows_per_block; ++r) {
-    \\            unsigned int row = row_base + r;
-    \\            if (row < rows) {
-    \\                #pragma unroll
-    \\                for (unsigned int c = 0u; c < cols; ++c) {
-    \\                    unsigned int col = col_tile + c;
-    \\                    if (col < out_dim) {
-    \\                        float y = 0.0f;
-    \\                        #pragma unroll
-    \\                        for (unsigned int w = 0u; w < {{warp_count}}u; ++w) y += warp_partial[r][c][w];
-    \\                        dst[row * out_dim + col] = y;
-    \\                    }
-    \\                }
-    \\            }
-    \\        }
-    \\    }
-;
+const q4q8_pair_dot = q4_q8.pair_dot;
+const pairWarp = q4_q8.pairWarp;
+const pairResult = q4_q8.pairResult;
+const q4q8_rows = q4_q8.rows;
 
 const tile = @import("antfly_tile");
 pub const elementwise = .{

@@ -31,7 +31,7 @@ const is_freestanding = @import("builtin").os.tag == .freestanding;
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const qwen35_execution = @import("qwen35_execution.zig");
-const a4b_feature_flags = @import("../util/a4b_feature_flags.zig");
+const resident_experts = @import("../util/resident_experts.zig");
 const ops = @import("../ops/ops.zig");
 const backend_contracts = @import("../graph/backend_contracts.zig");
 const resident_ops = @import("../graph/resident_ops.zig");
@@ -1192,7 +1192,7 @@ pub fn forwardHiddenOnly(
         effective_decode_context != null and effective_decode_context.?.attention_mode == .paged_prefill and
         effective_decode_context.?.kv_batch == null and effective_decode_context.?.selection_query_capture == null and
         effective_decode_context.?.packed_terminal_rows == null and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL", a4b_feature_flags.resident_decode_request and query_seq_len == 896))
+        platform.env.getenvBoolDefault("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL", resident_experts.resident_decode_request and query_seq_len == 896))
     blk: {
         cache_context = effective_decode_context.?.*;
         cache_context.discard_a4b_prefill_tail = true;
@@ -3971,11 +3971,11 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_FORWARD_FRAME");
     const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
-        gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabledFor(config.a4b_resident) and
+        gemma4_runtime.isQualifiedA4bArchitecture(config) and resident_experts.fastPathFor(config.resident_experts) and
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
     const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
         // These resident prompt chunks fit one command frame on the qualified M4 Max.
-        const resident_chunk = a4b_feature_flags.resident_decode_request and
+        const resident_chunk = resident_experts.resident_decode_request and
             decode_context.?.kv_batch == null and decode_context.?.selection_query_capture == null and
             (query_seq_len == 870 or query_seq_len == 896 or query_seq_len == 166);
         const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk);
@@ -7168,7 +7168,7 @@ fn decoderBlock(
             decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
             !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
             (getenvBool("ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
-                a4b_feature_flags.highMemoryFastPathEnabledFor(config.a4b_resident))) break :regime .prefill;
+                resident_experts.fastPathFor(config.resident_experts))) break :regime .prefill;
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
             if (qwen3VlMetalPrefillFastPathEnabled() and
@@ -7645,7 +7645,7 @@ fn decoderBlockImpl(
             try attnProject(cb, allocator, config, normed, total, hidden_size, @intCast(q_projection_dim), layer, "q", &name_buf);
         var q_projected_owned = true;
         defer if (q_projected_owned) freeTensorWithCleanup(cb, q_projected, raw_overrides.cleanup);
-        const separate_kv_prefill = cb.kind() == .metal and a4b_feature_flags.resident_decode_request and
+        const separate_kv_prefill = cb.kind() == .metal and resident_experts.resident_decode_request and
             total > 1 and hidden_size == 2816 and num_kv_heads * head_dim == 2048 and
             (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV") or
                 (total == 870 and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_F32_KV")));
@@ -9079,7 +9079,7 @@ fn a4bParallelFfnFusionEnabled(
     comptime metal_disable_name: [*:0]const u8,
 ) bool {
     return switch (cb.kind()) {
-        .metal => a4b_feature_flags.highMemoryFeatureEnabledFor(config.a4b_resident, metal_enable_name, metal_disable_name),
+        .metal => resident_experts.featureFor(config.resident_experts, metal_enable_name, metal_disable_name),
         .cuda => true,
         else => false,
     };
@@ -9161,7 +9161,10 @@ fn applyQwen3VlDeepstack(
 
 fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext) usize {
     if (isDecodeStep(decode_context)) {
-        if (config.usesMoe()) {
+        // A plain-KV step routes experts on the device and runs as one
+        // planned frame; evaluating mid-step would split it into
+        // submit-and-wait pieces.
+        if (config.usesMoe() and decode_context.?.plain_kv == null) {
             const stride = getenvUsize("ANTFLY_MOE_DECODE_EVAL_STRIDE") orelse default_moe_decode_eval_stride;
             return @max(@as(usize, 1), stride);
         }

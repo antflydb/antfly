@@ -1241,7 +1241,7 @@ pub fn prepare(
         );
         // The model's own config carries its residency to the architecture
         // gates; its Metal runtime is marked when MetalCompute creates it.
-        if (config.residency_mode == .resident and arch_config == .gpt) arch_config.gpt.a4b_resident = true;
+        if (config.residency_mode == .resident and arch_config == .gpt) arch_config.gpt.resident_experts = true;
     }
 
     var lazy_weights = std.StringHashMapUnmanaged(gpu_hosted_store_mod.LazyWeightEntry){};

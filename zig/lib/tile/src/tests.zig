@@ -332,6 +332,7 @@ test {
     _ = @import("row_gemv.zig");
     _ = @import("qkv_heads.zig");
     _ = @import("routed_gemv.zig");
+    _ = @import("q4_q8_projection.zig");
 }
 
 test "normalization profiles preserve affine association, explicit FMA and algorithm ownership" {
