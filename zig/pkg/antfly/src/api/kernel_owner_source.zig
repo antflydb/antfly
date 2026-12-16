@@ -7106,7 +7106,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .frozen_proof = proof };
             return .{
                 .ptr = retained,
-                .vtable = &.{ .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .release = RoutedRankedRead.close },
+                .vtable = &.{ .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .release = RoutedRankedRead.close },
                 .read_revision = native.read_revision,
                 .target_revision = native.target_revision,
                 .identity_generation = native.identity_generation,
@@ -7236,6 +7236,11 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         fn check(self: *@This()) !void {
             try RoutedStatementSnapshot.checkAuthority(self);
+        }
+        fn validate(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            try self.native.validate();
         }
         fn field(raw: *anyopaque, i: usize) !?[]const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));

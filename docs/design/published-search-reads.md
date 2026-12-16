@@ -21,7 +21,8 @@ exercises the owner registry, transport and cancellation lifetime.
 - [x] Capture a ranked reader at a short physical fence, reject incompatible schema, release the fence and finish a write before scoring. Both branches passed the five ranked cohort cases, including cancellation after a successful page.
 - [x] Verify retained owner admission, expiry, authorization revision changes, transport cleanup and independent cancellation controls using the owner fixture on both branches.
 - [x] Combine physical local and loopback remote full-text readers after writes on both owners. Verify scope filtering, global scores, projection, original document value, distinct revisions and release.
-- [ ] Verify policy publication during a pinned query and final delivery validation on both branches.
+- [x] Begin row-policy publication with local and remote pins open. Check that neither returns new statistics or results after revocation. Reject a changed registry scope during the last validation RPC.
+- [ ] Check revocation during ordinary scoring and on a reused transaction. Compile the storage engine and coordinator boundary for each branch.
 - [ ] Integrate remote readers into routed ranking. Enforce compatible projections, document ownership, per-shard identity and candidate budgets before returning results.
 - [ ] Exercise authenticated routing, revocation during execution and partial owner failure with multiple real databases. Keep lagging cuts unavailable until a shared frontier is certified.
 
@@ -1448,3 +1449,14 @@ ingress, service authentication and employee permission renewal require
 separate checks. The registry authorization revision must come from the
 current authority on every operation. An internal service identity alone
 does not establish an employee's access to a source.
+
+
+The owner handoff first passed on main `932ed73760` and v0.3.x
+`775f860ab0`. Repeating the stripped tests after adding revocation checks
+passed 5 ranked cases on each branch and 11 main / 14 v0.3.x retained
+cases with zero skips and leaks. The added check begins policy preparation
+while both readers are open and verifies that statistics, ranking and
+the remote validation operation reject the prior policy. Each participant
+must pass a final authority check after post-processing. This covers the
+storage policy transition and registry scope change. End-user access
+revocation in the provider remains a separate requirement.

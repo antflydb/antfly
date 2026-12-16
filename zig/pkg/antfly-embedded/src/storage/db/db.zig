@@ -51099,6 +51099,11 @@ pub const DB = struct {
             statement.* = undefined;
         }
 
+        pub fn validateCurrent(statement: *const @This()) !void {
+            try db_query_search.checkSearchRequestDeadline(statement.reader.request);
+            if (statement.policy) |*lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+        }
+
         pub fn revision(statement: *const @This()) u64 {
             return statement.reader.revision;
         }
@@ -51320,17 +51325,22 @@ pub const DB = struct {
         }
 
         pub fn componentField(statement: *@This(), i: usize) !?[]const u8 {
+            try statement.validateCurrent();
             return (try statement.componentReader(i)).source.selected_field;
         }
 
         pub fn componentStats(statement: *@This(), a: Allocator, i: usize) !@FieldType(types.SearchRequest, "distributed_text_stats") {
+            try statement.validateCurrent();
             const reader = try statement.componentReader(i);
             var req = try statement.scopedRequest(false);
             if (statement.reader.peers.len != 0) {
                 req.full_text_queries = req.full_text_queries[i..][0..1];
                 req.index_name = reader.source.name;
             }
-            return db_query_search.collectPinnedSearchRequestTextStats(a, req, &reader.source);
+            const values = try db_query_search.collectPinnedSearchRequestTextStats(a, req, &reader.source);
+            errdefer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, values);
+            try statement.validateCurrent();
+            return values;
         }
 
         pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
@@ -51460,7 +51470,9 @@ pub const DB = struct {
         if ((req.read_mode != null and req.read_mode != .published) or req.minimum_revision != null or req.distributed_text_stats.len != 0 or
             req.dense_queries.len != 0) return error.UnsupportedQueryRequest;
         _ = try self.statementFenceSequence(fence);
-        var lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
+        // A pending policy publication invalidates delayed statistics and
+        // pages. A raw write lease would only drain and never report it.
+        var lease = self.local_execution.row_policy_gate.enterRawRead() catch return error.RowPolicyUnsupported;
         errdefer lease.release();
         var statement = try self.captureRankedStatement(a, req, fence);
         statement.policy = lease;
@@ -51795,6 +51807,7 @@ pub const DB = struct {
         defer arena.deinit();
         const reader = &statement.reader;
         std.debug.assert(reader.db == self);
+        try statement.validateCurrent();
         const hybrid = statement.vectors.len != 0;
         const multi_text = reader.peers.len != 0;
         const term = statement.term;
@@ -51964,6 +51977,7 @@ pub const DB = struct {
             } else result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
         }
         try externalizeSearchResultArtifactIds(a, &result);
+        try statement.validateCurrent();
         return .{ .request = request, .result = result };
     }
 

@@ -137,6 +137,16 @@ pub const Client = struct {
             self.pinned = true;
         }
 
+        pub fn validateCurrent(self: *@This()) !void {
+            if (!self.pinned) return error.RetainedReadSequenceMismatch;
+            const c = self.client;
+            var response = try self.invoke(c.alloc, .{ .operation = .ranked_validate, .schema_version = c.schema_version, .token = c.token });
+            defer response.deinit(c.alloc);
+            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            defer parsed.deinit();
+            if (parsed.value.busy or parsed.value.token != null) return error.InvalidRetainedReadResponse;
+        }
+
         pub fn component(self: *@This(), a: std.mem.Allocator, i: usize) !std.json.Parsed(Component) {
             if (!self.pinned) return error.RetainedReadSequenceMismatch;
             const c = self.client;
