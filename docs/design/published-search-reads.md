@@ -64,6 +64,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Validate each unit body once per hydration. Reuse its parsed fields for public projection. Check cleanup with only 1 KiB of working memory left.
 - [x] Charge unit rows and numeric scratch to the aggregation working set. Exercise rejection and retry on the same captured readers.
 - [x] Include bucket construction and owned result labels in the embedded reduction budget. Verify parent and unit pressure recovery on two local owners.
+- [x] Rank eligible projected text bucket pages once. Keep the exact domain until reduction, then trim and project.
 - [x] Measure terms bucket peak and release under concurrent ingestion on Lite and LSM.
 - [ ] Extend ingestion measurements to large aggregation domains, including candidate collection and retained response memory.
 
@@ -1304,3 +1305,50 @@ percentiles need not refer to the same query. Read-only LSM throughput
 was about 40% lower on the native path on both branches. The native
 plan repeats ranking when projected hits lack full documents even for
 an exhausted page. Measure the cost of avoiding that second pass.
+
+### Projected bucket pages in one pass
+
+For a single primary text list with a positive field selection, the
+ranker can collect the complete bounded population once. The reducer
+requires exact coverage before it uses that population. Offset and limit
+apply after reduction. Only the selected rows are projected. The
+regression counts a single text result pass for two scoped matches and
+checks page ordering, an empty final page and omission of the private
+aggregation input field. The numeric path continues to batch documents.
+Composed retrieval, derived rows, custom ordering and continuation
+cursors retain their own selection rules.
+
+The same stripped serial test and bucket benchmark commands ran on
+top of main `fbb4c8afff` and v0.3.x `7c6793dd98`. The 47 storage tests
+passed on each branch. The host also ran independent compiler jobs.
+These measurements include scheduling and memory contention.
+
+| Branch | Engine | Load | Path | QPS | p99 ms | Writes/s | Lag | Catch-up µs | Peak bytes | Errors |
+|---|---|---|---|---|---|---|---|---|---|---|
+| main | LSM | read | native | 3505.0 | 1.36 | 0.0 | 0 | 2 | 1048576 | 0 |
+| main | LSM | read | locked | 4118.5 | 1.3475 | 0.0 | 0 | 0 | 1048576 | 0 |
+| main | LSM | mixed | native | 2041.0 | 4.8015 | 92.0 | 5 | 14022 | 1048576 | 0 |
+| main | LSM | mixed | locked | 2235.0 | 4.9505 | 92.5 | 0 | 30973 | 1048576 | 3759 |
+| main | Lite | read | native | 3449.0 | 2.224 | 0.0 | 0 | 0 | 1048576 | 0 |
+| main | Lite | read | locked | 3847.5 | 1.2635 | 0.0 | 0 | 1 | 1048576 | 0 |
+| main | Lite | mixed | native | 1291.0 | 5.666 | 57.5 | 4 | 291 | 1048576 | 0 |
+| main | Lite | mixed | locked | 1050.0 | 9.6295 | 58.0 | 0 | 497 | 1048576 | 3798 |
+| v0.3.x | LSM | read | native | 3681.0 | 2.069 | 0.0 | 0 | 0 | 1048576 | 0 |
+| v0.3.x | LSM | read | locked | 4002.5 | 1.4705 | 0.0 | 0 | 0 | 1048576 | 0 |
+| v0.3.x | LSM | mixed | native | 2202.5 | 3.3715 | 94.0 | 5 | 13389 | 1048576 | 0 |
+| v0.3.x | LSM | mixed | locked | 1533.5 | 7.001 | 92.0 | 0 | 8260 | 1048576 | 5331 |
+| v0.3.x | Lite | read | native | 2886.5 | 1.9915 | 0.0 | 0 | 0 | 1048576 | 0 |
+| v0.3.x | Lite | read | locked | 3082.0 | 1.8005 | 0.0 | 0 | 1 | 1048576 | 0 |
+| v0.3.x | Lite | mixed | native | 1790.5 | 5.26 | 92.5 | 11 | 15574 | 1048576 | 0 |
+| v0.3.x | Lite | mixed | locked | 1256.5 | 8.1245 | 89.0 | 0 | 7886 | 1048576 | 4372 |
+
+All 65,536 native reads agreed with their captured revisions. The locked
+comparison had 17,260 mismatches during ingestion. The maximum observed
+native lag was eleven revisions. All mixed cases converged, within
+15,574 µs on the native path. Peak aggregation credit remained 1 MiB
+and was fully released. The read-only LSM throughput gap relative to the
+locked comparison narrowed to 14.9% on main and 8.0% on v0.3.x. The
+locked baseline also slowed, so these numbers cannot isolate the gain.
+Both mixed Lite cases had lower native p99 than the locked comparison.
+The one-pass assertion is deterministic. Release throughput and tail
+latency still require a machine without competing builds.

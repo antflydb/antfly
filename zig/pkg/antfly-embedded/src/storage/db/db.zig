@@ -50969,6 +50969,9 @@ pub const DB = struct {
             return reader.db.loadProjectedSearchDocumentManyAt(a, req, keys, .{ .txn = &reader.txn, .schema = reader.schema });
         }
         fn finish(ctx: ?*anyopaque, a: Allocator, request: types.SearchRequest, raw: types.SearchResult, chunked: bool) anyerror!types.SearchResult {
+            if (builtin.is_test) {
+                if (test_statement_text_passes) |*count| count.* += 1;
+            }
             return db_query_result_shape.postprocessTextSearchResult(a, request, raw, chunked, .{
                 .ctx = ctx,
                 .is_visible = DenseSnapshotExecutor.visible,
@@ -51833,13 +51836,22 @@ pub const DB = struct {
             selection.include_stored = true;
         }
         const reduce_units = selection.return_mode == .unit and statement.aggregates.len != 0;
+        // A projected text page cannot supply arbitrary bucket fields.
+        // Rank its complete bounded domain once and project only the winners.
+        // Numeric metrics keep their streaming body batches. A composed
+        // query or an explicit sort can have a different ranking window.
+        const reduce_page = aggregates.len != 0 and !metrics_only and !multi_text and !hybrid and reader.asset == null and
+            !request.defer_stored_projection and request.order_by.len == 0 and
+            request.search_before.len == 0 and request.search_after.len == 0 and
+            request.include_stored and db_query_projection.shouldProjectSearchStored(request) and
+            RankedStatement.supportsReductionPage(request) and !aggregations_mod.NumericMetric.supports(aggregates);
         if (reduce_units) {
             // Select complete distinct groups with their revision envelopes.
             // Only the public page will expand into matching passages.
             selection.limit = @min(types.max_canonical_hierarchy_total_matches, @import("../../api/aggregation_plan.zig").aggregationFullResultBudget());
             selection.count_only = false;
             if (defer_matches) request.include_stored = true;
-        } else if (collect_parents or metrics_only) {
+        } else if (collect_parents or metrics_only or reduce_page) {
             const plan = @import("../../api/aggregation_plan.zig");
             selection = plan.aggregationCollectionRequest(selection, plan.aggregationFullResultBudget(), reader.generation);
             selection.dense_queries = &.{};
@@ -51897,12 +51909,13 @@ pub const DB = struct {
                 result.total_hits = rows.total_hits;
                 result.total_hits_relation = rows.total_hits_relation;
                 if (request.count_only or request.limit == 0) try db_query_search.pageCapturedWindow(&result, 0, 0);
-            } else if (metrics_only) {
+            } else if (metrics_only or reduce_page) {
                 const plan = @import("../../api/aggregation_plan.zig");
-                try plan.requireCompleteAggregationFullResult(selection, result, "count");
+                try plan.requireCompleteAggregationFullResult(selection, result, "statement");
                 const domain = [_]aggregations_mod.StatementText{reader.backgroundReader(scoped)};
                 if (!selection.include_stored) try TextStatement.reduceNumeric(self, .{ .txn = &reader.txn, .schema = reader.schema }, scoped, aggregates, result.hits, &result) else try TextStatement.reduce(reader.db, aggregates, scoped, result, reader.aggregationContext(&domain), &result);
-                try db_query_search.pageCapturedWindow(&result, 0, 0);
+                const end = if (metrics_only) 0 else @min(result.hits.len, scoped.limit);
+                if (end < result.hits.len) try db_query_search.pageCapturedWindow(&result, 0, end);
             } else {
                 try reader.aggregate(aggregates, if (multi_text) combined else scoped, term, execution, window, &result);
                 if (request.count_only or request.limit == 0)
@@ -51911,6 +51924,7 @@ pub const DB = struct {
         }
         if (request.offset != 0 and result.hits.len != 0)
             try db_query_search.pageCapturedWindow(&result, @min(request.offset, result.hits.len), @min(scoped.limit, result.hits.len));
+        if (reduce_page) try RankedStatement.projectReductionPage(request, &result);
         if (request.highlight != null and result.hits.len != 0) {
             if (builtin.is_test) if (test_before_highlight) |hook| hook.pause(hook.ctx);
             try reader.highlight(request, term, &result);
@@ -52298,6 +52312,7 @@ pub const DB = struct {
     pub threadlocal var test_statement_reduction_error: ?error{ UnsupportedQueryRequest, IndexRebuilding } = null;
     threadlocal var test_before_aggregation: @TypeOf(test_snapshot_before_scoring) = null;
     threadlocal var test_numeric_batches: ?usize = null;
+    threadlocal var test_statement_text_passes: ?usize = null;
     threadlocal var test_before_highlight: @TypeOf(test_snapshot_before_scoring) = null;
     pub threadlocal var test_snapshot_before_scoring: ?struct { ctx: *anyopaque, pause: *const fn (*anyopaque) void } = null;
 
@@ -126132,8 +126147,11 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             try std.testing.expectError(error.QueryCandidateBudgetExceeded, db.search(a, page));
             page.offset = 0;
             page.limit = 2;
+            DB.test_statement_text_passes = 0;
+            defer DB.test_statement_text_passes = null;
             var prefix = try db.search(a, page);
             defer prefix.deinit();
+            try std.testing.expectEqual(@as(?usize, 1), DB.test_statement_text_passes);
             try std.testing.expectEqual(@as(usize, 2), prefix.hits.len);
             try std.testing.expect(!std.mem.eql(u8, prefix.hits[0].id, prefix.hits[1].id));
             page.limit = 1;
