@@ -8301,7 +8301,12 @@ pub const DB = struct {
         const alloc = std.testing.allocator;
         var directory = try TestDirectory.init("db");
         defer directory.cleanup();
+        // Drain obsolete files synchronously so their retention timer cannot
+        // become due between the idle check and the L0-only assertions.
+        var options = db_config.primary_lsm_options_default;
+        options.obsolete_retention_ns = 0;
         var db = try DB.open(alloc, directory.path(), .{
+            .primary_backend = .{ .lsm = options },
             .start_optional_runtimes = false,
             .start_index_workers = false,
             .executor = .{ .backend = .manual },
@@ -145836,6 +145841,7 @@ test "text merge publication handoff releases index lease before global contenti
     {
         // Force rollback after staging the new writer view, including the
         // retry path which enters with a borrowed per-index lease.
+        @import("antfly_test_error_logs").expectErrorLogs(1);
         var failure = persistent_mod.PersistentIndex.TestMergeCommit{ .fail = true };
         persistent_mod.PersistentIndex.test_merge_commit = &failure;
         defer persistent_mod.PersistentIndex.test_merge_commit = null;
@@ -163472,16 +163478,19 @@ test "document write progresses while vector writer waits for WAL capacity" {
         if (checkpoint_error) |err| return err;
         if (vector_error) |err| return err;
         if (document_error) |err| return err;
-        // The first vector attempt reserved a position before deferring
-        // payload admission. The plain writer committed while it waited.
-        // Only the retry publishes the vector, with a fresh sequence.
+        // WAL capacity forces at least one deferral. The nonblocking source
+        // lock may also defer a retry. Account for every reservation and
+        // ensure neither writer published any extra replay entries.
         const after = db.core.nextDerivedSequence();
-        try std.testing.expectEqual(1, vector_profile.deferred_source_reservations);
+        const deferred = vector_profile.deferred_source_reservations;
+        try std.testing.expect(deferred >= 1);
         try std.testing.expectEqual(0, document_profile.deferred_source_reservations);
+        try std.testing.expectEqual(before + deferred + 2, after);
         try std.testing.expectEqual(after, vector_profile.source_sequence);
-        try std.testing.expectEqual(after - 1, document_profile.source_sequence);
+        try std.testing.expect(document_profile.source_sequence > before + 1 and document_profile.source_sequence < after);
         const report = try PassageReplayInventory.inspect(&db, before, after, &.{after});
-        try std.testing.expectEqual(@as(usize, 1), report.missing);
+        try std.testing.expectEqual(deferred, report.missing);
+        try std.testing.expectEqual(@as(usize, 1), report.documents);
         try std.testing.expectEqual(@as(usize, 1), report.other);
         try std.testing.expectEqual(@as(usize, 1), report.foreground);
     }
