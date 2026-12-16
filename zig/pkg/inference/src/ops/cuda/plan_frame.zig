@@ -174,6 +174,10 @@ pub const State = struct {
     /// The first written layer's facts at the last settle.
     settled_first: [16]u64 = @splat(0),
     refusals_logged: u8 = 0,
+    /// A backend whose every frame under one key makes the same calls by
+    /// construction (`resident_plan.Planner`): the first recording gets its
+    /// executable, without waiting for a second that agrees.
+    trust_first_recording: bool = false,
 };
 
 fn relaunchEnabled() bool {
@@ -405,8 +409,11 @@ fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod
         return null;
     }
     if (state.relaunchable.count() >= max_relaunchable) evictOne(self);
-    try state.relaunchable.put(self.allocator, owned.key, .{ .log = owned, .used = state.clock });
-    return null;
+    const exec = if (state.trust_first_recording) try self.ctx.instantiateGraph(graph) else null;
+    errdefer if (exec != null) self.ctx.destroyGraphExec(exec);
+    try state.relaunchable.put(self.allocator, owned.key, .{ .log = owned, .used = state.clock, .exec = exec });
+    if (exec != null) state.stats.verified += 1;
+    return exec;
 }
 
 fn evictOne(self: *CudaCompute) void {

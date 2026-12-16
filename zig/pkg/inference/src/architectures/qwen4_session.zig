@@ -59,7 +59,8 @@ pub const Runtime = struct {
     pending_decode: ?*DecodeStep,
     next_request_id: std.atomic.Value(u64),
     /// Single-token steps through the plan executor
-    /// (`ANTFLY_QWEN4_PLANNED_DECODE=1`); null runs the request's own graph.
+    /// (`ANTFLY_QWEN4_PLANNED_DECODE=1`; about 1% behind the request's own
+    /// graph on a GB10); null runs the request's own graph.
     planned: ?*resident_plan.Planner = null,
     long_prefills: PrefillQueue,
     long_prefill_gate: std.atomic.Mutex,

@@ -44,6 +44,10 @@ pub const Planner = struct {
         const self = try allocator.create(Planner);
         errdefer allocator.destroy(self);
         const compute = try CudaCompute.create(allocator);
+        // A resident step's stages make the same launches every token, so
+        // its first recording needs no second one to agree before it is
+        // relaunched (`ANTFLY_RESIDENT_PLAN_VERIFY=1` keeps the check).
+        compute.plan_frame.trust_first_recording = !@import("antfly_platform").env.getenvBool("ANTFLY_RESIDENT_PLAN_VERIFY");
         var cb = compute.computeBackend();
         errdefer cb.deinit();
         var options = plan_mod.optionsFor(&cb);

@@ -87,7 +87,7 @@ pub const Runtime = struct {
     active_greedy: std.atomic.Value(u32),
     batch_steps: [max_active_requests - 1]std.atomic.Value(u64),
     /// Replayed steps through the plan executor
-    /// (`ANTFLY_INKLING2_PLANNED_DECODE=1`).
+    /// (on by default, `ANTFLY_INKLING2_PLANNED_DECODE=0` turns it off).
     planner: ?*@import("resident_plan.zig").Planner = null,
 
     pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
@@ -133,7 +133,7 @@ pub const Runtime = struct {
             self.model.sharedDraftWeights(),
         );
         self.planner = null;
-        if (@import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_PLANNED_DECODE")) self.planner = @import("resident_plan.zig").Planner.create(allocator, self.ctx.stream) catch |err| blk: {
+        if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_INKLING2_PLANNED_DECODE", true)) self.planner = @import("resident_plan.zig").Planner.create(allocator, self.ctx.stream) catch |err| blk: {
             std.log.warn("Inkling planned decode unavailable: {s}", .{@errorName(err)});
             break :blk null;
         };

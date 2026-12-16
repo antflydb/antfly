@@ -1172,7 +1172,10 @@ On host backends the gain is memory:
     in place of its route slots for the call, CUDA in place of its scratch),
     and `plainKvServes` admits a qualified A4B model behind
     `ANTFLY_GPT_PLAIN_KV_MOE=1` until its planned step is measured against
-    the prepared runtime. Qwen4 and Inkling 2 have no Metal path;
+    the prepared runtime. Qwen4 has no Metal path (its graph and kernels
+    are CUDA's; the shared routed-expert slot arena now covers its 40
+    layers and 256 experts). Inkling 2 runs on Metal through its own
+    resident decoder, outside `ComputeBackend`;
   - server requests the scheduler batches across sequences, and any batch
     above one;
   - prefill, which fills the paged KV through the pipeline's own attention
@@ -1213,9 +1216,17 @@ On host backends the gain is memory:
   to 1.96 s on the request's own graph. Inkling 2 runs the
   same way (`ANTFLY_INKLING2_PLANNED_DECODE=1`, `resident_plan.Planner`
   adopting the model's stream so cuBLAS calls land in the recorded frames):
-  the same tokens, 3.067 to 3.074 s for 128 tokens against 3.071 to 3.077 s. Both stay
-  opt-in until the first request's recording costs no more than the
-  model's own capture.
+  the same tokens, 3.067 to 3.074 s for 128 tokens against 3.071 to 3.077 s.
+  A frame used to become relaunchable only after two recordings agreed,
+  which cost a resident step's first request an extra recording and
+  instantiation. A resident step's stages launch the same calls every
+  token, so its planner trusts the first recording
+  (`ANTFLY_RESIDENT_PLAN_VERIFY=1` keeps the check). Three processes on a
+  GB10, 128 tokens, first request then warm, same tokens throughout:
+  Inkling 2 is +0.04 to +0.16% on the first request and 0.2 to 0.25% ahead
+  warm, so its planned step is the default (`=0` turns it off). Qwen4 is
+  −1.2 to +3.4% (mean +1.4%) first and −0.3 to +2.2% (mean +1.1%) warm, so
+  it stays opt-in.
 - **WebGPU.** `WasmCompute` attends dense caches with the generated flash
   attention (grouped heads, causal offset, window), and a web cache's F32
   layers run planned steps (`gptGenerateCached({ planned })`, the default
