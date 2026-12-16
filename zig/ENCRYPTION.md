@@ -10556,11 +10556,19 @@ Resolution and acknowledgement can use that handle only when the close
 failed with pending recovery and the admitted descriptor still matches,
 including its restore bootstrap. New work cannot borrow a retired handle.
 
+A data node can own native SQL images without hosting replicated groups.
+An empty placement refresh retires only replicated owners. Native owner
+retirement follows SQL lifetime and boot decisions.
+
 The [distinct-owner test](e2e/antfly/test_sql_boot_enrollment.py)
-checks the surviving parent image and row, a fresh empty child, and
-foreign-key enforcement on the replacement. Parent-side deletion,
-interrupted validation and rolling upgrades still need qualification.
-Use upgraded data and metadata members for cross-owner recovery.
+passed on local encrypted Raft and QuePaxa clusters. It checks the
+surviving parent image and row, a fresh empty child and deletion of the
+formerly referenced parent row. After a valid insert it verifies that
+both an orphan insert and deletion of the newly referenced parent fail
+with SQLSTATE `23503`. Each mutation runs on the owning data endpoint.
+Arbitrary endpoint forwarding, interrupted validation and rolling upgrades
+still need qualification. Use upgraded data and metadata members for
+cross-owner recovery.
 
 Decoder 347 adds recovery for an unpublished unlogged child when the
 child and every parent lost their images on the same owner. Upgrade the

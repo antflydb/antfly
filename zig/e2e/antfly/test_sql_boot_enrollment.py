@@ -1072,18 +1072,33 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     )
     assert sql("SELECT id FROM remote_child")["rows"] == []
     assert sql("SELECT id FROM remote_parent")["rows"] == [["42"]]
-    assert sql("INSERT INTO remote_child VALUES (2, 42)")["rows_affected"] == 1
-    rejected = requests.post(
-        writer + "/sql",
-        json={"statement": "INSERT INTO remote_child VALUES (3, 41)"},
-        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-        timeout=30,
-    )
-    assert not rejected.ok and rejected.json()["code"] == "23503", (
-        rejected.text,
-        cluster.debug_logs(),
-    )
-    assert sql("SELECT parent_id FROM remote_child")["rows"] == [["42"]]
+
+    def parent_sql(statement):
+        return _sql(cluster, statement, api_url=parent_api)
+
+    assert parent_sql("SELECT id FROM remote_child")["rows"] == []
+    # Only the old child's reference has been retired. The surviving
+    # parent must be writable and must enforce the next generation.
+    assert parent_sql("DELETE FROM remote_parent WHERE id = 42")["rows_affected"] == 1
+    assert parent_sql("INSERT INTO remote_parent VALUES (43)")["rows_affected"] == 1
+    assert sql("INSERT INTO remote_child VALUES (2, 43)")["rows_affected"] == 1
+    for endpoint, statement in (
+        (writer, "INSERT INTO remote_child VALUES (3, 42)"),
+        (parent_api, "DELETE FROM remote_parent WHERE id = 43"),
+    ):
+        rejected = requests.post(
+            endpoint + "/sql",
+            json={"statement": statement},
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=30,
+        )
+        assert not rejected.ok and rejected.json()["code"] == "23503", (
+            statement,
+            rejected.text,
+            cluster.debug_logs(),
+        )
+    assert sql("SELECT id FROM remote_parent")["rows"] == [["43"]]
+    assert sql("SELECT parent_id FROM remote_child")["rows"] == [["43"]]
 
 
 @_encrypted_fk_clusters

@@ -2940,7 +2940,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         const guard: P.CleanAdoption = .{ .before = lifetime, .metadata_group_id = metadata_group, .boot_generation = boot.generation, .table_id = before.binding.table_id, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id, .physical_root_incarnation = before.binding.physical_root_incarnation };
         var lease = try self.acquireDescriptorWithMode(group, table_name, path, descriptor, true, .transient, .{
-            .native_adoption = .{ .host = .{ .node_id = lifetime.owner_node_id, .store_id = lifetime.owner_store_id, .execution_instance = actual, .generation_instance = lifetime.generation_instance, .data_generation = lifetime.data_generation }, .boot = .{ .instance = actual, .unclean_restart = false, .adoption = guard } },
+            .native_adoption = .{ .verified_child_bootstrap = descriptor.initial_child_bootstrap_json, .host = .{ .node_id = lifetime.owner_node_id, .store_id = lifetime.owner_store_id, .execution_instance = actual, .generation_instance = lifetime.generation_instance, .data_generation = lifetime.data_generation }, .boot = .{ .instance = actual, .unclean_restart = false, .adoption = guard } },
             // Binding-only recovery deliberately omits mutable resolver/index
             // reconciliation. Its CAPI capability permits only the signed
             // native binding observation, never deferred-catalog row reads.
@@ -3293,6 +3293,17 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (apply_store) |store| store.handle else null,
             request,
         );
+    }
+
+    /// A missing replica placement says nothing about native SQL lifetimes.
+    /// Their own boot, publication and retirement controls own admission.
+    pub fn retireReplicatedOwners(self: *ProvisionedKernelOwnerSource) void {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        for (self.entries.items) |entry| {
+            if (entry.sql_persistence == null) entry.retired = true;
+        }
+        self.drainRetiredLocked(null, null);
     }
 
     pub fn retireAll(self: *ProvisionedKernelOwnerSource) usize {
@@ -6615,6 +6626,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         native_empty_admission: ?@import("../metadata/sql/relation_lifecycle/empty_target.zig").Admission = null,
         native_empty_host: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Context = null,
         native_adoption: ?struct {
+            // Only populated after comparing the plan with the signed predecessor.
+            verified_child_bootstrap: []const u8 = "",
             boot: @import("antfly_local_sources").common_topology_records.RelationPersistence.Boot,
             host: @import("antfly_local_sources").common_topology_records.RelationPersistence.Context,
         } = null,
@@ -10939,7 +10952,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .sql_persistence = lifetime,
                 // The private plan is a read-only assertion about the
                 // durable image, checked against the signed predecessor.
-                .initial_child_bootstrap_json = raw_descriptor.initial_child_bootstrap_json,
+                .initial_child_bootstrap_json = controls.native_adoption.?.verified_child_bootstrap,
             };
             return self.acquireProjectedDescriptorOnce(group_id, table_name, path, binding, &.{ .bytes = "" }, admission, residency, controls);
         }
@@ -14931,6 +14944,9 @@ fn qualifyNativeDebtRetirement(abandon_at_deadline: bool) !void {
     defer a.free(begin);
     var begun = try lease.owner().replicatedBatchJson("rows", begin);
     begun.deinit();
+    // A no-placement refresh can race BEGIN on a native-only node.
+    source.retireReplicatedOwners();
+    try std.testing.expect(!lease.entry.retired);
     lease.requestTransientRetirement();
     lease.deinit();
     try std.testing.expectEqual(@as(usize, 1), source.entries.items.len);
