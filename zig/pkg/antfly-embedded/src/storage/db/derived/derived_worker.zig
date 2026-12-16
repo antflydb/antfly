@@ -53,6 +53,7 @@ pub const CatchUpStats = struct {
     window_collect_ns: u64 = 0,
     apply_ns: u64 = 0,
     applied_items: usize = 0,
+    checkpoint_yield: bool = false,
     /// The call stopped inside a record and saved a resume point; that record
     /// still has unapplied items.
     partial_yields: u64 = 0,
@@ -143,6 +144,9 @@ pub const CatchUpOptions = struct {
     max_chunk_bytes: u64 = catch_up_max_chunk_bytes_default,
     max_items_per_window: usize = 0,
     max_windows_per_call: usize = 0,
+    /// A completion is a scheduling hint only. Yield the whole source
+    /// transaction at a record boundary and let the owner publish normally.
+    dense_checkpoint_epoch: ?u64 = null,
     /// Cooperative publication quantum; expires only between complete chunks.
     max_call_ns: u64 = 0,
     max_call_bytes: u64 = 0,
@@ -492,6 +496,20 @@ pub fn catchUpIndexFromMatchingCursor(
         if (resume_offset != 0) options.save_partial_fn.?(options.partial_ctx.?, index_ref.name, .{ .sequence = work_sequence, .offset = 0 }) catch |err|
             logCatchUpError(index_ref, "clear_partial", chunk_stats.last_sequence, stats.scanned_entries, stats.applied_entries, err);
         completed_windows += 1;
+        if (options.dense_checkpoint_epoch) |epoch| {
+            const manager = options.resource_manager orelse break;
+            if (manager.dense_checkpoint_ready.snapshot() != epoch) {
+                stats.checkpoint_yield = true;
+                break;
+            }
+            // One oversized record must make progress, but do not multiply
+            // that exception by the number of slices sharing this capture.
+            if (builder.item_count > builder.max_items or collected_bytes > builder.max_chunk_bytes) break;
+            if (builder.max_work_chunk_bytes != 0) {
+                const vectors = builder.tracked_dense_vector_bytes;
+                if ((collected_bytes -| vectors) +| (vectors / builder.dense_replay_working_set_factor) > builder.max_work_chunk_bytes) break;
+            }
+        }
         call_bytes +|= collected_bytes;
         // Oversized single records retain the existing one-record progress
         // exception, but cannot multiply it across coalesced chunks.

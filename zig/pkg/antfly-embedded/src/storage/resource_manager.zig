@@ -1095,6 +1095,9 @@ test "dense aggregate resource manager bounds callers and helpers together" {
 }
 
 pub const ResourceManager = struct {
+    // Scheduling hint only. Includes finished builders until handoff or
+    // cancellation. Never consulted for visibility or WAL coverage.
+    dense_checkpoint_builders: @import("antfly_platform").atomic.Value(u64) = .init(0),
     dense_checkpoint_ready: @import("maintenance_signal.zig").Signal = .{},
     mutex: std.atomic.Mutex = .unlocked,
     reclaimer_mutex: std.atomic.Mutex = .unlocked,
@@ -1150,6 +1153,7 @@ pub const ResourceManager = struct {
     dense_global_subgroup_routing: bool = false,
     dense_compact_subgroup_routing: bool = false,
     dense_certified_subgroups: bool = false,
+    dense_checkpoint_yield: bool = false,
     dense_deferred_source_capture: bool = false,
     dense_coalesced_replay_deletes: bool = false,
     dense_reused_delete_vectors: bool = false,
@@ -1265,6 +1269,7 @@ pub const ResourceManager = struct {
             .dense_global_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_GLOBAL_SUBGROUP_ROUTING"),
             .dense_compact_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_COMPACT_SUBGROUP_ROUTING"),
             .dense_certified_subgroups = dense_perf.enabled("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"),
+            .dense_checkpoint_yield = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD"),
             .dense_deferred_source_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"),
             .dense_coalesced_replay_deletes = dense_perf.enabled("ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES"),
             .dense_reused_delete_vectors = dense_perf.enabled("ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS"),

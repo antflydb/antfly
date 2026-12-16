@@ -909,6 +909,9 @@ def run(args):
             "PHASE_ADMISSION",
             "SCAN_ROTATION",
             "POSTING_ROW_DELTAS",
+            "DENSE_CHECKPOINT_YIELD",
+            "DENSE_APPLY_BUDGET",
+            "DEFER_SOURCE_CAPTURE",
         )
     }
     control_reads, reads, latencies = [], [], []

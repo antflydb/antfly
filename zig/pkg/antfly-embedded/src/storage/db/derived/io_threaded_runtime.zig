@@ -1639,7 +1639,13 @@ fn waitForReplayWindow(runtime: *DerivedRuntime, worker: *Worker, from_sequence:
     }
 }
 
-const WorkerReplayWindow = struct { applied: u64, target: u64, max_windows: usize, forced: bool };
+const WorkerReplayWindow = struct {
+    applied: u64,
+    target: u64,
+    max_windows: usize,
+    forced: bool,
+    checkpoint_epoch: ?u64,
+};
 
 fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerReplayWindow {
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
@@ -1651,7 +1657,14 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
         defer runtime.mutex.unlock(io);
         // Shutdown can arrive during the coalescing wait.
         if (runtime.shutdown or worker.stop) return error.WorkerStopping;
+        const manager = runtime.backlog.resource_manager;
         break :blk .{
+            // Include completions during cursor opening and source capture.
+            .checkpoint_epoch = if (worker.kind.kind == .dense_vector and manager != null and manager.?.dense_checkpoint_yield and
+                manager.?.dense_checkpoint_builders.load(.acquire) != 0)
+                manager.?.dense_checkpoint_ready.snapshot()
+            else
+                null,
             .forced = runtime.force_catch_up_sequence > worker.applied_sequence,
             .applied = worker.applied_sequence,
             .target = worker.target_sequence,
@@ -1677,6 +1690,16 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
     const adaptive = worker.kind.kind == .dense_vector and !window.forced and quantum.windows == 1 and
         @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET");
     const item_limit = if (adaptive) worker.dense_apply_budget.limit(policy.max_items_per_window) else policy.max_items_per_window;
+    // Checkpoint completion cannot invalidate the pinned mutation base
+    // midway through an apply. Offer a fenced handoff between complete
+    // chunks, sharing the same capture and sync when no builder finishes.
+    // A notification from another index can only shorten the transaction.
+    const slices: usize = if (window.checkpoint_epoch != null and !window.forced and quantum.windows == 1 and
+        item_limit > 2048 and quantum.bytes >= 8 and
+        (policy.max_work_chunk_bytes == 0 or policy.max_work_chunk_bytes >= 8))
+        @min(8, 1 + (item_limit - 1) / 2048)
+    else
+        1;
     const ApplySession = struct {
         runtime: *DerivedRuntime,
         worker: *Worker,
@@ -1709,22 +1732,24 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
             .resource_manager = runtime.backlog.resource_manager,
             .window_ctx = worker,
             .begin_window_fn = if (deferred_capture) beginCollectedWindowCapture else null,
-            .max_windows_per_call = quantum.windows,
+            .max_windows_per_call = if (slices > 1) slices else quantum.windows,
+            .dense_checkpoint_epoch = if (slices > 1) window.checkpoint_epoch else null,
             .max_call_ns = policy.max_call_ns,
-            .max_call_bytes = policy.max_call_bytes,
-            .max_items_per_window = item_limit,
-            .max_chunk_bytes = quantum.bytes,
+            .max_call_bytes = if (slices > 1 and policy.max_call_bytes == 0) quantum.bytes else policy.max_call_bytes,
+            .max_items_per_window = item_limit / slices,
+            .max_chunk_bytes = quantum.bytes / slices,
             .estimated_dense_vector_bytes = policy.estimated_dense_vector_bytes,
-            .max_work_chunk_bytes = policy.max_work_chunk_bytes,
+            .max_work_chunk_bytes = policy.max_work_chunk_bytes / slices,
             .dense_replay_working_set_factor = policy.dense_replay_working_set_factor,
             .target_sequence = window.target,
         },
     );
     if (adaptive) worker.dense_apply_budget.observe(policy.max_items_per_window, stats.applied_items, stats.apply_ns);
     if (worker.kind.kind == .dense_vector and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CAPTURE_STAGES"))
-        index_manager_mod.IndexManager.logDenseBenchmark("dense replay collection token={} sequence={} records={} applied_windows={} deferred_capture={} capture_before_collection={} collect_ns={} apply_ns={} items={} limit={}", .{
+        index_manager_mod.IndexManager.logDenseBenchmark("dense replay collection token={} sequence={} records={} applied_windows={} deferred_capture={} capture_before_collection={} collect_ns={} apply_ns={} items={} limit={} slices={} checkpoint_yield={}", .{
             worker.catch_up_token.value, stats.last_sequence,     stats.scanned_entries, stats.applied_entries, deferred_capture,
             capture_before_collection,   stats.window_collect_ns, stats.apply_ns,        stats.applied_items,   item_limit,
+            slices,                      stats.checkpoint_yield,
         });
     return stats;
 }
@@ -1748,6 +1773,7 @@ fn stopAndJoinWorker(runtime: *DerivedRuntime, worker: *Worker, io: Io) void {
 }
 
 const TestThreadedRuntimeCapture = struct {
+    notify_checkpoint: ?*resource_manager_mod.ResourceManager = null,
     require_capture_worker: ?*Worker = null,
     fail_next_begin: bool = false,
     missing_replay_input: bool = false,
@@ -1793,7 +1819,9 @@ fn testThreadedRuntimeApply(ctx: *anyopaque, batch: derived_types.DerivedBatch, 
         try std.testing.expectEqual(worker.catch_up_token, token);
         try std.testing.expect(worker.replay_cursor != null);
     }
-    _ = capture.apply_calls.fetchAdd(1, .monotonic);
+    if (capture.apply_calls.fetchAdd(1, .monotonic) == 0) {
+        if (capture.notify_checkpoint) |manager| manager.dense_checkpoint_ready.notify();
+    }
     if (capture.missing_replay_input) return error.ReplayDocumentNotVisible;
     if (capture.fail_next_apply_would_block.swap(false, .monotonic)) {
         _ = capture.would_block_failures.fetchAdd(1, .monotonic);
@@ -3392,6 +3420,65 @@ test "io threaded shutdown during dense capture leaves collected records replaya
     }
 }
 
+test "io threaded dense completion yields a durable prefix without breaking source capture" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/dense-yield", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testThreadedRuntimeJournalOpenOptions());
+    defer journal.close();
+    const keys: [256][]const u8 = @splat("doc:a");
+    for (1..49) |sequence| try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = sequence,
+        .changed_doc_keys = &keys,
+        .target_hints = &.{.dense_vector},
+    });
+    const oversized: [4096][]const u8 = @splat("doc:b");
+    for (49..51) |sequence| try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = sequence,
+        .changed_doc_keys = if (sequence == 49) &oversized else &keys,
+        .target_hints = &.{.dense_vector},
+    });
+    for ([_]bool{ false, true }) |enabled| for ([_]bool{ false, true }) |notify| {
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        manager.dense_checkpoint_yield = enabled;
+        manager.dense_checkpoint_builders.store(1, .release);
+        defer manager.dense_checkpoint_builders.store(0, .release);
+        manager.dense_deferred_source_capture = true;
+        var capture: TestThreadedRuntimeCapture = .{ .notify_checkpoint = if (notify) &manager else null };
+        var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, testThreadedRuntimeBeginCatchUp, testThreadedRuntimeFinishCatchUp, null, null, &manager);
+        defer runtime.deinit();
+        var name = "dense".*;
+        var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 48 };
+        defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
+        capture.require_capture_worker = &worker;
+        _ = workerStep(&worker);
+        const expected: u64 = if (enabled and notify) 12 else 48;
+        try std.testing.expectEqual(expected, worker.applied_sequence);
+        try std.testing.expectEqual(expected, worker.persisted_sequence);
+        try std.testing.expectEqual(1, capture.begin_calls.load(.monotonic));
+        try std.testing.expectEqual(1, capture.finish_calls.load(.monotonic));
+        try std.testing.expectEqual(@as(u64, if (enabled and !notify) 4 else 1), capture.apply_calls.load(.monotonic));
+        if (expected < 48) {
+            _ = workerStep(&worker);
+            try std.testing.expectEqual(48, worker.persisted_sequence);
+            try std.testing.expectEqual(2, capture.finish_calls.load(.monotonic));
+        }
+        worker.target_sequence = 50;
+        _ = workerStep(&worker);
+        // The first record may exceed a slice. Do not admit a second slice
+        // after that exception, even without another checkpoint completion.
+        try std.testing.expectEqual(@as(u64, if (enabled) 49 else 50), worker.persisted_sequence);
+        if (enabled) {
+            _ = workerStep(&worker);
+            try std.testing.expectEqual(50, worker.persisted_sequence);
+        }
+        try runtime.failIfUnhealthy();
+    };
+}
+
 test "io threaded dense apply budget respects complete records and catches up" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3422,7 +3509,11 @@ test "io threaded dense apply budget respects complete records and catches up" {
     worker.dense_apply_budget.observe(25_000, 97 * 256, 79 * std.time.ns_per_s);
     const adaptive = @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET");
     _ = workerStep(&worker);
-    try std.testing.expectEqual(@as(u64, if (adaptive) 3 else 90), worker.applied_sequence);
+    // No builder is registered. Even with checkpoint yielding enabled
+    // the full 25,000-item window must still fit the original 90 records.
+    const prefix: u64 = if (adaptive) 3 else 90;
+    try std.testing.expectEqual(prefix, worker.applied_sequence);
+    try std.testing.expectEqual(prefix, worker.persisted_sequence);
     if (adaptive) {
         _ = workerStep(&worker);
         try std.testing.expectEqual(@as(u64, 4), worker.applied_sequence);
