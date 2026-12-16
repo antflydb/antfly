@@ -50994,6 +50994,13 @@ pub const DB = struct {
             return doc_set.fromOrdinalsAlloc(arena, ordinals[0..count]);
         }
 
+        fn predicateSource(reader: ?*TextStatement) !*db_query_search.PinnedTextSource {
+            const primary = reader orelse return error.UnsupportedQueryRequest;
+            if (primary.asset == null) return &primary.source;
+            if (primary.parent_source) |*parent| return parent;
+            return error.UnsupportedQueryRequest;
+        }
+
         fn resolveFilter(arena: Allocator, db: *DB, txn: anytype, request: types.SearchRequest, generation: u64, needs_visibility: bool, reader: ?*TextStatement) !doc_set.ResolvedDocFilter {
             const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
             const filter_json = request.filter_query_json;
@@ -51008,11 +51015,11 @@ pub const DB = struct {
                 filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &negative) orelse return error.UnsupportedQueryRequest;
             }
             if (filter_json.len != 0) {
-                const include = try db_query_search.pinnedParentOrdinals(arena, request, &(reader orelse return error.UnsupportedQueryRequest).source, filter_json);
+                const include = try db_query_search.pinnedParentOrdinals(arena, request, try predicateSource(reader), filter_json);
                 filter.include = try doc_set.intersectAlloc(arena, &filter.include, &include) orelse return error.UnsupportedQueryRequest;
             }
             if (exclude_json.len != 0) {
-                const exclude = try db_query_search.pinnedParentOrdinals(arena, request, &(reader orelse return error.UnsupportedQueryRequest).source, exclude_json);
+                const exclude = try db_query_search.pinnedParentOrdinals(arena, request, try predicateSource(reader), exclude_json);
                 filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &exclude) orelse return error.UnsupportedQueryRequest;
             }
             return filter;
@@ -51024,13 +51031,12 @@ pub const DB = struct {
         fn scopedRequest(statement: *@This(), background: bool) !types.SearchRequest {
             var request = statement.reader.request;
             const reader = &statement.reader;
-            if (reader.asset != null) return request;
             if (statement.scope == null) {
                 const arena = statement.arena.allocator();
                 const filter_json = request.filter_query_json;
                 const exclude_json = request.exclusion_query_json;
                 const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
-                if (!reader.needs_visibility and ((!background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
+                if (!reader.needs_visibility and ((reader.asset == null and !background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
                     (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
                 if (request.resolved_doc_filter != null or !try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 for (reader.peers) |*peer| {
@@ -51561,18 +51567,6 @@ pub const DB = struct {
         if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
         scoped.highlight = null;
         scoped.aggregations_json = "";
-        var parent_filter: doc_set.ResolvedDocFilter = .{};
-        defer parent_filter.deinit(a);
-        // Member indexes use their parent's ordinal domain. Primary and
-        // hybrid scopes were resolved once by the statement above.
-        if (reader.parent_source) |*scope| {
-            if (!try reader.source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
-            if (request.filter_query_json.len != 0) parent_filter.include = try db_query_search.pinnedParentOrdinals(a, request, scope, request.filter_query_json);
-            if (request.exclusion_query_json.len != 0) parent_filter.exclude = try db_query_search.pinnedParentOrdinals(a, request, scope, request.exclusion_query_json);
-            scoped.filter_query_json = "";
-            scoped.exclusion_query_json = "";
-            scoped.resolved_doc_filter = &parent_filter;
-        }
         // Rank a common prefix. Applying the caller's offset inside each
         // retriever can discard winners before fusion. Only the final page
         // gets projected, highlighted and expanded into grouped hits.
@@ -51720,7 +51714,7 @@ pub const DB = struct {
         // Parent ordinals are shared with the selected artifact index.
         // Document numbers remain local to each index.
         if (!req.hierarchy_grouped_matches or req.return_mode != .parent_with_chunks or req.max_chunks_per_parent == 0 or
-            !req.include_stored or req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or
+            !req.include_stored or
             ranked.source_artifact_names.len != 1 or ranked.source_selected_fields.len != 1 or
             !std.mem.eql(u8, ranked.source_selected_fields[0] orelse "", "text") or ranked.isPrivacyProjection()) return error.UnsupportedQueryRequest;
         const asset = ranked.source_artifact_names[0];
@@ -124717,11 +124711,19 @@ test "published text query pins no readers after admission timeout or cancellati
 }
 
 test "published text query pins artifact source and parent scope" {
-    try checkPublishedSource(false);
+    try checkPublishedSource(false, false);
+}
+
+test "published text query pins artifact source and parent scope on Lite" {
+    try checkPublishedSource(false, true);
 }
 
 test "published text query pins multiple chunks and parent scope" {
-    try checkPublishedSource(true);
+    try checkPublishedSource(true, false);
+}
+
+test "published text query pins multiple chunks and parent scope on Lite" {
+    try checkPublishedSource(true, true);
 }
 
 fn repeatedPassage(comptime phrase: []const u8) *const [phrase.len * 128]u8 {
@@ -124733,11 +124735,16 @@ fn repeatedPassage(comptime phrase: []const u8) *const [phrase.len * 128]u8 {
     return &repeated;
 }
 
-fn checkPublishedSource(comptime chunks: bool) !void {
+fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
     const a = std.testing.allocator;
-    var directory = try TestDirectory.init("published-artifact");
+    var directory = try TestDirectory.init(if (lite) "published-artifact.aflite" else "published-artifact");
     defer directory.cleanup();
-    var db = try DB.open(a, directory.path(), .{ .enrichment = .{ .owner_id = "worker", .enable_without_producers = true } });
+    const path = directory.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var options = OpenOptions{ .enrichment = .{ .owner_id = "worker", .enable_without_producers = true } };
+    if (lite) try handle.configureDbOpenOptions(&options);
+    var db = try DB.open(a, path, options);
     defer db.close();
     try db.setSchemaJson(a,
         \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
@@ -124845,6 +124852,28 @@ fn checkPublishedSource(comptime chunks: bool) !void {
     try std.testing.expect(request.aggregations_json.len != 0);
     try Scenario.verify(&db, request, "before", "alpha launch");
     try Scenario.verify(&db, worker.req, "before", "alpha launch");
+    // Public document keys identify parents, never the internal artifact
+    // keys. Intersect them with the primary predicate before collecting
+    // passages or their aggregate buckets.
+    {
+        var keyed = request;
+        keyed.filter_doc_ids_positive = true;
+        keyed.filter_doc_ids = &.{ "doc:drop", "doc:keep", "doc:keep", "missing" };
+        keyed.exclude_doc_ids = &.{"doc:wrong"};
+        try Scenario.verify(&db, keyed, "before", "alpha launch");
+        keyed.filter_query_json = "";
+        keyed.exclude_doc_ids = &.{"doc:drop"};
+        try Scenario.verify(&db, keyed, "before", "alpha launch");
+        for ([_]bool{ false, true }) |empty| {
+            if (empty) keyed.filter_doc_ids = &.{} else keyed.exclude_doc_ids = &.{ "doc:drop", "doc:keep" };
+            var none = try db.search(a, keyed);
+            defer none.deinit();
+            try std.testing.expectEqual(0, none.total_hits);
+            try std.testing.expectEqual(0, none.hits.len);
+            try std.testing.expectEqual(1, none.statement_aggregations.len);
+            try std.testing.expectEqual(0, none.statement_aggregations[0].buckets.len);
+        }
+    }
     if (chunks) {
         // Compare against a complete ungrouped ranking, including the two
         // short parents with fewer hits than the per-source match limit.
@@ -124916,7 +124945,11 @@ fn checkPublishedSource(comptime chunks: bool) !void {
         try std.testing.expectEqual(@as(usize, 0), none.hits.len);
         try std.testing.expect(none.read_revision != null);
     }
-    var reader = Scenario{ .db = &db, .request = request };
+    var combined = request;
+    combined.filter_doc_ids_positive = true;
+    combined.filter_doc_ids = &.{ "doc:drop", "doc:keep", "missing" };
+    combined.exclude_doc_ids = &.{"doc:wrong"};
+    var reader = Scenario{ .db = &db, .request = combined };
     const thread = try std.Thread.spawn(.{}, Scenario.read, .{&reader});
     {
         defer thread.join();
@@ -124938,12 +124971,14 @@ fn checkPublishedSource(comptime chunks: bool) !void {
             .{ .key = "doc:keep", .value = "{\"body\":\"" ++ (if (chunks) repeatedPassage("alpha final ") else "alpha final") ++ "\",\"source_id\":\"wanted\",\"doc_type\":\"source_item\",\"label\":\"final\",\"metadata\":{\"label\":\"final\"}}" },
         }, .sync_level = .write });
         try Scenario.verify(&db, request, "after", "alpha replacement");
-        var lag = try db.search(a, request);
+        try Scenario.verify(&db, combined, "after", "alpha replacement");
+        var lag = try db.search(a, combined);
         defer lag.deinit();
         try std.testing.expectEqual(published, lag.read_revision.?);
         try std.testing.expect(lag.target_revision.? > published);
     }
     try db.runUntilIdle();
+    try Scenario.verify(&db, combined, "final", "alpha final");
     try Scenario.verify(&db, request, "final", "alpha final");
 }
 
