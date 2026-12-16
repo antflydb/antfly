@@ -1010,8 +1010,12 @@ fn validateCreateTableIndexesValue(value: std.json.Value) !void {
 }
 
 fn stringifyNormalizedDecisionProducer(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
-    const raw = try stringifyJsonAlloc(alloc, value);
+    var raw = try stringifyJsonAlloc(alloc, value);
     errdefer alloc.free(raw);
+    if (try @import("ocr_policy.zig").newProducer(alloc, raw)) |updated| {
+        alloc.free(raw);
+        raw = updated;
+    }
     if (try @import("antfly_decisions").cascade.normalizeDisabledAgreementJson(alloc, raw, &.{ "config", "decider" })) |normalized| {
         alloc.free(raw);
         return normalized;
@@ -2850,4 +2854,16 @@ test "artifact replacement preserves the dense and sparse index owner on public 
         defer a.free(original);
         try std.testing.expectEqualStrings(original, normalized);
     }
+}
+
+test "new typed OCR producers persist the model input resolution default" {
+    const a = std.testing.allocator;
+    const encoded = try parseArtifactEnrichmentRequest(a, "pages",
+        \\{"kind":"asset","field":"url","producer":{"type":"document_extraction","config":{"ocr":{"reader":{"provider":"antfly","model":"reader"}}}}}
+    );
+    defer a.free(encoded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    const producer = parsed.value.object.get("producer_json").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, producer, "model_input") != null);
 }

@@ -353,8 +353,14 @@ const tableOpening = markdown.tableOpening;
 /// Check OCR before a candidate can replace the accepted text. Avoid
 /// materializing blocks on the common path without table markup.
 pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
+    var found = false;
+    return scanTables(a, bytes, &found);
+}
+
+pub fn scanTables(a: A, bytes: []const u8, found: *bool) !bool {
+    found.* = false;
     if (tableOpening(bytes) == null and std.mem.indexOfScalar(u8, bytes, '|') == null) return false;
-    const parsed = try scanMarkup(a, bytes, max_cells, true, true);
+    const parsed = try scanMarkup(a, bytes, max_cells, true, true, found);
     return parsed.findings.len != 0;
 }
 
@@ -363,10 +369,10 @@ pub fn transcription(a: A, bytes: []const u8) !Structure {
 }
 
 fn transcriptionWithCellLimit(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool) !Structure {
-    return scanMarkup(a, bytes, markdown_cell_limit, strict, false);
+    return scanMarkup(a, bytes, markdown_cell_limit, strict, false, null);
 }
 
-fn scanMarkup(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool, comptime validate_only: bool) !Structure {
+fn scanMarkup(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool, comptime validate_only: bool, found: ?*bool) !Structure {
     var tables: std.ArrayList(Table) = .empty;
     var blocks: std.ArrayList(Block) = .empty;
     var pos: usize = 0;
@@ -404,6 +410,7 @@ fn scanMarkup(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool,
             if (std.ascii.findIgnoreCase(bytes[open..], "</table>")) |close| {
                 pos = open + close + "</table>".len;
                 if (htmlTable(a, bytes[open..pos], tables.items.len, origin, validate_only)) |table| {
+                    if (found) |flag| flag.* = true;
                     block.kind = .table;
                     block.table_id = table.id;
                     if (!validate_only) try tables.append(a, table);
@@ -431,6 +438,7 @@ fn scanMarkup(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool,
                 }
             }
             if (rectangular and divider == width and width <= markdown_cell_limit / rows) {
+                if (found) |flag| flag.* = true;
                 if (validate_only) continue;
                 const header = try markdownRow(a, line);
                 var cells = try std.ArrayList(Cell).initCapacity(a, rows * header.len);

@@ -88,3 +88,28 @@ func TestCorpusV1BindingUpgradePreservesAcceptedCheckpoints(t *testing.T) {
 		t.Fatal("accepted a changed model")
 	}
 }
+
+func TestResumeBeforeAdaptiveRenderDefault(t *testing.T) {
+	indexes, err := corpusIndexes(DefaultEmbeddingModel, DefaultAutographModel, "", "lightonocr-reader.example.json", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)[0].(map[string]any)
+	ocr := asset["producer"].(map[string]any)["config"].(map[string]any)["ocr"].(map[string]any)
+	render := ocr["render"].(map[string]any)
+	delete(render, "resolution")
+	old := corpusDescription(indexes, 25)
+	render["resolution"] = "model_input"
+	if old == corpusDescription(indexes, 25) {
+		t.Fatal("render policy must affect identity")
+	}
+	state := t.TempDir()
+	got, err := resolveCorpusDescription(state, nil, "endpoint", "table", "id", old, indexes, 25)
+	if err != nil || got != old || render["resolution"] != "model_input" {
+		t.Fatal(got, err)
+	}
+	ocr["reader"].(map[string]any)["model"] = "different"
+	if _, err := resolveCorpusDescription(state, nil, "endpoint", "table", "id", old, indexes, 25); err == nil {
+		t.Fatal("accepted different reader")
+	}
+}
