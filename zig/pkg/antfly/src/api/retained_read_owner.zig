@@ -200,7 +200,12 @@ pub const Owner = struct {
         const read = value.read orelse return error.RetainedReadSequenceMismatch;
         var page = try read.search(a, lists);
         defer page.deinit();
-        var encoded = try Query.encodeQueryResponses(a, value.table, value.query.req, .{}, page);
+        const req = value.query.req;
+        const wire = if (lists.len == 0 and req.limit == 0 and req.aggregations_json.len != 0)
+            @import("antfly_local_sources").api_aggregation_plan.statementScanPage(req)
+        else
+            req;
+        var encoded = try Query.encodeQueryResponses(a, value.table, wire, .{}, page);
         errdefer encoded.deinit(a);
         try lease.validate(time.monotonicNs());
         try read.validate();

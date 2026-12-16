@@ -61466,7 +61466,10 @@ pub const DB = struct {
 
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
             try statement.validateCurrent();
-            const projection = statement.temporal orelse return error.UnsupportedQueryRequest;
+            const projection = statement.temporal orelse {
+                if (statement.constraints.len == 0 or shards != null) return error.UnsupportedQueryRequest;
+                return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_missing_temporal_index, .{});
+            };
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
             const req = reader.request;
@@ -61681,12 +61684,23 @@ pub const DB = struct {
             try statement.validateCurrent();
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
-            const req = reader.request;
+            const temporal = statement.constraints.len != 0;
+            const req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
+            var visibility = req;
+            if (temporal) {
+                // The normalized range is evaluated on each canonical document
+                // below. Never discard another predicate or a named projection.
+                if (req.index_name != null or statement.constraints.len != 1 or statement.constraints[0].time_range == null)
+                    return error.UnsupportedQueryRequest;
+                visibility.filter_query_json = "";
+                visibility.filter_text = null;
+            }
             const arena = statement.arena.allocator();
-            const scope = try resolveFilter(arena, reader.db, &reader.txn, req, reader.generation, reader.needs_visibility, null, statement.owner_range);
+            const scope = try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range);
             const Scan = struct {
                 pin: *RankedStatement,
                 filter: doc_set.ResolvedDocFilter,
+                limit: usize,
                 hits: std.ArrayListUnmanaged(types.SearchHit) = .empty,
                 alloc: Allocator,
                 scratch: std.heap.ArenaAllocator,
@@ -61704,9 +61718,10 @@ pub const DB = struct {
                     const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(temp, key)) orelse return .@"continue";
                     const ordinal = try doc_identity.lookupLiveOrdinalTxn(temp, &view.txn, id) orelse return error.IdentityReadGenerationChanged;
                     if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) return .@"continue";
-                    if (collector.hits.items.len >= view.request.limit) return error.QueryCandidateBudgetExceeded;
                     const docs = try loadStoredSearchDocumentsManyAt(view.db, temp, &.{id}, null, .{ .txn = &view.txn, .schema = view.schema });
                     const doc = docs[0] orelse return error.CatalogGenerationChanged;
+                    if (collector.pin.constraints.len != 0 and !try aggregations_mod.matchesStatementTimeRange(temp, doc, collector.pin.constraints)) return .@"continue";
+                    if (collector.hits.items.len >= collector.limit) return error.QueryCandidateBudgetExceeded;
                     try collector.hits.ensureUnusedCapacity(collector.alloc, 1);
                     const owned = try collector.alloc.dupe(u8, id);
                     errdefer collector.alloc.free(owned);
@@ -61714,7 +61729,7 @@ pub const DB = struct {
                     return .@"continue";
                 }
             };
-            var collector = Scan{ .pin = statement, .filter = scope, .alloc = a, .scratch = .init(a) };
+            var collector = Scan{ .pin = statement, .limit = req.limit, .filter = scope, .alloc = a, .scratch = .init(a) };
             defer collector.scratch.deinit();
             errdefer {
                 for (collector.hits.items) |*hit| hit.deinit(a);
@@ -61827,7 +61842,6 @@ pub const DB = struct {
         /// the reader that selected its ordinal.
         pub fn searchShard(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
             const reader = &statement.reader;
-            if (statement.temporal != null) return error.UnsupportedQueryRequest;
             if (reader.source == null) {
                 if (per_list.len != 0) return error.InvalidQueryRequest;
                 return statement.primaryRows(a);
@@ -62290,9 +62304,11 @@ pub const DB = struct {
             const summary = self.core.identity_visibility.summary orelse return error.UnsupportedQueryRequest;
             const seq = try self.statementFenceSequence(fence.?);
             const entry = if (constraints != null)
-                aggregations_mod.resolveTemporalAlgebraicIndex(self.core.index_manager, req.index_name) orelse return error.UnsupportedQueryRequest
+                aggregations_mod.resolveTemporalAlgebraicIndex(self.core.index_manager, req.index_name)
             else
                 null;
+            if (constraints != null and entry == null and (req.index_name != null or constraints.?.len != 1))
+                return error.UnsupportedQueryRequest;
             if (entry) |idx| if (!idx.apply_mutex.tryLock()) return error.IndexRebuilding;
             defer if (entry) |idx| idx.apply_mutex.unlock();
             if (entry) |idx| {

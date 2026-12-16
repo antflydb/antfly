@@ -69,6 +69,7 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
     [
         ("backfill", 8192, 1, 0),
         ("plain", 8192, 4, 40),
+        ("bounded_scan", 8192, 4, 40),
         ("indexed", 8192, 4, 40),
         ("plain", 32000, 1, 80),
         ("indexed", 32000, 1, 80),
@@ -98,7 +99,9 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 }
             },
         },
-        "indexes": {} if mode in ("plain", "backfill") else {"counts": recipe},
+        "indexes": {}
+        if mode in ("plain", "backfill", "bounded_scan")
+        else {"counts": recipe},
     }
     finish_create_table(api, name, api._request("POST", table, config))
     hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
@@ -119,7 +122,16 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     for start in range(0, n, 5000):
         write(range(start, min(n, start + 5000)), 0)
 
-    bounded = mode == "distributed"
+    bounded = mode in ("distributed", "bounded_scan")
+    if mode == "bounded_scan":
+        # Fixed outliers must not influence the filtered total, even if
+        # another shard has already exported partials when the scan begins.
+        outliers = {
+            "a_before": {"at": "2026-11-30T23:59:59Z"},
+            "z_end": {"at": "2026-12-02T00:00:00Z"},
+        }
+        result = api.batch_write(name, inserts=outliers, sync_level="full_index")
+        assert result["status"] == "committed" and result["inserted"] == 2
 
     def read(session, keys="h", restrict=bounded):
         payload = {
@@ -178,7 +190,10 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             desired = expected if key == "h" else {hours[0]: n}
             errors.extend(histogram_errors(key, buckets, desired))
         route = result.get("profile", {}).get("aggregation_execution")
-        if restrict and route != "materialized_temporal":
+        if restrict and mode == "bounded_scan":
+            if route != "scan_missing_temporal_index":
+                errors.append(f"unexpected_{route}")
+        elif restrict and route != "materialized_temporal":
             errors.append(f"unexpected_{route}")
         return tuple(errors) or (route,)
 
@@ -188,7 +203,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             or str(outcome[0]).startswith("scan_")
         )
 
-    if bounded:
+    if mode == "distributed":
         control = read(api.s, restrict=False)
         assert control in (("http_422",), ("query_422",)) or successful(control), (
             control
