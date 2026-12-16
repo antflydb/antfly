@@ -2543,6 +2543,9 @@ pub fn preparationError(err: anyerror) anyerror {
     return switch (err) {
         error.ReadIndexTimeout,
         error.CatalogRoutingSnapshotTimeout,
+        error.CatalogRoutingUnavailable,
+        error.CatalogProjectionRefreshRequired,
+        error.MetadataSnapshotHeadMismatch,
         error.Timeout,
         error.NotLeader,
         error.GroupLeaderUnavailable,
@@ -2574,7 +2577,7 @@ fn prepareWithCoverageOnce(alloc: Allocator, source: reads.TableReadSource, meta
 }
 
 test "distributed txn integrity preparation read barrier failure is precommit unavailability" {
-    inline for (.{ error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
+    inline for (.{ error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.MetadataSnapshotHeadMismatch, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
         try std.testing.expectEqual(error.IntegrityCatalogUnavailable, preparationError(err));
     }
     try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, preparationError(error.DeadlineExceeded));

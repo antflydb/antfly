@@ -23453,12 +23453,12 @@ pub const ProvisionedTableWriteSource = struct {
 
         var budget = self.catalog.budget(null);
         budget.cancellation = cancellation;
-        var routing = (try table_catalog.transactionRoutingSnapshotWithBudget(
+        var routing = (table_catalog.transactionRoutingSnapshotWithBudget(
             alloc,
             self.catalog,
             table_req.table_name,
             budget,
-        )) orelse return null;
+        ) catch |err| return distributed_txn.preDispatchRoutingError(err, .{})) orelse return null;
         defer routing.deinit(alloc);
         const captured_table = tables_api.findTableByName(&routing.snapshot, table_req.table_name) orelse return null;
         if (captured_table.sql_persistence != null) return null;
@@ -23572,12 +23572,12 @@ pub const ProvisionedTableWriteSource = struct {
         var budget = self.catalog.budget(null);
         budget.deadline_ns = budget.nowNs() +| write_routing_snapshot_timeout_ns;
         budget.cancellation = cancellation;
-        var routing = (try table_catalog.tableRoutingSnapshotForWriteWithBudget(
+        var routing = (table_catalog.tableRoutingSnapshotForWriteWithBudget(
             alloc,
             self.catalog,
             table_req.table_name,
             budget,
-        )) orelse return null;
+        ) catch |err| return if (identity == null) distributed_txn.preDispatchRoutingError(err, .{}) else err) orelse return null;
         defer routing.deinit(alloc);
         if (routing.execution == .native_local) return null;
 
@@ -29517,8 +29517,13 @@ fn commitStatelessBatchWithRetries(
     const retry_conflicts = statelessBatchMayRetry(tables);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
+        try cancellation.check();
         const outcome = commit_once(source, alloc, tables, sync_level, cancellation) catch |err| {
-            if (retry_conflicts and attempt + 1 < stateless_batch_max_attempts and err == error.TopologyChanged) {
+            const retryable = switch (err) {
+                error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged => true,
+                else => false,
+            };
+            if (retry_conflicts and attempt + 1 < stateless_batch_max_attempts and retryable) {
                 try sleepStatelessBatchRetry(source, attempt);
                 continue;
             }
@@ -35832,7 +35837,7 @@ fn consumerTests() type {
             });
             defer runtime.deinit();
             const tables = [_]distributed_txn.TableCommitRequest{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }};
-            for ([_]?anyerror{ null, error.TopologyChanged }) |failure| {
+            for ([_]?anyerror{ null, error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged }) |failure| {
                 var attempt = Attempt{ .backend_runtime = &runtime, .failure = failure };
                 clock = .{};
                 const result = (try commitStatelessBatchWithRetries(&attempt, Attempt.commit, std.testing.allocator, &tables, .write, .none)).?;

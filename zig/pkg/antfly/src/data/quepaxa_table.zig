@@ -886,7 +886,7 @@ pub const TableHost = struct {
             // Read repair and profile activation precede the caller's row.
             // The mount wraps uncertainty from the row proposal separately.
             error.TableNotMounted, error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.StorageReadTemporarilyUnavailable,
-            error.ConfigurationSealed => error.TopologyChanged,
+            error.ConfigurationSealed, error.PreDispatchCatalogGenerationChanged => error.TopologyChanged,
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion => error.InvalidBatchRequest,
             else => err,
         };
@@ -2424,7 +2424,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try checkActive(source, fence, cancellation, deadline);
                 const candidate = if (repair_prefix or work.work_token != null) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (@as(anyerror, err)) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => null,
-                    else => return replicaStorageAvailabilityError(err),
+                    else => return rowPreDispatchError(replicaStorageAvailabilityError(err), work),
                 };
                 const observed = if (work.work_token) |token|
                     quorum.run(.admission, ownedPredecessor, .{ self, token, random })
@@ -2443,9 +2443,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         try self.peer.io.sleep(.fromMilliseconds(25), .awake);
                         continue;
                     },
-                    error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.StorageReadTemporarilyUnavailable,
+                    error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work),
                     error.ConfigurationSealed => return error.TopologyChanged,
-                    else => return replicaStorageAvailabilityError(err),
+                    else => return rowPreDispatchError(replicaStorageAvailabilityError(err), work),
                 };
                 var req = work.req;
                 var lock_arena = std.heap.ArenaAllocator.init(a);
@@ -2479,9 +2479,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var encoded: []u8 = undefined;
                 const index = blk: {
                     const decision = fence.protocol == metadata.CatalogRouteFence.decision_protocol;
-                    var admission = try source.acquireProposalAdmission(a, table, fence, deadline, cancellation, decision);
+                    var admission = source.acquireProposalAdmission(a, table, fence, deadline, cancellation, decision) catch |err|
+                        return rowPreDispatchError(err, work);
                     defer admission.deinit();
-                    var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
+                    var routing = (catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline) catch |err|
+                        return rowPreDispatchError(err, work)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
                     if (work.identity) |identity| {
                         if (try self.identifiedReceipt(a, identity.key)) |original| {
@@ -2541,7 +2543,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // source fence, including after ordinary writes close.
                     const preflight_write = work.history_control == null and
                         ((req.relational_topology == null and req.relational_index_owner_control == null) or runtime.needsDenseRepairWritePreflight(req));
-                    var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, preflight_write);
+                    var owner = self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, preflight_write) catch |err|
+                        return rowPreDispatchError(replicaStorageAvailabilityError(err), work);
                     defer if (owner) |*value| value.deinit(a);
                     if (work.index_root_generation) |expected| {
                         const descriptor = owner orelse return error.PrivateIndexRootRecoveryRequired;
@@ -2557,7 +2560,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), barrier, random, self.max_rounds }) catch |err| {
                             switch (err) {
                                 error.PrefixChanged => continue,
-                                error.QuorumUnavailable, error.ProposalBudgetExhausted => return error.StorageReadTemporarilyUnavailable,
+                                error.QuorumUnavailable, error.ProposalBudgetExhausted => return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work),
                                 error.ConfigurationSealed => return error.TopologyChanged,
                                 else => return err,
                             }
@@ -2686,7 +2689,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
                         readiness catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => return error.StorageReadTemporarilyUnavailable,
+                            error.ApplicationDecoderUnavailable => return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work),
                             else => return err,
                         };
                         const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
@@ -2792,6 +2795,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 _ = try result.requireSuccess();
                 return;
             }
+        }
+
+        fn rowPreDispatchError(err: anyerror, work: QueuedRows) anyerror {
+            // Retrying an identified request may be recovering an earlier
+            // outcome. This proof only authorizes replay of a fresh row batch.
+            if (work.identity != null or work.work_token != null or !work.req.hasOnlyOrdinaryDocumentEffects()) return err;
+            return @import("../api/distributed_txn.zig").preDispatchRoutingError(err, .{});
         }
 
         fn preflightRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, snapshot: metadata.CatalogRoutingSnapshot, deadline: u64, cancellation: types.CancellationToken, preflight_write: bool) !?KernelOwner.LoadedDescriptor {

@@ -4226,13 +4226,23 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
     }
 }
 
-fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror {
+pub fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror {
     // A resumed stable ID may already have a decision despite this attempt
     // stopping before dispatch.
     const fresh = !options.retain_terminal or options.fresh_retained_id;
     return switch (err) {
         error.CatalogGenerationChanged => if (fresh) error.PreDispatchCatalogGenerationChanged else err,
-        error.CatalogRouteFenceUnsupported, error.CatalogRoutingSnapshotTimeout, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable,
+        error.CatalogRouteFenceUnsupported,
+        error.CatalogRoutingSnapshotTimeout,
+        error.CatalogRoutingUnavailable,
+        error.CatalogProjectionRefreshRequired,
+        error.MetadataSnapshotHeadMismatch,
+        error.ReadUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.GroupLeaderUnavailable,
+        error.LeaderUnavailable,
+        error.NotLeader,
+        => if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable,
         else => err,
     };
 }
@@ -8934,7 +8944,7 @@ fn consumerTests() type {
                     .restore_staging_scope = @splat(4),
                     .writes = &.{.{ .key = "doc:a", .value = "{}" }},
                 }};
-                for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable }) |failure| {
+                for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.MetadataSnapshotHeadMismatch }) |failure| {
                     FakeCatalog.initial_snapshot_failure = failure;
                     for ([_]bool{ true, false }) |fresh| {
                         const unavailable = executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), recorder.worker(), @splat(10), 70_000, 70_001, special, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });

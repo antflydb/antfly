@@ -17512,7 +17512,8 @@ pub const ApiHttpServer = struct {
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err|
+            return precommitIntegrityPreparationError(raw_api.captureFailure(.select_integrity, err))) orelse {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
                 raw_api.finishPreparation(&raw, &retained_preparation.*.?) catch |err| return raw_api.captureFailure(.finish, err);
@@ -17607,7 +17608,8 @@ pub const ApiHttpServer = struct {
                 // Preparation only reads and owns speculative commands; no
                 // transaction has begun. Rebind the entire plan once against
                 // a read-indexed catalog, under the original deadline.
-                const authoritative = try self.authoritativeIntegritySnapshot(preparation_request);
+                const authoritative = self.authoritativeIntegritySnapshot(preparation_request) catch |read_err|
+                    return precommitIntegrityPreparationError(read_err);
                 self.source.freeAdminSnapshot(&snapshot);
                 snapshot = authoritative;
                 if (!try integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables)) {
@@ -17783,6 +17785,7 @@ pub const ApiHttpServer = struct {
             error.PreparedSchemaChanged,
             error.SchemaVersionChanged,
             error.CatalogGenerationChanged,
+            error.PreDispatchCatalogGenerationChanged,
             error.PreparedReadSetChanged,
             error.RowPolicyCatalogChanged,
             error.InvalidRowPolicyReceipt,
@@ -48268,6 +48271,7 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     const Fake = struct {
         db: *db_mod.DB,
         committed: bool = false,
+        snapshot_failure: ?anyerror = null,
         read_failure: ?anyerror = null,
         commit_failure: ?anyerror = null,
         commit_calls: usize = 0,
@@ -48281,6 +48285,7 @@ test "api http server coordinated batch outcomes retain prepared names and confl
         }
         fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.snapshot_failure) |err| return err;
             return .{ .status = try status(ptr), .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
         }
         fn releaseSnapshot(ptr: *anyopaque, _: *metadata_api.AdminSnapshot) void {
@@ -48353,6 +48358,13 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     const calls = fake.commit_calls;
     var retained: ?integrity.Prepared = null;
     defer if (retained) |*prepared| prepared.deinit();
+    for ([_]anyerror{ error.MetadataSnapshotHeadMismatch, error.CatalogProjectionRefreshRequired }) |snapshot_failure| {
+        fake.snapshot_failure = snapshot_failure;
+        try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
+        try std.testing.expect(retained == null);
+        try std.testing.expectEqual(calls, fake.commit_calls);
+    }
+    fake.snapshot_failure = null;
     for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress }) |read_failure| {
         fake.read_failure = read_failure;
         try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
