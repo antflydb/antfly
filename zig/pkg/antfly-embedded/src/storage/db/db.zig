@@ -45566,7 +45566,8 @@ pub const DB = struct {
         return result;
     }
 
-    /// Final scalar projection shares one pinned transaction per bounded window.
+    /// Statement projections borrow the same primary transaction and schema
+    /// for every window. Legacy callers acquire a read per bounded window.
     fn hydrateFieldProjection(self: *DB, alloc: Allocator, req: types.SearchRequest, result: *types.SearchResult) !void {
         const protocol = @import("../../api/field_projection.zig");
         var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
@@ -50327,7 +50328,7 @@ pub const DB = struct {
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
             req.dense != null or (direct == null and req.query != .match_all) or req.doc_filter_bindings.len != 0 or
             req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
-            req.primary_text_index_name != null or req.defer_stored_projection or req.offset != 0) return error.UnsupportedQueryRequest;
+            req.primary_text_index_name != null or req.offset != 0) return error.UnsupportedQueryRequest;
         var shape = req;
         shape.read_mode = .published;
         shape.minimum_revision = null;
@@ -50336,6 +50337,22 @@ pub const DB = struct {
         if (direct != null) shape.query = .{ .match_all = {} };
         shape.full_text = null;
         shape.full_text_queries = &.{};
+        // A coordinator can defer projection by requesting the full primary
+        // afterimage from the worker. TextStatement.many reads it from the
+        // same transaction as a projected hit. Keep the actual request intact.
+        if (req.include_all_fields and req.fields.len == 0) shape.include_stored = false;
+        // For a primary text index every hit already represents one source.
+        // There are no child matches to hydrate. beginTextStatement rejects
+        // chunk and artifact indexes before this shape can execute.
+        if (req.hierarchy_group_level == .source and req.hierarchy_omit_implicit_source_ancestor_document and
+            req.hierarchy_grouped_matches and req.return_mode == .parent_with_chunks and !req.hierarchy_match_include_all_fields)
+        {
+            const defaults = types.SearchRequest{};
+            inline for (.{ "return_mode", "hierarchy_omit_implicit_source_ancestor_document", "hierarchy_grouped_matches", "hierarchy_match_include_all_fields", "hierarchy_match_fields", "max_chunks_per_parent" }) |field| {
+                @field(shape, field) = @field(defaults, field);
+            }
+        }
+        if (req.return_mode == .member) shape.return_mode = .parent;
         if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
         const named = if (req.full_text_queries.len == 1) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
@@ -122916,6 +122933,64 @@ test "published text query pins no readers after admission timeout or cancellati
     }
 }
 
+test "published text query pins public source projection across worker transport" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("published-pinned-projection");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "source_text", .kind = .full_text, .config_json = "{\"field\":\"tenant\"}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "ready", .value = "{\"page\":\"before\",\"tenant\":\"archive\"}" },
+        .{ .key = "foreign", .value = "{\"page\":\"unrelated\",\"tenant\":\"other\"}" },
+    }, .sync_level = .full_index });
+    {
+        const contract = @import("../../api/query_contract.zig");
+        for ([_][]const u8{
+            \\{"full_text_index":"text","full_text_search":{"query":"archive"},"fields":["page"],"filter_query":{"bool":{"filter":[{"term":{"path":"/tenant","value":"archive"}}]}},"limit":1,"consistency":{"mode":"published"}}
+            ,
+            \\{"full_text_index":"source_text","full_text_search":{"query":"archive"},"fields":["page"],"filter_query":{"bool":{"filter":[{"term":{"path":"/tenant","value":"archive"}}]}},"limit":1,"hierarchy":{"group_by":{"level":"source","matches":{"limit":1,"fields":["tenant"]}}},"consistency":{"mode":"published"}}
+        }) |body| {
+            var public = try contract.parsePublicQueryRequest(a, null, "docs", body);
+            defer public.deinit(a);
+            const wire = try @import("../../api/query_execution_contract.zig").encodeQueryRequest(a, public.req);
+            defer a.free(wire);
+            var worker = try contract.parseQueryRequest(a, null, "docs", wire);
+            defer worker.deinit(a);
+            for ([_]types.SearchRequest{ public.req, worker.req }) |execution| {
+                var result = try db.search(a, execution);
+                defer result.deinit();
+                try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+                var response = try contract.encodeQueryResponses(a, "docs", public.req, .{}, result);
+                defer response.deinit(a);
+                var parsed = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+                defer parsed.deinit();
+                const entry = parsed.value.object.get("responses").?.array.items[0].object;
+                const source = entry.get("hits").?.object.get("hits").?.array.items[0].object.get("_source").?.object;
+                try std.testing.expectEqualStrings("before", source.get("page").?.string);
+                try std.testing.expect(!source.contains("tenant"));
+                const proof = entry.get("consistency").?.object;
+                const freshness = entry.get("freshness").?.object;
+                try std.testing.expectEqualStrings("published", proof.get("mode").?.string);
+                try std.testing.expectEqual(proof.get("read_revision").?.integer, freshness.get("target_revision").?.integer);
+                try std.testing.expect(freshness.get("caught_up").?.bool);
+                if (public.req.hierarchy_grouped_matches) {
+                    try std.testing.expectEqualStrings("source_text", proof.get("index").?.string);
+                    const config = proof.get("config").?.object;
+                    try std.testing.expectEqualStrings("full_text", config.get("type").?.string);
+                    try std.testing.expectEqualStrings("tenant", config.get("field").?.string);
+                }
+            }
+        }
+    }
+}
+
 test "published text query pins primary while a writer replaces it" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("published-pinned-text");
@@ -122948,7 +123023,11 @@ test "published text query pins primary while a writer replaces it" {
             self.outcome = verify(self.db, "before");
         }
         fn verify(database: *DB, expected: []const u8) !void {
-            var request: types.SearchRequest = .{ .index_name = "text", .full_text = .{ .match = .{ .field = "tenant", .text = "archive" } }, .include_stored = true, .include_all_fields = false, .fields = &.{"page"}, .limit = 1 };
+            var public = try @import("../../api/query_contract.zig").parsePublicQueryRequest(a, null, "docs",
+                \\{"full_text_index":"text","full_text_search":{"match":"archive","field":"tenant"},"fields":["page"],"limit":1}
+            );
+            defer public.deinit(a);
+            var request = public.req;
             // Exercise the public key scope through the same held statement
             // before, during and after replay, including replacement of a term.
             request.filter_doc_ids_positive = true;
