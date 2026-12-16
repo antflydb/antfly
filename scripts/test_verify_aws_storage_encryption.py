@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from verify_aws_storage_encryption import (
@@ -39,6 +40,83 @@ from verify_aws_storage_encryption import (
 
 
 class AwsEncryptionTest(unittest.TestCase):
+    def test_local_cli_discards_late_results_and_stops_launching_commands(self):
+        args = SimpleNamespace(antfly="antfly", timeout_seconds=5)
+        with (
+            patch("recovery.drills.time.monotonic", side_effect=[10, 11, 15, 16]),
+            patch("recovery.drills.subprocess.run") as run,
+        ):
+            cli = recovery_cli(args, ".")
+            with self.assertRaisesRegex(VerificationError, "deadline exceeded"):
+                cli("backup", "verify")
+            with self.assertRaisesRegex(VerificationError, "deadline exceeded"):
+                cli("lite", "restore")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["timeout"], 4)
+
+    def test_s3_provider_and_cli_share_restore_deadline(self):
+        argv = [
+            "--region",
+            "us-west-2",
+            "--profile",
+            "audit",
+            "s3-restore",
+            "--timeout-seconds",
+            "6",
+            "--archive-size",
+            "1",
+        ]
+        for flag in (
+            "bucket",
+            "bucket-owner",
+            "object-key",
+            "bucket-key-arn",
+            "object-key-arn",
+            "version-id",
+            "recovery-role-id",
+            "antfly",
+            "archive-keyring",
+            "file-keyring",
+            "scratch-dir",
+            "archive-sha256",
+            "document-key",
+            "document-sha256",
+        ):
+            argv.extend(["--" + flag, "fixture"])
+
+        now = 100
+        budgets = []
+
+        def operation(*args, timeout, **kwargs):
+            nonlocal now
+            budgets.append(timeout)
+            now += 1
+            return {}
+
+        def restore(audit, recover, args):
+            nonlocal now
+            audit("s3api", "get-bucket-encryption")
+            recover("s3api", "get-object")
+            cli = recovery_cli(args, ".")
+            cli("backup", "verify")
+            cli("lite", "restore")
+            recover("s3api", "head-object")
+            now += 1  # Final inventory check reaches the deadline.
+            return {"private": "fixture"}
+
+        with (
+            patch("recovery.drills.time.monotonic", lambda: now),
+            patch("verify_aws_storage_encryption.aws", side_effect=operation),
+            patch("recovery.drills.subprocess.run", side_effect=operation),
+            patch("verify_aws_storage_encryption.verify_s3_lite_restore", restore),
+            patch("builtins.print") as output,
+        ):
+            self.assertEqual(main(argv), 1)
+        self.assertEqual(budgets, [6, 5, 4, 3, 2])
+        output.assert_called_once()
+        self.assertIn("recovery deadline exceeded", output.call_args.args[0])
+        self.assertNotIn("fixture", output.call_args.args[0])
+
     def test_s3_archive_cipher_evidence(self):
         legacy = {"cipher": "aes256-gcm"}
         self.assertEqual(archive_ciphers(legacy, require_envelope=False), legacy)

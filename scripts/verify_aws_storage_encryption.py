@@ -34,6 +34,7 @@ from recovery.drills import (
     load_managed_recovery_checks,
     recovery_cli,
     recovery_keyrings,
+    remaining_seconds,
     restore_lite_archive,
     restore_managed_archive,
     verify_recovery_archive,
@@ -1201,8 +1202,9 @@ def verify_s3_retirement(audit, recover, args):
     ) as directory:
         work = Path(directory)
         archive = work / "retained.afe"
-        antfly = recovery_cli(args, work)
         for (key, version), (_, size, etag) in sorted(versions.items()):
+            args.deadline = time.monotonic() + args.timeout_seconds
+            antfly = recovery_cli(args, work)
             copy = copies[key, version]
             if size != copy["size_bytes"]:
                 raise VerificationError(
@@ -1222,7 +1224,6 @@ def verify_s3_retirement(audit, recover, args):
             recovery_keyring = profile["archive_keyring"] if managed else keyring
             observed.append(recovery_generation(recovery_keyring))
             archive_generation = recovery_generation(archive)
-            deadline = time.monotonic() + args.timeout_seconds
             protection = verify_recovery_archive(
                 antfly, archive, recovery_keyring, size, copy["sha256"]
             )
@@ -1256,7 +1257,7 @@ def verify_s3_retirement(audit, recover, args):
             if managed:
                 try:
                     dependencies, recovery_sources = managed_dependencies(
-                        copy, work, archive, deadline, profile
+                        copy, work, archive, args.deadline, profile
                     )
                 except (
                     OSError,
@@ -1291,6 +1292,8 @@ def verify_s3_retirement(audit, recover, args):
                     "downloaded S3 archive changed during verification"
                 )
             archive.unlink()
+            remaining_seconds(args.deadline)
+            args.deadline = None
             required_keys = sorted(retiring_keys & retained.keys)
             uses_cipher = bool(set(args.retiring_archive_cipher) & retained.ciphers)
             in_use |= bool(required_keys) or uses_cipher
@@ -1677,7 +1680,12 @@ def main(argv=None):
     ):
         s3_restore.add_argument("--" + flag, required=True)
     s3_restore.add_argument("--archive-size", required=True, type=int)
-    s3_restore.add_argument("--timeout-seconds", type=int, default=900)
+    s3_restore.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=900,
+        help="Total time budget for provider checks, download and local recovery",
+    )
     managed_restore = modes.add_parser(
         "s3-managed-restore",
         parents=[s3_scope],
@@ -1698,7 +1706,12 @@ def main(argv=None):
     ):
         managed_restore.add_argument("--" + flag, required=True)
     managed_restore.add_argument("--archive-size", required=True, type=int)
-    managed_restore.add_argument("--timeout-seconds", type=int, default=900)
+    managed_restore.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=900,
+        help="Total time budget for provider checks, download and local recovery",
+    )
     retirement = modes.add_parser(
         "s3-retirement",
         help="audit every retained AFE version in a dedicated S3 prefix for retirement dependencies",
@@ -1723,7 +1736,12 @@ def main(argv=None):
         action="append",
         default=[],
     )
-    retirement.add_argument("--timeout-seconds", type=int, default=900)
+    retirement.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=900,
+        help="Time budget for each retained version, including download",
+    )
     kms_tls = modes.add_parser(
         "kms-tls", help="verify hybrid TLS on one Antfly wrap and unwrap"
     )
@@ -1764,6 +1782,8 @@ def main(argv=None):
 
     def audit(*operation):
         timeout = args.timeout_seconds if args.mode == "s3-retirement" else 90
+        if restore_mode:
+            timeout = min(timeout, remaining_seconds(args.deadline))
         return aws(args.region, args.profile, *operation, timeout=timeout)
 
     retirement_mode = args.mode in (
@@ -1791,9 +1811,17 @@ def main(argv=None):
         elif args.mode == "backup-vault-retirement":
             report = verify_backup_vault_retirement(audit, args)
         elif args.mode in ("s3-restore", "s3-managed-restore", "s3-retirement"):
+            args.deadline = (
+                time.monotonic() + args.timeout_seconds if restore_mode else None
+            )
 
             def recover(*operation):
-                return aws(args.region, None, *operation, timeout=args.timeout_seconds)
+                timeout = (
+                    remaining_seconds(args.deadline)
+                    if args.deadline is not None
+                    else args.timeout_seconds
+                )
+                return aws(args.region, None, *operation, timeout=timeout)
 
             verify = {
                 "s3-restore": verify_s3_lite_restore,
@@ -1801,6 +1829,8 @@ def main(argv=None):
                 "s3-retirement": verify_s3_retirement,
             }[args.mode]
             report = verify(audit, recover, args)
+            if restore_mode:
+                remaining_seconds(args.deadline)
         elif args.mode == "kms-tls":
             report = verify_kms_tls(
                 audit,

@@ -352,6 +352,12 @@ Use the separate cluster restore drill for native repositories and
 clustered recovery. Correlate the pinned S3 read and any KMS unwrap with
 the provider event checks when collecting post-quantum transport evidence.
 
+For S3 and GCS archive restores, `--timeout-seconds` covers provider
+checks, download and local recovery together. Size the budget for the
+largest archive and its verification probes. S3 retirement starts a fresh
+budget for each retained version. Blocking calls can delay timeout
+reporting, but the verifier rejects results returned after the deadline.
+
 ### Recovering managed rows from a retained S3 archive
 
 Run `s3-managed-restore` from the deployed recovery workload for an
@@ -1055,6 +1061,14 @@ blocks retirement even when its inventory is complete.
   members. A single S3 object version can require the provider key, an
   archive key and separate file and field keys for each managed table.
   An empty component list indicates no named key was observed.
+- To find all copies requiring a key, look up its `key_reference` and
+  `key_version` in `dependency_manifest.key_index`. A null version means
+  the evidence did not identify a version. Each entry in `resources`
+  identifies a scope by `scope_id`, a zero-based `resource_index` within
+  that scope and zero-based `component_indices` within the resource.
+  Resolve these positions only against the same manifest. Copies with
+  identical digests still have separate entries. Older v1 manifests may
+  omit the index, in which case scan every scope's components.
 - Use each component's `matched_retiring_keys` to identify which roles
   require action. For example, two table field keys in one archive can
   both match the same target. The fleet verdict counts the archive once

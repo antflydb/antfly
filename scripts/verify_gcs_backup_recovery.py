@@ -22,6 +22,7 @@ import json
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -29,6 +30,7 @@ from recovery.drills import (
     VerificationError,
     load_managed_recovery_checks,
     recovery_keyrings,
+    remaining_seconds,
     restore_lite_archive,
     restore_managed_archive,
 )
@@ -45,23 +47,28 @@ from verify_retained_backup_keys import (
 )
 
 
-def download(token, path, selector, archive, size, timeout):
-    with gcs_response(token, path, selector, media=True, timeout=timeout) as response:
+def download(token, path, selector, archive, size, deadline):
+    with gcs_response(
+        token, path, selector, media=True, timeout=remaining_seconds(deadline)
+    ) as response:
         with archive.open("xb") as sink:
             remaining = size
             while remaining:
-                chunk = response.read(min(remaining, 1024 * 1024))
+                remaining_seconds(deadline)
+                chunk = response.read1(min(remaining, 1024 * 1024))
                 if not chunk:
                     raise VerificationError(
                         "GCS media is shorter than the retained archive"
                     )
                 sink.write(chunk)
                 remaining -= len(chunk)
+            remaining_seconds(deadline)
             if response.read(1):
                 raise VerificationError("GCS media exceeds the retained archive size")
 
 
 def verify(args):
+    args.deadline = time.monotonic() + args.timeout_seconds
     for identifier in (args.project_number, args.generation):
         if not NUMBER.fullmatch(identifier):
             raise VerificationError("expected positive decimal GCS identities")
@@ -87,8 +94,12 @@ def verify(args):
             args.checks.absolute(), observed
         )
 
-    token = gcs_access_token()
-    meta = gcs_client(token)
+    token = gcs_access_token(timeout=min(60, remaining_seconds(args.deadline)))
+    get = gcs_client(token)
+
+    def meta(path, fields):
+        return get(path, fields, timeout=min(30, remaining_seconds(args.deadline)))
+
     bucket_path = "/storage/v1/b/" + quote(args.bucket, safe="")
     bucket_fields = {"fields": "name,projectNumber,timeCreated,metageneration"}
     bucket = meta(bucket_path, bucket_fields)
@@ -149,7 +160,7 @@ def verify(args):
             },
             archive,
             args.archive_size,
-            args.timeout_seconds,
+            args.deadline,
         )
         check_provider()
         if managed:
@@ -174,6 +185,7 @@ def verify(args):
             raise VerificationError(
                 "recovery inputs or destination changed during verification"
             )
+    remaining_seconds(args.deadline)
     return {
         "project_number": args.project_number,
         "bucket": args.bucket,
@@ -213,7 +225,12 @@ def main(argv=None):
     for field in ("archive-keyring", "scratch-dir", "antfly"):
         parser.add_argument("--" + field, type=Path, required=True)
     parser.add_argument("--archive-size", type=int, required=True)
-    parser.add_argument("--timeout-seconds", type=int, default=300)
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=300,
+        help="Total time budget for provider checks, download and local recovery",
+    )
     args = parser.parse_args(argv)
     lite = (args.file_keyring, args.document_key, args.document_sha256)
     managed = (

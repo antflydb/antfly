@@ -5601,7 +5601,62 @@ def manifest_scopes(result):
     for entry in result["scopes"]:
         for field in ("audit", "report_sha256", "inventory_sha256"):
             assert scopes[entry["id"]][field] == entry[field]
+    # Every role must be reachable exactly once, even for non-retiring keys.
+    expected = {
+        (scope_id, ri, ci): (component["key_reference"], component["key_version"])
+        for scope_id, scope in scopes.items()
+        for ri, resource in enumerate(scope["resources"])
+        for ci, component in enumerate(resource["components"])
+    }
+    seen = set()
+    for key in manifest["key_index"]:
+        identity = key["key_reference"], key["key_version"]
+        assert identity not in seen
+        seen.add(identity)
+        resources = set()
+        for use in key["resources"]:
+            ref = use["scope_id"], use["resource_index"]
+            assert ref not in resources
+            resources.add(ref)
+            for ci in use["component_indices"]:
+                assert expected.pop((*ref, ci)) == identity
+    assert not expected
     return scopes
+
+
+def test_manifest_key_index_keeps_unversioned_and_retained_copies_separate():
+    def resource(*versions):
+        return {
+            "sha256": "a" * 64,
+            "components": [
+                {"key_reference": "shared", "key_version": v} for v in versions
+            ],
+        }
+
+    index = evidence.key_reference_index(
+        [
+            {"id": "live", "resources": [resource(None, "17", None)]},
+            {"id": "retained", "resources": [resource("17"), resource("17")]},
+        ]
+    )
+    assert index == [
+        dict(
+            key_reference="shared",
+            key_version=None,
+            resources=[
+                dict(scope_id="live", resource_index=0, component_indices=[0, 2])
+            ],
+        ),
+        dict(
+            key_reference="shared",
+            key_version="17",
+            resources=[
+                dict(scope_id="live", resource_index=0, component_indices=[1]),
+                dict(scope_id="retained", resource_index=0, component_indices=[0]),
+                dict(scope_id="retained", resource_index=1, component_indices=[0]),
+            ],
+        ),
+    ]
 
 
 def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):

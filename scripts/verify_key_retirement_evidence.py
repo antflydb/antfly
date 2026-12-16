@@ -53,7 +53,12 @@ from recovery.archives import (
     recovery_bindings,
     retained_archive_bindings,
 )
-from recovery.evidence import RecoveryReceiptIndex, string_set, timestamp
+from recovery.evidence import (
+    RecoveryReceiptIndex,
+    key_reference_index,
+    string_set,
+    timestamp,
+)
 from recovery.snapshots import (
     EBS,
     VAULTS,
@@ -2454,6 +2459,7 @@ def reconcile(
                 for identity, (entry, _, scan) in reports.items()
             ],
         }
+        manifest["key_index"] = key_reference_index(manifest["scopes"])
     if targets and not current_generations(
         [source for key in reports for source in observed[key]] + recovery_sources
     ):
@@ -2512,7 +2518,7 @@ def main(argv=None):
     parser.add_argument(
         "--dependency-manifest",
         action="store_true",
-        help="include observed component keys for reconciled v3+ inventories",
+        help="include component keys and their resource index for reconciled v3+ inventories",
     )
     parser.add_argument(
         "--rotation-progress",

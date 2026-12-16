@@ -234,12 +234,12 @@ def audit(get, inventory, retiring, report):
     )
 
 
-def gcs_access_token():
+def gcs_access_token(*, timeout=60):
     result = subprocess.run(
         ["gcloud", "auth", "application-default", "print-access-token"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=60,
+        timeout=timeout,
         check=False,
         text=True,
     )
@@ -271,8 +271,8 @@ def gcs_response(token, path, params, *, media=False, timeout=30):
 def gcs_client(token=None):
     token = gcs_access_token() if token is None else token
 
-    def get(path, params):
-        with gcs_response(token, path, params) as response:
+    def get(path, params, *, timeout=30):
+        with gcs_response(token, path, params, timeout=timeout) as response:
             limit = 16 * 1024 * 1024
             body = response.read(limit + 1)
         if len(body) > limit:

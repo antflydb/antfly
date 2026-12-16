@@ -48,7 +48,7 @@ def provider(monkeypatch):
         changes = None
         downloads = 0
 
-        def metadata(self, path, params):
+        def metadata(self, path, params, *, timeout=30):
             if path == BUCKET:
                 return {
                     "name": "tenant-backups",
@@ -106,7 +106,7 @@ def provider(monkeypatch):
                 yield io.BytesIO(self.payload)
 
     storage = Storage()
-    monkeypatch.setattr(gcs, "gcs_access_token", lambda: "workload-token")
+    monkeypatch.setattr(gcs, "gcs_access_token", lambda *, timeout: "workload-token")
     monkeypatch.setattr(gcs, "gcs_client", lambda token: storage.metadata)
     monkeypatch.setattr(gcs, "gcs_response", storage.read)
     monkeypatch.setattr(generations, "gcs_client", lambda: storage.listing)
@@ -144,6 +144,54 @@ def arguments(root, payload, archive_keyring, file_keyring, **overrides):
         **overrides,
     }
     return [arg for name, value in fields.items() for arg in ("--" + name, str(value))]
+
+
+def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
+    tmp_path, capsys, monkeypatch, provider
+):
+    now = 100
+    budgets = []
+    monkeypatch.setattr(drills.time, "monotonic", lambda: now)
+
+    def token(*, timeout):
+        nonlocal now
+        budgets.append(timeout)
+        now += 1
+        return "workload-token"
+
+    def metadata(path, params, *, timeout):
+        nonlocal now
+        budgets.append(timeout)
+        now += 1
+        return provider.metadata(path, params)
+
+    class SlowMedia:
+        def read1(self, size):
+            nonlocal now
+            assert now == 103
+            now += 2
+            return provider.payload[:1]
+
+    @contextmanager
+    def media(*args, timeout, **kwargs):
+        budgets.append(timeout)
+        yield SlowMedia()
+
+    monkeypatch.setattr(gcs, "gcs_access_token", token)
+    monkeypatch.setattr(gcs, "gcs_client", lambda _: metadata)
+    monkeypatch.setattr(gcs, "gcs_response", media)
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "archive"),
+        keyring(tmp_path, "destination"),
+    )
+    assert gcs.main([*args, "--timeout-seconds", "5"]) == 2
+    assert budgets == [5, 4, 3, 2]
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert report["reason"] == "recovery deadline exceeded"
+    assert not list((tmp_path / "scratch").iterdir())
 
 
 @pytest.mark.parametrize(

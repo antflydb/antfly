@@ -45,6 +45,37 @@ def file_generation(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def key_reference_index(scopes):
+    """Map every observed key version to its manifest resources and exact roles.
+
+    References are fleet-wide as in the retirement plan. A null version means
+    no version observed, never a wildcard. Indices are zero-based within this
+    manifest only, so retained copies with equal digests stay distinct and
+    multiple roles on the same resource share one inventory entry.
+    """
+    uses = {}
+    for scope in scopes:
+        for position, resource in enumerate(scope["resources"]):
+            members = {}
+            for index, component in enumerate(resource["components"]):
+                key = component["key_reference"], component["key_version"]
+                members.setdefault(key, []).append(index)
+            for key, indices in members.items():
+                uses.setdefault(key, []).append(
+                    {
+                        "scope_id": scope["id"],
+                        "resource_index": position,
+                        "component_indices": indices,
+                    }
+                )
+    return [
+        {"key_reference": ref, "key_version": version, "resources": resources}
+        for (ref, version), resources in sorted(
+            uses.items(), key=lambda item: (item[0][0], item[0][1] or "")
+        )
+    ]
+
+
 class RecoveryReceiptIndex:
     """Link verified recovery to the exact retained copy within one scope."""
 

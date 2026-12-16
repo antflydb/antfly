@@ -45,11 +45,25 @@ class VerificationError(Exception):
     pass
 
 
+def remaining_seconds(deadline):
+    """Never start a new step or accept evidence after the monotonic deadline."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise VerificationError("recovery deadline exceeded")
+    return remaining
+
+
+def recovery_deadline(args):
+    deadline = getattr(args, "deadline", None)
+    return deadline if deadline is not None else time.monotonic() + args.timeout_seconds
+
+
 def recovery_cli(args, work):
+    deadline = recovery_deadline(args)
     cli = Path(args.antfly).resolve()
 
     def antfly(*command):
-        return subprocess.run(
+        result = subprocess.run(
             [str(cli), *map(str, command)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -60,9 +74,11 @@ def recovery_cli(args, work):
                 "TMP": str(work),
                 "TEMP": str(work),
             },
-            timeout=args.timeout_seconds,
+            timeout=remaining_seconds(deadline),
             check=False,
         )
+        remaining_seconds(deadline)
+        return result
 
     return antfly
 
@@ -361,7 +377,7 @@ def restore_managed_archive(
         },
         "probes": config["probes"],
     }
-    deadline = time.monotonic() + args.timeout_seconds
+    deadline = recovery_deadline(args)
     protection = authenticate_download(
         args, recovery_cli(args, work), archive, archive_keyring, observed
     )
@@ -377,6 +393,7 @@ def restore_managed_archive(
         raise VerificationError(
             "could not verify protected rows in the retained archive"
         ) from None
+    remaining_seconds(deadline)
     observed.extend(recovery_sources)
     return {
         "archive": archive_evidence(protection, suites),
