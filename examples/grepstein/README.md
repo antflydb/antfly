@@ -252,6 +252,15 @@ the resulting document and cannot establish how many inference calls ran.
 
 #### Verify a retry
 
+Save the single-document `document_units_v1?detail=raw` responses privately
+before submitting a retry and after publication. Compare them locally with
+`grepstein compare-ocr before.json after.json`. This command makes no requests.
+It reports pages no longer marked failed, still failed and newly failed. It
+exits nonzero for incomplete coverage, a changed extraction fingerprint or
+insufficient evidence. A fingerprint change prevents page reuse even with the
+same source URL. A page disappearing from the failure list does not prove its
+text is accurate. Inspect changed pages before expanding a retry.
+
 Inspect the document artifact with `?detail=raw`. While a retry is pending,
 the previous generation may still report `merge_status: converged`. When
 `reprocess` is present, Grepstein qualification requires `status: published`

@@ -1,0 +1,82 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+)
+
+func TestCompareOCR(t *testing.T) {
+	snapshot := func(gen uint64, pages ...int) ocrSnapshot {
+		failed, attempted := len(pages), 25
+		m := ocrInventory{ID: "doc", Generation: gen, Fingerprint: "source", Count: 25, Route: "pdf", Failed: &failed, Attempted: &attempted, Incomplete: &failed, Pages: pages}
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ocrSnapshot{ID: "doc", Name: corpusUnits, URL: "url", Fingerprint: "source", Generation: gen, Count: 25, Merge: "converged", Refresh: &extractionRefresh{"published", gen}, Raw: string(b)}
+	}
+	before := snapshot(2, 10, 12, 15, 16, 18)
+	before.Refresh = nil
+	after := snapshot(3, 5, 12)
+	diff, err := compareOCR(before, after)
+	if err != nil || !slices.Equal(diff.NewlyFailed, []int{5}) || !slices.Equal(diff.StillFailed, []int{12}) || !slices.Equal(diff.NoLongerFailed, []int{10, 15, 16, 18}) {
+		t.Fatalf("%+v %v", diff, err)
+	}
+	for _, bad := range []ocrSnapshot{snapshot(2), snapshot(3, 0), snapshot(3, 26), snapshot(3, 2, 2)} {
+		if _, err := compareOCR(before, bad); err == nil {
+			t.Fatalf("accepted invalid retry %+v", bad)
+		}
+	}
+	for _, change := range []func(*ocrSnapshot){
+		func(s *ocrSnapshot) { s.Refresh = nil }, func(s *ocrSnapshot) { s.Refresh.Status = "pending" }, func(s *ocrSnapshot) { s.URL = "other" }, func(s *ocrSnapshot) { s.Raw = "{}" },
+	} {
+		invalid := snapshot(3)
+		change(&invalid)
+		if _, err := compareOCR(before, invalid); err == nil {
+			t.Fatalf("accepted invalid evidence %+v", invalid)
+		}
+	}
+	changed := snapshot(3)
+	var inventory ocrInventory
+	if err := json.Unmarshal([]byte(changed.Raw), &inventory); err != nil {
+		t.Fatal(err)
+	}
+	changed.Fingerprint = "changed"
+	inventory.Fingerprint = changed.Fingerprint
+	setRaw := func() {
+		data, err := json.Marshal(inventory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed.Raw = string(data)
+	}
+	setRaw()
+	if result, err := compareOCR(before, changed); err != nil || !result.FingerprintChanged {
+		t.Fatalf("fingerprint change missed: %+v %v", result, err)
+	}
+	inventory.Truncated = true
+	setRaw()
+	if _, err := compareOCR(before, changed); err == nil {
+		t.Fatal("accepted truncated page evidence")
+	}
+	clean := snapshot(3)
+	if diff, err := compareOCR(before, clean); err != nil || diff.Incomplete != 0 || len(diff.NoLongerFailed) != 5 {
+		t.Fatalf("%+v %v", diff, err)
+	}
+}
