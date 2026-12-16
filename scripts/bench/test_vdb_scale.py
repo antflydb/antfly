@@ -131,6 +131,7 @@ class ScaleTests(unittest.TestCase):
     def test_device_accounting_keeps_layers_separate(self):
         from vdb_scale import device_counters, device_difference
 
+        self.assertEqual(device_counters(["", "  "]), {})
         first = {
             "devices": device_counters(["253:16 rbytes=16 wbytes=25 wios=2 rios=1"])
         }
