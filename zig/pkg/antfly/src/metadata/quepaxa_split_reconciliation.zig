@@ -175,18 +175,43 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
         .merge_transitions = snapshot.merge_transitions,
     });
     defer plan.deinit(planner.alloc);
-    if (plan.split_admissions.len == 0) return;
-    const admission = plan.split_admissions[0];
-    var arena = std.heap.ArenaAllocator.init(planner.alloc);
-    defer arena.deinit();
-    const source = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, admission.record.source_group_id, null, snapshot.placement_intents)) orelse return;
-    try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
-    const entropy: std.Random.IoSource = .{ .io = group.peer.io };
-    const receipt = try group.publishWorkAfter(work, cut.?, entropy.interface().int(u128) | 1, .{ .admit_split_transition = .{
-        .expected_source_epoch = admission.expected_source_epoch,
-        .record = admission.record,
-    } });
-    _ = try group.waitForApplied(receipt);
+    for (plan.split_admissions) |admission| {
+        if (try group.store.tableHasPendingQuePaxaSuccessor(cut.?.group, admission.record.table_contract.table_id)) continue;
+        var arena = std.heap.ArenaAllocator.init(planner.alloc);
+        defer arena.deinit();
+        const source = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, admission.record.source_group_id, null, snapshot.placement_intents)) orelse continue;
+        try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
+        const entropy: std.Random.IoSource = .{ .io = group.peer.io };
+        const receipt = try group.publishWorkAfter(work, cut.?, entropy.interface().int(u128) | 1, .{ .admit_split_transition = .{
+            .expected_source_epoch = admission.expected_source_epoch,
+            .record = admission.record,
+        } });
+        _ = try group.waitForApplied(receipt);
+        return;
+    }
+    return admitAutomaticMerge(group, work, cut.?, plan.merge_upserts, planner);
+}
+
+fn admitAutomaticMerge(
+    group: anytype,
+    work: jobs.WorkToken,
+    cut: ReadCut,
+    candidates: []const transitions.MergeTransitionRecord,
+    planner: *planning.Reconciler,
+) !void {
+    for (candidates) |record| {
+        const table = record.table_contract.table_id;
+        if ((try group.store.getTableTransitionFence(cut.group, table)).active() or
+            try group.store.tableHasPendingQuePaxaSuccessor(cut.group, table)) continue;
+
+        // A driver can roll back an ineligible donor and release its
+        // queued record before the next planner scan.
+        const entropy: std.Random.IoSource = .{ .io = group.peer.io };
+        const receipt = try group.publishWorkAfter(work, cut, entropy.interface().int(u128) | 1, .{ .upsert_merge_transition = record });
+        try planner.recordAutomaticMergeAttempt(record);
+        _ = try group.waitForApplied(receipt);
+        return;
+    }
 }
 
 fn MedianLookup(comptime Group: type) type {

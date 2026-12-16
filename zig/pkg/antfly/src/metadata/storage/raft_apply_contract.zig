@@ -551,6 +551,7 @@ pub const CatalogProjectionRequest = union(enum) {
     native_return_cutover_digest: u64,
     quepaxa_replacement_candidate: u64,
     quepaxa_pending_successor: ?[]const u8,
+    quepaxa_table_has_pending_successor: u64,
     quepaxa_repair_candidate_page: @import("../quepaxa_successor_plan.zig").RepairQuery,
     quepaxa_store_probe_page: ?[]const u8,
     quepaxa_successor_plan: struct { group: u64, predecessor_epoch: u64 },

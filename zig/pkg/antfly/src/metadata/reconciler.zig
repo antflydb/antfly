@@ -318,7 +318,8 @@ pub const Reconciler = struct {
         shard_cooldown_millis: u64 = 60 * std.time.ms_per_s,
         min_shard_merge_age_millis: u64 = 5 * 60 * std.time.ms_per_s,
         median_key_lookup: ?MedianKeyLookup = null,
-        automatic_split_backend: enum { raft, quepaxa } = .raft,
+        automatic_transition_backend: enum { raft, quepaxa } = .raft,
+        allow_automatic_merges: bool = true,
         clock: platform_clock.Clock = platform_clock.Clock.real(),
         /// Cooldowns use elapsed time independently of wall-clock corrections.
         /// Borrow the deployment clock when running on an injected runtime.
@@ -998,7 +999,7 @@ pub const Reconciler = struct {
         const per_table_limit = @max(self.config.auto_range_transition_per_table_limit, 1);
         const cluster_limit = @max(self.config.auto_range_transition_cluster_limit, 1);
         var remaining_cluster_budget = cluster_limit;
-        const retain_completed_splits = self.config.automatic_split_backend == .quepaxa;
+        const retain_completed_splits = self.config.automatic_transition_backend == .quepaxa;
         const active_cluster = activeRangeTransitionCount(current, retain_completed_splits);
         if (active_cluster >= remaining_cluster_budget) {
             remaining_cluster_budget = 0;
@@ -1051,7 +1052,7 @@ pub const Reconciler = struct {
                 continue;
             };
 
-            if (self.config.automatic_split_backend == .raft and
+            if (self.config.allow_automatic_merges and
                 planned_shards > min_shards_per_table and table_budget > 0 and remaining_cluster_budget > 0)
             {
                 var i: usize = 0;
@@ -1075,8 +1076,8 @@ pub const Reconciler = struct {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     };
-                    if (!evidence.hasFullHealthyPlacement(left.group_id, left_status) or
-                        !evidence.hasFullHealthyPlacement(right.group_id, right_status))
+                    if (!self.hasAutomaticPlacement(evidence, left_status, now_realtime_ms) or
+                        !self.hasAutomaticPlacement(evidence, right_status, now_realtime_ms))
                     {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
@@ -1092,7 +1093,7 @@ pub const Reconciler = struct {
                         planning_conclusive = false;
                         continue;
                     }
-                    if (!groupStatusReadyForAutomaticPlanning(left_status) or !groupStatusReadyForAutomaticPlanning(right_status)) {
+                    if (!self.statusReadyForAutomaticPlanning(left_status) or !self.statusReadyForAutomaticPlanning(right_status)) {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     }
@@ -1153,11 +1154,7 @@ pub const Reconciler = struct {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 };
-                const placement_ready = switch (self.config.automatic_split_backend) {
-                    .raft => evidence.hasFullHealthyPlacement(range.group_id, status),
-                    .quepaxa => evidence.hasFreshQuePaxaPlacement(range.group_id, self.config, now_realtime_ms),
-                };
-                if (!placement_ready) {
+                if (!self.hasAutomaticPlacement(evidence, status, now_realtime_ms)) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
@@ -1171,11 +1168,7 @@ pub const Reconciler = struct {
                     planning_conclusive = false;
                     continue;
                 }
-                const status_ready = switch (self.config.automatic_split_backend) {
-                    .raft => groupStatusReadyForAutomaticPlanning(status),
-                    .quepaxa => groupStatusStableForAutomaticPlanning(status),
-                };
-                if (!status_ready) {
+                if (!self.statusReadyForAutomaticPlanning(status)) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
@@ -1253,6 +1246,20 @@ pub const Reconciler = struct {
         return transitions;
     }
 
+    fn hasAutomaticPlacement(self: *const Reconciler, evidence: *const StoreEvidenceIndex, status: MergedGroupStatus, now_ms: u64) bool {
+        return switch (self.config.automatic_transition_backend) {
+            .raft => evidence.hasFullHealthyPlacement(status.group_id, status),
+            .quepaxa => evidence.hasFreshQuePaxaPlacement(status.group_id, self.config, now_ms),
+        };
+    }
+
+    fn statusReadyForAutomaticPlanning(self: *const Reconciler, status: MergedGroupStatus) bool {
+        return switch (self.config.automatic_transition_backend) {
+            .raft => groupStatusReadyForAutomaticPlanning(status),
+            .quepaxa => groupStatusStableForAutomaticPlanning(status),
+        };
+    }
+
     fn effectiveMinShardSizeBytes(self: *const Reconciler) u64 {
         if (self.config.min_shard_size_bytes > 0) return self.config.min_shard_size_bytes;
         if (self.config.max_shard_size_bytes == 0) return 0;
@@ -1293,7 +1300,7 @@ pub const Reconciler = struct {
         const cooldown_end_ms = now_ms + self.cooldownDurationMillis();
 
         for (current.split_transitions) |record| {
-            if (self.config.automatic_split_backend == .quepaxa) {
+            if (self.config.automatic_transition_backend == .quepaxa) {
                 if (!splitTerminal(record)) continue;
                 const entry = try self.completed_split_attempts.getOrPut(self.alloc, record.source_group_id);
                 if (!entry.found_existing) entry.value_ptr.* = 0;
@@ -1313,6 +1320,12 @@ pub const Reconciler = struct {
             }
         }
         for (current.merge_transitions) |record| {
+            if (self.config.automatic_transition_backend == .quepaxa) {
+                if (record.phase != .finalized and record.phase != .rolled_back) continue;
+                try self.shard_cooldowns.put(self.alloc, record.donor_group_id, cooldown_end_ms);
+                try self.shard_cooldowns.put(self.alloc, record.receiver_group_id, cooldown_end_ms);
+                continue;
+            }
             const observation = findMergeObservation(current.merge_observations, record.transition_id) orelse continue;
             switch (observation.receiver.phase) {
                 .finalized, .rolled_back => {
@@ -1322,6 +1335,14 @@ pub const Reconciler = struct {
                 else => {},
             }
         }
+    }
+
+    pub fn recordAutomaticMergeAttempt(self: *Reconciler, record: transition_state.MergeTransitionRecord) !void {
+        const now = if (self.config.monotonic_clock) |clock| clock.nowRealtimeMs() else monotonicMillis();
+        const until = now +| self.cooldownDurationMillis();
+        try self.shard_cooldowns.ensureUnusedCapacity(self.alloc, 2);
+        self.shard_cooldowns.putAssumeCapacity(record.donor_group_id, until);
+        self.shard_cooldowns.putAssumeCapacity(record.receiver_group_id, until);
     }
 
     fn cooldownDurationMillis(self: *const Reconciler) u64 {
@@ -7063,7 +7084,7 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         var reconciler = Reconciler.initWithConfig(a, .{
             .max_shard_size_bytes = 100,
             .median_key_lookup = lookup.iface(),
-            .automatic_split_backend = .quepaxa,
+            .automatic_transition_backend = .quepaxa,
         });
         defer reconciler.deinit();
         var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{

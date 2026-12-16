@@ -15021,6 +15021,48 @@ test "relational integrity metadata drop is fenced against coordinated ownership
     try std.testing.expect(!try store.relationalDropBlockedTxn(&txn, group_id, .{ .table_id = 9, .name = "unrelated" }));
 }
 
+test "range transition admission waits for a reserved QuePaxa voter successor" {
+    const a = std.testing.allocator;
+    const metadata_group: u64 = 21;
+    const table = testTransitionTableRecord();
+    // The reserved successor belongs to a different shard of the same table.
+    const relocating: u64 = 72;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/successor-transition-admission", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    var key: [192]u8 = undefined;
+    const table_bytes = try encodeTableRecord(a, table);
+    defer a.free(table_bytes);
+    try txn.put(try tableKeyForGroup(&key, metadata_group, table.table_id), table_bytes);
+    try store.putTableRangeIndexTxn(&txn, metadata_group, table.table_id, relocating);
+    try std.testing.expect(try store.tableMatchesTransitionContractTxn(&txn, metadata_group, test_transition_table_contract));
+
+    try txn.put(try quepaxaSuccessorPlanKey(&key, metadata_group, relocating, 1), "reserved");
+    try std.testing.expect(!try store.tableMatchesTransitionContractTxn(&txn, metadata_group, test_transition_table_contract));
+    try std.testing.expect(!try store.tableMatchesTransitionContractTxn(&txn, metadata_group, test_merge_transition_table_contract));
+    try std.testing.expect(!try store.tableHasPendingQuePaxaSuccessorTxn(&txn, metadata_group, table.table_id + 1));
+
+    const activated: successor_plan.ReadyCut = .{
+        .group = relocating,
+        .predecessor_epoch = 1,
+        .plan_digest = @splat(1),
+        .cut = .{ .index = 13, .hash = @splat(2) },
+    };
+    const head = try std.json.Stringify.valueAlloc(a, activated, .{});
+    defer a.free(head);
+    try txn.put(try quepaxaSuccessorHeadKey(&key, metadata_group, relocating), head);
+    try std.testing.expect(try store.tableMatchesTransitionContractTxn(&txn, metadata_group, test_transition_table_contract));
+
+    try txn.put(try quepaxaSuccessorPlanKey(&key, metadata_group, relocating, 2), "reserved");
+    try std.testing.expect(!try store.tableMatchesTransitionContractTxn(&txn, metadata_group, test_transition_table_contract));
+}
+
 test "relational integrity metadata topology admission persists rollout floor and exact read schema" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -55044,7 +55086,9 @@ pub const ApplyStore = struct {
         group_id: u64,
         contract: metadata.TransitionTableContract,
     ) !bool {
-        if (try backupCohortLocksTableTxn(txn, group_id, contract.table_id) or try restoreStagingLocksTableTxn(txn, group_id, contract.table_id)) return false;
+        if (try backupCohortLocksTableTxn(txn, group_id, contract.table_id) or
+            try restoreStagingLocksTableTxn(txn, group_id, contract.table_id) or
+            try self.tableHasPendingQuePaxaSuccessorTxn(txn, group_id, contract.table_id)) return false;
         var key_buf: [160]u8 = undefined;
         const key = try tableKeyForGroup(&key_buf, group_id, contract.table_id);
         const encoded = txn.get(key) catch |err| switch (err) {
@@ -56463,6 +56507,33 @@ pub const ApplyStore = struct {
         }
         if (page.plan == null and rows.len != 0) page.after = rows[rows.len - 1].key;
         return std.json.Stringify.valueAlloc(alloc, page, .{});
+    }
+
+    pub fn tableHasPendingQuePaxaSuccessor(self: *ApplyStore, metadata_group: u64, table_id: u64) !bool {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        return self.tableHasPendingQuePaxaSuccessorTxn(&txn, metadata_group, table_id);
+    }
+
+    fn tableHasPendingQuePaxaSuccessorTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, table_id: u64) !bool {
+        // Range transitions fence the whole table. Let a successor reserved
+        // for any current range finish activating before acquiring that fence.
+        var key: [192]u8 = undefined;
+        {
+            const prefix = try quepaxaSuccessorPlanPrefixForGroup(&key, metadata_group);
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            const entry = (try cursor.seekAtOrAfter(prefix)) orelse return false;
+            if (!std.mem.startsWith(u8, entry.key, prefix)) return false;
+        }
+        const ranges = try self.indexedTableRangeIdsTxn(self.alloc, txn, metadata_group, table_id);
+        defer self.alloc.free(ranges);
+        for (ranges) |group| {
+            const active = try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, group);
+            const epoch = if (active) |cut| cut.predecessor_epoch + 1 else 1;
+            if (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch)) != null) return true;
+        }
+        return false;
     }
 
     pub fn getQuePaxaSuccessorPlan(self: *ApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, epoch: u64) !?std.json.Parsed(successor_plan.Plan) {

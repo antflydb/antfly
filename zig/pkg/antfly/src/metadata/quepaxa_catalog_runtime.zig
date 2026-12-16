@@ -600,11 +600,12 @@ pub fn Server(comptime voters: usize) type {
 
         pub fn runSplitReconciliation(self: *Self, io: std.Io, allocation: @import("reconciler.zig").Reconciler.Config) void {
             const splitting = @import("quepaxa_split_reconciliation.zig");
+            const catalog = &self.host.voter.catalog;
             var config = allocation;
-            config.automatic_split_backend = .quepaxa;
+            config.automatic_transition_backend = .quepaxa;
+            config.allow_automatic_merges = catalog.allow_online_merge_admissions;
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
-            const catalog = &self.host.voter.catalog;
             var cursor: splitting.Reconciler = .{};
             var last_admission_error: ?anyerror = null;
             var last_error: ?anyerror = null;
@@ -620,7 +621,7 @@ pub fn Server(comptime voters: usize) type {
                         } else |err| {
                             if (err == error.Canceled or err == error.Cancelled) return;
                             if (err != error.NotLeader and err != error.PrefixChanged and (last_admission_error == null or last_admission_error.? != err))
-                                std.log.warn("QuePaxa automatic split admission deferred err={s}", .{@errorName(err)});
+                                std.log.warn("QuePaxa automatic shard transition admission deferred err={s}", .{@errorName(err)});
                             last_admission_error = err;
                         }
                         if (cursor.step(catalog, work, &client)) {

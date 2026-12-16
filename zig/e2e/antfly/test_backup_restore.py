@@ -1228,6 +1228,7 @@ class ThreeByThreeBackupCluster:
         backend="raft",
         data_backend: str | None = None,
         automatic_split_bytes: int | None = None,
+        automatic_merge_age_ms: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
         cli_binary: str | None = None,
@@ -1260,6 +1261,7 @@ class ThreeByThreeBackupCluster:
             self.catalog_incarnation = secrets.token_hex(16)
         self.online_merge_enabled = online_merge_enabled
         self.automatic_split_bytes = automatic_split_bytes
+        self.automatic_merge_age_ms = automatic_merge_age_ms
         self.host = "127.0.0.1"
         self.table_ids: dict[str, int] = {}
         with ExitStack() as setup:
@@ -1357,6 +1359,8 @@ class ThreeByThreeBackupCluster:
             if self.automatic_split_bytes is not None
             else {}
         )
+        if self.automatic_merge_age_ms is not None:
+            shard_allocation["min_shard_merge_age_millis"] = self.automatic_merge_age_ms
         config = {
             "metadata": metadata,
             "remote_content": {"security": {"block_private_ips": False}},
@@ -3313,6 +3317,60 @@ def test_three_by_three_explicitly_enables_online_merge(
     _exercise_online_document_merge(three_by_three_backup_cluster)
 
 
+@_replication_backends(
+    automatic_split_bytes=64 * 1024 * 1024, automatic_merge_age_ms=20_000
+)
+def test_three_by_three_automatically_merges_undersized_shards(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    cluster = three_by_three_backup_cluster
+    table = f"automatic_merge_{time.time_ns()}"
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
+        initial = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        )
+        assert initial, cluster.debug_logs()
+        table_id, initial_groups = initial
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+        receiver, donor = sorted(
+            (
+                shard
+                for shard in snapshot["ranges"]
+                if int(shard["group_id"]) in initial_groups
+            ),
+            key=lambda shard: shard["start_key"],
+        )
+        donor_key = donor["start_key"] + "preserved"
+        donor_document = {"title": "document in the donor range"}
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {donor_key: donor_document}
+        )
+        merged = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=120,
+        )
+        assert merged, cluster.debug_logs()
+        assert merged == (table_id, {int(receiver["group_id"])}), merged
+        kept_key = donor["start_key"] + "after"
+        kept_document = {"title": "write into the merged range"}
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {kept_key: kept_document}
+        )
+        for base in cluster.data_api_urls:
+            for key, expected in {
+                donor_key: donor_document,
+                kept_key: kept_document,
+            }.items():
+                response = session.get(
+                    f"{base}/tables/{table}/documents/{quote(key, safe='')}",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                assert _check_response(response)["title"] == expected["title"]
+
+
 @_replication_backends(automatic_split_bytes=32 * 1024)
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
@@ -3480,15 +3538,20 @@ def _exercise_cold_split_writes(
         recovery_endpoints = cluster.data_api_urls[:quorum]
 
         def check_row(endpoint, key, expected):
+            observed = None
+
             def row_matches():
+                nonlocal observed
                 try:
                     result = session.get(
                         f"{endpoint}/tables/{table}/documents/{key}",
                         params={"consistency": "read_index"},
                         timeout=5,
                     )
-                except (requests.ConnectionError, requests.Timeout):
+                except (requests.ConnectionError, requests.Timeout) as error:
+                    observed = str(error)
                     return False
+                observed = (result.status_code, result.text[:160])
                 if result.status_code in (404, 503):
                     return result.status_code == 404 and expected is None
                 result.raise_for_status()
@@ -3498,7 +3561,8 @@ def _exercise_cold_split_writes(
                 )
 
             assert wait_until(row_matches, timeout_s=30.0, interval_s=0.5), (
-                f"split row {key!r} did not match at {endpoint}\n{cluster.debug_logs()}"
+                f"split row {key!r} did not match at {endpoint}, "
+                f"last observation {observed!r}\n{cluster.debug_logs()}"
             )
 
         for index, (key, expected) in enumerate(rows.items()):

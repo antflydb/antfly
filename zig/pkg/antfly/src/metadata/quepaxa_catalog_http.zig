@@ -1616,7 +1616,8 @@ fn AdapterFor(comptime Group: type) type {
                 return error.ConflictingMergeTransition;
             }
             const store = session.projectedStore().?;
-            if ((try store.getTableTransitionFence(session.metadata_group_id, table.table_id)).active()) return error.TableTransitionActive;
+            if ((try store.getTableTransitionFence(session.metadata_group_id, table.table_id)).active() or
+                try store.tableHasPendingQuePaxaSuccessor(session.metadata_group_id, table.table_id)) return error.TableTransitionActive;
             for ([_]u64{ req.donor_group_id, req.receiver_group_id }) |group_id| {
                 for (admin_view.placement_intents) |intent| {
                     if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
