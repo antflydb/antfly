@@ -26,6 +26,7 @@ from uuid import uuid4
 
 import pytest
 import requests
+import test_backup_restore as backups
 
 from conftest import ready_index_status
 from helpers import PhaseTimings, start_http_server, wait_until
@@ -33,6 +34,7 @@ from helpers import PhaseTimings, start_http_server, wait_until
 
 # Server ownership is dynamic/direct, outside static fixture inference.
 pytestmark = pytest.mark.e2e_resource("antfly_process")
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
 def _write_grouped_fixture(
@@ -140,12 +142,64 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
     siblings,
     cells,
 ):
-    timings = PhaseTimings(request.node.name)
     if raft:
         monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
     if max_members == 1:
         monkeypatch.setenv("ANTFLY_ENRICHMENT_PREPARATION_WINDOW_ITEMS", "1")
     api = request.getfixturevalue("stateful_api")
+    _exercise_grouped_generation(
+        api,
+        PhaseTimings(request.node.name),
+        create_table=api.create_table,
+        restart=api.restart_server,
+        relational=relational,
+        max_members=max_members,
+        external_vector=external_vector,
+        siblings=siblings,
+        cells=cells,
+        restart_after_retirement=not raft,
+    )
+
+
+@backups.both_replication_backends
+def test_distributed_grouped_generation_survives_cold_data_quorum(
+    request, monkeypatch, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_api_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "")
+    api = request.getfixturevalue("stateful_api")
+
+    def create_table(table, *, num_shards):
+        created = api.create_table(table, num_shards=num_shards)
+        cluster.table_ids[table] = int(created["table_id"])
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=num_shards),
+            timeout_s=90,
+        ), cluster.debug_logs()
+
+    def restart():
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+
+    _exercise_grouped_generation(
+        api, PhaseTimings(request.node.name), create_table=create_table, restart=restart
+    )
+
+
+def _exercise_grouped_generation(
+    api,
+    timings,
+    *,
+    create_table,
+    restart,
+    relational=False,
+    max_members=16,
+    external_vector=False,
+    siblings=False,
+    cells=False,
+    restart_after_retirement=False,
+):
     calls: list[str] = []
     long_calls: list[str] = []
     errors: list[Exception] = []
@@ -239,7 +293,7 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
     thread = start_http_server(server)
     table = f"grouped_{uuid4().hex[:8]}"
     try:
-        api.create_table(table, num_shards=2)
+        create_table(table, num_shards=2)
         if relational:
             api.update_schema(
                 table,
@@ -487,7 +541,7 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
         # visibility retry of identical source content must not call the model.
         with lock:
             before_restart = list(calls)
-        api.restart_server()
+        restart()
         write(
             table,
             inserts={"0001": row("Turn A Amended alpha", 1, "a")},
@@ -535,10 +589,10 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
             interval_s=0.1,
         ), api.debug_logs()[-16000:]
         assert "claim-a-beta" not in graph_nodes()
-        if not raft:
+        if restart_after_retirement:
             with lock:
                 before_retirement_restart = list(calls)
-            api.restart_server()
+            restart()
             assert wait_until(
                 lambda: "claim-c" in graph_nodes("other"),
                 timeout_s=60,
