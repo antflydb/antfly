@@ -2975,10 +2975,11 @@ pub const IndexManager = struct {
 
         pub fn publishHybrid(self: *DenseIndex, text: *TextCut, dense: *DenseReadSnapshot) void {
             if (text.revision != dense.ann.sourceSequence()) return;
-            // Lite writes vector ID mappings during replay. The text cut can
-            // predate those writes even with an identical document sequence.
-            // Reuse the cut validated by captureLiteDense after replay.
-            if (dense.ann == .lite and text.snapshot != null) {
+            // Both engines can write vector ID mappings during replay. A
+            // text transaction at the same document revision can predate
+            // those mappings. Keep the primary validated with this vector
+            // generation for ordinal selection on subsequent statements.
+            if (text.snapshot != null) {
                 if (self.acquireHybrid(text.binding.instance)) |retained| {
                     var old = retained;
                     defer old.release(self);
