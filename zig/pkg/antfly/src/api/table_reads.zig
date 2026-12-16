@@ -1958,7 +1958,13 @@ fn provisionedLocalQueryDbOwnerIfPresent(
 
 const QueryReadLease = if (control_only_storage_sources) struct {} else db_mod.DB.QueryReadLease;
 
+const SearchPolicyLease = if (control_only_storage_sources) struct {} else db_mod.DB.SearchPolicyLease;
+
 const LocalQueryExecution = struct {
+    // A retained data cut may have a different owner. Keep the live
+    // policy source through delivery, without retaining an apply lease.
+    policy_owner: ?LocalQueryDbOwner = null,
+    policy: ?SearchPolicyLease = null,
     request: db_mod.types.SearchRequest,
     result: db_mod.types.SearchResult,
     dense_profile: ?query_api.QueryResponseMeta.DenseSearchProfile = null,
@@ -1969,11 +1975,32 @@ const LocalQueryExecution = struct {
         return self.db_owner.?.db();
     }
 
-    fn releaseDb(self: *@This()) void {
+    fn releaseAggregation(self: *@This()) void {
         if (comptime !control_only_storage_sources) {
             if (self.aggregation_lease) |*lease| lease.release();
         }
         self.aggregation_lease = null;
+    }
+
+    fn validateDelivery(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try checkQueryDeadline(self.request);
+        if (comptime !control_only_storage_sources) {
+            const lease = self.policy orelse return error.RowPolicyCatalogChanged;
+            try lease.check();
+        }
+        // A slow transport must not hold back structural maintenance.
+        self.releaseDb();
+    }
+
+    fn releaseDb(self: *@This()) void {
+        self.releaseAggregation();
+        if (comptime !control_only_storage_sources) {
+            if (self.policy) |*lease| lease.release();
+        }
+        self.policy = null;
+        if (self.policy_owner) |*owner| owner.deinit();
+        self.policy_owner = null;
         if (self.db_owner) |*owner| owner.deinit();
         self.db_owner = null;
     }
@@ -2936,6 +2963,9 @@ pub const BoundTableReadSource = struct {
         // that token with the result. Sampling here first creates an avoidable
         // writer race and causes the entire query to be replayed.
         const snapshot_ns: u64 = 0;
+        var policy = try self.db.beginSearchPolicyLease();
+        var transferred = false;
+        defer if (!transferred) policy.release();
         var execution: LocalQueryExecution = .{ .request = req, .result = undefined };
         defer execution.releaseDb();
         const search_start_ns = if (phase_profile) platform_time.monotonicNs() else 0;
@@ -2971,9 +3001,11 @@ pub const BoundTableReadSource = struct {
             };
         }
         const search_ns = if (phase_profile) platform_time.monotonicNs() - search_start_ns else 0;
-        try checkQueryDeadline(execution.request);
+        execution.policy = policy;
+        transferred = true;
         var result = execution.result;
         defer result.deinit();
+        try checkQueryDeadline(execution.request);
         var response_req = req;
         response_req.identity_read_generation = execution.request.identity_read_generation;
         var meta: query_api.QueryResponseMeta = .{
@@ -2986,7 +3018,7 @@ pub const BoundTableReadSource = struct {
         if (collection_req != null) try requireCompleteAggregationFullResult(search_req, result, "bound-single-pass");
         try applyBoundQueryAggregations(self, alloc, execution.request, &result, &meta, if (execution.aggregation_lease) |*lease| lease else null, consistency);
         if (collection_req != null) discardAggregationOnlyHits(&result);
-        execution.releaseDb();
+        execution.releaseAggregation();
         const agg_ns = if (phase_profile) platform_time.monotonicNs() - agg_start_ns else 0;
         try checkQueryDeadline(response_req);
         const post_start_ns = if (phase_profile) platform_time.monotonicNs() else 0;
@@ -2998,7 +3030,7 @@ pub const BoundTableReadSource = struct {
         });
         const post_ns = if (phase_profile) platform_time.monotonicNs() - post_start_ns else 0;
         const encode_start_ns = if (phase_profile) platform_time.monotonicNs() else 0;
-        const response = try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, response_req, meta, result, delivery);
+        const response = try query_api.encodeValidatedQueryResponses(alloc, table_name, response_req, meta, result, delivery, .{ .ptr = &execution, .check = LocalQueryExecution.validateDelivery });
         if (phase_profile) {
             const encode_ns = platform_time.monotonicNs() - encode_start_ns;
             const total_ns = platform_time.monotonicNs() - start_ns;
@@ -5490,7 +5522,7 @@ pub const ProvisionedTableReadSource = struct {
         if (prepared.full_ranked_span and req.native_query_cut == null and queryNeedsDistributedTextStats(req))
             try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
         if (group_ids.len > 1 and prepared.full_ranked_span) {
-            if (consistency == .stale) prepared.ranked_frontier = routing_session.rankedFrontier(prepared.table_id);
+            prepared.ranked_frontier = publishedRankedFrontier(&routing_session, prepared.table_id, req, consistency);
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), prepared.ranked_frontier, req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
                 if (routed.local_read_source == null and routed.distributed_router == null) {
@@ -5550,7 +5582,7 @@ pub const ProvisionedTableReadSource = struct {
                 if (local_collection_req != null) try requireCompleteAggregationFullResult(local_search_req, result, "provisioned-local-single-pass");
                 try applyProvisionedQueryAggregations(routed, alloc, group_ids, table_name, execution.request, &result, &meta, execution.db(), if (execution.aggregation_lease) |*lease| lease else null, .stale);
                 if (local_collection_req != null) discardAggregationOnlyHits(&result);
-                execution.releaseDb();
+                execution.releaseAggregation();
                 try checkQueryDeadline(response_req);
                 try applyQueryPostProcessing(
                     alloc,
@@ -5559,7 +5591,7 @@ pub const ProvisionedTableReadSource = struct {
                     &meta,
                     routed.managedReadRuntimeConfig().forTable(table_name),
                 );
-                return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, response_req, meta, result, delivery);
+                return try query_api.encodeValidatedQueryResponses(alloc, table_name, response_req, meta, result, delivery, .{ .ptr = &execution, .check = LocalQueryExecution.validateDelivery });
             }
         }
 
@@ -6399,9 +6431,9 @@ pub const ProvisionedTableReadSource = struct {
         };
         defer meta.deinit(alloc);
         try applyProvisionedQueryAggregations(self, alloc, &.{group_id}, table_name, response_req, &result, &meta, execution.db(), if (execution.aggregation_lease) |*lease| lease else null, consistency);
-        execution.releaseDb();
+        execution.releaseAggregation();
         try applyQueryPostProcessing(alloc, response_req, &result, &meta, self.managedReadRuntimeConfig().forTable(table_name));
-        return try query_api.encodeQueryResponses(alloc, table_name, response_req, meta, result);
+        return try query_api.encodeValidatedQueryResponses(alloc, table_name, response_req, meta, result, null, .{ .ptr = &execution, .check = LocalQueryExecution.validateDelivery });
     }
 
     fn searchResultGroupLocal(
@@ -8182,7 +8214,7 @@ pub const HostedProvisionedTableReadSource = struct {
         // resolve the same carrier once here and again for that retrieval.
         if (!isDocumentLookupBatch(req) and req.native_query_cut == null and queryNeedsDistributedTextStats(req))
             try routing_session.requireFullRoute(table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
-        if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), if (consistency == .stale) routing_session.rankedFrontier(route_snapshot.table_id) else null, req, consistency, start_ns, delivery)) |page| return page;
+        if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), publishedRankedFrontier(&routing_session, route_snapshot.table_id, req, consistency), req, consistency, start_ns, delivery)) |page| return page;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -8586,9 +8618,9 @@ pub const HostedProvisionedTableReadSource = struct {
         };
         defer meta.deinit(alloc);
         try applyHostedProvisionedQueryAggregations(self, alloc, &.{group_id}, table_name, response_req, &result, &meta, execution.db(), if (execution.aggregation_lease) |*lease| lease else null, consistency);
-        execution.releaseDb();
+        execution.releaseAggregation();
         try applyQueryPostProcessing(alloc, response_req, &result, &meta, self.managedReadRuntimeConfig().forTable(table_name));
-        return try query_api.encodeQueryResponses(alloc, table_name, response_req, meta, result);
+        return try query_api.encodeValidatedQueryResponses(alloc, table_name, response_req, meta, result, null, .{ .ptr = &execution, .check = LocalQueryExecution.validateDelivery });
     }
 
     fn searchResultGroupLocal(
@@ -10041,6 +10073,17 @@ fn validateRequiredIdentityGenerations(
 // The control archive and the embedded coordinator share this plan.
 // Every participating owner supplies the full bounded domain once.
 // A reducer needing another data source cannot use this path.
+/// ReadIndex still admits each owner and determines its current target.
+/// An explicit published query can use a proven earlier set. An implicit
+/// linearizable request, minimum or retained cut must keep its own barrier.
+pub fn publishedRankedFrontier(session: *const table_catalog.RoutingSession, table_id: u64, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) ?*@import("search_cohort.zig").Frontier {
+    if (req.minimum_revision != null or req.native_query_cut != null or req.remote_snapshot != null) return null;
+    if (req.read_mode) |mode| {
+        if (mode != .published) return null;
+    } else if (consistency != .stale) return null;
+    return session.rankedFrontier(table_id);
+}
+
 fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (req.aggregations_json.len == 0) return rankedShardRequest(a, req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
@@ -13616,6 +13659,10 @@ fn queryDbDetailed(
     var db = owner.db();
     var reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
     try reads.reads.prepareSearchWithConsistency(group_id, req, consistency);
+    var live_owner: ?LocalQueryDbOwner = null;
+    errdefer if (live_owner) |*live| live.deinit();
+    var policy = try db.beginSearchPolicyLease();
+    errdefer policy.release();
     if (req.native_query_cut) |cut| {
         const retained = retained: {
             var opened = try db.openQueryCut(cut, req.cancellation orelse .none);
@@ -13634,15 +13681,19 @@ fn queryDbDetailed(
             break :retained opened;
         };
         const replacement = try LocalQueryDbOwner.takeOpened(alloc, retained);
-        owner.deinit();
+        live_owner = owner;
         owner = replacement;
         db = owner.db();
     }
-    if (try tryStatementAggregations(db, alloc, req)) |statement| {
-        var execution = statement;
-        execution.db_owner = owner;
-        return execution;
-    }
+    var execution = try executeLocalStatement(db, alloc, req);
+    execution.db_owner = owner;
+    execution.policy_owner = live_owner;
+    execution.policy = policy;
+    return execution;
+}
+
+fn executeLocalStatement(db: *db_mod.DB, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !LocalQueryExecution {
+    if (try tryStatementAggregations(db, alloc, req)) |statement| return statement;
     if (req.aggregations_json.len != 0) {
         var lease = try db.beginQueryReadLease();
         errdefer lease.release();
@@ -13651,7 +13702,6 @@ fn queryDbDetailed(
             .request = captured.request,
             .result = captured.result,
             .dense_profile = if (captured.dense_profile) |profile| mapDenseSearchProfile(profile) else null,
-            .db_owner = owner,
             .aggregation_lease = lease,
         };
     }
@@ -13663,7 +13713,6 @@ fn queryDbDetailed(
             .request = response_req,
             .result = captured.profiled.result,
             .dense_profile = mapDenseSearchProfile(captured.profiled.profile),
-            .db_owner = owner,
         };
     }
     if (req.profile) {
@@ -13672,14 +13721,12 @@ fn queryDbDetailed(
             .request = profiled.request,
             .result = profiled.result,
             .dense_profile = if (profiled.dense_profile) |profile| mapDenseSearchProfile(profile) else null,
-            .db_owner = owner,
         };
     }
     const captured = try db.searchWithCapturedRequest(alloc, req);
     return .{
         .request = captured.request,
         .result = captured.result,
-        .db_owner = owner,
     };
 }
 
@@ -32702,6 +32749,28 @@ fn implementationTests() type {
                     }
                 }
             }
+            const Revoke = struct {
+                fn hydrate(ptr: *anyopaque, _: std.mem.Allocator, _: []db_mod.types.SearchHit) !void {
+                    const db: *db_mod.DB = @ptrCast(@alignCast(ptr));
+                    try db.local_execution.row_policy_gate.beginPreparing(.disabled);
+                }
+                fn release(_: *anyopaque, _: []db_mod.types.SearchHit) void {}
+                fn start(_: *anyopaque, _: usize) !void {
+                    return error.UnauthorizedDelivery;
+                }
+                fn write(_: *anyopaque, _: []const u8) !void {
+                    return error.UnauthorizedDelivery;
+                }
+            };
+            try std.testing.expectError(error.RowPolicyCatalogChanged, BoundTableReadSource.queryWithDelivery(&source, a, "docs", base, .read_index, .{
+                .ptr = &database,
+                .start_fn = Revoke.start,
+                .write_fn = Revoke.write,
+                .spill_io = std.testing.io,
+                .consume_columns = true,
+                .hydrator = .{ .ptr = &database, .load = Revoke.hydrate, .release = Revoke.release },
+            }));
+            try std.testing.expectEqual(0, database.local_execution.row_policy_gate.readers.load(.acquire));
         }
 
         test "aggregation full-result rerun includes newly published text documents at the same identity generation" {

@@ -1330,6 +1330,9 @@ fn ensureGeneratedCoverageRecoveryIntents(self: *DB, alloc: std.mem.Allocator) e
     return .{ .value = self.ensureGeneratedCoverageRecoveryIntents(alloc) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn beginSearchPolicyLease(self: *DB) engine.Outcome(@import("search_policy_lease.zig").Handle) {
+    return .{ .value = @import("db/search_policy_lease.zig").begin(self) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
 fn beginQueryReadLease(self: *DB) engine.Outcome(DB.QueryReadLease.Protocol.Handle) {
     return .{ .value = read_sessions.beginQueryLease(self) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -2189,6 +2192,7 @@ const descriptor: engine.Descriptor = .{
     .read_session_handle_layout = engine.read_session_handle_layout,
     .retained_query_lease_layout = engine.retained_query_lease_layout,
     .publication_read_lease_layout = engine.publication_read_lease_layout,
+    .search_policy_lease_layout = engine.search_policy_lease_layout,
     .query_read_lease_handle_layout = engine.query_read_lease_handle_layout,
     .query_read_lease_operations_layout = engine.query_read_lease_operations_layout,
     .read_reader_request_layout = engine.read_reader_request_layout,

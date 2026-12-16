@@ -384,6 +384,7 @@ pub const VTable = struct {
     generatedCoverageReplayNeeded: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(bool),
     generatedCoverageRecoveryOwnedByInitialBuild: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(bool),
     ensureGeneratedCoverageRecoveryIntents: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(usize),
+    beginSearchPolicyLease: *const fn (self: *DB) Outcome(@import("search_policy_lease.zig").Handle),
     beginQueryReadLease: *const fn (self: *DB) Outcome(DB.QueryReadLease.Protocol.Handle),
     searchRequestAtCurrentIdentityGeneration: *const fn (self: *DB, req: types.SearchRequest) Outcome(types.SearchRequest),
     graphHasIncomingEdgesForInternalReadBoundedAt: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize) Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult),
@@ -567,7 +568,7 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 44 carries checkpointed repair progress across the storage engine.
 /// Version 45 adds optional, combined LSM status sampling.
 /// Version 48 binds ranked readers to the captured physical key range.
-pub const descriptor_version: u32 = 49;
+pub const descriptor_version: u32 = 50;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
@@ -597,6 +598,7 @@ pub const Descriptor = extern struct {
     read_session_handle_layout: native.TypeContract,
     retained_query_lease_layout: native.TypeContract,
     publication_read_lease_layout: native.TypeContract,
+    search_policy_lease_layout: native.TypeContract,
     query_read_lease_handle_layout: native.TypeContract,
     query_read_lease_operations_layout: native.TypeContract,
     read_reader_request_layout: native.TypeContract,
@@ -780,6 +782,7 @@ pub fn validateDescriptor(descriptor: *const Descriptor) !void {
         !descriptor.read_session_handle_layout.matches(read_session_handle_layout) or
         !descriptor.retained_query_lease_layout.matches(retained_query_lease_layout) or
         !descriptor.publication_read_lease_layout.matches(publication_read_lease_layout) or
+        !descriptor.search_policy_lease_layout.matches(search_policy_lease_layout) or
         !descriptor.query_read_lease_handle_layout.matches(query_read_lease_handle_layout) or
         !descriptor.query_read_lease_operations_layout.matches(query_read_lease_operations_layout) or
         !descriptor.read_reader_request_layout.matches(read_reader_request_layout) or
@@ -842,6 +845,7 @@ pub const enrichment_runtime_layout = blk: {
 // Shared immutable transport values replace private session layout borrows.
 pub const read_session_kind_layout = native.TypeContract.of(session_contract.Kind);
 pub const read_session_budget_layout = native.TypeContract.of(@import("read_session_values.zig").Budget);
+pub const search_policy_lease_layout = native.TypeContract.of(@import("search_policy_lease.zig").Handle);
 pub const query_read_lease_handle_layout = blk: {
     @setEvalBranchQuota(100_000);
     break :blk native.TypeContract.of(DB.QueryReadLease.Protocol.Handle);

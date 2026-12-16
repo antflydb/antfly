@@ -45355,6 +45355,16 @@ pub const DB = struct {
         return true;
     }
 
+    /// Tracks publication of row policy without acquiring apply admission.
+    pub const SearchPolicyLease = @import("../search_policy_lease.zig").Lease;
+    pub fn beginSearchPolicyLease(self: *DB) !SearchPolicyLease {
+        const handle = if (comptime storage_engine.enabled)
+            try storage_engine.call("beginSearchPolicyLease", .{self})
+        else
+            try @import("search_policy_lease.zig").begin(self);
+        return .{ .handle = handle };
+    }
+
     /// Own one primary read generation across a local query's selection and
     /// aggregation collection. Acquire only after the Raft read barrier; never
     /// wait for another apply barrier while this lease excludes writers.
