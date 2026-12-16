@@ -636,6 +636,11 @@ The managed catalog voter uses the shared replica directory claim and serving ma
 
 Hosted catalog compaction writes the authenticated checkpoint to a staged generation file from a pinned projection. A lagging voter verifies the file and its WAL anchor before selecting the generation. At publication, the checkpoint must still cover the recipient’s latest observed slot and agree with its committed prefix. The recipient copies any additional payload custody into the staged WAL before making it visible. The donor holds one open checkpoint per requesting voter for up to a minute, so an active download can continue after the donor selects a newer generation. On hosts with file mapping, restart and live catch-up borrow the authenticated checkpoint bytes while applying rows in the metadata store's installation transaction. Capture validates the pinned catalog rows in memory and streams their binary encoding into the authenticated file. Current peers cap each transfer at 16 GiB.
 
+Stripped ReleaseFast data and metadata servers from `e038941a8e` passed
+live and cold recovery of a lagging QuePaxa catalog voter after compaction.
+The same builds passed the catalog rename and identity recovery workload
+on Raft and QuePaxa. [Catalog recovery tests](../../e2e/antfly/test_system_catalog.py)
+
 The catalog and hosted agent voters share the replica host for opening the WAL, metadata projection and peer registration. The host can borrow a listener's router and drains only its own registration on shutdown. The hosted catalog test uses three existing HTTP listeners, stops a catalog voter without stopping the other group on that listener, and reopens the voter to recover its committed receipt and worker assignment.
 
 The hosted catalog can supply the existing authoritative routing HTTP handlers. Each routing projection, change token, owner-readiness check and decision-admission check starts with a quorum read, then reads the existing metadata projection under the caller's budget. The hosted test uses the normal metadata HTTP client after proposer loss and checks that a survivor with a warm projection refuses an authoritative read after losing quorum. [Catalog routing adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
