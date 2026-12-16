@@ -3091,6 +3091,9 @@ const ExperimentalPostingReadState = struct {
         const mapped = self.retained_segments[index].isMapped();
         const hot_limit = hotPostingLimit();
         for (pending) |item| {
+            // Opening an individual mapped directory may fault. A batch
+            // can contain thousands of them even after selection finished.
+            try self.checkStage();
             var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
             errdefer directory.deinit();
             directory.mapped_checksum_reads = mapped;
@@ -3247,6 +3250,7 @@ const ExperimentalPostingReadState = struct {
 
     fn checkStage(self: *@This()) !void {
         const build = self.staging_build orelse return;
+        if (build.pacing.stop.load(.acquire)) return error.Canceled;
         self.stage_visits +%= 1;
         if (self.stage_visits == 1) try yieldExperimentalCheckpointForForeground(build.resource_manager, &build.pacing);
     }
@@ -4709,7 +4713,7 @@ const ExperimentalPostingReadGeneration = struct {
         dims: usize,
         bits: u8,
     ) !*ExperimentalPostingReadGeneration {
-        return self.rebaseOntoAlloc(self.alloc, captured, base, sequence, wal_generation, wal_bytes, dims, bits);
+        return self.rebaseOntoAlloc(self.alloc, captured, base, sequence, wal_generation, wal_bytes, dims, bits, null);
     }
 
     fn rebaseOntoAlloc(
@@ -4722,7 +4726,9 @@ const ExperimentalPostingReadGeneration = struct {
         wal_bytes: u64,
         dims: usize,
         bits: u8,
+        stop: ?*const std.atomic.Value(bool),
     ) !*ExperimentalPostingReadGeneration {
+        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
         const old_root = experimentalPostingRootState(self) orelse return error.Corrupted;
         if (old_root != experimentalPostingRootState(captured)) return error.PostingCheckpointSourceBoundaryMismatch;
         if (sequence < base.covered_source_sequence.load(.acquire)) return error.PostingWalSequenceRegression;
@@ -4744,6 +4750,7 @@ const ExperimentalPostingReadGeneration = struct {
             if (generation == captured) break;
             var entries = generation.values.iterator();
             while (entries.next()) |entry| {
+                if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
                 if ((try seen.getOrPut(alloc, entry.key_ptr.*)).found_existing) continue;
                 if (captured.overlayValue(entry.key_ptr.*)) |before|
                     if (before.* == entry.value_ptr.*) continue;
@@ -4754,7 +4761,10 @@ const ExperimentalPostingReadGeneration = struct {
             }
         }
         var leaves = changed_leaves.keyIterator();
-        while (leaves.next()) |id| try rebased.observeChangedLeafAdmission(id.*, dims, bits);
+        while (leaves.next()) |id| {
+            if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+            try rebased.observeChangedLeafAdmission(id.*, dims, bits);
+        }
         if (rebased.values.count() == 0) {
             rebased.release();
             base.advanceDurableBoundary(sequence, wal_generation, wal_bytes);
@@ -5587,7 +5597,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.build_error = err;
             return;
         };
-        var builder_slot = resource_manager_mod.StorageIo.acquireFor(self.resource_manager, .checkpoint, self.io) catch |err| {
+        var builder_slot = resource_manager_mod.StorageIo.acquireCheckpoint(self.resource_manager, self.io, &self.pacing.stop) catch |err| {
             self.build_error = err;
             return;
         };
@@ -5615,6 +5625,10 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
+            if (self.pacing.stop.load(.acquire)) {
+                self.build_error = error.Canceled;
+                return;
+            }
             // Even a small delta can block the writer on a cold directory or
             // admission rebuild. Open its retained readers while the worker
             // owns the sealed segment, before taking the publication lane.
@@ -5719,6 +5733,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.rebase_wal_bytes,
             self.metadata.dims,
             scanQuantizationBits(self.metadata),
+            &self.pacing.stop,
         ) catch |err| {
             self.build_error = err;
             return;
@@ -10710,6 +10725,9 @@ pub const HBCIndex = struct {
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return;
         self.experimental_posting_checkpoint_build = null;
+        // Invalidation and quarantine will never publish this candidate.
+        // Signal before joining, including when a sibling owns the I/O lane.
+        build.pacing.stop.store(true, .release);
         build.deinit();
     }
 
@@ -29994,6 +30012,33 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             const staged = build.staged_readers.?;
             try std.testing.expectEqual(@as(u64, 4), staged.covered_source_sequence.load(.acquire));
             try std.testing.expect(staged.root.?.retained_segments[0].bytes().ptr == retained_base);
+            {
+                // Interrupt a staged directory before decoding its payload,
+                // then reject a late rebase without mutating its target.
+                const root = experimentalPostingRootState(staged).?;
+                const saved_build = root.staging_build;
+                root.staging_build = build;
+                defer root.staging_build = saved_build;
+                build.pacing.stop.store(true, .release);
+                defer build.pacing.stop.store(false, .release);
+                var pending = [_]ExperimentalPostingReadState.PendingDeltaScan{.{ .id = 1, .bytes = &.{} }};
+                try std.testing.expectError(error.Canceled, root.admitDeltaScans(&pending, 0, 2, 0));
+                const current = idx.retainCurrentExperimentalPostingReadGeneration().?;
+                defer current.release();
+                try std.testing.expectError(error.Canceled, current.rebaseOntoAlloc(
+                    alloc,
+                    before,
+                    staged,
+                    5,
+                    build.wal_generation,
+                    0,
+                    2,
+                    4,
+                    &build.pacing.stop,
+                ));
+                try std.testing.expectEqual(4, staged.covered_source_sequence.load(.acquire));
+                try std.testing.expectEqual(5, idx.postingFrontier().?.searchable.?);
+            }
             if (build.rebase_source == null) {
                 build.rebase_source = idx.retainCurrentExperimentalPostingReadGeneration().?;
                 build.rebase_sequence = idx.experimental_posting_write_store.?.covered_source_sequence;
@@ -30032,6 +30077,57 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         // Leave an optional full rewrite in flight at close. The sealed
         // tail must reopen with both the deletion and the latest insert.
         try std.testing.expectEqual(0, manager.dense_checkpoint_builders.load(.acquire));
+        // Another index owns the database-wide checkpoint slot. Closing
+        // this index must cancel its queued rewrite without waiting for that
+        // other builder or shutting down the shared manager.
+        for ([_]bool{ false, true }) |discard| {
+            const Budget = resource_manager_mod.StorageIo;
+            const saved = manager.storage_io.enabled;
+            manager.storage_io.enabled = true;
+            defer manager.storage_io.enabled = saved;
+            var blocker = try Budget.acquireFor(&manager, .checkpoint, runtime.io());
+            defer blocker.release();
+            try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(published, .full));
+            const lane = &manager.storage_io.lanes[@backingInt(Budget.Class.checkpoint)];
+            const start = nowNs();
+            while (true) {
+                lockAtomic(&manager.storage_io.mutex);
+                const queued = lane.queued;
+                manager.storage_io.mutex.unlock();
+                if (queued == 1) break;
+                if (elapsedSince(start) > 2 * std.time.ns_per_s) return error.CheckpointDidNotQueue;
+                platform.time.yieldBriefly();
+            }
+            const Close = struct {
+                index: *HBCIndex,
+                invalidate: bool,
+                done: std.Io.Event = .unset,
+                publish: bool = true,
+                fn run(job: *@This()) void {
+                    if (job.invalidate) {
+                        job.index.discardExperimentalPostingCheckpointBuild();
+                        job.publish = false;
+                    } else {
+                        job.publish = job.index.joinPostingCheckpointForClose();
+                    }
+                    job.done.set(std.testing.io);
+                }
+            };
+            var job = Close{ .index = &idx, .invalidate = discard };
+            const closer = try std.Thread.spawn(.{}, Close.run, .{&job});
+            const result = job.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+            // Release even on timeout so a broken implementation cannot hang CI.
+            blocker.release();
+            closer.join();
+            result catch return error.CloseBlockedByUnrelatedCheckpoint;
+            try std.testing.expect(!job.publish);
+            try std.testing.expectEqual(0, lane.queued);
+            try std.testing.expectEqual(0, lane.active);
+            try std.testing.expect(!manager.physical_maintenance_stopping.load(.acquire));
+            try std.testing.expect(idx.experimentalPostingCheckpointBuildPresent() == !discard);
+            idx.discardExperimentalPostingCheckpointBuild();
+            try std.testing.expectEqual(0, manager.dense_checkpoint_builders.load(.acquire));
+        }
         idx.pause_checkpoint_for_close_test = true;
         try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(published, .full));
         try std.testing.expect(!idx.experimentalPostingCheckpointBuildCompleted());

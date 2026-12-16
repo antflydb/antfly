@@ -64,6 +64,24 @@ document IDs across the load, final vector and lexical visibility, and the
 original ordered serving results. They complement crash tests. The restart
 timer includes Docker startup. Keep matched OfficeQA qualification separate.
 
+### Reproduce checkpoint contention during index close
+
+Run `zig build antfly-cold-split-test` from `zig/`. The native suffix test
+holds the only checkpoint permit on behalf of a sibling index. A second
+index with a small durable WAL queues an optional full rewrite. Its close
+must cancel that wait independently while the manager stays live. The test
+also discards a queued build, exercises cancellation before opening mapped
+directories and rebasing a WAL suffix, and checks an acknowledged insert
+and deletion after reopen. A two-second watchdog releases the test permit
+on failure so the suite can report `CloseBlockedByUnrelatedCheckpoint`.
+
+The negative control with only manager-wide cancellation timed out. This
+test isolates one source of delay when storage scheduling is enabled.
+It cannot identify the cause of earlier process watchdog failures or
+bound completion time for a required durable checkpoint.
+
+### Inspect checkpoint costs
+
 For existing logs, recompute the stage breakdown with the same parser across
 all arms. Stage timings overlap and can include unpublished workers. Count
 published bytes only at handoff. Missing timing fields stay absent.
