@@ -1595,6 +1595,13 @@ ReleaseFast macOS arm64. The exact-only control fell from 18,099,184 to
 against a conflicting digest and a missing key with the same low 64 bits.
 All checks complete with zero WAL reads.
 
+Storing the request ID and terminal control state in one tagged payload
+identity removed another 2 MiB of retained heap per voter in the same
+65,535-receipt benchmark. On stripped ReleaseFast macOS arm64 builds, the
+fingerprinted case fell from 18,526,312 to 16,429,160 bytes and the
+exact-only case fell from 16,002,024 to 13,904,872 bytes. Both cases checked all
+archived requests with zero WAL reads during lookup.
+
 Two exploratory loopback pairs used the previous data build (`6daa176939`)
 and the slot-index build (`5295d720ae`) with the same metadata executable.
 Both builds used stripped Debug artifacts. The public mixed workload used
