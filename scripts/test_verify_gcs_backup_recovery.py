@@ -26,8 +26,9 @@ from pathlib import Path
 import pytest
 import verify_gcs_backup_recovery as gcs
 import verify_gcs_retirement as generations
-from verify_retained_backup_keys import ARCHIVE_CIPHERS
 import verify_key_retirement_evidence as fleet
+from recovery import drills
+from verify_retained_backup_keys import ARCHIVE_CIPHERS
 
 BUCKET = "/storage/v1/b/tenant-backups"
 OBJECT = "tenant/canary #.afe"
@@ -171,7 +172,7 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
     else:
         provider.error = fault
     monkeypatch.setattr(
-        gcs, "recovery_cli", lambda *_: pytest.fail("unexpected Antfly call")
+        drills, "recovery_cli", lambda *_: pytest.fail("unexpected Antfly call")
     )
     args = arguments(
         tmp_path,
@@ -215,9 +216,9 @@ def test_incomplete_archive_identity_stops_before_restore(
             field: value,
         }
 
-    monkeypatch.setattr(gcs, "verify_recovery_archive", verify)
+    monkeypatch.setattr(drills, "verify_recovery_archive", verify)
     monkeypatch.setattr(
-        gcs, "restore_lite_document", lambda *_: pytest.fail("unexpected restore")
+        drills, "restore_lite_document", lambda *_: pytest.fail("unexpected restore")
     )
     args = arguments(
         tmp_path,
@@ -250,7 +251,7 @@ def test_no_evidence_if_recovery_changes_after_download(
     replacement = keyring(tmp_path, "second")
     args = arguments(tmp_path, provider.payload, keyring(tmp_path, "archive"), mounted)
     monkeypatch.setattr(
-        gcs,
+        drills,
         "verify_recovery_archive",
         lambda *_: {
             "payload_format": "embedded",
@@ -284,8 +285,8 @@ def test_no_evidence_if_recovery_changes_after_download(
             raise subprocess.TimeoutExpired(["antfly", "--key", "secret-canary"], 10)
         return {}
 
-    monkeypatch.setattr(gcs, "restore_lite_document", restore)
-    monkeypatch.setattr(gcs, "inspect_destination", inspect)
+    monkeypatch.setattr(drills, "restore_lite_document", restore)
+    monkeypatch.setattr(drills, "inspect_destination", inspect)
     assert gcs.main(args) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "unverified"
@@ -336,7 +337,7 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     with pytest.raises(gcs.VerificationError, match="incomplete encrypted Lite"):
-        gcs.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
+        drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
 
 
 @pytest.mark.skipif(
@@ -517,7 +518,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
 
     # Model damage occurring after the canary process returned but before
     # the inventory opened the encrypted destination.
-    restore = gcs.restore_lite_document
+    restore = drills.restore_lite_document
 
     def corrupt_after_read(cli, archive, keys, destination, *args):
         restore(cli, archive, keys, destination, *args)
@@ -528,7 +529,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
             recovered_file.write(bytes([identity[0] ^ 1]) + identity[1:])
 
     with monkeypatch.context() as fault:
-        fault.setattr(gcs, "restore_lite_document", corrupt_after_read)
+        fault.setattr(drills, "restore_lite_document", corrupt_after_read)
         assert (
             gcs.main(
                 arguments(

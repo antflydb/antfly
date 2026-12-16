@@ -408,7 +408,7 @@ jobs:
             scripts/ci/test-embedded-sdk-native.sh \
             scripts/ci/test_embedded_sdk_native.py \
             ':(glob)scripts/recovery/**' \
-            scripts/backup_recovery_drill.py \
+            scripts/kind_encrypted_recovery.py \
             scripts/kind_encrypted_voters.py \
             scripts/kind_encrypted_data.py \
             scripts/test_kind_recovery.py \

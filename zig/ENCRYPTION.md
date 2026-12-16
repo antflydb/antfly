@@ -10343,10 +10343,10 @@ FROM debian:bookworm-slim
 COPY antfly /usr/local/bin/antfly
 DOCKER
 kind load docker-image "$image" --name "$CLUSTER"
-python3 scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image"
-python3 scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image"
-python3 scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image"
-uv run --no-project --with cryptography python scripts/kind_encrypted_volumes.py \
+uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image"
+uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image"
+uv run --no-project --python 3.12 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image"
+uv run --no-project --python 3.12 --with cryptography python scripts/kind_encrypted_volumes.py \
   --cluster "$CLUSTER" --image "$image"
 ```
 
@@ -10355,6 +10355,13 @@ archive, removes the writer pod and key, and rotates the archive data key
 in a second pod. A third pod restores the rekeyed archive from a read-only
 mount onto a fresh PVC. The final pod mounts only the destination PVC and
 file key. It verifies a known document and checks the entire closed file.
+The [drill library](../scripts/recovery/drills.py) uses the same document
+identity and digest check on kind, GCS and S3. The kind report now hashes
+the complete canonical JSON source for `document_sha256`. Older kind reports
+hashed only the marker string. The local packaged CLI test removes the
+source file and writer key before restoring with independent archive and
+destination keyrings. This exercises the cloud restore path after download.
+Provider identity, permissions and object retention require separate drills.
 
 The [QuePaxa catalog drill](../scripts/kind_encrypted_voters.py) uses three
 voters on distinct nodes and rewraps the journal and metadata projection

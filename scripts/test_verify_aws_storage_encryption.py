@@ -1510,7 +1510,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 with (
                     patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
                     patch(
-                        "verify_aws_storage_encryption.recovery_cli",
+                        "recovery.drills.recovery_cli",
                         side_effect=recovery_command,
                     ),
                     patch("builtins.print") as output,

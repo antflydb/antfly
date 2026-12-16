@@ -21,12 +21,12 @@ import secrets
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-
-import backup_recovery_drill as recovery
-import verify_retained_backup_keys as local
 import verify_key_retirement_evidence as retirement
+import verify_retained_backup_keys as local
+from recovery import drills
 from recovery.evidence import RecoveryReceiptIndex
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
@@ -145,8 +145,8 @@ def test_conflicting_native_archive_claim_blocks_local_cloud_and_restore(change)
     def cli(*args):
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
 
-    with pytest.raises(recovery.VerificationError):
-        recovery.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
+    with pytest.raises(drills.VerificationError):
+        drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
 
 
 def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cipher():
@@ -159,7 +159,7 @@ def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cip
     assert archive_key.envelope.key_version is None
     assert kms.member == "99" and kms.envelope is None
     assert archive_key.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
-    assert recovery.lite_archive_evidence(row)["key_dependency"] == envelope()
+    assert drills.lite_archive_evidence(row)["key_dependency"] == envelope()
     repository = dict(
         format="native_repository",
         wrappers=[
@@ -292,6 +292,84 @@ def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
         in (root / "antfly/src/serverless/artifacts/root_audit.zig").read_text()
     )
     assert ".cache_envelope," in (embedded / "common/lake_cache_key.zig").read_text()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"found": False, "_id": "record", "_source": {"value": "marker"}},
+        {"found": True, "_id": "other", "_source": {"value": "marker"}},
+        {"found": True, "_id": "record", "_source": {"value": "marker", "extra": 1}},
+    ],
+)
+def test_cold_read_binds_identity_and_complete_document(row):
+    with pytest.raises(drills.VerificationError):
+        drills.verify_lite_document(
+            json.dumps(row), "record", drills.document_digest({"value": "marker"})
+        )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
+)
+def test_packaged_lite_recovery_with_independent_destination_key(tmp_path):
+    cli = Path(os.environ["ANTFLY_BIN"]).resolve()
+    archive = tmp_path / "retained.afe"
+    source = tmp_path / "original.aflite"
+    for name in ("writer", "archive", "reader"):
+        ring = tmp_path / name
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                dict(active=name, keys=[dict(id=name, key=secrets.token_hex(32))])
+            )
+        )
+    canary = {"value": "cold", "nested": {"order": [2, 1]}}
+    batch = tmp_path / "batch.json"
+    batch.write_text(json.dumps({"inserts": {"record": canary}}))
+    for command in (
+        ("init", source),
+        ("batch", source, "--file", batch),
+        ("backup", source, "--out", archive, "--keyring", tmp_path / "archive"),
+    ):
+        subprocess.run(
+            [cli, "lite", "--file-keyring", tmp_path / "writer", *command],
+            check=True,
+            capture_output=True,
+        )
+    source.unlink()
+    (tmp_path / "writer").unlink()
+    args = SimpleNamespace(
+        antfly=cli,
+        timeout_seconds=30,
+        archive_size=archive.stat().st_size,
+        archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+        document_key="record",
+        document_sha256=drills.document_digest(canary),
+    )
+    archive_ring, reader_ring, observed = drills.recovery_keyrings(
+        tmp_path / "archive", tmp_path / "reader"
+    )
+    evidence = drills.restore_lite_archive(
+        args, tmp_path, archive, archive_ring, reader_ring, observed
+    )
+    assert local.recovery_generation(archive) in observed
+    assert local.current_generations(observed)
+    assert evidence["archive"]["wrapping_key_id"] == "archive"
+    proof = evidence["lite_restore"]["file_protection"]
+    assert proof["wrapping_key_id"] == "reader"
+    assert proof["documents"] == 1
+    assert (
+        proof["sha256"]
+        == hashlib.sha256((tmp_path / "recovered.aflite").read_bytes()).hexdigest()
+    )
+    # Replacing the inspected file invalidates the observation even when
+    # the replacement has the same ciphertext and size.
+    destination = tmp_path / "recovered.aflite"
+    replacement = tmp_path / "copy.aflite"
+    replacement.write_bytes(destination.read_bytes())
+    replacement.replace(destination)
+    assert not local.current_generations(observed)
 
 
 @pytest.mark.skipif(

@@ -23,6 +23,13 @@ import subprocess
 import time
 from pathlib import Path
 
+from verify_retained_backup_keys import (
+    archive_ciphers,
+    managed_dependencies,
+    recovery_generation,
+    unique_fields,
+)
+
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
     managed_table_inventory,
@@ -31,12 +38,6 @@ from recovery.archives import (
 from recovery.key_dependency import (
     EnvelopeDependency,
     descriptor_fields,
-)
-from verify_retained_backup_keys import (
-    archive_ciphers,
-    managed_dependencies,
-    recovery_generation,
-    unique_fields,
 )
 
 
@@ -123,14 +124,70 @@ def restore_lite_document(
     found = antfly(*lite, "lookup", destination, "--key", document_key, "--readonly")
     if found.returncode:
         raise VerificationError("Antfly could not read the recovery document")
-    row = json.loads(found.stdout, object_pairs_hook=unique_fields)
+    verify_lite_document(found.stdout, document_key, document_sha256)
+
+
+def document_digest(source):
+    document = json.dumps(
+        source,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
+
+def verify_lite_document(raw, document_key, document_sha256):
+    """Verify the exact row identity and full source after a cold reopen."""
+    row = json.loads(raw, object_pairs_hook=unique_fields)
     if row.get("found") is not True or row.get("_id") != document_key:
         raise VerificationError("recovery document was not found")
-    document = json.dumps(
-        row["_source"], sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    )
-    if hashlib.sha256(document.encode("utf-8")).hexdigest() != document_sha256:
+    if document_digest(row["_source"]) != document_sha256:
         raise VerificationError("restored document differs from the expected digest")
+
+
+def authenticate_download(args, antfly, archive, archive_keyring, observed):
+    """Pin the downloaded file before the first CLI read in either restore mode."""
+    observed.append(recovery_generation(archive))
+    return verify_recovery_archive(
+        antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
+    )
+
+
+def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, observed):
+    """Authenticate, restore and inventory a downloaded version in private scratch."""
+    antfly = recovery_cli(args, work)
+    protection = authenticate_download(args, antfly, archive, archive_keyring, observed)
+    archive_report = lite_archive_evidence(protection)
+    destination = work / "recovered.aflite"
+    restore_lite_document(
+        antfly,
+        archive,
+        archive_keyring,
+        destination,
+        file_keyring,
+        args.document_key,
+        args.document_sha256,
+    )
+    observed.append(recovery_generation(destination))
+    return lite_restore_evidence(
+        archive_report,
+        inspect_destination(antfly, destination, file_keyring),
+        args.document_sha256,
+    )
+
+
+def lite_restore_evidence(archive_report, file_protection, document_sha256):
+    """Publish only after the unkeyed open failed and the cold document matched."""
+    return {
+        "archive": archive_report,
+        "lite_restore": {
+            "file_key_required": True,
+            "file_protection": file_protection,
+            "document_sha256": document_sha256,
+        },
+    }
 
 
 def inspect_destination(antfly, destination, file_keyring):
@@ -305,12 +362,8 @@ def restore_managed_archive(
         "probes": config["probes"],
     }
     deadline = time.monotonic() + args.timeout_seconds
-    protection = verify_recovery_archive(
-        recovery_cli(args, work),
-        archive,
-        archive_keyring,
-        args.archive_size,
-        args.archive_sha256,
+    protection = authenticate_download(
+        args, recovery_cli(args, work), archive, archive_keyring, observed
     )
     suites = archive_ciphers(protection)
     if protection.get("payload_format") != "managed_embedded" or suites is None:

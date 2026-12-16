@@ -16,16 +16,20 @@
 
 """Run a disposable cold backup, rekey and PVC recovery drill in a local kind cluster."""
 
-import hashlib
 import json
 import secrets
 import subprocess
 from pathlib import Path
 
-from backup_recovery_drill import inspect_destination
-
-from recovery.kind import main
+from recovery.drills import (
+    document_digest,
+    inspect_destination,
+    lite_archive_evidence,
+    lite_restore_evidence,
+    verify_lite_document,
+)
 from recovery.key_dependency import EnvelopeDependency
+from recovery.kind import main
 
 
 def require(condition, message):
@@ -286,8 +290,12 @@ def drill(kubeconfig, cluster, image):
             "binary changed",
         )
         denied("reader", "lite", "status", target)
-        row = json.loads(run("reader", *dest, "lookup", target, "--key", "record"))
-        require(row["_source"]["value"] == marker, "cold read mismatch")
+        digest = document_digest({"value": marker})
+        verify_lite_document(
+            run("reader", *dest, "lookup", target, "--key", "record", "--readonly"),
+            "record",
+            digest,
+        )
 
         def inspect(*args):
             return subprocess.run(
@@ -308,12 +316,13 @@ def drill(kubeconfig, cluster, image):
             "destination replaced",
         )
         return dict(
+            **lite_restore_evidence(lite_archive_evidence(after), protection, digest),
             file_protection=protection,
             audit="kind-lite-recovery",
             status="verified",
             binary_sha256=binary,
             archive_sha256=after["sha256"],
-            document_sha256=hashlib.sha256(marker.encode()).hexdigest(),
+            document_sha256=digest,
         )
     finally:
         del kube[-2:]  # Namespace deletion is cluster scoped.

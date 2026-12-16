@@ -29,21 +29,18 @@ import time
 from pathlib import Path
 
 from recovery.archives import PLAIN_AFE_PAYLOADS, managed_table_inventory
-from recovery.key_dependency import descriptor_fields
-from backup_recovery_drill import (
+from recovery.drills import (
     VerificationError,
-    inspect_destination,
-    lite_archive_evidence,
-    recovery_keyrings,
     load_managed_recovery_checks,
-    restore_managed_archive,
     recovery_cli,
-    restore_lite_document,
+    recovery_keyrings,
+    restore_lite_archive,
+    restore_managed_archive,
     verify_recovery_archive,
 )
+from recovery.key_dependency import descriptor_fields
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
-    archive_ciphers as authenticated_suites,
     audit_timestamp,
     current_generations,
     load_recovery_profiles,
@@ -52,7 +49,7 @@ from verify_retained_backup_keys import (
     s3_dependencies,
     unique_fields,
 )
-
+from verify_retained_backup_keys import archive_ciphers as authenticated_suites
 
 HYBRID_GROUPS = {
     "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
@@ -966,7 +963,6 @@ def verify_s3_lite_restore(audit, recover, args):
     ) as directory:
         work = Path(directory)
         archive = work / "retained.afe"
-        destination = work / "recovered.aflite"
         report = verify_object(
             audit,
             recover,
@@ -978,24 +974,10 @@ def verify_s3_lite_restore(audit, recover, args):
             args.object_key_arn,
             download=(archive, args.archive_size),
         )
-        observed.append(recovery_generation(archive))
 
-        antfly = recovery_cli(args, work)
-        protection = verify_recovery_archive(
-            antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
+        evidence = restore_lite_archive(
+            args, work, archive, archive_keyring, file_keyring, observed
         )
-        archive_report = lite_archive_evidence(protection)
-        restore_lite_document(
-            antfly,
-            archive,
-            archive_keyring,
-            destination,
-            file_keyring,
-            args.document_key,
-            args.document_sha256,
-        )
-        observed.append(recovery_generation(destination))
-        file_protection = inspect_destination(antfly, destination, file_keyring)
         confirm_s3_restore(audit, recover, args, report)
         confirm_recovery_identity(recover, identity)
         if not current_generations(observed):
@@ -1005,12 +987,7 @@ def verify_s3_lite_restore(audit, recover, args):
         report["region"] = args.region
         report["recovery_principal"] = identity["Arn"]
         report["recovery_role_id"] = args.recovery_role_id
-        report["archive"] = archive_report
-        report["lite_restore"] = {
-            "document_sha256": args.document_sha256,
-            "file_key_required": True,
-            "file_protection": file_protection,
-        }
+        report.update(evidence)
         return report
 
 
@@ -1047,7 +1024,6 @@ def verify_s3_managed_restore(audit, recover, args):
             args.object_key_arn,
             download=(archive, args.archive_size),
         )
-        observed.append(recovery_generation(archive))
         evidence = restore_managed_archive(
             args,
             work,

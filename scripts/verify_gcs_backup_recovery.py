@@ -25,16 +25,12 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
-from backup_recovery_drill import (
+from recovery.drills import (
     VerificationError,
-    inspect_destination,
-    lite_archive_evidence,
-    recovery_keyrings,
     load_managed_recovery_checks,
+    recovery_keyrings,
+    restore_lite_archive,
     restore_managed_archive,
-    recovery_cli,
-    restore_lite_document,
-    verify_recovery_archive,
 )
 from verify_gcs_retirement import (
     KMS_KEY,
@@ -46,7 +42,6 @@ from verify_gcs_retirement import (
 from verify_retained_backup_keys import (
     audit_timestamp,
     current_generations,
-    recovery_generation,
 )
 
 
@@ -157,7 +152,6 @@ def verify(args):
             args.timeout_seconds,
         )
         check_provider()
-        observed.append(recovery_generation(archive))
         if managed:
             evidence = restore_managed_archive(
                 args,
@@ -170,33 +164,9 @@ def verify(args):
                 observed,
             )
         else:
-            antfly = recovery_cli(args, work)
-            protection = verify_recovery_archive(
-                antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
+            evidence = restore_lite_archive(
+                args, work, archive, archive_keyring, destination_keyring, observed
             )
-            archive_report = lite_archive_evidence(protection)
-            destination = work / "recovered.aflite"
-            restore_lite_document(
-                antfly,
-                archive,
-                archive_keyring,
-                destination,
-                destination_keyring,
-                args.document_key,
-                args.document_sha256,
-            )
-            observed.append(recovery_generation(destination))
-            file_protection = inspect_destination(
-                antfly, destination, destination_keyring
-            )
-            evidence = {
-                "archive": archive_report,
-                "lite_restore": {
-                    "file_key_required": True,
-                    "file_protection": file_protection,
-                    "document_sha256": args.document_sha256,
-                },
-            }
         # A long local restore can outlive the generation's retention
         # window. Confirm provider state again before issuing evidence.
         check_provider()
