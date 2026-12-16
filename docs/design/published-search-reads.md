@@ -9,6 +9,14 @@ requires both branches and recorded evidence.
   primary, schema and index cut through scoring, reduction, highlighting
   and hydration. No apply lease survives acquisition. Include scoped,
   hybrid, replacement, Lite, LSM and Lake.
+- [ ] **Aggregation-only (#2164, #2165).** Reuse the native statement
+  for exact totals, scans, materialized temporal partials and reduction.
+  Require exact UTC hourly keys and counts, not just conserved mass.
+  Run `zig/e2e/antfly/test_hourly_statement.py` with four readers,
+  alternating 24/120-row writes, one and four shards and the bounded
+  120k-row 16-shard day. No mixed batches, spurious 503s or bounded
+  query rejections. Preserve #2165 backfill readiness and replacement
+  coverage. Test both orders of mixed supported and unsupported fields.
 - [ ] **Distributed frontier.** Exact fenced primary vectors survive
   query-shape changes and lag. No mixed transfers, stale owner reuse,
   partial pins or query-count eviction. Exercise remote transport.
@@ -23,6 +31,22 @@ requires both branches and recorded evidence.
   Nectar across Engineering, private Drive, Calendar, Gmail and Slack
   with positive and negative controls.
 
+
+### Fenced primary history
+
+The routing generation now witnesses primary vectors independently of
+which index the caller requested. A digest covers each ordered owner,
+range, schema, identity generation, open incarnation and revision.
+The sum of revisions only addresses sparse history within the supported
+lag window. It cannot prove consistency. Capture records the fenced
+target even while derived readers lag. No grants or snapshots are cached.
+Cold routes and combinations never observed under a fence still require
+a compatible read or fail closed. This supersedes the four-entry cache.
+
+Both branches passed six ranked coordinator cases and the retained
+snapshot suites (13 on main, 16 on v0.3.x), including lag, wraparound
+and equal-sum incompatible vectors. The hourly workload is a separate
+release gate and these coordinator tests do not qualify it.
 
 ## Living requirements checklist
 

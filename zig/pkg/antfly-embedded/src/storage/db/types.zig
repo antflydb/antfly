@@ -1998,6 +1998,8 @@ pub const QueryReadiness = struct {
 
 pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
 pub const ReadMode = enum { published, at_least, snapshot };
+pub const max_statement_lag: u64 = 1024;
+
 pub const SearchRequest = struct {
     pub fn hasHitEvaluation(self: @This()) bool {
         return self.evaluation_limit > 0 and !self.evaluation_graph;

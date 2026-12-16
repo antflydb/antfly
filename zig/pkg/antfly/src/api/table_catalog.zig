@@ -377,7 +377,7 @@ pub const RoutingGeneration = struct {
         self.indexed = try RoutingSession.initOwned(alloc, emptyCatalogSource(), owned, false, budget);
         errdefer self.indexed.deinit();
         self.frontiers = try alloc.alloc(@import("search_cohort.zig").Frontier, self.indexed.snapshot.value.tables.len);
-        @memset(self.frontiers, .{});
+        @memset(self.frontiers, @import("search_cohort.zig").Frontier.init(alloc));
         return self;
     }
 
@@ -395,6 +395,7 @@ pub const RoutingGeneration = struct {
         std.debug.assert(previous > 0);
         if (previous != 1) return;
         const alloc = self.alloc;
+        for (self.frontiers) |*frontier| frontier.deinit();
         alloc.free(self.frontiers);
         self.indexed.deinit();
         alloc.destroy(self);

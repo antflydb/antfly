@@ -501,6 +501,9 @@ pub const IdentityVisibilityState = struct {
 };
 
 pub const DBCore = struct {
+    // Never reuse evidence across a close, restore or physical owner change.
+    statement_incarnation: ?[16]u8 = null,
+
     alloc: Allocator,
     path: []u8,
     root_generation: u64,
@@ -525,6 +528,25 @@ pub const DBCore = struct {
     identity_namespace: doc_identity.Namespace,
     artifact_cleanup_maybe: std.atomic.Value(bool),
     identity_visibility: IdentityVisibilityState,
+
+    fn newStatementIncarnation(io: std.Io) ?[16]u8 {
+        if (comptime builtin.os.tag == .freestanding) return null;
+        var bytes: [16]u8 = undefined;
+        io.randomSecure(&bytes) catch return null;
+        return bytes;
+    }
+
+    pub fn statementLineage(self: *DBCore) ?[16]u8 {
+        const salt = self.statement_incarnation orelse return null;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(&salt);
+        hash.update(std.mem.asBytes(&self.root_generation));
+        const namespace = self.schemaNamespaceGeneration();
+        hash.update(std.mem.asBytes(&namespace));
+        var id: [16]u8 = undefined;
+        hash.final(&id);
+        return id;
+    }
 
     pub fn fromOpened(alloc: Allocator, io: std.Io, opened: OpenedCoreResources) !DBCore {
         const schema_registry = try alloc.create(schema_registry_mod.Registry);
@@ -569,6 +591,7 @@ pub const DBCore = struct {
             .alloc = alloc,
             .path = opened.path,
             .root_generation = opened.root_generation,
+            .statement_incarnation = newStatementIncarnation(opened.index_manager.checkpointIo()),
             .applied_sequence_checkpoint_path = opened.applied_sequence_checkpoint_path,
             .index_repair_checkpoint = opened.index_repair_checkpoint,
             .store = opened.store,
