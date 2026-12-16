@@ -86,12 +86,8 @@ pub const SignedReceipt = struct {
         const bytes = try message(self.receipt);
         root_signing_identity.verify(registered_public_key, &bytes, self.signature) catch
             return error.InvalidInitialFkRetirementSignature;
-        const public = pq_public orelse {
-            if (self.mldsa87 != null) return error.InvalidInitialFkRetirementSignature;
-            return;
-        };
-        const encoded = &(self.mldsa87 orelse return error.InvalidInitialFkRetirementSignature);
-        detached.Family.fk_ack.verify(public, &try self.pqMessage(registered_public_key, root_signing_identity.pqKeyId(public)), encoded) catch return error.InvalidInitialFkRetirementSignature;
+        const evidence = (detached.Family.fk_ack.admit(pq_public, &self.mldsa87) catch return error.InvalidInitialFkRetirementSignature) orelse return;
+        evidence.verify(&try self.pqMessage(registered_public_key, evidence.keyId())) catch return error.InvalidInitialFkRetirementSignature;
     }
 };
 

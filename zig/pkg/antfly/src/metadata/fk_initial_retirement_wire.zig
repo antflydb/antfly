@@ -103,12 +103,8 @@ pub const SignedPageRequest = struct {
     pub fn verifyEnrolled(self: *const @This(), group: u64, public: ?*const signing.PqPublicKey) !void {
         try self.verify();
         try self.page.validate(group);
-        const verifier = public orelse {
-            if (self.mldsa87 != null) return error.Forbidden;
-            return;
-        };
-        const encoded = &(self.mldsa87 orelse return error.Forbidden);
-        detached.Family.fk_page.verify(verifier, &try self.pqMessage(group, signing.pqKeyId(verifier)), encoded) catch return error.Forbidden;
+        const evidence = (detached.Family.fk_page.admit(public, &self.mldsa87) catch return error.Forbidden) orelse return;
+        evidence.verify(&try self.pqMessage(group, evidence.keyId())) catch return error.Forbidden;
     }
 
     pub fn sign(identity: @import("store_root_enrollment.zig").Identity, reporter_incarnation: u64, page: PageRequest, seed: [32]u8) !@This() {

@@ -866,14 +866,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "store root enrollment activates the newest supported proof policy",
             "store root PQ migration pins authority",
             "managed table file initial cohort checks enrolled voter keys",
+            "managed table file acknowledgment authenticates",
+            "SQL relation boot proof",
+            "initial FK retirement ACK signature",
+            "hosted initial FK retirement page signature",
             "retirement ACK validates exact canceled work",
             "detached proof families preserve wire domains",
+            "CDC initialization attestation",
+            "initial child physical attestation",
+            "native primary readiness commits exact enrolled voters",
             "QuePaxa restore topology admits audience bindings",
             "QuePaxa proof decoder advertisement",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    index_publication_step.dependOn(&addFilteredTestRunArtifact(b, index_publication_barrier_tests).step);
+    const proof_policy_run = addFilteredTestRunArtifact(b, index_publication_barrier_tests);
+    index_publication_step.dependOn(&proof_policy_run.step);
+    b.step("antfly-metadata-proof-policy-test", "Verify hybrid enrollment, historical proof admission and decoder requirements")
+        .dependOn(&proof_policy_run.step);
     const index_owner_ack_http_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
         .filters = &.{ "relational index publication ACK", "system catalog read identity" },

@@ -141,12 +141,8 @@ pub const Request = struct {
     /// Called after parse has verified the classical signature. Only the
     /// verifier selected by the metadata transaction determines the policy.
     pub fn verifyBootPq(self: *const Request, public: ?*const signing.PqPublicKey) !void {
-        const verifier = public orelse {
-            if (self.boot_mldsa87 != null) return error.InvalidSqlRelationPersistence;
-            return;
-        };
-        const encoded = &(self.boot_mldsa87 orelse return error.InvalidSqlRelationPersistence);
-        detached.Family.boot.verify(verifier, &try self.bootMessage(signing.pqKeyId(verifier)), encoded) catch return error.InvalidSqlRelationPersistence;
+        const evidence = (detached.Family.boot.admit(public, &self.boot_mldsa87) catch return error.InvalidSqlRelationPersistence) orelse return;
+        evidence.verify(&try self.bootMessage(evidence.keyId())) catch return error.InvalidSqlRelationPersistence;
     }
 
     pub fn nativeJsonSkipField(self: *const Request, comptime name: []const u8) bool {

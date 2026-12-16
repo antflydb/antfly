@@ -98,14 +98,53 @@ pub const Family = enum {
         return encodeSignature(&try self.signRaw(root, message));
     }
 
+    /// Borrow both inputs until verification so a large encoded signature
+    /// never has to be copied into an optional result. The caller has already
+    /// checked the classical proof and selected the verifier from enrollment.
+    pub const Evidence = struct {
+        family: Family,
+        public: *const signing.PqPublicKey,
+        encoded: *const EncodedSignature,
+
+        pub fn keyId(self: Evidence) [32]u8 {
+            return signing.pqKeyId(self.public);
+        }
+
+        pub fn verify(self: Evidence, message: []const u8) !void {
+            try self.family.verifyRaw(self.public, message, &try decodeSignature(self.encoded));
+        }
+    };
+
+    /// A fresh proof and its verifier must agree on the selected algorithm.
+    /// Missing enrollment cannot authorize an unverified countersignature.
+    pub fn admit(self: Family, public: ?*const signing.PqPublicKey, encoded: *const ?EncodedSignature) !?Evidence {
+        if (public) |key| return try self.require(key, encoded);
+        if (encoded.* != null) return error.Forbidden;
+        return null;
+    }
+
+    pub fn require(self: Family, public: *const signing.PqPublicKey, encoded: *const ?EncodedSignature) !Evidence {
+        if (encoded.*) |*signature| return self.bind(public, signature);
+        return error.Forbidden;
+    }
+
+    pub fn bind(self: Family, public: *const signing.PqPublicKey, encoded: *const EncodedSignature) Evidence {
+        return .{ .family = self, .public = public, .encoded = encoded };
+    }
+
     pub fn verifyRaw(self: Family, public: *const signing.PqPublicKey, message: []const u8, raw: *const signing.PqSignature) !void {
         signing.verifyPq(public, message, self.context(), raw) catch return error.Forbidden;
     }
-
-    pub fn verify(self: Family, public: *const signing.PqPublicKey, message: []const u8, encoded: *const EncodedSignature) !void {
-        try self.verifyRaw(public, message, &try decodeSignature(encoded));
-    }
 };
+
+/// A stored installation can predate enrollment. Only its historical
+/// reader may accept a classical receipt with a currently enrolled verifier.
+pub const InstallationMode = enum { fresh, retained };
+
+pub fn admitInstallation(mode: InstallationMode, public: ?*const signing.PqPublicKey, encoded: *const ?EncodedSignature) !?Family.Evidence {
+    if (mode == .retained and encoded.* == null) return null;
+    return Family.install.admit(public, encoded);
+}
 
 test "detached proof families preserve wire domains and reject substitution" {
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(51))).public_key.toBytes();
@@ -113,8 +152,15 @@ test "detached proof families preserve wire domains and reject substitution" {
     const families = comptime std.meta.tags(Family).*;
     inline for (families, 0..) |family, i| {
         const encoded = try family.sign(&pq, "receipt");
-        try family.verify(&public, "receipt", &encoded);
-        try std.testing.expectError(error.Forbidden, families[(i + 1) % families.len].verify(&public, "receipt", &encoded));
+        const present: ?EncodedSignature = encoded;
+        const absent: ?EncodedSignature = null;
+        try std.testing.expect(try family.admit(null, &absent) == null);
+        try std.testing.expectError(error.Forbidden, family.admit(&public, &absent));
+        try std.testing.expectError(error.Forbidden, family.admit(null, &present));
+        const evidence = (try family.admit(&public, &present)).?;
+        try std.testing.expectEqual(pq.key_id, evidence.keyId());
+        try evidence.verify("receipt");
+        try std.testing.expectError(error.Forbidden, families[(i + 1) % families.len].bind(&public, &encoded).verify("receipt"));
         var malformed = encoded;
         malformed[0] = '!';
         try std.testing.expectError(error.Forbidden, decodeSignature(&malformed));

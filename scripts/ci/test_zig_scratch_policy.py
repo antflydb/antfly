@@ -301,6 +301,36 @@ class HybridProofPolicy(unittest.TestCase):
         # Enrollment authenticates the verifier itself before it can be used.
         self.assertEqual(direct, [("store_root_enrollment.zig", "verifyPq")])
 
+    def test_detached_proof_adapters_use_enrolled_evidence(self):
+        # SQL persists binary signatures and native restore distinguishes a
+        # malformed staging record from a signature rejected at publication.
+        # Encoded receipt adapters should bind enrollment before verification.
+        root = ROOT / "antfly/src/metadata"
+        direct = []
+        for path in root.rglob("*.zig"):
+            name = path.relative_to(root).as_posix()
+            if name == "detached_proof.zig":
+                continue
+            direct.extend(
+                (name, owner, op)
+                for owner, op in operations(
+                    path.read_text(), {"verifyRaw", "decodeSignature"}
+                )
+            )
+        self.assertEqual(
+            sorted(direct),
+            [
+                ("native_restore_acceptance.zig", "decode", "decodeSignature"),
+                ("native_restore_acceptance.zig", "verifyPq", "verifyRaw"),
+                ("sql/relation_lifecycle/attestation.zig", "verifyPq", "verifyRaw"),
+                (
+                    "sql/relation_lifecycle/boot_wire.zig",
+                    "decodeBindingSignature",
+                    "decodeSignature",
+                ),
+            ],
+        )
+
     def test_proof_guard_handles_nested_transcripts_aliases_and_fixtures(self):
         source = """
             test "fixture" { try pair.signWithContext(msg, null, ctx); }

@@ -206,15 +206,10 @@ pub const Replica = struct {
     /// Called after the classical proof has been validated. Fresh admission
     /// requires exactly the algorithm pinned by the live registration.
     pub fn verifyPq(self: *const Replica, scope: Scope, public: ?*const signing.PqPublicKey) !void {
-        const verifier = public orelse {
-            if (self.mldsa87 != null) return error.StoreRootEnrollmentChanged;
-            return;
-        };
-        const encoded = &(self.mldsa87 orelse return error.StoreRootEnrollmentChanged);
+        const evidence = (proofs.Family.cohort.admit(public, &self.mldsa87) catch return error.StoreRootEnrollmentChanged) orelse return;
         const id = self.activation_key_id orelse return error.StoreRootEnrollmentChanged;
-        if (!std.crypto.timing_safe.eql([32]u8, id, signing.pqKeyId(verifier))) return error.StoreRootEnrollmentChanged;
-        const message = try self.pqMessage(scope, id);
-        proofs.Family.cohort.verify(verifier, &message, encoded) catch return error.StoreRootEnrollmentChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, id, evidence.keyId())) return error.StoreRootEnrollmentChanged;
+        evidence.verify(&try self.pqMessage(scope, id)) catch return error.StoreRootEnrollmentChanged;
     }
 
     /// Opening the local keyring precedes signing. Field-key installation is

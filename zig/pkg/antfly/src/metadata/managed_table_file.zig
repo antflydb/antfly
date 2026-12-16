@@ -71,14 +71,11 @@ pub const Acknowledgment = struct {
         self.mldsa87 = try proofs.Family.install.sign(pq, &try self.root.commitment(digest));
     }
 
-    pub fn verifyEnrollment(self: *const Acknowledgment, public: ?*const signing.PqPublicKey, mode: enum { fresh, retained }) !void {
+    pub fn verifyEnrollment(self: *const Acknowledgment, public: ?*const signing.PqPublicKey, mode: proofs.InstallationMode) !void {
         const digest = self.file.installedDigest();
         try self.root.verify(digest);
-        const encoded = &(self.mldsa87 orelse {
-            if (mode == .fresh and public != null) return error.Forbidden;
-            return;
-        });
-        try proofs.Family.install.verify(public orelse return error.Forbidden, &try self.root.commitment(digest), encoded);
+        const evidence = try proofs.admitInstallation(mode, public, &self.mldsa87) orelse return;
+        try evidence.verify(&try self.root.commitment(digest));
     }
 
     /// Read the selected native file and field wrappers through their mounted
@@ -268,12 +265,8 @@ pub const ReservationOffer = struct {
     pub fn verifyEnrollment(self: *const ReservationOffer, a: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
         const hash = try digest(a, self.plan);
         signing.verify(self.plan.identity.public_key, &hash, self.signature) catch return error.Forbidden;
-        const key = public orelse {
-            if (self.mldsa87 != null) return error.Forbidden;
-            return;
-        };
-        const message = countersignatureMessage(hash, self.signature, signing.pqKeyId(key));
-        try proofs.Family.offer.verify(key, &message, &(self.mldsa87 orelse return error.Forbidden));
+        const evidence = try proofs.Family.offer.admit(public, &self.mldsa87) orelse return;
+        try evidence.verify(&countersignatureMessage(hash, self.signature, evidence.keyId()));
     }
 
     fn digest(a: std.mem.Allocator, plan: Plan) ![32]u8 {
@@ -336,12 +329,8 @@ fn countersignRead(request: anytype, digest: [32]u8, root: *const signing.PqIden
 }
 
 fn verifyRead(request: anytype, digest: [32]u8, public: ?*const signing.PqPublicKey) !void {
-    const key = public orelse {
-        if (request.mldsa87 != null) return error.Forbidden;
-        return;
-    };
-    const encoded = &(request.mldsa87 orelse return error.Forbidden);
-    try proofs.Family.read.verify(key, &countersignatureMessage(digest, request.signature, signing.pqKeyId(key)), encoded);
+    const evidence = try proofs.Family.read.admit(public, &request.mldsa87) orelse return;
+    try evidence.verify(&countersignatureMessage(digest, request.signature, evidence.keyId()));
 }
 
 pub const TicketPurpose = enum { provision, bootstrap, attest_cohort, offer_file };

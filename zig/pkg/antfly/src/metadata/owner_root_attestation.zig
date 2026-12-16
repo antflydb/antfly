@@ -105,8 +105,8 @@ pub fn Proof(comptime family: detached.Family) type {
         /// Use the key from metadata enrollment for the exact physical root.
         pub fn verifyPq(self: *const @This(), public: *const signing.PqPublicKey, logical_digest: [32]u8) !void {
             try self.verify(logical_digest);
-            const encoded = &(self.mldsa87 orelse return error.InvalidGenerationPublication);
-            family.verify(public, &try self.pqMessage(logical_digest, signing.pqKeyId(public)), encoded) catch return error.InvalidGenerationPublication;
+            const evidence = family.require(public, &self.mldsa87) catch return error.InvalidGenerationPublication;
+            evidence.verify(&try self.pqMessage(logical_digest, evidence.keyId())) catch return error.InvalidGenerationPublication;
         }
     };
 }

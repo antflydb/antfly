@@ -182,8 +182,8 @@ pub const Proof = struct {
 
     /// Call after verify, with the public key from the exact root's enrollment.
     pub fn verifyPq(self: *const @This(), public: *const signing.PqPublicKey) !void {
-        const encoded = &(self.mldsa87 orelse return error.InvalidReplicationPayloadAdmission);
-        detached.Family.cdc.verify(public, &try self.pqMessage(signing.pqKeyId(public)), encoded) catch return error.InvalidReplicationPayloadAdmission;
+        const evidence = detached.Family.cdc.require(public, &self.mldsa87) catch return error.InvalidReplicationPayloadAdmission;
+        evidence.verify(&try self.pqMessage(evidence.keyId())) catch return error.InvalidReplicationPayloadAdmission;
     }
 
     /// The caller must first verify actual bytes, ordered target headers, and

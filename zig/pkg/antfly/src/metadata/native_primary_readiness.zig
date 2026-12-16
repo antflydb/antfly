@@ -585,7 +585,7 @@ pub const Receipt = struct {
             return error.InvalidNativePrimaryReadiness;
         const verifier = (try confirmedVerifier(a, reader, group, identity)).public;
         signing.verify(identity.public_key, &msg, self.ed25519) catch return error.InvalidNativePrimaryReadiness;
-        family.verify(verifier, &msg, &self.mldsa87) catch return error.InvalidNativePrimaryReadiness;
+        family.bind(verifier, &self.mldsa87).verify(&msg) catch return error.InvalidNativePrimaryReadiness;
     }
 };
 

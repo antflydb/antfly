@@ -28,7 +28,10 @@ verify recovery from a retained copy after rotation.
 For a rolling recovery, use the [operator checkpoint procedure](../docs/reference/s3-storage.md#resuming-rolling-recovery-checks)
 after every planned voter store has been rewrapped and audited. The
 [shared rolling verifier](../scripts/recovery/rolling.py) checks restart
-order, per-group quorum and successor key availability. Progress output
+order, per-group quorum and successor key availability. On resume it derives
+the earlier restart decision from the pinned roster and the corresponding
+prefix of verified receipts. The saved checkpoint must match that decision,
+including its next voter, scope, required keys and readiness set. Progress output
 always withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
 
@@ -58,6 +61,9 @@ inventory.
   A provider can nominate a path or explicitly decline staging. Text
   posting builds and merges share the authenticated scratch selection
   on [PersistentIndex](pkg/antfly-embedded/src/storage/persistent.zig).
+  Index options and direct text index opens inspect every direct child LSM
+  configuration before selecting scratch. A child directory key or WAL
+  protection requires protected staging even when the parent sets no flag.
   Test encrypted staging and retained generations for each new backend.
 - **Dependencies.** Use [KeyDependency](pkg/antfly-embedded/src/common/secret_record.zig)
   for both standalone and nested inspection reports. Register the format
@@ -95,7 +101,8 @@ inventory.
   catalog revision. After the workers finish, the coordinator rechecks each
   source and any saved query grant before returning counts, hits or cursors.
   Buffered batches, composed queries and owned join results share one
-  credential snapshot across root, join, producer and saved-source checks
+  credential snapshot across root, join, graph target, projected artifact
+  producer and saved-source checks
   for a locally authenticated account instance. Streaming graph and artifact
   results take a fresh snapshot for each delivery check. The server checks the local
   authorization revision again under the user manager lock before release
@@ -148,6 +155,16 @@ detached domains append `/mldsa87/v1`. The registry handles signing,
 verification and canonical unpadded Base64. SQL also retains raw signatures
 in the catalog. Index proofs keep their combined verifier, signature and
 evidence framing.
+
+For optional detached signatures, `Family.admit` pairs the verifier and
+signature only when both are present. It rejects a missing signature for an
+enrolled fresh proof and an unexpected signature without a verifier. The
+installation reader can also accept a retained classical acknowledgment
+that predates enrollment. A retained countersignature always requires its
+verifier. Required hybrid receipts use `Family.require` or bind a mandatory
+signature directly. The evidence borrows the key and signature until
+verification. Run `zig build antfly-metadata-proof-policy-test -Dstrip=true`
+from `zig/` to check the policy and historical receipt cases.
 
 Each adapter still verifies the classical receipt and constructs the
 transcript. It must select the family from the operation, resolve enrollment
