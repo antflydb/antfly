@@ -29996,6 +29996,23 @@ pub const ApiHttpServer = struct {
         return self.tryObjectTableRequestWithOptions(table_name, method, suffix, body, identity, context, .{});
     }
 
+    fn objectTablePolicyAllowed(self: *ApiHttpServer, table_id: u64, context: api_operation.RequestContext) !bool {
+        // Policy enforcement belongs to native storage owners. Check the
+        // durable publication before bypassing those owners for object data.
+        var policy_context = context;
+        policy_context.row_policy_install_authority = true;
+        const policy_bytes = try self.source.systemCatalog(self.alloc, policy_context, .{ .policy_publication_status = table_id });
+        defer self.alloc.free(policy_bytes);
+        var publication = try std.json.parseFromSlice(?@import("antfly_local_sources").system_catalog_policies.PublicationStamp, self.alloc, policy_bytes, .{ .ignore_unknown_fields = true });
+        defer publication.deinit();
+        if (publication.value) |stamp| {
+            try stamp.validateShape();
+            if (stamp.table_id != table_id) return error.RowPolicyCatalogChanged;
+            if ((try stamp.servingAuthority()) != null) return false;
+        }
+        return true;
+    }
+
     fn tryObjectTableRequestWithOptions(self: *ApiHttpServer, table_name: []const u8, method: @import("../serverless/api/http_routes.zig").HttpMethod, suffix: []const u8, body: []const u8, identity: ?AuthenticatedIdentity, context: api_operation.RequestContext, options: ObjectTableRequestOptions) !?contextual_operations.OwnedResponse {
         if (!self.source.vtable.supports_object_tables) return null;
         try context.ensureActive();
@@ -30025,19 +30042,12 @@ pub const ApiHttpServer = struct {
             return try contextual_operations.textAlloc(self.alloc, 400, "object document lookup supports only consistency=stale (published generations); use sync_level=full_index on writes to wait for publication");
 
         if (identity) |user| if (usermgr.hasRowFilters(user.row_filter)) return try contextual_operations.textAlloc(self.alloc, 409, "object-backed document tables do not support credential row filters");
-        // Policy enforcement belongs to native storage owners. Check the
-        // durable publication before bypassing those owners for object data.
-        var policy_context = context;
-        policy_context.row_policy_install_authority = true;
-        const policy_bytes = try self.source.systemCatalog(self.alloc, policy_context, .{ .policy_publication_status = table.table_id });
-        defer self.alloc.free(policy_bytes);
-        var publication = try std.json.parseFromSlice(?@import("antfly_local_sources").system_catalog_policies.PublicationStamp, self.alloc, policy_bytes, .{ .ignore_unknown_fields = true });
-        defer publication.deinit();
-        if (publication.value) |stamp| {
-            try stamp.validateShape();
-            if (stamp.table_id != table.table_id) return error.RowPolicyCatalogChanged;
-            if ((try stamp.servingAuthority()) != null) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
-        }
+        // Only batch writes use a separate write grant. All reads, including
+        // derived index resources, must pass the same release checks.
+        const reading = !(method == .post and std.mem.eql(u8, suffix, "batch"));
+        const root = if (reading) LiveRootRead.init(&identity, table_name, context) else null;
+        if (root) |grant| try grant.revalidate(self.alloc);
+        if (!try self.objectTablePolicyAllowed(table.table_id, context)) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
         try context.ensureActive();
         var bound = table.*;
         if (std.mem.allEqual(u8, &bound.object_storage_identity, 0)) {
@@ -30085,6 +30095,11 @@ pub const ApiHttpServer = struct {
             else => return err,
         };
         defer response.deinit(self.owner_alloc);
+        if (reading) {
+            try context.ensureActive();
+            if (!try self.objectTablePolicyAllowed(bound.table_id, context)) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
+            if (root) |grant| try grant.revalidate(self.alloc);
+        }
         var owned: contextual_operations.OwnedResponse = .{ .status = response.status, .content_type = if (std.mem.startsWith(u8, response.content_type, "application/json")) "application/json" else "text/plain", .body = try self.alloc.dupe(u8, response.body), .public_cors = true };
         errdefer owned.deinit(self.alloc);
         if (response.retry_after_seconds) |seconds| {
@@ -46603,7 +46618,7 @@ const TestAuthManager = struct {
     manager: usermgr.UserManager,
 };
 
-fn initTestAuthManager(alloc: std.mem.Allocator) !TestAuthManager {
+pub fn initTestAuthManager(alloc: std.mem.Allocator) !TestAuthManager {
     return .{
         .store = usermgr.MemoryStore.init(alloc),
         .policy_store = casbin.MemoryAdapter.init(alloc),
@@ -46611,7 +46626,7 @@ fn initTestAuthManager(alloc: std.mem.Allocator) !TestAuthManager {
     };
 }
 
-fn bindTestAuthManager(alloc: std.mem.Allocator, auth: *TestAuthManager) !void {
+pub fn bindTestAuthManager(alloc: std.mem.Allocator, auth: *TestAuthManager) !void {
     auth.manager = try usermgr.UserManager.init(
         alloc,
         auth.store.iface(),

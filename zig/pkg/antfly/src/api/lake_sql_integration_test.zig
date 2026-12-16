@@ -791,6 +791,7 @@ test "lake SQL object table native API binds storage and fails closed on policy 
     const a = std.testing.allocator;
     const metadata = @import("../metadata/table_manager.zig");
     const metadata_api = @import("../metadata/api.zig");
+    const usermgr = @import("../usermgr/mod.zig");
     const Source = struct {
         table: [1]metadata.TableRecord = .{.{
             .table_id = 7,
@@ -803,6 +804,9 @@ test "lake SQL object table native API binds storage and fails closed on policy 
             .object_storage_generation = 3,
         }},
         unavailable: bool = false,
+        policy_reads: usize = 0,
+        revoke_at_release: ?*usermgr.UserManager = null,
+        unavailable_at_release: bool = false,
         bindings: usize = 0,
         definition_reads: usize = 0,
         authoritative_reads: usize = 0,
@@ -867,7 +871,15 @@ test "lake SQL object table native API binds storage and fails closed on policy 
                     }
                     break :blk std.json.Stringify.valueAlloc(alloc, domain.ResolvedMany{ .revision = 1, .tables = tables }, .{});
                 },
-                .policy_publication_status => if (self.unavailable) error.RowPolicyCatalogChanged else alloc.dupe(u8, "null"),
+                .policy_publication_status => blk: {
+                    self.policy_reads += 1;
+                    if (self.unavailable) return error.RowPolicyCatalogChanged;
+                    if (self.policy_reads == 2) {
+                        if (self.unavailable_at_release) return error.RowPolicyCatalogChanged;
+                        if (self.revoke_at_release) |manager| try manager.setRowFilter("reader", "docs", "{\"term\":{\"tenant\":\"a\"}}");
+                    }
+                    break :blk alloc.dupe(u8, "null");
+                },
                 else => error.UnexpectedCatalogCall,
             };
         }
@@ -979,6 +991,45 @@ test "lake SQL object table native API binds storage and fails closed on policy 
         try std.testing.expectEqual(@as(u16, if (stale) 200 else 400), response.status.code);
         if (stale) try std.testing.expect(std.mem.indexOf(u8, response.body.?, "alpha") != null);
     }
+    // Change the live credential after object execution but before delivery.
+    var auth = try server_mod.initTestAuthManager(a);
+    try server_mod.bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permissions = [_]usermgr.Permission{try usermgr.Permission.initOwned(a, .table, "docs", .read)};
+    defer permissions[0].deinit(a);
+    var user = try auth.manager.createUserWithMetadata("reader", "password", &permissions, "{}");
+    defer user.deinit(a);
+    const reader = server_mod.AuthenticatedIdentity{
+        .username = user.username,
+        .credential_principal = @constCast("basic:reader"),
+        .permissions = &permissions,
+        .metadata_json = @constCast("{}"),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+    };
+    source.policy_reads = 0;
+    source.revoke_at_release = &auth.manager;
+    try std.testing.expectError(error.Forbidden, server.tryObjectTableLookup("docs", "a", .stale, reader, .{}));
+    try std.testing.expectEqual(2, source.policy_reads);
+    try auth.manager.removeRowFilter("reader", "docs");
+    source.policy_reads = 0;
+    var denied = try server.handleAdmittedResolvedTableQueryWithContentTypeCancellation("docs", "{\"full_text_search\":{\"query\":\"body:alpha\"}}", null, reader, null, null, null, null, null);
+    defer denied.deinit(a);
+    try std.testing.expectEqual(2, source.policy_reads);
+    try std.testing.expectEqual(@as(u16, 403), denied.status);
+    source.revoke_at_release = null;
+    try auth.manager.removeRowFilter("reader", "docs");
+    source.policy_reads = 0;
+    source.unavailable_at_release = true;
+    try std.testing.expectError(error.RowPolicyCatalogChanged, server.tryObjectTableLookup("docs", "a", .stale, reader, .{}));
+    try std.testing.expectEqual(2, source.policy_reads);
+    source.unavailable_at_release = false;
+    var restored = (try server.tryObjectTableLookup("docs", "a", .stale, reader, .{})).?;
+    defer restored.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), restored.status);
+
     // Ordinary tables must not need an admin or authoritative snapshot.
     source.table[0].storage.engine = .local;
     const authoritative_before = source.authoritative_reads;

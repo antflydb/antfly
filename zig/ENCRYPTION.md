@@ -69,7 +69,12 @@ inventory.
   a typed or native graph result. Plain public searches with a live user
   manager also recheck the root table permission and, for instance-bound
   identities, the resolved row predicate. This applies even when no foreign
-  traversal or recorded producer contributed. Before returning owned JSON,
+  traversal or recorded producer contributed. Object-backed document queries
+  and stale lookups check live grants before execution and again before
+  copying the runtime response. Object reads also repeat the durable row
+  policy lookup at that boundary, including internal index observations
+  with no caller identity. A serving native policy blocks object reads.
+  Before returning owned JSON,
   the public distributed join and foreign query paths recheck the root and
   each nested right table. A failed stream cannot resume after a regrant.
   Revocation cannot retract bytes already delivered or interrupt an in-flight

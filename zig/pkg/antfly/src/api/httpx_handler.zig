@@ -14334,6 +14334,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("invalid read consistency");
         };
         if (self.api_server.tryObjectTableLookup(decoded_table_name, decoded_key, consistency, authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| switch (err) {
+            error.Forbidden => return jsonErrorResponse(ctx, 403, "forbidden"),
             error.TableGenerationChanged => return jsonErrorResponse(ctx, 409, "table incarnation changed; refresh and retry"),
             else => return err,
         }) |value| {

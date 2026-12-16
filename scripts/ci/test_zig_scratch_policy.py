@@ -429,6 +429,27 @@ class HybridProofPolicy(unittest.TestCase):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_object_reads_recheck_policy_and_live_grant_around_dispatch(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("fn tryObjectTableRequestWithOptions(")
+        end = source.index("pub fn handleAdmittedResolvedTableQuery", start)
+        flow = "".join(t.value for t in tokens(source[start:end]))
+        dispatch = flow.index("varresponse=")
+        release = flow.index("deferresponse.deinit(")
+        copy = flow.index("varowned:")
+        self.assertIn(
+            "LiveRootRead.init(&identity,table_name,context)", flow[:dispatch]
+        )
+        for check in (
+            "tryself.objectTablePolicyAllowed(",
+            "if(root)|grant|trygrant.revalidate(",
+        ):
+            self.assertIn(check, flow[:dispatch])
+            self.assertIn(check, flow[release:copy])
+        for call in ("handleIndexResource", "handle"):
+            self.assertIn(f"self.object_tables.{call}(", flow[dispatch:release])
+        self.assertEqual(source.count("self.object_tables.handle"), 2)
+
     def test_artifact_release_covers_native_and_lake_delivery(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn executePlainPublicTableQueryWithDelivery(")
