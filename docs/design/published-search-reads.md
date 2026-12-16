@@ -87,6 +87,34 @@ request deadline or five seconds. Execution is never retried. The Python
 negative control checks all 4,094 proper nonempty prefix subsets for
 each of the two alternating write sizes on both branches.
 
+### Cross-shard acceptance checklist
+
+- [ ] Acquire one fenced target vector even with no coordinator history.
+  Admit only readers at the selected revisions. Exercise overtake, lost
+  ownership, replacement, cancellation and stalled replay. Prove bounded
+  waits, shared native replay targets and stable writer throughput.
+- [x] A missing temporal index on one owner discards the other owner's
+  partials and scans **both original pins** for an exact half-open range.
+  In the mixed local/remote test, a delete and overwrite complete before
+  reduction. The two retained bins still contain two rows each. Six
+  focused tests passed per branch with no skips or leaks.
+- [ ] Qualify all eight HTTP cases including the bounded unindexed control.
+  The older main binary returned correct counts but no shard evidence.
+  Require the same observed revision when switching plans. Preserve
+  predicate semantics for compound constraints, unavailable accelerators,
+  nested statistics and joins. Never weaken caller resource budgets.
+- [ ] Require hosted and provisioned parity, distributed hybrid fusion,
+  scoped exclusions, deferred projection and highlighting, and real Lake
+  hybrid replacement on compatible native views.
+- [ ] Qualify automatic publication under sustained writes and replacement.
+  Measure page, segment, memory, disk and compaction retention through
+  cancellation, release and eventual reclamation.
+- [ ] Verify distributed minimum-frontier waits and authenticated reusable
+  snapshots where supported. Reject expired, revoked or out-of-scope
+  tokens, independently of ordinary Lite statement reads.
+- [ ] Run sustained mixed-load correctness and comparative throughput and
+  p99 tests on both branches, followed by live connector acceptance.
+
 ### Cross-shard review and open gates
 
 The first main public binary with the kernel temporal callback (before

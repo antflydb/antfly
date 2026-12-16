@@ -3546,7 +3546,7 @@ pub const ProvisionedTableReadSource = struct {
             ready += 1;
             if (route == .remote) {
                 // A local-only capability must never issue remote tokens.
-                if (self.local_read_source) |source| if (source.standalone_statement_owner and !source.remote_statement_fences_safe)
+                if (self.local_read_source) |local| if (local.standalone_statement_owner and !local.remote_statement_fences_safe)
                     return error.SqlStatementSnapshotRequired;
                 if (encoded == null) encoded = try local_query_contract.encodeQueryRequestWithGraphWireMode(a, req, false, true, true);
                 state.encoded = encoded.?;
@@ -10251,7 +10251,11 @@ const RoutedRankedPin = struct {
             .local => |read| try read.search(a, lists),
             .remote => |*read| try read.search(a, lists),
         };
-        return .{ .request = self.request, .result = result };
+        const page = if (lists.len == 0 and self.request.limit == 0 and self.request.aggregations_json.len != 0)
+            @import("antfly_local_sources").api_aggregation_plan.statementScanPage(self.request)
+        else
+            self.request;
+        return .{ .request = page, .result = result };
     }
 };
 
@@ -10259,6 +10263,18 @@ const RoutedRankedPin = struct {
 /// new search session may occur between collecting statistics and reduction.
 pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, meta: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
     return executeRankedCohortBounded(alloc, group_ids, req, ranked, meta, std.math.maxInt(u32));
+}
+
+fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
+    if (data.len == 0) return error.InvalidRemoteResponse;
+    if (data[0] != '"') return;
+    const decline = try std.json.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, data, .{});
+    return switch (decline) {
+        .scan_missing_temporal_index => error.StatementIndexMissing,
+        .scan_temporal_materialization_declined => error.StatementScanRequired,
+        .scan_temporal_budget => error.QueryCandidateBudgetExceeded,
+        else => error.UnsupportedQueryRequest,
+    };
 }
 
 /// Both passes borrow the same cohort. Never re-open an owner to fold
@@ -10277,7 +10293,7 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
         const pin = &entry.value;
         const data = try pin.temporalReduce(a, null);
         if (!transfer.acceptBytes(data.len)) return error.QueryCandidateBudgetExceeded;
-        if (data.len == 0 or data[0] == '"') return error.UnsupportedQueryRequest;
+        try checkPinnedTemporalPayload(a, data);
         shards[i] = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
         if (!std.mem.eql(u8, shards[0].signature, shards[i].signature)) return error.SchemaVersionChanged;
         for (shards[i].partials) |cells| if (!transfer.acceptCells(cells.len)) return error.QueryCandidateBudgetExceeded;
@@ -10288,7 +10304,7 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
     const shard_payload = try std.json.Stringify.valueAlloc(a, shards, .{});
     if (shard_payload.len > local_query_contract.temporal_max_bytes) return error.QueryCandidateBudgetExceeded;
     const folded = try readers[0].value.temporalReduce(a, shard_payload);
-    if (folded.len == 0 or folded[0] == '"') return error.UnsupportedQueryRequest;
+    try checkPinnedTemporalPayload(a, folded);
     var meta = query_api.QueryResponseMeta{};
     errdefer meta.deinit(alloc);
     meta.aggregation_results = try parseAggregationResultsFromKernel(alloc, folded);
@@ -10322,7 +10338,18 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
-    if (try temporalReduction(alloc, req)) return reducePinnedTemporal(alloc, req, group_ids, readers, out);
+    const temporal = try temporalReduction(alloc, req);
+    if (temporal) {
+        if (reducePinnedTemporal(alloc, req, group_ids, readers, out)) |result| {
+            return result;
+        } else |err| switch (err) {
+            error.StatementIndexMissing => meta.aggregation_execution = "scan_missing_temporal_index",
+            error.StatementScanRequired => meta.aggregation_execution = "scan_temporal_materialization_declined",
+            else => return err,
+        }
+        // Drop every partial before collecting complete rows from the same
+        // readers. Never reopen the shard or mix scan and index domains.
+    }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
     if (routed_pins and (req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit))
         return error.UnsupportedQueryRequest;
@@ -10331,7 +10358,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const Stats = []const distributed_stats_mod.TextFieldStats;
     const fields = try alloc.alloc(Stats, group_ids.len);
     defer alloc.free(fields);
-    const terms = try alloc.alloc(Stats, if (primaryReduction(req)) 0 else @max(1, req.full_text_queries.len));
+    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req)) 0 else @max(1, req.full_text_queries.len));
     defer alloc.free(terms);
     var initialized: usize = 0;
     defer for (terms[0..initialized]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);

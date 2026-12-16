@@ -91,8 +91,9 @@ pub fn rankedAggregation(comptime Owner: type) !void {
     try groupedParents(true, .unit_numeric);
     try groupedParents(true, .unit_rows);
     try groupedParents(true, .unit_keys);
-    try checkOwnerPair(Owner, false);
-    try checkOwnerPair(Owner, true);
+    try checkOwnerPair(Owner, false, false);
+    try checkOwnerPair(Owner, true, false);
+    try checkOwnerPair(Owner, false, true);
 }
 
 const WirePeer = struct {
@@ -197,7 +198,7 @@ const WirePeer = struct {
     }
 };
 
-fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
+fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) !void {
     const alloc = std.testing.allocator;
     var left_path = try TestDirectory.init("ranked-cohort-left");
     defer left_path.cleanup();
@@ -214,6 +215,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+        if (missing_projection and db == &left) continue;
         try db.addIndex(.{ .name = "counts", .kind = .algebraic, .config_json =
             \\{"version":1,"table":"docs","time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
         });
@@ -342,9 +344,18 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
     var primary = try Owner.acquire(&coordinator, alloc, primary_request, false);
     var primary_live = true;
     defer if (primary_live) primary.deinit();
-    var bounded = try query_api.parseQueryRequest(alloc, null, "docs",
-        \\{"limit":0,"count":true,"profile":true,"query":{"bool":{"filter":[{"field":"at","start":"2026-12-01T00:00:00Z","end":"2026-12-02T00:00:00Z","inclusive_start":true,"inclusive_end":false}]}},"aggregations":{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}}
-    );
+    // The missing-index case excludes the last hour and includes the exact
+    // lower endpoint. Both owners must filter their original primary rows.
+    const end_time = if (missing_projection) "2026-12-01T03:00:00Z" else "2026-12-02T00:00:00Z";
+    const bounded_json = try std.mem.concat(alloc, u8, &.{
+        \\{"limit":0,"count":true,"profile":true,"query":{"bool":{"filter":[{"field":"at","start":"2026-12-01T01:00:00Z","end":"
+        ,
+        end_time,
+        \\","inclusive_start":true,"inclusive_end":false}]}},"aggregations":{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}}
+        ,
+    });
+    defer alloc.free(bounded_json);
+    var bounded = try query_api.parseQueryRequest(alloc, null, "docs", bounded_json);
     defer bounded.deinit(alloc);
     const hour_req = try primary_routes.rankedShardRequest(alloc, bounded.req) orelse return error.ExpectedTemporalReduction;
     // Fold on the remote owner. Reopening a live primary here would lose
@@ -404,13 +415,15 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
         defer meta.deinit(alloc);
         var page = try primary_routes.executeRankedCohort(alloc, &.{ 34, 21 }, bounded.req, &pinned_hours, &meta);
         defer page.deinit();
-        try std.testing.expectEqual(5, page.total_hits);
+        try std.testing.expectEqual(@as(u32, if (missing_projection) 4 else 5), page.total_hits);
         try std.testing.expectEqual(0, page.hits.len);
         try std.testing.expectEqual(2, meta.shard_reads.len);
-        try std.testing.expectEqualStrings("materialized_temporal", meta.aggregation_execution.?);
+        try std.testing.expectEqualStrings(if (missing_projection) "scan_missing_temporal_index" else "materialized_temporal", meta.aggregation_execution.?);
         const cells = meta.aggregation_results[0].buckets;
-        try std.testing.expectEqual(3, cells.len);
-        for (cells, [_]i64{ 2, 2, 1 }, [_][]const u8{ "\"2026-12-01T01:00:00Z\"", "\"2026-12-01T02:00:00Z\"", "\"2026-12-01T03:00:00Z\"" }) |cell, n, h| {
+        const counts = [_]i64{ 2, 2, 1 };
+        const keys = [_][]const u8{ "\"2026-12-01T01:00:00Z\"", "\"2026-12-01T02:00:00Z\"", "\"2026-12-01T03:00:00Z\"" };
+        try std.testing.expectEqual(@as(usize, if (missing_projection) 2 else 3), cells.len);
+        for (cells, counts[0..cells.len], keys[0..cells.len]) |cell, n, h| {
             try std.testing.expectEqualStrings(h, cell.key_json);
             try std.testing.expectEqual(n, cell.count);
         }

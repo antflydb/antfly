@@ -110,6 +110,16 @@ pub fn aggregationFullResultRequestAtGeneration(
     return aggregationCollectionRequest(req, full_limit, identity_read_generation);
 }
 
+/// Describe the complete row domain of an admitted temporal statement
+/// when a shard declines acceleration. This is an internal page only.
+/// The public query keeps its original zero limit and count projection.
+pub fn statementScanPage(req: types.SearchRequest) types.SearchRequest {
+    var page = aggregationCollectionRequest(req, aggregationFullResultBudget(), req.identity_read_generation);
+    page.include_all_fields = true;
+    page.aggregations_json = "";
+    return page;
+}
+
 pub fn aggregationCollectionRequest(req: types.SearchRequest, full_limit: u32, identity_read_generation: ?u64) types.SearchRequest {
     var full_req = req;
     full_req.identity_read_generation = identity_read_generation;
