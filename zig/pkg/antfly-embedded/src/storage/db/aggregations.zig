@@ -179,20 +179,8 @@ const HistogramBucketAccum = struct {
     }
 };
 
-/// A row-only reduction can be completed entirely from the statement
-/// domain. Joins and background statistics need additional pinned readers.
-pub fn supportsStatementRows(requests: []const SearchAggregationRequest) bool {
-    return supportsStatementDomain(requests, false);
-}
-
-pub fn supportsStatementDomain(requests: []const SearchAggregationRequest, text: bool) bool {
-    for (requests) |item| {
-        const significant = std.mem.eql(u8, item.type, "significant_terms");
-        if (item.algebraic_join != null or (significant and !text) or (item.background_query != null and !significant) or
-            !supportsStatementDomain(item.aggregations, text)) return false;
-    }
-    return true;
-}
+pub const supportsStatementRows = contract.supportsStatementRows;
+pub const supportsStatementDomain = contract.supportsStatementDomain;
 
 /// Result labels must survive release of the request arena. Keep ownership
 /// transfer and cleanup identical for embedded and Lake statements.

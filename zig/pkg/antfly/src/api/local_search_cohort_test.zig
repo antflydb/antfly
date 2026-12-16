@@ -268,6 +268,13 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool) !void {
         narrow.include_stored = include;
         narrow.fields = if (include) &.{"n"} else &.{};
         try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, alloc, narrow);
+        var reduced = narrow;
+        reduced.aggregations_json =
+            \\{"total":{"type":"sum","field":"n"}}
+        ;
+        reduced.offset = 1;
+        reduced.limit = 1;
+        try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, alloc, reduced);
         var view = try Owner.acquire(&coordinator, alloc, narrow, false);
         defer view.deinit();
         var meta_fields = query_api.QueryResponseMeta{};
