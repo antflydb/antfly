@@ -732,6 +732,13 @@ pub const TableWriteSource = struct {
             sync_level: db_mod.types.SyncLevel,
             context: operation.RequestContext,
         ) anyerror!?distributed_txn.CommitOutcome = null,
+        commit_transaction_with_context: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            context: operation.RequestContext,
+        ) anyerror!?distributed_txn.CommitOutcome = null,
     };
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
@@ -1093,6 +1100,20 @@ pub const TableWriteSource = struct {
         const fn_ptr = self.vtable.commit_transaction_with_cancellation orelse
             return try self.commitTransaction(alloc, tables, sync_level);
         return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation }));
+    }
+
+    pub fn commitTransactionWithContext(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
+        context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
+        const callback = self.vtable.commit_transaction_with_context orelse
+            return self.commitTransactionWithCancellation(alloc, tables, sync_level, context.deadlineCancellation());
+        const producer = try self.transactionProducer(tables);
+        return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_context", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, sync_level, context }));
     }
 
     pub fn commitBatch(

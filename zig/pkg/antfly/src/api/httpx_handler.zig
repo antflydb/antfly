@@ -7523,7 +7523,7 @@ pub const AntflyApiHandler = struct {
         if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self.api_server, alloc, identity, context, tables, sync)) |outcome|
             return outcome;
         return switch (mode) {
-            .transaction => writer.commitTransactionWithCancellation(alloc, tables, sync, context.cancellation),
+            .transaction => writer.commitTransactionWithContext(alloc, tables, sync, context),
             .multi_batch => writer.commitBatchWithContext(alloc, tables, sync, context),
         };
     }
@@ -16426,6 +16426,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
         transaction_calls: usize = 0,
         batch_commit_calls: usize = 0,
         cancellation_transaction_calls: usize = 0,
+        budgeted_transaction_calls: usize = 0,
         cancellation_batch_calls: usize = 0,
         fail_batch_commit: bool = false,
         unknown_batch_commit: bool = false,
@@ -16442,6 +16443,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
                     .batch = batch,
                     .commit_transaction = commitTransaction,
                     .commit_transaction_with_cancellation = commitTransactionWithCancellation,
+                    .commit_transaction_with_context = commitTransactionWithContext,
                     .commit_batch = commitBatch,
                     .commit_batch_with_cancellation = commitBatchWithCancellation,
                 },
@@ -16488,6 +16490,22 @@ test "httpx multi batch route uses the batch commit hook and public response con
             if (self.rejection) |err| return err;
             if (self.cancel_transaction_visibility_wait) return error.EnrichmentWaitCanceled;
             return commitTransaction(ptr, alloc_, tables, sync_level);
+        }
+
+        fn commitTransactionWithContext(
+            ptr: *anyopaque,
+            alloc_: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            context: operation_contract.RequestContext,
+        ) anyerror!?distributed_txn.CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (context.deadline_ns != null) {
+                const remaining = (try context.remainingTimeoutMs()).?;
+                try std.testing.expect(remaining > 0 and remaining <= 1000);
+                self.budgeted_transaction_calls += 1;
+            }
+            return commitTransactionWithCancellation(ptr, alloc_, tables, sync_level, context.deadlineCancellation());
         }
 
         fn commitBatch(
@@ -16711,6 +16729,13 @@ test "httpx multi batch route uses the batch commit hook and public response con
             try std.testing.expectEqualStrings(code, parsed_error.value.code);
         }
     }
+
+    writes.rejection = error.PreDecisionDeadlineExceeded;
+    const budgeted_headers = headers ++ [_][2][]const u8{.{ @import("antfly_public_limits").Execution.timeout_header, "1000" }};
+    var expired = try requestWithRetry(&client, client_io.io(), .POST, transaction_url, transaction_body, &budgeted_headers, 20);
+    defer expired.deinit();
+    try std.testing.expectEqual(@as(u16, 504), expired.status.code);
+    try std.testing.expectEqual(@as(usize, 1), writes.budgeted_transaction_calls);
 }
 
 test "httpx stable transaction commit durably hands off recovery before acknowledgement" {

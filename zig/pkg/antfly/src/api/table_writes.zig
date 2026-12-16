@@ -20986,6 +20986,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .resolver_operation_group_local = resolverOperationGroupLocal,
                 .commit_transaction = commitTransaction,
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
+                .commit_transaction_with_context = commitTransactionWithContext,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
                 .commit_identified_batch = commitIdentifiedBatch,
@@ -23232,10 +23233,20 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        return commitTransactionWithContext(ptr, alloc, tables, sync_level, .{ .cancellation = cancellation });
+    }
+
+    fn commitTransactionWithContext(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
         const txn_source: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const txn_io: ?Io = if (txn_source.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return try commitProvisionedTransaction(ptr, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, cancellation);
+        return txn_source.commitTransactionInCatalog(txn_source.catalog, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context, null);
     }
 
     fn commitTransactionWithId(
@@ -27110,6 +27121,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .accept_committed_index_mutation = acceptCommittedIndexMutation,
                 .commit_transaction = commitTransaction,
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
+                .commit_transaction_with_context = commitTransactionWithContext,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
                 .commit_batch_with_context = commitBatchWithContext,
@@ -27865,10 +27877,20 @@ pub const HostedProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        return commitTransactionWithContext(ptr, alloc, tables, sync_level, .{ .cancellation = cancellation });
+    }
+
+    fn commitTransactionWithContext(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
         const txn_source: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const txn_io: ?Io = if (txn_source.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return try commitHostedTransaction(ptr, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, .{ .cancellation = cancellation });
+        return try commitHostedTransaction(ptr, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context);
     }
 
     fn commitBatch(
