@@ -5371,6 +5371,45 @@ pub const ProvisionedTableReadSource = struct {
         start_ns: u64,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
+        if (req.aggregations_json.len == 0)
+            return executeRankedPage(self, alloc, alloc, table, req, groups, pins, start_ns, delivery);
+
+        // Row-domain reductions retain complete shard results during fusion.
+        // Limit their combined working set independently of row count. Pins
+        // and the returned response have separate, longer lifetimes.
+        var budget = RankedWorkspace{ .backing = alloc, .limit = 64 << 20 };
+        return reduceRankedPage(self, &budget, table, req, groups, pins, start_ns, delivery);
+    }
+
+    const RankedWorkspace = @import("antfly_local_sources").sql_memory_budget;
+
+    fn reduceRankedPage(
+        self: anytype,
+        budget: *RankedWorkspace,
+        table: []const u8,
+        req: db_mod.types.SearchRequest,
+        groups: []const u64,
+        pins: anytype,
+        start_ns: u64,
+        delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+    ) !query_api.QueryResponse {
+        return executeRankedPage(self, budget.allocator(), budget.backing, table, req, groups, pins, start_ns, delivery) catch |err| {
+            if (err == error.OutOfMemory and budget.allocationFailureIsLocal()) return error.QueryCandidateBudgetExceeded;
+            return err;
+        };
+    }
+
+    fn executeRankedPage(
+        self: anytype,
+        alloc: std.mem.Allocator,
+        response_alloc: std.mem.Allocator,
+        table: []const u8,
+        req: db_mod.types.SearchRequest,
+        groups: []const u64,
+        pins: anytype,
+        start_ns: u64,
+        delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+    ) !query_api.QueryResponse {
         var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
         defer meta.deinit(alloc);
         var merged = try executeRankedCohort(alloc, groups, req, pins, &meta);
@@ -5381,7 +5420,7 @@ pub const ProvisionedTableReadSource = struct {
         for (pins.readers) |*entry| try entry.value.validateCurrent();
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
-        return query_api.encodeQueryResponsesWithDelivery(alloc, table, req, meta, merged, delivery);
+        return query_api.encodeQueryResponsesWithDelivery(response_alloc, table, req, meta, merged, delivery);
     }
 
     fn queryAttempt(
@@ -10032,11 +10071,8 @@ const RoutedRankedPin = struct {
     const Remote = @import("retained_read_client.zig").Client.Ranked;
     request: db_mod.types.SearchRequest,
     owner: union(enum) { local: Native, remote: Remote },
-    cached: ?std.json.Parsed(Remote.Component) = null,
-    component_index: usize = 0,
 
     pub fn deinit(self: *@This()) void {
-        if (self.cached) |*value| value.deinit();
         switch (self.owner) {
             .local => |read| read.deinit(),
             .remote => |*read| read.deinit(),
@@ -10063,28 +10099,27 @@ const RoutedRankedPin = struct {
         };
     }
 
-    // The remote reply carries the selected field and statistics together.
-    // Keep at most one component until all owners agree on that field.
-    fn componentField(self: *@This(), i: usize) !?[]const u8 {
+    // Decode each remote component in the statement workspace. Borrow the
+    // field only for comparison and drop the packet before the next shard.
+    fn collectComponent(self: *@This(), a: std.mem.Allocator, component: usize, first: bool, selected: *?[]const u8) !Native.Stats {
         switch (self.owner) {
-            .local => |read| return read.componentField(i),
+            .local => |read| {
+                try compareField(a, first, selected, try read.componentField(component));
+                return read.componentStats(a, component);
+            },
             .remote => |*read| {
-                if (self.cached != null and self.component_index != i) {
-                    self.cached.?.deinit();
-                    self.cached = null;
-                }
-                if (self.cached == null) {
-                    self.cached = try read.component(read.client.alloc, i);
-                    self.component_index = i;
-                }
-                return self.cached.?.value.field;
+                var packet = try read.component(a, component);
+                defer packet.deinit();
+                try compareField(a, first, selected, packet.value.field);
+                return distributed_stats_mod.cloneTextFieldStatsSlice(a, packet.value.stats);
             },
         }
     }
-    fn componentStats(self: *@This(), a: std.mem.Allocator, i: usize) !Native.Stats {
-        if (self.owner == .local) return self.owner.local.componentStats(a, i);
-        if (self.cached == null or self.component_index != i) return error.RetainedReadSequenceMismatch;
-        return distributed_stats_mod.cloneTextFieldStatsSlice(a, self.cached.?.value.stats);
+
+    fn compareField(a: std.mem.Allocator, first: bool, selected: *?[]const u8, field: ?[]const u8) !void {
+        if (first) {
+            if (field) |name| selected.* = try a.dupe(u8, name);
+        } else if ((selected.* == null) != (field == null) or !std.mem.eql(u8, selected.* orelse "", field orelse "")) return error.CatalogGenerationChanged;
     }
 
     const Page = struct { request: db_mod.types.SearchRequest, result: db_mod.types.SearchResult };
@@ -10129,13 +10164,17 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     for (terms, 0..) |*list, component| {
         var collected: usize = 0;
         defer for (fields[0..collected]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
-        const selected = try readers[0].value.componentField(component);
+        var selected: ?[]const u8 = null;
+        defer if (selected) |name| alloc.free(name);
         for (readers, 0..) |*entry, i| {
             try checkQueryDeadline(req);
             const pin = &entry.value;
-            const field = try pin.componentField(component);
-            if ((selected == null) != (field == null) or !std.mem.eql(u8, selected orelse "", field orelse "")) return error.CatalogGenerationChanged;
-            fields[i] = try pin.componentStats(alloc, component);
+            if (comptime routed_pins) {
+                fields[i] = try pin.collectComponent(alloc, component, i == 0, &selected);
+            } else {
+                try RoutedRankedPin.compareField(alloc, i == 0, &selected, try pin.componentField(component));
+                fields[i] = try pin.componentStats(alloc, component);
+            }
             collected += 1;
         }
         list.* = try local_query_contract.mergeDistributedTextStatsForRequest(alloc, fields, &req);
@@ -32383,6 +32422,22 @@ fn implementationTests() type {
                         try std.testing.expectError(error.RetainedReadScopeChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                         try std.testing.expect(!started);
                         revoke.* = false;
+                        if (req.aggregations_json.len != 0) {
+                            const collect = (try ownerRankedShardRequest(a, req)).?;
+                            var pins = try acquire(source, a, collect, false);
+                            defer pins.deinit();
+                            var output = req;
+                            output.defer_stored_projection = false;
+                            var workspace = ProvisionedTableReadSource.RankedWorkspace{ .backing = a, .limit = 1 };
+                            try std.testing.expectError(error.QueryCandidateBudgetExceeded, ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &pins, reader.monotonicNs(), null));
+                            try std.testing.expectEqual(0, workspace.live);
+                            workspace = .{ .backing = a, .limit = 64 << 20 };
+                            var recovered = try ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &pins, reader.monotonicNs(), null);
+                            defer recovered.deinit(a);
+                            try std.testing.expect(workspace.peak > 1 and workspace.peak <= workspace.limit);
+                            try std.testing.expectEqual(0, workspace.live);
+                            try std.testing.expect(recovered.json.len > 0);
+                        }
                         var reply = (try ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, req, .stale, reader.monotonicNs(), null)) orelse return error.MissingRankedPage;
                         defer reply.deinit(a);
                         var body = try std.json.parseFromSlice(std.json.Value, a, reply.json, .{});
