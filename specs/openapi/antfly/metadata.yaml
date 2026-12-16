@@ -11478,6 +11478,8 @@ components:
           example:
             query: "+body:computer +category:technology"
             boost: 1.0
+        consistency:
+          $ref: "#/components/schemas/SearchReadRequirement"
         full_text_index:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -13352,6 +13354,10 @@ components:
         remote_snapshot:
           type: string
           description: Opaque snapshot to echo with ordered pagination. Native tokens retain the complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and recipe. Unavailable retained generations return 409.
+        consistency:
+          $ref: "#/components/schemas/SearchReadObservation"
+        freshness:
+          $ref: "#/components/schemas/SearchReadFreshness"
         live_read:
           type: boolean
           description: True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
@@ -13394,6 +13400,46 @@ components:
         table:
           type: string
           description: Which table this result came from
+    SearchReadRequirement:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [published, at_least, snapshot]
+        minimum_revision:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
+    SearchReadFreshness:
+      type: object
+      required: [target_revision, caught_up]
+      properties:
+        target_revision:
+          type: integer
+          format: uint64
+        caught_up:
+          type: boolean
+    SearchReadObservation:
+      type: object
+      required: [mode, read_revision]
+      properties:
+        mode:
+          type: string
+        read_revision:
+          type: integer
+          format: uint64
+        revision_token:
+          type: string
+          description: Opaque identity of a composite read frontier. Never a bearer credential.
+        index:
+          type: string
+        config:
+          type: object
+          additionalProperties: true
+          description: Public retrieval projection observed by this query.
     QueryResult:
       description: Result of a canonical query operation.
       allOf:

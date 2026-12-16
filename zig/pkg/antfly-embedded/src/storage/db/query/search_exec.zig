@@ -245,6 +245,45 @@ pub const PublishedText = struct {
 
     /// Capture under the primary commit fence. The replay producer supplies
     /// its own revision when publishing. A mismatch leaves the old view intact.
+    pub fn retainedBytes(self: *const PublishedText) usize {
+        const snapshot = self.source.snapshot;
+        var bytes: usize = @sizeOf(PublishedText) + @sizeOf(index_mod.IndexSnapshot);
+        // Charge shared segments conservatively per generation. No segment
+        // decoding or remote reads on the publication path.
+        for (snapshot.segments) |*segment| {
+            bytes +|= @sizeOf(@TypeOf(segment.*));
+            bytes +|= segment.data.len();
+        }
+        return bytes;
+    }
+
+    /// A commit advances the desired frontier only. Capture once at a
+    /// replay boundary, skipping intermediate writes while a build is active.
+    /// The writer owns this state. Readers only touch the pool.
+    pub const Replay = struct {
+        pool: *Pool,
+        pending: ?Pending = null,
+        desired: u64 = 0,
+        pub fn committed(self: *Replay, revision: u64) void {
+            self.desired = @max(self.desired, revision);
+            self.pool.advance(revision);
+        }
+        pub fn capture(self: *Replay, store: *docstore_mod.DocStore) !void {
+            if (self.pending != null) return;
+            self.pending = try Pending.capture(self.pool, store, self.desired, @sizeOf(PublishedText));
+        }
+        pub fn close(self: *Replay) void {
+            if (self.pending) |*build| build.close();
+            self.pending = null;
+        }
+        pub fn completed(self: *Replay, source: PinnedTextSource, revision: u64) !bool {
+            const build = if (self.pending) |*item| item else return error.IncompatibleReadRevision;
+            try build.publish(source, revision);
+            self.close();
+            return revision < self.desired;
+        }
+    };
+
     pub const Pending = struct {
         reservation: Pool.Reservation,
         primary: docstore_mod.DocStore.Txn,
@@ -276,9 +315,32 @@ pub const PublishedText = struct {
     /// The owner supplies the schema, projection, visibility and filter
     /// callbacks for this read. They may only consult the supplied reader.
     /// Complete ranking and projection before releasing either component.
-    pub fn query(pool: *Pool, alloc: Allocator, req: types.SearchRequest, text: types.TextQuery, requirement: @import("published_view.zig").Requirement, timeout: std.Io.Timeout, owner: anytype) !Result {
+    // Only an authenticated snapshot registry may resolve a continuation
+    // into a local lease serial. Public JSON never supplies this value.
+    pub fn query(pool: *Pool, alloc: Allocator, req: types.SearchRequest, text: types.TextQuery, retained: ?u64, owner: anytype) !Result {
         try checkSearchRequestDeadline(req);
-        var reader = try Reader.open(pool, requirement, timeout);
+        const mode = req.read_mode orelse .published;
+        if ((mode == .at_least) != (req.minimum_revision != null) or (mode == .snapshot) != (retained != null)) return error.InvalidQueryRequest;
+        const requirement: @import("published_view.zig").Requirement = switch (mode) {
+            .published => .published,
+            .snapshot => .{ .snapshot = retained.? },
+            .at_least => .{ .at_least = req.minimum_revision.? },
+        };
+        // Release the mutex between checks. Bound waits even for embedded
+        // callers without a deadline and observe cancellation during replay.
+        const end = req.execution_deadline_ns orelse (platform_time.monotonicNs() +| std.time.ns_per_s);
+        var reader = while (true) {
+            const left = end -| platform_time.monotonicNs();
+            if (left == 0) return error.Timeout;
+            const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(@intCast(@min(left, 10 * std.time.ns_per_ms))), .clock = .awake } };
+            break Reader.open(pool, requirement, wait) catch |err| switch (err) {
+                error.Timeout => {
+                    try checkSearchRequestDeadline(req);
+                    continue;
+                },
+                else => return err,
+            };
+        };
         defer reader.close();
         try checkSearchRequestDeadline(req);
         if (req.index_name) |index| if (!std.mem.eql(u8, index, reader.pin.view().source.name)) return error.IndexNotFound;
@@ -289,6 +351,11 @@ pub const PublishedText = struct {
         errdefer result.deinit();
         try checkSearchRequestDeadline(req);
         try reader.pin.validate();
+        if (reader.pin.view().source.selected_field) |field| {
+            result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+        }
+        result.read_revision = reader.pin.observation.read_revision;
+        result.target_revision = reader.pin.observation.target_revision;
         return .{ .result = result, .consistency = reader.pin.observation };
     }
 
@@ -34972,19 +35039,43 @@ fn testPublishedText(comptime use_lite: bool) !void {
             return try project_alloc.dupe(u8, raw);
         }
 
+        fn ingest(store: *docstore_mod.DocStore, pool: *PublishedText.Pool, index: *persistent_mod.PersistentIndex) !void {
+            var replay: PublishedText.Replay = .{ .pool = pool };
+            defer replay.close();
+            for (3..131) |revision| {
+                var buf: [32]u8 = undefined;
+                const value = try std.fmt.bufPrint(&buf, "version-{d}", .{revision});
+                try store.put("doc:a", value);
+                replay.committed(revision);
+                if (revision % 8 != 2) continue;
+                try replay.capture(store);
+                var source = try (PinnedTextSource{ .snapshot = index.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
+                errdefer source.deinit();
+                try std.testing.expect(!try replay.completed(source, revision));
+            }
+        }
+
+        fn replace(h: *@This()) !void {
+            var replay: PublishedText.Replay = .{ .pool = h.pool };
+            defer replay.close();
+            try h.store.putBatch(&.{.{ .key = "doc:a", .value = "changed" }}, &.{"doc:b"});
+            replay.committed(2);
+            try replay.capture(h.store);
+            try replay.capture(h.store);
+            _ = try h.persistent.writer.deleteById("doc:b");
+            var source = try (PinnedTextSource{ .snapshot = h.persistent.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
+            errdefer source.deinit();
+            try std.testing.expectError(error.IncompatibleReadRevision, replay.completed(source, 1));
+            try std.testing.expect(!try replay.completed(source, 2));
+        }
         fn loadStored(ctx: ?*anyopaque, a: Allocator, key: []const u8) !?[]u8 {
             const h: *@This() = @ptrCast(@alignCast(ctx.?));
             if (!h.advanced) {
                 h.advanced = true;
-                h.pool.advance(2);
-                try h.store.putBatch(&.{.{ .key = "doc:a", .value = "changed" }}, &.{"doc:b"});
-                var pending = try PublishedText.Pending.capture(h.pool, h.store, 2, 1);
-                defer pending.close();
-                _ = try h.persistent.writer.deleteById("doc:b");
-                var source = try (PinnedTextSource{ .snapshot = h.persistent.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
-                errdefer source.deinit();
-                try std.testing.expectError(error.IncompatibleReadRevision, pending.publish(source, 1));
-                try pending.publish(source, 2);
+                var writer = try std.testing.io.concurrent(@This().replace, .{h});
+                // Do not release the first reader until the writer has
+                // installed its successor on an independent thread.
+                try writer.await(std.testing.io);
             }
             return try a.dupe(u8, try h.reader.txn.get(key));
         }
@@ -35008,20 +35099,23 @@ fn testPublishedText(comptime use_lite: bool) !void {
     defer store.close();
     try store.put("doc:a", "original");
     try store.put("doc:b", "original");
-    var pool: PublishedText.Pool = .{ .io = std.testing.io, .budget = 4 };
+    var pool: PublishedText.Pool = .{ .io = std.testing.io, .budget = 16 << 20 };
     defer pool.drain();
     try pool.publish(0, 1, .{ .source = try (PinnedTextSource{ .snapshot = text_entry.persistent.acquireSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc), .primary = try store.beginReadTxn(), .text_revision = 1, .primary_revision = 1 }, 1);
     var harness = Harness{ .pool = &pool, .persistent = &text_entry.persistent, .store = &store };
-    var read = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, .published, .none, &harness);
+    try std.testing.expectError(error.Timeout, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .at_least, .minimum_revision = 2, .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }, .match_all, null, &harness));
+    try std.testing.expectError(error.InvalidQueryRequest, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .snapshot }, .match_all, null, &harness));
+    var read = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, null, &harness);
     defer read.result.deinit();
     try std.testing.expectEqual(@as(u64, 1), read.consistency.read_revision);
     const remote = read.result;
 
     try std.testing.expect(harness.advanced);
+    try std.testing.expect(pool.peak > pool.used and pool.used > @sizeOf(PublishedText));
 
     try std.testing.expectEqual(@as(usize, 2), remote.hits.len);
     for (remote.hits) |hit| try std.testing.expectEqualStrings("original", hit.stored_data.?);
-    var refreshed = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, .{ .at_least = 2 }, .none, &harness);
+    var refreshed = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .at_least, .minimum_revision = 2, .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, null, &harness);
     defer refreshed.result.deinit();
     try std.testing.expectEqual(@as(u64, 2), refreshed.consistency.read_revision);
     try std.testing.expect(refreshed.consistency.caught_up);
@@ -35031,6 +35125,49 @@ fn testPublishedText(comptime use_lite: bool) !void {
     defer next.close();
     try std.testing.expectEqualStrings("changed", try next.txn.get("doc:a"));
     try std.testing.expectError(error.NotFound, next.txn.get("doc:b"));
+
+    // Deliberately keep revision 2 pinned across the entire writer run.
+    const benchmark = getenv("ANTFLY_BENCH_PUBLISHED_READS") != null;
+    const req: types.SearchRequest = .{ .index_name = "ft", .include_stored = true, .limit = 10 };
+    const term: types.TextQuery = .{ .term = .{ .field = "body", .term = "alpha" } };
+    for ([_]enum { bound, published, mixed }{ .bound, .published, .mixed }) |mode| {
+        if (!benchmark and mode != .mixed) continue;
+        var writer = if (mode == .mixed) try std.testing.io.concurrent(Harness.ingest, .{ &store, &pool, &text_entry.persistent }) else null;
+        defer if (writer) |*task| {
+            _ = task.cancel(std.testing.io) catch {};
+        };
+        var latency: [512]u64 = undefined;
+        const samples = latency[0..if (benchmark) @as(usize, 512) else 32];
+        const start = platform_time.monotonicNs();
+        for (samples) |*ns| {
+            const before = platform_time.monotonicNs();
+            if (mode == .bound) {
+                const bound = try harness.bind(&next);
+                defer harness.unbind();
+                var result = try searchTextQuery(alloc, req, term, bound);
+                defer result.deinit();
+                try std.testing.expectEqualStrings("changed", result.hits[0].stored_data.?);
+            } else {
+                var page = try PublishedText.query(&pool, alloc, req, term, null, &harness);
+                defer page.result.deinit();
+                var expected: [32]u8 = undefined;
+                const value = if (page.consistency.read_revision == 2) "changed" else try std.fmt.bufPrint(&expected, "version-{d}", .{page.consistency.read_revision});
+                try std.testing.expectEqualStrings(value, page.result.hits[0].stored_data.?);
+            }
+            ns.* = platform_time.monotonicNs() - before;
+        }
+        const elapsed = platform_time.monotonicNs() - start;
+        if (writer) |*task| try task.await(std.testing.io);
+        if (benchmark) {
+            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            std.debug.print("published_read engine={s} mode={s} qps={d} p99_ns={d} peak_charge={d}\n", .{ if (use_lite) "lite" else "lsm", @tagName(mode), samples.len * std.time.ns_per_s / @max(1, elapsed), samples[(samples.len * 99 - 1) / 100], pool.peak });
+        }
+    }
+    try std.testing.expectEqualStrings("changed", try next.txn.get("doc:a"));
+    var tip = try PublishedText.Reader.open(&pool, .{ .at_least = 130 }, .none);
+    defer tip.close();
+    try std.testing.expect(tip.pin.observation.caught_up);
+    try std.testing.expectEqualStrings("version-130", try tip.txn.get("doc:a"));
 }
 
 test "text query drops hits with missing stored documents and lowers total_hits" {

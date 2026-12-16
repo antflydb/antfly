@@ -343,21 +343,23 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	meta := map[string]any{"source_id": binding.ID, "stream": selected.Name, "index": indexName, "mode": request.Mode, "purpose": selected.Purpose, "generated": selected.Generated, "consistency": consistency}
 	if published {
 		var proof struct {
-			Mode     string         `json:"mode"`
-			Index    string         `json:"index"`
-			Config   map[string]any `json:"config"`
-			Read     *uint64        `json:"read_revision"`
-			Target   *uint64        `json:"target_revision"`
-			CaughtUp *bool          `json:"caught_up"`
+			Mode   string         `json:"mode"`
+			Index  string         `json:"index"`
+			Config map[string]any `json:"config"`
+			Read   *uint64        `json:"read_revision"`
 		}
-		if json.Unmarshal(result["consistency"], &proof) != nil || proof.Mode != "published" || proof.Index != indexName || proof.Read == nil || proof.Target == nil || proof.CaughtUp == nil || *proof.Read > *proof.Target || *proof.CaughtUp != (*proof.Read == *proof.Target) {
+		var freshness struct {
+			Target   *uint64 `json:"target_revision"`
+			CaughtUp *bool   `json:"caught_up"`
+		}
+		if json.Unmarshal(result["consistency"], &proof) != nil || json.Unmarshal(result["freshness"], &freshness) != nil || proof.Mode != "published" || proof.Index != indexName || proof.Read == nil || freshness.Target == nil || freshness.CaughtUp == nil || *proof.Read > *freshness.Target || *freshness.CaughtUp != (*proof.Read == *freshness.Target) {
 			return nil, fmt.Errorf("missing or incompatible published read evidence")
 		}
 		if err := checkNativeStream(*selected, nativeSearchIndex{Config: proof.Config}, false); err != nil {
 			return nil, err
 		}
 		meta["consistency"] = "published"
-		meta["freshness"] = map[string]any{"read_revision": *proof.Read, "target_revision": *proof.Target, "caught_up": *proof.CaughtUp}
+		meta["freshness"] = map[string]any{"read_revision": *proof.Read, "target_revision": *freshness.Target, "caught_up": *freshness.CaughtUp}
 	}
 	metadata, err := json.Marshal(meta)
 	if err != nil {

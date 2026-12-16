@@ -3497,6 +3497,14 @@ pub fn encodeQueryRequestWithOptions(
         try out.appendSlice(alloc, encoded);
     }
     if (req.remote_snapshot) |snapshot| try appendJsonFieldString(alloc, &out, &first, "remote_snapshot", snapshot);
+    if (req.read_mode) |mode| {
+        try appendJsonFieldName(alloc, &out, &first, "consistency");
+        try out.append(alloc, '{');
+        var inner = true;
+        try appendJsonFieldString(alloc, &out, &inner, "mode", @tagName(mode));
+        if (req.minimum_revision) |minimum| try appendJsonFieldU64(alloc, &out, &inner, "minimum_revision", minimum);
+        try out.append(alloc, '}');
+    }
     if (req.response_live_read) try appendJsonFieldBool(alloc, &out, &first, "_response_live_read", true);
     if (req.count_only) {
         try appendJsonFieldBool(alloc, &out, &first, "count", true);

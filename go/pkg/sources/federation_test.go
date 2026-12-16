@@ -488,18 +488,19 @@ func TestRankedPublishedRead(t *testing.T) {
 			http.Error(w, "unexpected request", 400)
 			return
 		}
-		proof := map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 103, "target_revision": 105, "caught_up": false}
+		proof := map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 103}
+		freshness := map[string]any{"target_revision": 105, "caught_up": false}
 		switch n {
 		case 2:
 			delete(proof, "read_revision")
 		case 3:
-			proof["caught_up"] = true
+			freshness["caught_up"] = true
 		case 4:
 			proof["index"] = "wrong"
 		case 5:
 			proof["config"] = map[string]any{"type": "full_text", "field": "secret"}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "consistency": proof, "hits": map[string]any{"hits": []any{}}}}})
+		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "consistency": proof, "freshness": freshness, "hits": map[string]any{"hits": []any{}}}}})
 	}))
 	defer native.Close()
 	p := PublishedTextClient{&Publisher{Endpoint: native.URL}}

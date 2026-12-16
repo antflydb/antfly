@@ -2499,6 +2499,7 @@ pub const QueryReadiness = struct {
     }
 };
 
+pub const ReadMode = enum { published, at_least, snapshot };
 pub const SearchRequest = struct {
     pub fn usesInferenceBinding(self: @This()) bool {
         if (self.evaluation_limit > 0) return true;
@@ -2573,6 +2574,8 @@ pub const SearchRequest = struct {
     /// Borrowed coordinator label; routing and storage continue using immutable identities.
     response_table_name: ?[]const u8 = null,
     /// Trusted coordinator response annotation. Never accepted from public JSON.
+    read_mode: ?ReadMode = null,
+    minimum_revision: ?u64 = null,
     response_live_read: bool = false,
     /// A peer with the v0.3.0 strict query decoder requires the original reply shape.
     omit_resolved_indexes: bool = false,
@@ -2809,6 +2812,8 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "document_projection_plan",
     "response_table_name",
     "response_live_read",
+    "read_mode",
+    "minimum_revision",
     "omit_resolved_indexes",
     "prepared_read_table_id",
     "native_query_cut",
@@ -3955,6 +3960,10 @@ pub const ShardIdentityReadGeneration = struct {
 };
 
 pub const SearchResult = struct {
+    // Assigned only by the storage owner. Never decoded from request JSON.
+    read_revision: ?u64 = null,
+    target_revision: ?u64 = null,
+    read_projection: ?[]u8 = null,
     value_search_profile_json: ?[]u8 = null,
     /// Only private hydration results may split body ownership from metadata.
     /// Move bodies into the destination before retiring worker scratch.
@@ -4034,6 +4043,7 @@ pub const SearchResult = struct {
     }
 
     pub fn deinit(self: *SearchResult) void {
+        if (self.read_projection) |projection| self.alloc.free(projection);
         if (self.value_search_profile_json) |json| self.alloc.free(json);
         if (self.sort_profile_storage) |storage| self.alloc.free(storage);
         for (self.hits) |*hit| {
