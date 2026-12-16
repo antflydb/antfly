@@ -20,7 +20,64 @@ const query_api = @import("antfly_local_sources").api_query;
 const sc = @import("search_cohort.zig");
 const Group = @import("local_search_cohort.zig").Group(db_mod.DB, db_mod.types.SearchRequest);
 
+fn statsCancellation() !void {
+    const src = @import("antfly_local_sources");
+    const stats = src.search_distributed_stats;
+    const Stop = struct {
+        remaining: usize,
+        fn check(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            if (self.remaining == 0) return true;
+            self.remaining -= 1;
+            return false;
+        }
+    };
+    var terms: [65]stats.TermDocFreq = undefined;
+    @memset(&terms, .{ .term = "one", .doc_freq = 1 });
+    const rows = [_]stats.TextFieldStats{.{ .field = "body", .term_doc_freqs = &terms }};
+    const a = std.testing.allocator;
+    for (0..32) |i| {
+        var stop = Stop{ .remaining = i };
+        const req = db_mod.types.SearchRequest{ .cancellation = .{ .ptr = &stop, .is_cancelled_fn = Stop.check } };
+        const out = src.api_local_query_contract.mergeDistributedTextStatsForRequest(a, &.{&rows}, &req) catch |err| {
+            if (err == error.Cancelled) continue;
+            return err;
+        };
+        defer stats.deinitTextFieldStats(a, out);
+        try std.testing.expect(i >= 6);
+        try std.testing.expectEqual(65, out[0].term_doc_freqs[0].doc_freq);
+        return;
+    }
+    return error.UnexpectedCancellation;
+}
+
+fn statsAllocationFailure(a: std.mem.Allocator) !void {
+    const src = @import("antfly_local_sources");
+    const stats = src.search_distributed_stats;
+    var field = "body".*;
+    var term = "first".*;
+    const rows = [_]stats.TextFieldStats{
+        .{ .field = &field, .global_doc_count = 2, .term_doc_freqs = &.{.{ .term = &term, .doc_freq = 1 }} },
+        .{ .field = "title", .global_doc_count = 1, .term_doc_freqs = &.{.{ .term = "other", .doc_freq = 1 }} },
+    };
+    const merged = try src.api_local_query_contract.mergeDistributedTextStats(a, &.{ &rows, &rows });
+    defer stats.deinitTextFieldStats(a, merged);
+    field[0] = 'x';
+    term[0] = 'x';
+    try std.testing.expectEqual(2, merged.len);
+    for (merged) |item| {
+        if (!std.mem.eql(u8, item.field, "body")) continue;
+        try std.testing.expectEqual(4, item.global_doc_count);
+        try std.testing.expectEqualStrings("first", item.term_doc_freqs[0].term);
+        try std.testing.expectEqual(2, item.term_doc_freqs[0].doc_freq);
+        return;
+    }
+    return error.MissingStats;
+}
+
 pub fn rankedAggregation() !void {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
+    try statsCancellation();
     try namedTextLists();
 
     const alloc = std.testing.allocator;

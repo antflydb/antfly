@@ -9776,6 +9776,7 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
 /// new search session may occur between collecting statistics and reduction.
 pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, meta: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
+    try checkQueryDeadline(req);
     // Merge only corresponding lists across shards. Two logical lists can
     // target the same field, even on indexes with different analyzers.
     const Stats = []const distributed_stats_mod.TextFieldStats;
@@ -9797,7 +9798,7 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
             fields[i] = try pin.componentStats(alloc, component);
             collected += 1;
         }
-        list.* = try mergeDistributedTextStats(alloc, fields);
+        list.* = try local_query_contract.mergeDistributedTextStatsForRequest(alloc, fields, &req);
         initialized += 1;
     }
     const results = try alloc.alloc(db_mod.types.SearchResult, group_ids.len);
@@ -9881,6 +9882,7 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
     }
     meta.shard_count = @intCast(reads.len);
     meta.shard_reads = reads;
+    try checkQueryDeadline(req);
     return merged;
 }
 

@@ -36,6 +36,8 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify empty domains, count-only queries and cancellation between ranking and primary text reduction.
 - [x] Reduce zero and nonempty count-only vector and hybrid windows and verify automatic publication after a deletion on Lite and LSM.
 - [x] Check aggregation union revision agreement, split hydration ownership and cleanup at each allocation failure.
+- [x] Verify cancellation during statistics merge and cleanup on every allocation failure. Four API cases and twelve extra resident repetitions passed on each branch.
+- [ ] Verify scoped significant terms on named text lists with an explicit complete primary reader on each shard.
 - [ ] Verify candidate limits and partial cleanup throughout execution, including distributed admission.
 - [x] Highlight each named text list from its retained analyzer and hydrate excerpts after deletion on Lite and LSM.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
@@ -945,3 +947,18 @@ Keys-only pages copy bodies only when needed to produce highlights.
 The ownership check tracks each page key separately from the payload.
 Duplicate and missing winners failed closed. The initial pagination
 case also passed twelve additional runs per branch.
+
+### Ownership of distributed statistics
+
+The coordinator borrows field and term names from the shard statistics
+during accumulation. It copies names into the result exactly once.
+Previously, map insertion preceded a fallible key duplication. Failure
+could cause cleanup to free a borrowed key or visit an uninitialized
+nested map. The input now lives through the merge and every inserted
+value is initialized before the next allocation. The regression changes
+input names after merging and injects failure at each allocation.
+
+Resident requests poll cancellation and the statement deadline at each
+field, every 64 terms during accumulation and output construction, and
+before returning the result. The regression cancels successively later
+in the same 65-term input until one merge completes.
