@@ -2997,11 +2997,11 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         .table_id = admin.value.tables[0].table_id,
         .owners = &selected_owner,
     };
-    var ready = try client.fetchOwnerReadiness(follower_uri, selected, null);
-    defer ready.deinit();
-    try std.testing.expectEqual(.ready, ready.value.status);
-    try std.testing.expectEqual(group, ready.value.metadata_group_id);
-    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), ready.value.metadata_incarnation);
+    var owner_readiness = try client.fetchOwnerReadiness(follower_uri, selected, null);
+    defer owner_readiness.deinit();
+    try std.testing.expectEqual(.ready, owner_readiness.value.status);
+    try std.testing.expectEqual(group, owner_readiness.value.metadata_group_id);
+    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), owner_readiness.value.metadata_incarnation);
 
     selected_owner[0].range_id ^= 1;
     var changed = try client.fetchOwnerReadiness(follower_uri, selected, null);
