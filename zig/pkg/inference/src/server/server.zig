@@ -8815,6 +8815,11 @@ pub const Node = struct {
         };
     }
 
+    fn imageCompletion(a: std.mem.Allocator, text: []const u8, completion: readers_api.Completion) !readers_api.Completion {
+        if (completion != .complete) return completion;
+        return if (try @import("antfly_documents").tabular.unresolvedOcr(a, text)) .unresolved else .complete;
+    }
+
     fn structuredGridRead(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize) !api.ReadObject {
         var item = try toApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
         if (result.truncated) return item;
@@ -10773,6 +10778,7 @@ pub const Node = struct {
             for (qwen_results, 0..) |result, i| {
                 out[i] = .{ .text = try allocator.dupe(u8, result.text) };
                 initialized += 1;
+                out[i].completion = try imageCompletion(allocator, result.text, if (result.truncated) .length else .complete);
                 if (!result.truncated and result.grid != null) out[i].document_json = try gridDocument(allocator, result, i);
             }
             return out;
@@ -10811,6 +10817,7 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             var item: readers_api.Result = .{ .text = try allocator.dupe(u8, result.text) };
             errdefer readers_api.deinitResult(allocator, &item);
+            item.completion = try imageCompletion(allocator, result.text, result.completion);
             item.fields_json = try readerFieldsJsonAlloc(allocator, result.fields);
             item.regions_json = try readerRegionsJsonAlloc(allocator, result.regions);
             out[i] = item;
@@ -10903,6 +10910,8 @@ pub const Node = struct {
         defer result.deinit(work);
         if (cancellation.failure()) |failure| return failure;
         try control.check();
+        for (result.items) |*item| item.completion = try imageCompletion(work, item.text, item.completion);
+        if (!request.allow_incomplete) try readers_api.requireComplete(result.items);
         return cloneReaderBatchResult(allocator, result);
     }
 
@@ -11373,7 +11382,12 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return broker_batch;
+        )) |broker_batch| {
+            var batch = broker_batch;
+            errdefer batch.deinit(allocator);
+            for (batch.items) |*item| item.completion = try imageCompletion(allocator, item.text, item.completion);
+            return batch;
+        }
 
         try self.reserveAdmissionUnits(required_units);
         defer self.releaseSlotUnits(required_units);
@@ -11391,6 +11405,7 @@ pub const Node = struct {
         errdefer batch.deinit(allocator);
         if (cancellation.isCancelled()) return error.Canceled;
         try ensureDirectEmbeddingDeadline(deadline_ns);
+        for (batch.items) |*item| item.completion = try imageCompletion(allocator, item.text, item.completion);
         return batch;
     }
 
@@ -23766,7 +23781,19 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(i64, prompt_tokens, usage.prompt_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
-            result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
+            const page = reply.items[0];
+            // Charge temporary column occupancy to the same live-byte limit
+            // as the hosted replies. Release it before sizing the response.
+            const completion = imageCompletion(wire_allocator, page.text, page.completion) catch |err| {
+                if (err == error.OutOfMemory and wire_quota.exceeded)
+                    return ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" });
+                return err;
+            };
+            result.* = .{ .object = "read", .status = switch (completion) {
+                .complete => "complete",
+                .length => "truncated",
+                .unresolved => "unresolved",
+            }, .index = @intCast(index), .text = page.text };
         }
         const usage = checkedHostedReadUsage(prompt_tokens, completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
         const result: api.ReadResponse = .{
@@ -24372,6 +24399,7 @@ pub const Node = struct {
     }
 
     fn toApiReadObject(alloc: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
+        const completion = try imageCompletion(alloc, result.text, result.completion);
         const text_copy = try alloc.dupe(u8, result.text);
 
         var fields_map: ?std.json.ArrayHashMap([]const u8) = null;
@@ -24405,7 +24433,7 @@ pub const Node = struct {
 
         return .{
             .text = text_copy,
-            .status = switch (result.completion) {
+            .status = switch (completion) {
                 .complete => "complete",
                 .length => "truncated",
                 .unresolved => "unresolved",
@@ -55867,6 +55895,19 @@ test "warm generator admission metadata reuses only exact CUDA compatibility ass
 }
 
 test "hosted image reader routes the inference API alias to chat completions" {
+    try checkHostedOcr("Invoice 12345", "complete");
+}
+
+test "standalone OCR rejects empty and shifted pages over HTTP" {
+    try checkHostedOcr("", "unresolved");
+    try checkHostedOcr("A|B\n---|---\nMonday", "unresolved");
+    try checkHostedOcr("A|B\n---|---\n||Monday|", "complete");
+    try checkHostedOcr("  \n\t", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td>B</td></tr></table>", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>B</td></tr></table>", "complete");
+}
+
+fn checkHostedOcr(source: []const u8, expected_status: []const u8) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const Fixture = struct {
@@ -55886,11 +55927,17 @@ test "hosted image reader routes the inference API alias to chat completions" {
             for (0..2) |_| server.handleOne() catch return;
         }
     };
+
+    const body_json = try std.json.Stringify.valueAlloc(a, .{
+        .choices = .{.{ .message = .{ .content = source }, .finish_reason = "stop" }},
+        .usage = .{ .prompt_tokens = 5, .completion_tokens = 3, .total_tokens = 8 },
+    }, .{});
+    defer a.free(body_json);
     var upstream = try httpx.TestServer.start(a, io, &.{.{
         .method = .POST,
         .path = "/v1/chat/completions",
         .assert_request = Fixture.inspect,
-        .respond = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"Invoice 12345\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}" },
+        .respond = .{ .body = body_json },
     }});
     defer upstream.deinit();
     upstream.max_request_bytes = 128 * 1024;
@@ -55958,7 +56005,8 @@ test "hosted image reader routes the inference API alias to chat completions" {
     const reply = try std.json.parseFromSlice(api.ReadResponse, a, response.body.?, .{});
     defer reply.deinit();
     try std.testing.expectEqualStrings("readers/ocr", reply.value.model);
-    try std.testing.expectEqualStrings("Invoice 12345", reply.value.data[0].text);
+    try std.testing.expectEqualStrings(source, reply.value.data[0].text);
+    for (reply.value.data) |page| try std.testing.expectEqualStrings(expected_status, page.status.?);
     try std.testing.expectEqual(@as(usize, 2), reply.value.data.len);
     try std.testing.expectEqual(@as(i64, 1), reply.value.data[1].index);
     try std.testing.expectEqual(@as(i64, 16), reply.value.usage.?.total_tokens);
@@ -56162,5 +56210,19 @@ test "resident reader placement returns a measured floor without decoding" {
                 try std.testing.expect(std.mem.indexOf(u8, rejected.body.?, "UnsupportedReadCacheDType") != null);
             }
         } else try std.testing.expectEqual(@as(usize, 0), node.model_manager.loaded.count());
+    }
+}
+
+test "standalone OCR preserves truncation and rejects empty or ragged generative responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", " \t", "<table><tr><td>A<td>B<tr><td>B</table>", "ok" }) |text| {
+        for ([_]bool{ true, false }) |truncated| {
+            const item = try Node.structuredGridRead(a, .{ .text = try a.dupe(u8, text), .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0);
+            const expected: []const u8 = if (truncated) "truncated" else if (std.mem.eql(u8, text, "ok")) "complete" else "unresolved";
+            try std.testing.expectEqualStrings(expected, item.status.?);
+            try std.testing.expectEqualStrings(text, item.text);
+        }
     }
 }

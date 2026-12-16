@@ -1869,6 +1869,15 @@ pub fn documentBatchResult(a: Allocator, json: []const u8) !BatchResult {
 /// Lossless, shared URI/attachment/document decoder. Image requests enforce
 /// their exact indexed cardinality; document requests retain page order.
 fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !BatchResult {
+    return decodeCheckedBatch(a, json, expected_images, null);
+}
+
+/// Run a consumer's page checks while the decoded wire fields are still borrowed.
+pub fn checkedDocumentResults(a: Allocator, json: []const u8, comptime check: fn (Allocator, std.json.Value, []const u8) anyerror!void) ![]Result {
+    return (try decodeCheckedBatch(a, json, null, check)).items;
+}
+
+fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, comptime check: ?*const fn (Allocator, std.json.Value, []const u8) anyerror!void) !BatchResult {
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{ .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReadResultCount;
@@ -1921,6 +1930,18 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
             if (status != .string) return error.InvalidReadResultCount;
             item.completion = if (std.mem.eql(u8, status.string, "complete")) .complete else if (std.mem.eql(u8, status.string, "truncated")) .length else if (std.mem.eql(u8, status.string, "unresolved")) .unresolved else return error.InvalidReadResultCount;
         } else if (document_images) return error.InvalidReadResultCount;
+        // Older servers can report a complete page alongside a failed grid.
+        if (item.completion == .complete) {
+            if (row.object.get("findings")) |findings| if (findings == .array) {
+                for (findings.array.items) |finding| {
+                    if (finding == .string and std.mem.eql(u8, finding.string, "unresolved_table_markup")) {
+                        item.completion = .unresolved;
+                        break;
+                    }
+                }
+            };
+        }
+        if (check) |validate| if (item.completion == .complete) try validate(a, row, text.string);
         if (expected_images == null or row.object.contains("status") or row.object.contains("source_id"))
             item.document_json = try std.json.Stringify.valueAlloc(a, row, .{});
         if (!document_images) {
@@ -1992,6 +2013,15 @@ pub fn completionError(item: Result) ?anyerror {
 
 pub fn requireComplete(items: []const Result) !void {
     for (items) |item| if (completionError(item)) |err| return err;
+}
+
+test "antfly reader canonical decoding honors unresolved table findings" {
+    const a = std.testing.allocator;
+    var batch = try decodeReadBatch(a,
+        \\{"data":[{"index":0,"text":"Total","status":"complete","findings":["unresolved_table_markup"]}]}
+    , null);
+    defer batch.deinit(a);
+    try std.testing.expectError(error.DocumentUnresolved, requireComplete(batch.items));
 }
 
 test "antfly reader canonical decoding preserves exact fields and indexed completion" {

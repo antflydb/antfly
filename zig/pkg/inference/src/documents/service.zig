@@ -26,7 +26,7 @@ const image = @import("antfly_image");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const A = std.mem.Allocator;
 const V = std.json.Value;
-const adapter_version = "antfly-documents-v15";
+const adapter_version = "antfly-documents-v15-ocr-grid-1";
 const durable = @import("durable.zig");
 
 /// Payloads are borrowed for the complete synchronous operation. Durable runs
@@ -1339,6 +1339,7 @@ pub fn Service(comptime Node: type) type {
                         offset += 2;
                     }
                     const text = try cf.text(cf.field(page, "text") orelse return error.InvalidDocumentArtifact);
+                    try @import("antfly_documents").tabular.validateReadPage(backing, page, text);
                     var segment = cf.object();
                     try cf.put(a, &segment, "start", .{ .integer = @intCast(offset) });
                     try cf.put(a, &segment, "end", .{ .integer = @intCast(offset + text.len) });
@@ -2350,6 +2351,10 @@ test "document extraction validates retained manifests and preserves manifest so
     try std.testing.expectEqualStrings("one", inputs[0].object.get("id").?.string);
     try std.testing.expectEqualStrings("First", inputs[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("two", inputs[1].object.get("id").?.string);
+    const shifted = try std.json.parseFromSliceLeaky(V, a,
+        \\{"document":{"status":"complete","sources":[{"id":"one"}]},"data":[{"source_id":"one","number":1,"status":"complete","kind":"page","origin":"transcription","text":"A|B\n---|---\nMonday"}]}
+    , .{});
+    try std.testing.expectError(error.DocumentUnresolved, service.inputsFromRead(a, std.testing.allocator, shifted, .{}, .{}));
     const empty_source = try std.json.parseFromSliceLeaky(V, a,
         \\{"document":{"status":"complete","sources":[{"id":"one"},{"id":"two"}]},"data":[{"source_id":"one","number":1,"text":"First"}]}
     , .{});
