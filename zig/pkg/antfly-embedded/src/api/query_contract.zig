@@ -2610,6 +2610,13 @@ fn applyCommonSearchRequestOptions(
     }
     if (request.offset) |offset| req.offset = @intCast(offset);
     if (request.count) |count| req.count_only = count;
+    if (request.consistency) |requirement| {
+        const mode = std.meta.stringToEnum(db_mod.types.ReadMode, requirement.mode) orelse return error.InvalidQueryRequest;
+        if ((mode == .at_least) != (requirement.minimum_revision != null) or
+            (mode == .snapshot) != (request.remote_snapshot != null)) return error.InvalidQueryRequest;
+        req.read_mode = mode;
+        req.minimum_revision = requirement.minimum_revision;
+    }
     if (request.remote_snapshot) |snapshot| {
         const retained_lake = (std.mem.startsWith(u8, snapshot, "lake2:") or std.mem.startsWith(u8, snapshot, "native2:")) and snapshot.len > 64 and (snapshot.len <= 512 or @import("../serverless/manifest/artifact_ref.zig").retainedGenerationToken(snapshot));
         const owned_lake = std.mem.startsWith(u8, snapshot, "lake3:") and snapshot.len > 64 and snapshot.len <= 16 * 1024;
@@ -3369,6 +3376,34 @@ test "api query contract storage public consumers reject evaluation before execu
     }) |body| try std.testing.expectError(error.UnsupportedQueryRequest, validateStoragePublicQueryRequest(alloc, body));
     try validateStoragePublicQueryRequest(alloc, "{\"evaluate\":null}");
     try validateStoragePublicQueryRequest(alloc, "{\"full_text_search\":{\"match_all\":{}}}");
+}
+
+test "api query contract published consistency is independent of freshness" {
+    const a = std.testing.allocator;
+    const raw = "{\"consistency\":{\"mode\":\"at_least\",\"minimum_revision\":93},\"full_text_search\":{\"match\":\"needle\",\"field\":\"body\"}}";
+    var parsed = try parsePublicQueryRequest(a, null, "docs", raw);
+    defer parsed.deinit(a);
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, parsed.req);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    try std.testing.expect(worker.req.read_mode == .at_least and worker.req.minimum_revision == 93);
+    var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", worker.req, .{}, result));
+    result.read_revision = 103;
+    result.target_revision = 105;
+    var response = try encodeQueryResponses(a, "docs", worker.req, .{}, result);
+    defer response.deinit(a);
+    var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+    defer body.deinit();
+    const entry = body.value.object.get("responses").?.array.items[0].object;
+    try std.testing.expectEqual(@as(i64, 103), entry.get("consistency").?.object.get("read_revision").?.integer);
+    try std.testing.expect(!entry.get("freshness").?.object.get("caught_up").?.bool);
+    for ([_][]const u8{ "at_least", "snapshot", "unknown" }) |mode| {
+        const invalid = try std.json.Stringify.valueAlloc(a, .{ .consistency = .{ .mode = mode } }, .{});
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", invalid));
+    }
 }
 
 test "api query contract live read annotation is trusted and survives worker transport" {
@@ -4654,6 +4689,17 @@ test "api query contract response timing includes coordinator planning" {
     try std.testing.expect(parsed.value.responses.?[0].took >= 1500);
 }
 
+fn observedRead(a: std.mem.Allocator, req: db_mod.types.SearchRequest, result: db_mod.types.SearchResult) !?metadata_openapi.SearchReadObservation {
+    const mode = req.read_mode orelse return null;
+    // A continuation already carries its authenticated snapshot proof.
+    if (mode == .snapshot) return null;
+    const revision = result.read_revision orelse return error.UnsupportedQueryRequest;
+    if (revision > (result.target_revision orelse return error.UnsupportedQueryRequest)) return error.InvalidQueryRequest;
+    if (revision < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
+    const config = if (result.read_projection) |raw| try takeOpenApiObjectMap(a, try ant_json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) else null;
+    return .{ .mode = @tagName(mode), .read_revision = revision, .index = if (req.full_text_queries.len == 1) req.full_text_queries[0].index_name else req.index_name, .config = config };
+}
+
 pub fn encodeQueryResponsesWithDelivery(
     alloc: std.mem.Allocator,
     table_name: []const u8,
@@ -4730,6 +4776,8 @@ pub fn encodeQueryResponsesWithDelivery(
                 .table = req.response_table_name orelse table_name,
                 .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
                 .live_read = if (req.response_live_read) true else null,
+                .consistency = try observedRead(arena, req, result),
+                .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,
                 .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
             };
             if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
@@ -4771,6 +4819,8 @@ pub fn encodeQueryResponsesWithDelivery(
                 .table = req.response_table_name orelse table_name,
                 .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
                 .live_read = if (req.response_live_read) true else null,
+                .consistency = try observedRead(arena, req, result),
+                .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,
                 .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
             };
             break :blk if (hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) try encodeColumnWire(alloc, null, req, query_results[0], emitted_hits, delivery, &delivered, projection) else try std.json.Stringify.valueAlloc(

@@ -54,10 +54,31 @@ pub fn PublishedViews(comptime View: type, comptime capacity: usize) type {
         current: ?usize = null,
         target: u64 = 0,
         used: usize = 0,
+        peak: usize = 0,
+        // Last backend sample. It excludes the text segments charged below.
+        pressure: Pressure = .{},
+
         pending: usize = 0,
         epoch: u64 = 0,
         serial: u64 = 0,
         closed: bool = false,
+
+        pub const Pressure = struct {
+            pinned_pages: usize = 0,
+            obsolete_files: usize = 0,
+            compaction_blocked: bool = false,
+        };
+
+        pub fn updatePressure(self: *Self, pressure: Pressure) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.pressure = pressure;
+        }
+
+        fn remaining(self: *Self) usize {
+            if (self.pressure.compaction_blocked) return 0;
+            return self.budget -| self.used -| self.pressure.pinned_pages -| self.pressure.obsolete_files;
+        }
 
         pub const Lease = struct {
             owner: *Self,
@@ -135,7 +156,7 @@ pub fn PublishedViews(comptime View: type, comptime capacity: usize) type {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.closed or self.epoch != epoch) return error.PublishedViewInvalidated;
-            if (bytes == 0 or bytes > self.budget - self.used) return error.RetentionBudgetExceeded;
+            if (bytes == 0 or bytes > self.remaining()) return error.RetentionBudgetExceeded;
             var free: usize = 0;
             for (&self.slots) |*slot| if (slot.* == null) {
                 free += 1;
@@ -143,6 +164,7 @@ pub fn PublishedViews(comptime View: type, comptime capacity: usize) type {
             if (free <= self.pending) return error.RetentionBudgetExceeded;
             self.pending += 1;
             self.used += bytes;
+            self.peak = @max(self.peak, self.used);
             return .{ .owner = self, .epoch = epoch, .bytes = bytes };
         }
         pub const Reservation = struct {
@@ -162,8 +184,8 @@ pub fn PublishedViews(comptime View: type, comptime capacity: usize) type {
             pub fn commit(r: *Reservation, revision: u64, view: View) !void {
                 const self = r.owner;
                 const epoch = r.epoch;
-                const bytes = r.bytes;
-                if (bytes == 0) return error.PublishedViewInvalidated;
+                const bytes = if (@hasDecl(View, "retainedBytes")) @max(r.bytes, view.retainedBytes()) else r.bytes;
+                if (r.bytes == 0) return error.PublishedViewInvalidated;
                 if (!view.compatible(revision)) return error.IncompatibleReadRevision;
                 self.mutex.lockUncancelable(self.io);
                 errdefer self.mutex.unlock(self.io);
@@ -172,7 +194,13 @@ pub fn PublishedViews(comptime View: type, comptime capacity: usize) type {
                 const next = for (&self.slots, 0..) |*slot, i| {
                     if (slot.* == null) break i;
                 } else return error.RetentionBudgetExceeded;
+                // A failed resize leaves the reservation owned by the producer.
+                if (self.pressure.compaction_blocked or bytes - r.bytes > self.remaining() or
+                    self.used > self.budget -| self.pressure.pinned_pages -| self.pressure.obsolete_files)
+                    return error.RetentionBudgetExceeded;
                 self.serial = try std.math.add(u64, self.serial, 1);
+                self.used += bytes - r.bytes;
+                self.peak = @max(self.peak, self.used);
                 self.pending -= 1;
                 r.bytes = 0;
                 self.target = @max(self.target, revision);
@@ -311,6 +339,9 @@ test "published view survives pending replay and reserves space before capture a
     var pool: Pool = .{ .io = std.testing.io, .budget = 3 };
     defer pool.drain();
     try pool.publish(0, 1, Fixture.make(1), 1);
+    pool.updatePressure(.{ .pinned_pages = 1, .obsolete_files = 1 });
+    try std.testing.expectError(error.RetentionBudgetExceeded, pool.reserve(0, 1));
+    pool.updatePressure(.{});
     var pending = try pool.reserve(0, 2);
     defer pending.cancel();
     try std.testing.expectError(error.RetentionBudgetExceeded, pool.reserve(0, 1));
