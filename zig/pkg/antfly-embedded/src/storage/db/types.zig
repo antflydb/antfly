@@ -5753,16 +5753,18 @@ pub const DBIndexStats = struct {
     /// from generic backfill because public coverage normalization may clear
     /// stale replay activity once external artifacts are complete.
     dense_vector_projection_pending: bool = false,
+    /// Owner status JSON omits null fields. An absent watermark means
+    /// unknown, distinct from a proven sequence of zero.
+    dense_posting_frontier: ?struct {
+        durable: u64,
+        applied: u64,
+        searchable: ?u64 = null,
+        consolidated: ?u64 = null,
+    } = null,
     /// Durable native-storage rollout state. Authority is published only after
     /// both the HBC generation and its shared exact-vector projection validate
     /// at one source boundary; mixed-shard aggregation reports the least
     /// advanced observed phase.
-    dense_posting_frontier: ?struct {
-        durable: u64,
-        applied: u64,
-        searchable: ?u64,
-        consolidated: ?u64,
-    } = null,
     dense_native_storage_phase: DenseNativeStoragePhase = .legacy,
     enrichment_failed: bool = false,
     repair_degraded: bool = false,
@@ -6888,4 +6890,26 @@ test "rerank orders parse, list present stages and place the graph metric blend"
     const text = try order.writeAlloc(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.meta.eql(RerankOrder.parse(text).?, order));
+}
+
+test "posting frontier survives owner JSON omission of unknown watermarks" {
+    const alloc = std.testing.allocator;
+    const Frontier = @typeInfo(@FieldType(DBIndexStats, "dense_posting_frontier")).optional.child;
+    for ([_]?u64{ null, 0, 7 }) |searchable| {
+        for ([_]?u64{ null, 0, 4 }) |consolidated| {
+            const observation: Frontier = .{
+                .durable = 9,
+                .applied = 7,
+                .searchable = searchable,
+                .consolidated = consolidated,
+            };
+            const wire = try std.json.Stringify.valueAlloc(alloc, observation, .{ .emit_null_optional_fields = false });
+            defer alloc.free(wire);
+            var decoded = try std.json.parseFromSlice(Frontier, alloc, wire, .{});
+            defer decoded.deinit();
+            try std.testing.expectEqualDeep(observation, decoded.value);
+        }
+    }
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Frontier, alloc, "{\"applied\":7}", .{}));
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Frontier, alloc, "{\"durable\":9}", .{}));
 }

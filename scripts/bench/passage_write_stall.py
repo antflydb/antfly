@@ -130,6 +130,19 @@ def source_checkpoint_profile(chains):
     }
 
 
+def runtime_wire_failures(lines):
+    """Count observed decode failures even if a later refresh succeeds."""
+    counts = {"refresh": 0, "catch_up": 0}
+    for line in lines:
+        if "err=error.MissingField" not in line:
+            continue
+        if "runtime status refresh failed " in line:
+            counts["refresh"] += 1
+        if "provisioned startup catch-up failed " in line:
+            counts["catch_up"] += 1
+    return counts
+
+
 def checkpoint_profile(lines):
     """Summarize one server lifetime. Overlap is evidence, not attribution."""
     events = {}
@@ -1736,8 +1749,12 @@ def run(args):
             for key in ("worst_write", "failed_write"):
                 if write := receipt.get(key):
                     write["trace"] = write_trace(root / "server.log", write["batch"])
+            wire_failed = False
             if (root / "server.log").is_file():
                 with (root / "server.log").open() as stream:
+                    receipt["runtime_wire_failures"] = runtime_wire_failures(stream)
+                    wire_failed = any(receipt["runtime_wire_failures"].values())
+                    stream.seek(0)
                     checkpoints = [
                         {
                             k: int(v) if v.isdecimal() else v
@@ -1767,6 +1784,11 @@ def run(args):
             otherwise_complete = receipt["complete"] or receipt.get(
                 "warm_verified", False
             )
+            if wire_failed:
+                receipt["complete"] = False
+                receipt.setdefault(
+                    "error", "runtime status or catch-up missing required field"
+                )
             if oracle_failure is not None:
                 receipt["complete"] = False
             if failures:
@@ -1777,6 +1799,8 @@ def run(args):
             (root / "summary.json").write_text(json.dumps(receipt, indent=2) + "\n")
             if oracle_failure is not None and sys.exc_info()[0] is None:
                 raise oracle_failure
+            if wire_failed and sys.exc_info()[0] is None:
+                raise RuntimeError(receipt["error"])
             if otherwise_complete and failures:
                 raise RuntimeError(f"latency budget failure: {failures}")
 

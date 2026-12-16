@@ -42,6 +42,7 @@ from passage_write_stall import (
     checkpoint_profile,
     stopped_storage,
     posting_lifetimes,
+    runtime_wire_failures,
     probe_restart,
     prepare,
     verify_replacement,
@@ -50,6 +51,18 @@ from passage_write_stall import (
 
 
 class LifecycleCostTest(unittest.TestCase):
+    def test_wire_failures_cannot_hide_behind_later_success(self):
+        counts = runtime_wire_failures(
+            [
+                "warning: runtime status refresh failed err=error.MissingField",
+                "warning: provisioned startup catch-up failed group=3 err=error.MissingField",
+                "warning: runtime status refresh failed err=error.WriterLocked",
+                "other err=error.MissingField",
+                "runtime status refresh succeeded",
+            ]
+        )
+        self.assertEqual(counts, {"refresh": 1, "catch_up": 1})
+
     def test_storage_accounts_once_for_each_retained_inode(self):
         with TemporaryDirectory() as tmp:
             db = Path(tmp)
