@@ -25,6 +25,7 @@ from vdb_scale import (
     arm_args,
     checkpoint_summary,
     dense_ready,
+    effort_summary,
     device_difference,
     progress_summary,
     serving_counts,
@@ -107,6 +108,37 @@ def source_progress(path, preload):
     return out
 
 
+def paired_effort(raw):
+    """Resample whole query pairs, keeping the same draws for both cutoffs."""
+    import numpy as np
+
+    out = {}
+    for low, high in (("0.50", "0.55"), ("0.50", "0.60"), ("0.55", "0.60")):
+        pairs = list(zip(raw[low], raw[high], strict=True))
+        if not pairs:
+            raise ValueError("empty effort pair")
+        delta = np.array(
+            [[b[1] - a[1], b[2] - a[2]] for a, b in pairs], dtype=np.float64
+        )
+        delta *= [10, 1]  # percentage points at 10 and 100
+        rng = np.random.default_rng(104729)
+        means = np.empty((10000, 2))
+        for start in range(0, len(means), 100):
+            draw = rng.integers(len(pairs), size=(100, len(pairs)))
+            means[start : start + 100] = delta[draw].mean(axis=1)
+        bounds = np.quantile(means, [0.025, 0.975], axis=0)
+        out[f"{high}_minus_{low}"] = {
+            cutoff: {
+                "delta_pp": float(delta[:, j].mean()),
+                "ci95_pp": bounds[:, j].tolist(),
+                "improved": int((delta[:, j] > 0).sum()),
+                "regressed": int((delta[:, j] < 0).sum()),
+            }
+            for j, cutoff in enumerate(("recall_at_10", "recall_at_100"))
+        }
+    return out
+
+
 def read(root, device):
     def load(name):
         return json.loads((root / name).read_text())
@@ -178,6 +210,14 @@ def read(root, device):
             )
         },
     }
+    if "effort_sweep" in r:
+        raw = load("effort.json")
+        check(set(raw) == {"0.50", "0.55", "0.60"}, "unexpected effort sweep")
+        metrics["effort_sweep"] = effort_summary(
+            {float(k): rows for k, rows in raw.items()}, 1000
+        )
+        check(metrics["effort_sweep"] == r["effort_sweep"], "effort mismatch")
+        metrics["paired_effort"] = paired_effort(raw)
     return r, metrics
 
 
@@ -197,6 +237,10 @@ def compare(receipts):
     for arm in ARMS:
         r, m = receipts[arm]
         check(r["arm"] == arm, "wrong comparison arm")
+        check(
+            ("effort_sweep" in m) == ("effort_sweep" in control),
+            "unmatched effort sweep",
+        )
         result[arm] = review(r, m, control)
     return {"matched": {k: base[k] for k in MATCH}, "arms": result}
 

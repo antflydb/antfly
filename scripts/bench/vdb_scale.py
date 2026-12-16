@@ -415,6 +415,70 @@ def available_loopback_port():
         return sock.getsockname()[1]
 
 
+EFFORTS = (0.50, 0.55, 0.60)
+
+
+def effort_sweep(questions, search, timer=clock, *, output=None):
+    """Rotate effort across three passes, with a full pass between repeats."""
+    if not questions:
+        raise ValueError("empty query plan")
+    samples = {e: [] for e in EFFORTS}
+    for turn in range(len(EFFORTS)):
+        for i, (vec, truth) in enumerate(questions):
+            effort = EFFORTS[(turn + i) % len(EFFORTS)]
+            start = timer()
+            ids = search("replacement", vec, effort=effort)
+            ms = (timer() - start) * 1000
+            if (
+                len(ids) != 100
+                or len(set(ids)) != 100
+                or len(set(truth[:100])) != 100
+                or ms <= 0
+            ):
+                raise ValueError("invalid effort probe")
+            samples[effort].append(
+                (
+                    ms,
+                    len(set(ids[:10]) & set(truth[:10])),
+                    len(set(ids) & set(truth[:100])),
+                )
+            )
+    if output is not None:
+        output.write_text(json.dumps({f"{e:.2f}": rows for e, rows in samples.items()}))
+    return effort_summary(samples, len(questions))
+
+
+def effort_summary(samples, count):
+    import math
+
+    if set(samples) != set(EFFORTS) or count <= 0:
+        raise ValueError("unexpected effort plan")
+    results = {}
+    for effort, rows in samples.items():
+        if len(rows) != count or any(
+            not math.isfinite(ms)
+            or ms <= 0
+            or type(h10) is not int
+            or type(h100) is not int
+            or not 0 <= h10 <= min(10, h100)
+            or h100 > 100
+            for ms, h10, h100 in rows
+        ):
+            raise ValueError("invalid effort measurements")
+        lat, hits10, hits100 = zip(*rows, strict=True)
+        deltas = [r[2] - base[2] for r, base in zip(rows, samples[0.5], strict=True)]
+        results[f"{effort:.2f}"] = {
+            "queries": len(rows),
+            "recall_at_10": sum(hits10) / (10 * len(rows)),
+            "recall_at_100": sum(hits100) / (100 * len(rows)),
+            "query_ms": summary(lat),
+            "query_per_s": len(rows) * 1000 / sum(lat),
+            "better_at_100": sum(d > 0 for d in deltas),
+            "worse_at_100": sum(d < 0 for d in deltas),
+        }
+    return results
+
+
 def run(a):
     import httpx
 
@@ -495,11 +559,16 @@ def run(a):
             t["replay_target_sequence"], s["dense_replay_target_sequence"]
         )
 
-    def search(table, vec, k=100):
-        res = call(
-            table + "/query",
-            {"embeddings": {"vec": vec}, "indexes": ["vec"], "limit": k, "fields": []},
-        )
+    def search(table, vec, k=100, *, effort=None):
+        body = {
+            "embeddings": {"vec": vec},
+            "indexes": ["vec"],
+            "limit": k,
+            "fields": [],
+        }
+        if effort is not None:
+            body["search_effort"] = effort
+        res = call(table + "/query", body)
         hits = res.get("responses", [res])[0]["hits"]["hits"]
         ids = [int(h["_id"].removeprefix("key:")) for h in hits]
         if len(set(ids)) != k or len(ids) != k:
@@ -931,6 +1000,14 @@ def run(a):
             receipt["recovered_witnesses"] += 1
         if any(search("serve", vec) != ids for (vec, _), ids in zip(q, expected)):
             raise ValueError("restart ranking")
+        if (a.rows == N or oracle) and not a.skip_effort_sweep:
+            # Only start after the original restart and ranking measurements.
+            save()
+            receipt["effort_sweep"] = effort_sweep(
+                q, search, output=root / "effort.json"
+            )
+            if not ready("replacement", a.rows):
+                raise ValueError("index became unavailable during effort sweep")
         stop()
         receipt["verified"] = (
             not receipt["errors"] and not receipt["skips"] and receipt["arrivals"] > 0
@@ -963,6 +1040,7 @@ if __name__ == "__main__":
     p.add_argument("--preload", type=int, default=65536)
     p.add_argument("--prefix-oracle", type=Path)
     p.add_argument("--batch", type=int, default=128)
+    p.add_argument("--skip-effort-sweep", action="store_true")
     a = p.parse_args()
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):
         p.error("invalid size")
