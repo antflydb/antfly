@@ -806,6 +806,7 @@ test "lake SQL object table native API binds storage and fails closed on policy 
         unavailable: bool = false,
         policy_reads: usize = 0,
         revoke_at_release: ?*usermgr.UserManager = null,
+        revoke_table: []const u8 = "docs",
         unavailable_at_release: bool = false,
         bindings: usize = 0,
         definition_reads: usize = 0,
@@ -876,7 +877,7 @@ test "lake SQL object table native API binds storage and fails closed on policy 
                     if (self.unavailable) return error.RowPolicyCatalogChanged;
                     if (self.policy_reads == 2) {
                         if (self.unavailable_at_release) return error.RowPolicyCatalogChanged;
-                        if (self.revoke_at_release) |manager| try manager.setRowFilter("reader", "docs", "{\"term\":{\"tenant\":\"a\"}}");
+                        if (self.revoke_at_release) |manager| try manager.setRowFilter("reader", self.revoke_table, "{\"term\":{\"tenant\":\"a\"}}");
                     }
                     break :blk alloc.dupe(u8, "null");
                 },
@@ -997,8 +998,11 @@ test "lake SQL object table native API binds storage and fails closed on policy 
     defer auth.manager.deinit();
     defer auth.policy_store.deinit();
     defer auth.store.deinit();
-    var permissions = [_]usermgr.Permission{try usermgr.Permission.initOwned(a, .table, "docs", .read)};
-    defer permissions[0].deinit(a);
+    var permissions = [_]usermgr.Permission{
+        try usermgr.Permission.initOwned(a, .table, "docs", .read),
+        try usermgr.Permission.initOwned(a, .table, "local_docs", .read),
+    };
+    defer for (&permissions) |*permission| permission.deinit(a);
     var user = try auth.manager.createUserWithMetadata("reader", "password", &permissions, "{}");
     defer user.deinit(a);
     const reader = server_mod.AuthenticatedIdentity{
@@ -1029,6 +1033,22 @@ test "lake SQL object table native API binds storage and fails closed on policy 
     var restored = (try server.tryObjectTableLookup("docs", "a", .stale, reader, .{})).?;
     defer restored.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), restored.status);
+
+    // The second line changes the grant of an already buffered native input.
+    source.policy_reads = 0;
+    source.revoke_at_release = &auth.manager;
+    source.revoke_table = "local_docs";
+    const mixed_body = "{\"table\":\"local_docs\",\"full_text_search\":{\"query\":\"body:alpha\"}}\n{\"table\":\"docs\",\"full_text_search\":{\"query\":\"body:alpha\"}}";
+    var revoked_batch = try server.handlePublicGlobalMultiQuery(mixed_body, reader);
+    defer revoked_batch.deinit(a);
+    try std.testing.expectEqual(3, source.policy_reads);
+    try std.testing.expectEqual(@as(u16, 403), revoked_batch.status);
+    try std.testing.expect(std.mem.indexOf(u8, revoked_batch.body, "responses") == null);
+    source.revoke_at_release = null;
+    try auth.manager.removeRowFilter("reader", "local_docs");
+    var restored_batch = try server.handlePublicGlobalMultiQuery(mixed_body, reader);
+    defer restored_batch.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), restored_batch.status);
 
     // Ordinary tables must not need an admin or authoritative snapshot.
     source.table[0].storage.engine = .local;

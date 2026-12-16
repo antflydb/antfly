@@ -429,6 +429,35 @@ class HybridProofPolicy(unittest.TestCase):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_buffered_queries_revalidate_before_batch_delivery(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("fn handlePublicTableMultiQueryWithCancellation(")
+        end = source.index("\n    }", start)
+        flow = "".join(t.value for t in tokens(source[start:end]))
+        record = flow.index("trybuffered.record(line_identity,table_name,line_join)")
+        finish = flow.index("buffered.revalidate(self,authenticated_identity,")
+        self.assertIn(".buffered_reads=&buffered", flow[:record])
+        self.assertIn("tryself.reachQueryResultLifecycle(", flow[record:finish])
+        self.assertIn("std.json.Stringify.value(", flow[record:finish])
+        self.assertEqual(flow.count("returncontextual_operations.json("), 1)
+        self.assertIn("returncontextual_operations.json(", flow[finish:])
+        checks = source[
+            source.index("const BufferedQueryReads = struct") : source.index(
+                "const DerivedRead = struct"
+            )
+        ]
+        self.assertIn("try read.revalidate();", checks)
+        self.assertIn(
+            "try self.foreign.revalidateWith(server.alloc, binding.authorizer());",
+            checks,
+        )
+        self.assertIn("try grant.revalidate(server.alloc);", checks)
+        self.assertIn("server.objectTablePolicyAllowed(id.*, request)", checks)
+        self.assertIn(
+            "if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);",
+            source,
+        )
+
     def test_object_reads_recheck_policy_and_live_grant_around_dispatch(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn tryObjectTableRequestWithOptions(")
@@ -471,6 +500,12 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         self.assertIn("if(root!=nullorsource_grant!=nullortracked!=null)", flow)
         self.assertIn(".root=root,", flow)
+        self.assertIn("batch.foreign.original=tracked;", flow)
+        self.assertIn(
+            "query_req.req.graph_table_read_authorizer=batch.foreign.authorizer();",
+            flow,
+        )
+        self.assertIn("batch.foreign.original=null;", flow)
         self.assertIn("constguarded_delivery=release.wrap(delivery);", flow)
         self.assertIn("lake_request,guarded_delivery,resolver.lake_scope", flow)
         self.assertIn("constnative_delivery=if(guarded_delivery)", flow)

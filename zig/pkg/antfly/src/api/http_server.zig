@@ -20074,6 +20074,7 @@ pub const ApiHttpServer = struct {
             .logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys()),
         };
         try read.checkGrants();
+        if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);
         // Current declarations already have admission, even if a shard has
         // yet to publish their first historical membership.
         for (tables) |source_table| {
@@ -20183,6 +20184,88 @@ pub const ApiHttpServer = struct {
                 try input.revalidate(a);
             }
             return json;
+        }
+    };
+
+    /// A buffered result may outlive every per-line binding. Keep only the
+    /// distinct policy scopes in the request arena, never a borrowed line
+    /// identity or a copy of the entire permission list per input.
+    const BufferedQueryReads = struct {
+        arena: std.mem.Allocator,
+        logical: std.StringHashMapUnmanaged(void) = .empty,
+        objects: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        producers: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+        foreign: @import("query_authorization.zig").ForeignReads,
+
+        fn init(arena: std.mem.Allocator) @This() {
+            return .{ .arena = arena, .foreign = .init(arena, null) };
+        }
+
+        fn recordArtifact(self: *@This(), read: ArtifactRead) !void {
+            for (read.physical, read.logical) |physical, logical| {
+                if (self.producers.get(physical)) |prior| {
+                    if (!std.mem.eql(u8, prior, logical)) return error.CatalogGenerationChanged;
+                    continue;
+                }
+                try self.producers.put(self.arena, try self.arena.dupe(u8, physical), try self.arena.dupe(u8, logical));
+            }
+        }
+
+        fn remember(self: *@This(), identity: AuthenticatedIdentity, table: []const u8) !void {
+            const name = identity.logicalTableName(table);
+            if (!self.logical.contains(name)) try self.logical.put(self.arena, try self.arena.dupe(u8, name), {});
+        }
+
+        fn record(self: *@This(), identity: ?AuthenticatedIdentity, table: []const u8, join: ?*const distributed_join.ParsedSupportedJoinRequest) !void {
+            const caller = identity orelse return;
+            if (caller.live_user_manager == null) return;
+            try self.remember(caller, table);
+            var next: ?*const distributed_join.SupportedJoinRequest = if (join) |parsed| &parsed.join else null;
+            while (next) |right| : (next = right.nested_join) try self.remember(caller, right.right_table);
+        }
+
+        fn revalidate(self: *@This(), server: *ApiHttpServer, identity: ?AuthenticatedIdentity, request: api_operation.RequestContext, revision: ?u64) !void {
+            try request.ensureActive();
+            var ids = self.objects.keyIterator();
+            while (ids.next()) |id| {
+                if (!try server.objectTablePolicyAllowed(id.*, request)) return error.Forbidden;
+            }
+            // Names were resolved once against their own line's binding.
+            // A logical name may itself look like another storage ID.
+            var original = identity;
+            if (original) |*caller| caller.catalog_aliases = &.{};
+            if (self.producers.count() != 0) {
+                const read = ArtifactRead{
+                    .server = server,
+                    .alloc = self.arena,
+                    .request = request,
+                    .caller = original orelse return error.Forbidden,
+                    .physical = self.producers.keys(),
+                    .logical = self.producers.values(),
+                };
+                try read.revalidate();
+            }
+            if (!self.foreign.empty()) {
+                if (server.source.vtable.system_catalog != null) {
+                    var fresh = CatalogQueryResolver{ .arena = self.arena, .revision = revision };
+                    var binding = CatalogGraphReadContext{
+                        .server = server,
+                        .identity = original,
+                        .context = request,
+                        .resolver = &fresh,
+                        .reads = server.table_reads,
+                    };
+                    try self.foreign.revalidateWith(server.alloc, binding.authorizer());
+                } else {
+                    const caller = if (identity) |*value| value else return error.Forbidden;
+                    try self.foreign.revalidateWith(server.alloc, .{ .ctx = caller, .authorize_table = authorizeGraphTargetTableRead });
+                }
+            }
+            var names = self.logical.keyIterator();
+            while (names.next()) |name| {
+                const grant = LiveRootRead.init(&original, name.*, request) orelse return error.Forbidden;
+                try grant.revalidate(server.alloc);
+            }
         }
     };
 
@@ -20356,7 +20439,15 @@ pub const ApiHttpServer = struct {
         var foreign = qa.ForeignReads.init(retained.allocator(), if (needs_graph_binding) query_req.req.graph_table_read_authorizer else null);
         defer foreign.deinit();
         const tracked = foreign.authorizer();
-        if (tracked) |auth| query_req.req.graph_table_read_authorizer = auth;
+        // The outer tracker retains the batch union. Delegate to the
+        // budgeted line tracker first and detach its borrowed callback on exit.
+        if (resolver.buffered_reads) |batch| {
+            batch.foreign.original = tracked;
+            if (tracked != null) query_req.req.graph_table_read_authorizer = batch.foreign.authorizer();
+        } else if (tracked) |auth| query_req.req.graph_table_read_authorizer = auth;
+        defer if (resolver.buffered_reads) |batch| {
+            batch.foreign.original = null;
+        };
         const root = LiveRootRead.init(&graph_binding.identity, table_name, graph_binding.context);
         var release = qa.Release(DerivedRead){
             .grant = if (root != null or source_grant != null or tracked != null) .{
@@ -28703,6 +28794,7 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        buffered_reads: ?*BufferedQueryReads = null,
         prefer_retained_snapshot: bool = false,
         scope_tables: ?[]const []const u8 = null,
         query_embedding_retry_not_before_ns: u64 = 0,
@@ -30098,6 +30190,9 @@ pub const ApiHttpServer = struct {
         if (reading) {
             try context.ensureActive();
             if (!try self.objectTablePolicyAllowed(bound.table_id, context)) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
+            if (options.resolver) |resolver| {
+                if (resolver.buffered_reads) |reads| try reads.objects.put(reads.arena, bound.table_id, {});
+            }
             if (root) |grant| try grant.revalidate(self.alloc);
         }
         var owned: contextual_operations.OwnedResponse = .{ .status = response.status, .content_type = if (std.mem.startsWith(u8, response.content_type, "application/json")) "application/json" else "text/plain", .body = try self.alloc.dupe(u8, response.body), .public_cors = true };
@@ -30733,7 +30828,8 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
-        var catalog_resolver = CatalogQueryResolver{ .arena = arena, .request_id = request_id };
+        var buffered = BufferedQueryReads.init(arena);
+        var catalog_resolver = CatalogQueryResolver{ .arena = arena, .request_id = request_id, .buffered_reads = &buffered };
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -30804,6 +30900,7 @@ pub const ApiHttpServer = struct {
                 ) catch |err| return try self.publicQueryOperationErrorResponseWithRetryHint(table_name, line, err, &catalog_resolver);
             };
             defer query_response.deinit(self.alloc);
+            try buffered.record(line_identity, table_name, line_join);
             try self.reachQueryResultLifecycle(
                 if (route_table_name == null) "public.global.multi_query" else "public.table.multi_query",
                 table_name,
@@ -30832,6 +30929,11 @@ pub const ApiHttpServer = struct {
 
         if (emitted == 0) return try contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
         try out.writer.writeAll("]}");
+        buffered.revalidate(self, authenticated_identity, .{
+            .cancellation = if (cancellation) |value| value.token() else .none,
+            .request_id = request_id,
+            .principal = if (authenticated_identity) |caller| .{ .kind = .user, .subject = caller.username } else null,
+        }, catalog_resolver.revision) catch |err| return self.publicQueryOperationErrorResponse(route_table_name orelse "", body, err);
         return contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
     }
 
@@ -55173,6 +55275,20 @@ test "global multi-query rechecks live permission before each table result" {
     try std.testing.expectEqual(@as(usize, 2), parsed.value.object.get("responses").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 3), reads.query_count);
     try std.testing.expectEqual(@as(usize, 3), observer.event_count);
+
+    // Revoke a completed line during the final line's lifecycle callback.
+    observer.revoked = false;
+    const reverse =
+        \\{"table":"tenant_b_docs","query":{"match_all":{}}}
+        \\{"table":"docs","query":{"match_all":{}}}
+    ;
+    var withheld = try server.handlePublicGlobalMultiQuery(reverse, recovered_identity);
+    defer withheld.deinit(alloc);
+    try std.testing.expect(observer.revoked);
+    try std.testing.expectEqual(5, reads.query_count);
+    try std.testing.expectEqual(5, observer.event_count);
+    try std.testing.expectEqual(@as(u16, 403), withheld.status);
+    try std.testing.expectEqualStrings("{\"error\":\"forbidden\"}", withheld.body);
 }
 
 test "shared application admission covers MCP query and write operations" {
@@ -59035,7 +59151,8 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     defer server.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var resolver: ApiHttpServer.CatalogQueryResolver = .{ .arena = arena.allocator() };
+    var buffered = ApiHttpServer.BufferedQueryReads.init(arena.allocator());
+    var resolver: ApiHttpServer.CatalogQueryResolver = .{ .arena = arena.allocator(), .buffered_reads = &buffered };
     var permissions = [_]usermgr.Permission{
         try usermgr.Permission.initOwned(arena.allocator(), .table, "entities", .read),
         try usermgr.Permission.initOwned(arena.allocator(), .table, "private", .read),
@@ -59056,11 +59173,14 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     var query = db_mod.types.SearchRequest{ .fields = fields, .include_all_fields = false };
     const read = (try server.requireContextIndexQueryRead(&resolver, binding.reads.?, "entities", &query, binding.identity.?)).?;
     try read.revalidate();
+    try std.testing.expect(buffered.producers.contains("private"));
+    try buffered.revalidate(&server, binding.identity, .{}, resolver.revision);
     // The query has already been admitted. Revoke access to the historical
     // producer before the result is returned to the consumer.
     const prior = permissions[1];
     permissions[1] = permissions[0];
     try std.testing.expectError(error.Forbidden, read.revalidate());
+    try std.testing.expectError(error.Forbidden, buffered.revalidate(&server, binding.identity, .{}, resolver.revision));
     permissions[1] = prior;
     try read.revalidate();
     var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(arena.allocator(), "private", "{\"term\":{\"tenant\":\"acme\"}}")};
@@ -73633,7 +73753,9 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     const qa = @import("query_authorization.zig");
     var foreign = qa.ForeignReads.init(a, context.authorizer());
     defer foreign.deinit();
-    var attempt = qa.ForeignReads.init(a, foreign.authorizer());
+    var buffered = ApiHttpServer.BufferedQueryReads.init(arena.allocator());
+    buffered.foreign.original = foreign.authorizer();
+    var attempt = qa.ForeignReads.init(a, buffered.foreign.authorizer());
     defer attempt.deinit();
     const release = qa.Release(ApiHttpServer.DerivedRead){
         .grant = .{ .alloc = a, .root = null, .source = null, .foreign = &foreign, .catalog = &context },
@@ -73668,7 +73790,10 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     try std.testing.expectError(error.Forbidden, release.finish(a, .{ .json = try a.dupe(u8, "{}") }));
     try std.testing.expectEqual(@as(usize, 4), fake.reverse_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.forward_reads);
+    buffered.foreign.original = null;
+    try std.testing.expectError(error.Forbidden, buffered.revalidate(&server, identity, .{}, resolver.revision));
     fake.revision += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, buffered.revalidate(&server, identity, .{}, resolver.revision));
     try std.testing.expectError(error.CatalogGenerationChanged, ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "table:another"));
 }
 

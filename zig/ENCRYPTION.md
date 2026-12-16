@@ -76,7 +76,15 @@ inventory.
   with no caller identity. A serving native policy blocks object reads.
   Before returning owned JSON,
   the public distributed join and foreign query paths recheck the root and
-  each nested right table. A failed stream cannot resume after a regrant.
+  each nested right table. NDJSON batches retain the distinct logical root
+  and join scopes across lines and recheck them before returning the batch.
+  They also recheck each object table's policy publication once at that point.
+  The batch retains graph targets, projection audiences and recorded
+  producer bindings across lines. Final delivery resolves them again with
+  fresh catalog lookups. A denied input discards the whole response.
+  Memory for the grant set grows with distinct scopes and projections.
+  Each line still accounts for its graph grants against its own work budget.
+  A failed stream cannot resume after a regrant.
   Revocation cannot retract bytes already delivered or interrupt an in-flight
   sink call. Rechecking between writes adds policy lookups and can repeat
   catalog reads for artifact and graph sources.
