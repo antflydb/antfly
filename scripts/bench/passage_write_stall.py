@@ -57,6 +57,7 @@ def summary(values):
 
 # Each metric has its own budget so a fast warm path cannot mask a slow restart.
 LATENCY_METRICS = (
+    "warm_p95",
     "write_max",
     "write_p95",
     "dense_p95",
@@ -68,6 +69,7 @@ LATENCY_METRICS = (
 def check_budgets(receipt, budgets):
     probes = receipt.get("restart_probes", {})
     measured = {
+        "warm_p95": receipt.get("warm_by_width", {}).get("1", {}).get("p95_ms"),
         "write_max": receipt["write_ms"].get("max"),
         "write_p95": receipt["write_ms"].get("p95"),
         "dense_p95": receipt["read_ms"].get("p95"),
@@ -193,6 +195,7 @@ def checkpoint_profile(lines):
         # combine the lock from one event with the timestamp of another.
         if line.count("antfly_") > 1 and (
             "antfly_stall_checkpoint " in line
+            or "antfly_stall_status " in line
             or "antfly_stall_reader " in line
             or ("antfly_stall_apply " in line and "operation=batch " in line)
         ):
@@ -200,7 +203,20 @@ def checkpoint_profile(lines):
             continue
         fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
         try:
-            if "antfly_stall_checkpoint " in line:
+            if "antfly_stall_status " in line:
+                deferred = fields["defer_run_flush"]
+                if deferred not in ("true", "false"):
+                    raise ValueError
+                phase = "status_deferred" if deferred == "true" else "status_regular"
+                values = {
+                    k: int(fields[k])
+                    for k in ("collect_ns", "open_ns", "put_ns", "commit_ns")
+                }
+                if min(values.values()) < 0:
+                    raise ValueError
+                for name, value in values.items():
+                    stages.setdefault(f"{phase}_{name}", []).append(value / 1e6)
+            elif "antfly_stall_checkpoint " in line:
                 if "checkpoint" in fields or "phase" in fields:
                     if (
                         not fields["checkpoint"].isdecimal()
@@ -617,7 +633,7 @@ class Server:
     def ready(self, name, rows):
         def check():
             s = self.request(f"/{name}/indexes/{name}").get("status", {})
-            return (
+            dense_ready = (
                 s.get("total_indexed") == rows
                 and s.get("query_visible_doc_count") == rows
                 and s.get("publication", {}).get("complete")
@@ -628,7 +644,20 @@ class Server:
                 and not s.get("repair")
             )
 
+            if not dense_ready or not rows or not self.args.filtered:
+                return dense_ready
+            text = self.request(f"/{name}/indexes/full_text_index_v0")["status"]
+            return filter_covers(text, s["dense_replay_target_sequence"], rows)
+
         self.wait(check, f"{name} searchable at {rows} rows")
+
+
+def filter_covers(text, target, rows):
+    # The insert-only fixture uses a single shard and one shared table WAL.
+    return (
+        text["replay_applied_sequence"] >= max(target, text["replay_target_sequence"])
+        and text["total_indexed"] == rows
+    )
 
 
 def check_serving_response(result, body):
@@ -780,6 +809,27 @@ def verify_replacement(server, seed, last, baseline, rows, receipt):
                     )
                 )
                 if applied >= target > baseline and status["total_indexed"] == rows:
+                    receipt.setdefault(
+                        "dense_caught_up_s", receipt["samples"][-1]["seconds"]
+                    )
+                    if "cohort" in last:
+                        # This single-shard, insert-only fixture indexes every
+                        # row in both indexes on the same table WAL. Dense
+                        # replay alone says nothing about the cohort bitmap.
+                        text = server.request(
+                            "/build_vec/indexes/full_text_index_v0", timeout=remaining()
+                        )["status"]
+                        filter_sample = dict(
+                            applied=text["replay_applied_sequence"],
+                            target=text["replay_target_sequence"],
+                            rows=text["total_indexed"],
+                            seconds=time.monotonic() - start,
+                        )
+                        receipt["samples"][-1]["filter"] = filter_sample
+                        if not filter_covers(text, target, rows):
+                            time.sleep(min(0.05, remaining()))
+                            continue
+                        receipt["filter_ready_s"] = filter_sample["seconds"]
                     # Exercise broad routing first so the targeted lookup
                     # cannot warm the last payload or hide a routing miss.
                     lookup(last, False)
@@ -1048,6 +1098,51 @@ def copy_preload(source, dest, contract):
     return observed
 
 
+def measure_warm(server, queries, expected, rounds, receipt):
+    """Use a separate diagnostic so warming cannot change the write schedule."""
+    from passage_throughput import distribution, wave
+
+    if len(queries) < 8 or len(queries) != len(expected) or rounds < 1:
+        raise ValueError(
+            "warm comparison requires a complete preload and at least eight queries"
+        )
+
+    def search(i):
+        observed = serving_query(server, queries[i])
+        reference = expected[i]
+        if (
+            observed["ordered"] != reference["ordered"]
+            or len(observed["members"]) != json.loads(queries[i])["limit"]
+        ):
+            raise ValueError("incomplete or divergent warm ranking")
+        return observed["ordered"]
+
+    def counters():
+        return server_io(server) or {}
+
+    # The first pass can include owner activation, checksum validation and
+    # page faults. Keep it visible and independent of all measured passes.
+    receipt["first_pass"] = wave(search, len(queries), 1, counters)
+    receipt["warm"] = []
+    samples = {1: [], 8: []}
+    for i in range(rounds):
+        for width in (1, 8) if i % 2 == 0 else (8, 1):
+            measurement = wave(
+                search, len(queries), width, counters, samples=samples[width]
+            )
+            if measurement["ordered"] != receipt["first_pass"]["ordered"]:
+                raise ValueError("warm order changed")
+            receipt["warm"].append(measurement)
+    receipt["warm_by_width"] = {}
+    for width, times in samples.items():
+        elapsed = sum(m["seconds"] for m in receipt["warm"] if m["width"] == width)
+        receipt["warm_by_width"][str(width)] = dict(
+            count=len(times),
+            qps=len(times) / elapsed,
+            **{k + "_ms": 1000 * v for k, v in distribution(times).items()},
+        )
+
+
 def verify_rows(server, build, serve, args, receipt):
     with (args.output / "restart-progress.jsonl").open("w", buffering=1) as progress:
         for name, paths, count in (
@@ -1165,6 +1260,7 @@ def run(args):
             "CONSERVATIVE_EXACT",
             "DEFER_AGE_REPACK",
             "BATCH_ROW_REPACK",
+            "DEFER_STATUS_RUN_FLUSH",
             "DENSE_APPLY_BUDGET",
             "DEFER_SOURCE_CAPTURE",
         )
@@ -1233,6 +1329,11 @@ def run(args):
             if not isinstance(expected, list) or len(expected) != len(queries):
                 raise ValueError("missing preload rankings")
             receipt["rankings_sha256"] = hashlib.sha256(encoded(expected)).hexdigest()
+        if rounds := getattr(args, "warm_only", None):
+            measure_warm(server, queries, expected, rounds, receipt)
+            server.stop()
+            receipt["warm_verified"] = True
+            return
         serving_query(server, queries[0])
         stop = threading.Event()
         control_start = time.monotonic()
@@ -1407,6 +1508,8 @@ def run(args):
                     }
                     server.stop()
                     return
+                # Preserve measured ingestion even if a subsequent probe fails.
+                receipt["ingest_rows_per_s"] = args.rows / (last_ack - start)
                 if getattr(args, "verify_replacement", False):
                     seed = next(
                         iter(json.loads(build[0].read_bytes())["inserts"].values())
@@ -1443,7 +1546,6 @@ def run(args):
         receipt.update(
             write_ms=summary(latencies),
             acknowledged_batches=len(latencies),
-            ingest_rows_per_s=args.rows / (last_ack - start),
             catchup_after_last_ack_s=ready - last_ack,
             first_write_to_searchable_s=ready - start,
         )
@@ -1571,7 +1673,9 @@ def run(args):
             receipt["latency_budgets_ms"] = budgets
             failures = check_budgets(receipt, budgets)
             receipt["latency_budget_failures"] = failures
-            otherwise_complete = receipt["complete"]
+            otherwise_complete = receipt["complete"] or receipt.get(
+                "warm_verified", False
+            )
             if oracle_failure is not None:
                 receipt["complete"] = False
             if failures:
@@ -1638,11 +1742,29 @@ if __name__ == "__main__":
     parser.add_argument("--read-start-after-batches", type=int, default=0)
     for metric in LATENCY_METRICS:
         parser.add_argument("--" + metric.replace("_", "-") + "-ms", type=float)
+    parser.add_argument(
+        "--warm-only",
+        type=int,
+        metavar="ROUNDS",
+        help="Measure repeated single and eight-caller waves from a verified preload without ingesting",
+    )
     args = parser.parse_args()
+    if args.warm_only is not None and (
+        args.warm_only < 1
+        or not args.from_preload
+        or args.stop_after_ack
+        or args.verify_replacement
+        or args.recall_oracle
+    ):
+        parser.error(
+            "warm-only needs a positive round count and --from-preload without lifecycle or recall options"
+        )
     for metric in LATENCY_METRICS:
         limit = getattr(args, metric + "_ms")
         if limit is not None and not (math.isfinite(limit) and limit > 0):
             parser.error("latency budgets must be finite positive milliseconds")
+    if args.warm_p95_ms is not None and not args.warm_only:
+        parser.error("warm-p95-ms requires warm-only")
     if args.crash_after_ack and (args.verify_replacement or args.stop_after_ack):
         parser.error("crash recovery requires a separate trial")
     if args.stop_after_ack and (args.verify_replacement or args.prepare_only):

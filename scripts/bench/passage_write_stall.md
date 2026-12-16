@@ -7777,3 +7777,41 @@ This mode kills only the synthetic child immediately after the last write acknow
 Compare identical row-delta arms with and without `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1`. This setting lets a soft chunk-count threshold wait for 64 MiB of WAL during ingestion. At the delta chain limit the normal full-build WAL trigger takes precedence. The initial threshold comes from the existing idle checkpoint policy. Excessive run counts, tombstones, oversized manifests and more than 64 chunks bypass this delay. Idle work, required WAL checkpoints and hard format limits remain in force.
 
 Compare `checkpoint_profile.posting` started builds by trigger, published bytes, full rewrites, cancellations and incomplete events. Published bytes count final posting segments across both indexes in the first server lifetime. They exclude discarded builds and differ from process or device bytes written. Compare `checkpoint_profile.replacement_replay` batch and document counts to detect changes in replay grouping. Report the acknowledgement and catch-up windows separately.
+
+### Filtered catch-up and warm throughput
+
+This synthetic test inserts one document per vector on one shard. Every row participates in the cohort filter. The text and vector workers consume the same table WAL independently. For a filtered replacement, inspect `dense_caught_up_s` and `filter_ready_s` relative to the start of the replacement probe. The first is the first observed dense catch-up. The second includes checking that text has applied at least the dense target and its own target and has indexed every row. The 500 ms dense polling interval and 50 ms filter retry interval limit timing precision. After both checks the **first** filtered broad probe must return the last acknowledged vector at rank one. Later diagnostic successes cannot erase a miss. These checks apply to this insert-only fixture. They do not establish a general cross-shard consistency protocol.
+
+Measure warm throughput in a separate process. Keep both Python scripts in the same directory. For example, run from the repository root with a new work directory.
+
+```sh
+set -- python3 scripts/bench/passage_write_stall.py --binary "$ANTFLY" \
+  --filtered --preload 65536 --rows 128 --dims 768 --batch 128 \
+  --profile-reads --timeout 300
+"$@" --prepare-only --output "$WORK/basewarm"
+"$@" --from-preload "$WORK/basewarm" --output "$WORK/warm" \
+  --warm-only 5 --warm-p95-ms 50
+```
+
+The first pass runs once with one caller. It may include startup costs and OS cache hits. Subsequent passes alternate which concurrency runs first. Each response must match the full ordered preload ranking and cohort. `warm_by_width` pools individual request latencies by concurrency, excluding the first pass. Throughput divides calls by total measured wave time at that width. The optional budget checks the pooled single-caller p95. Inspect `warm_verified`, the process exit code and `latency_budget_failures`. The lifecycle flag `complete` stays false because this mode never submits the extra rows. Server process byte counters cannot establish device IOPS.
+
+For an ingestion comparison, create a separate preload with `--rows 131072` in place of 128. Run each arm from that same preload in a fresh directory with `--verify-replacement --recall-oracle` in place of the warm options. Set `ANTFLY_BENCH_METRICS=1` throughout for checkpoint counters. Start with all experimental switches unset. For the combined arm export the following only in the trial process.
+
+```sh
+export ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1
+export ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256
+export ANTFLY_EXPERIMENT_SCAN_ROTATION=1
+export ANTFLY_EXPERIMENT_SMALL_POSTING_WRITEBACK=1
+export ANTFLY_EXPERIMENT_STORAGE_IO=1
+export ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD=1
+export ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE=1
+export ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1
+```
+
+Add `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1` to that arm to isolate soft checkpoint batching. Reverse arm order on a second run. Keep all performance switches experimental until the constrained-device and recovery gates pass.
+
+### Status persistence
+
+The v0.3.x implementation records `status_regular_*` and `status_deferred_*` timings in `checkpoint_profile.checkpoint_ms` for successful status batches. Compare collection, opening the batch, putting records and committing separately. These samples include status writes outside coalesced checkpoints. Main has its own managed progress transaction.
+
+On v0.3.x, `ANTFLY_EXPERIMENT_DEFER_STATUS_RUN_FLUSH=1` allows a successfully installed opportunistic text checkpoint to defer mutable-table conversion during its status commit. The normal WAL durability policy stays in effect. Forced publication, lifecycle completion and close keep their normal flush behavior. Check the following foreground batch and final drain for displaced work before considering a default change.
