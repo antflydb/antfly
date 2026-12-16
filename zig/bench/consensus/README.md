@@ -870,10 +870,11 @@ through point reads, scans, and queries.
 
 In the table-store case, the healthy writer acknowledges the mutation
 with quorum while the affected voter's table WAL fails to append it.
-A strong read through the affected voter fails until space returns. Its
-consensus WAL remains usable, and the same process must retry the committed
-entry and make it visible. The fixture checks that it can commit a new
-identified write and that both requests replay after a cold restart
+A direct strong read from the affected voter fails until space returns.
+The public gateway can route to the healthy voter and return the committed row.
+The affected voter's consensus WAL remains usable, and the same process must
+retry the committed entry and make it visible. The fixture checks that it can
+commit a new identified write and that both requests replay after a cold restart
 without applying either increment twice. Before apply treated
 `NoSpaceLeft` as retryable, the voter could not complete a strong read
 after the test restored capacity.

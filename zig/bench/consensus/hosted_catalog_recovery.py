@@ -5326,6 +5326,7 @@ def assert_initial_placement(
         home = cluster.root / f"data-{full}"
         batch_path = "/db/v1/tables/placed/batch"
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+        local_read_path = f"/internal/v1/groups/{group}/tables/placed/documents/first?consistency=read_index"
         group_dir = home / "data" / "replicas" / f"group-{group}"
         pressure_volume = {
             "wal": group_dir / f"node-{full}" / "wal",
@@ -5367,6 +5368,16 @@ def assert_initial_placement(
         endpoint = stores[writer]["api_url"]
         full_endpoint = stores[full]["api_url"]
 
+        def read_document(gateway, path, timeout):
+            if path == local_read_path:
+                service_headers = {
+                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
+                }
+                return json_request(
+                    gateway + path, "GET", headers=service_headers, timeout=timeout
+                )
+            return json_request(gateway + path, "GET", timeout=timeout)
+
         def expect_unavailable_write(status, body):
             assert status in (409, 503, 504), (status, body)
             if status == 409:
@@ -5377,15 +5388,27 @@ def assert_initial_placement(
         )
         write_status = status
         read_statuses = []
+        routed_read_status = None
         failed_direct_write = None
         if projection_only:
             assert status == 201 and json.loads(body)["status"] == "committed", (
                 status,
                 body,
             )
-            status, body = json_request(full_endpoint + read_path, "GET", timeout=12)
+            # The public gateway can still route to the healthy projection.
+            # A direct group read must wait for the full voter's own apply.
+            status, body = read_document(full_endpoint, local_read_path, 12)
             assert status in (503, 504), (status, body[:500])
             read_statuses.append(status)
+            routed_read_status, body = read_document(full_endpoint, read_path, 12)
+            if routed_read_status == 200:
+                document = json.loads(body)
+                assert document["count"] == 2 and document["payload"] == payload
+            else:
+                assert routed_read_status in (503, 504), (
+                    routed_read_status,
+                    body[:500],
+                )
         else:
             expect_unavailable_write(status, body)
             for gateway in (endpoint, full_endpoint):
@@ -5471,14 +5494,17 @@ def assert_initial_placement(
         # The only surviving quorum includes the formerly full voter. Both
         # public gateways must recover the exact row before any cold restart.
         deadline = time.monotonic() + 60
-        for gateway in (full_endpoint, healthy[stopped]["api_url"]):
+        for gateway, lookup_path in (
+            (full_endpoint, local_read_path if projection_only else read_path),
+            (healthy[stopped]["api_url"], read_path),
+        ):
             while True:
                 remaining = deadline - time.monotonic()
                 assert remaining > 0, (gateway, status, body)
                 assert full_process.poll() is None and processes[full] is full_process
                 try:
-                    status, body = json_request(
-                        gateway + read_path, "GET", timeout=min(12, remaining)
+                    status, body = read_document(
+                        gateway, lookup_path, min(12, remaining)
                     )
                 except TimeoutError:
                     continue
@@ -5571,6 +5597,7 @@ def assert_initial_placement(
                     if projection_only
                     else write_status,
                     "unavailable_read_statuses": read_statuses,
+                    "routed_read_status_during_projection_pressure": routed_read_status,
                     "unavailable_full_voter_write_status": failed_direct_write,
                     "live_recovered_voters": [full, stopped],
                     "space_restored_to_write_ms": live_recovery_ms,
