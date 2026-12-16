@@ -40,6 +40,7 @@ const transition_commit = @import("transition_commit.zig");
 const changefeed_metadata = @import("../api/changefeed_metadata.zig");
 const changefeed_control = @import("changefeed_control.zig");
 const changefeed_pressure = @import("../api/changefeed_pressure.zig");
+const pg_publication = @import("pg_publication.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 const notification_maintenance = @import("../api/sql/notifications/maintenance.zig");
 const abandoned_temporary = @import("../api/sql/recovery/abandoned_temporary.zig");
@@ -1167,6 +1168,16 @@ fn AdapterFor(comptime Group: type) type {
             return @import("restore_coordinator_control.zig").apply(session, a, input.command_json, request, input.progress_only);
         }
 
+        fn readPgPublication(raw: *anyopaque, a: std.mem.Allocator, database: changefeed_control.Digest, name: []const u8, request: operation.RequestContext) !?std.json.Parsed(pg_publication.Record) {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return pg_publication.readOnService(&session, a, database, name, request);
+        }
+
+        fn mutatePgPublication(raw: *anyopaque, a: std.mem.Allocator, write: pg_publication.Write, request: operation.RequestContext) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return retryUnapplied(&session, request, pg_publication.mutateOnService, .{ a, write, request });
+        }
+
         fn readChangefeed(raw: *anyopaque, a: std.mem.Allocator, id: changefeed_control.Id, request: operation.RequestContext) ![]u8 {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return changefeed_metadata.Port.fromService(&session).read(a, id, request);
@@ -2171,6 +2182,11 @@ pub fn probeChangefeedPressure(
 pub fn syncExtensionPackageStore(group: anytype, io: std.Io, root_path: []const u8) !usize {
     const Publisher = AdapterFor(@TypeOf(group.*)).ExtensionPublisher;
     return service.syncExtensionPackageStoreWith(Publisher{ .group = group }, group.peer.alloc, io, root_path);
+}
+
+pub fn pgPublicationPort(group: anytype) pg_publication.Port {
+    const Adapter = AdapterFor(@TypeOf(group.*));
+    return .{ .ptr = group, .read = Adapter.readPgPublication, .mutate = Adapter.mutatePgPublication };
 }
 
 pub fn changefeedScan(group: anytype) changefeed_metadata.ScanPort {

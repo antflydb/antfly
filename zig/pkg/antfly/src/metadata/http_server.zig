@@ -2177,8 +2177,7 @@ pub const MetadataHttpServer = struct {
         try self.registerAuthoritativeRoutingReads(server);
         try self.registerCatalogCompatibilityReads(server);
         try server.postWithBodyLimit(@import("../api/source_scope_metadata.zig").path, @import("../api/source_scope_metadata.zig").wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
-        const pg_publication = @import("pg_publication.zig");
-        try server.postWithBodyLimit(pg_publication.path, pg_publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
+        try self.registerPgPublicationState(server);
         try self.registerChangefeedState(server);
         try server.post(routes.Routes.internal_routing_change, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_routing_authority, httpx.Handler.bind(self, metadataRoutingChange));
@@ -2963,6 +2962,11 @@ pub const MetadataHttpServer = struct {
         try ctx.setHeader("content-type", "application/json");
         _ = ctx.response.body(encoded);
         return ctx.response.build();
+    }
+
+    pub fn registerPgPublicationState(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const publication = @import("pg_publication.zig");
+        try server.postWithBodyLimit(publication.path, publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
     }
 
     fn metadataPgPublication(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {

@@ -2735,6 +2735,16 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     const head = try client.fetchHeadWithBudget(leader_uri, null);
     try std.testing.expectEqual(group, head.metadata_group_id);
     try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), head.metadata_incarnation);
+    {
+        var publication = try client.accessPgPublication(follower_uri, .{
+            .group = group,
+            .incarnation = profile.incarnation,
+            .database = @splat(19),
+            .name = "absent",
+        }, .{});
+        defer publication.deinit();
+        try std.testing.expect(publication.value.record == null);
+    }
     var absent = try client.fetchLinearizableTableRoutingSnapshot(leader_uri, "signed", null);
     defer absent.deinit();
     try std.testing.expectEqual(0, absent.value.tables.len);
