@@ -61,6 +61,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [ ] Verify hosted and provisioned responses and cross-shard domain consistency. Exercise Lake with actual hybrid components under replacement.
 - [x] Bound numeric reduction body batches on primary, vector and composed statement paths. Verify page output, metrics-only requests, cancellation and missing values.
 - [x] Qualify resident numeric reduction without collecting every stored body. Verify projected highlights, offset, count-only and full-domain totals.
+- [x] Charge unit rows and numeric scratch to the aggregation working set. Exercise rejection and retry on the same captured readers.
 - [ ] Bound and measure aggregation memory under ingestion. Avoid materializing the entire match set where streaming reductions suffice.
 
 ### Scoped background regression
@@ -1212,3 +1213,16 @@ returning only text and checks two distinct units behind one visible
 row, one for overlapping owners and two for disjoint payload owners.
 A one-candidate budget rejects both input rows before exposing metrics.
 Background terms and joins require their own compatible domains.
+
+Numeric unit metrics fold one verified body at a time. The coordinator
+uses the first pinned owner's resource manager when the request lacks
+an enclosing budget. Other reducers keep their bounded input rows until
+bucket construction. The working set covers the hydrated inputs and
+numeric scratch. The result allocator owns response objects and bucket
+construction. This test does not measure total process memory.
+
+The pressure regression reserves the entire aggregation slice, checks
+that rejection returns neither metrics nor shard metadata, then frees
+the reservation and repeats the request without recapturing readers.
+The scoped sum of the two unit end offsets is 600. Each local statement
+sees 300. The remaining aggregation charge after success is zero.

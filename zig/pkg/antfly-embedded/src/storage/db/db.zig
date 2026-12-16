@@ -50758,17 +50758,16 @@ pub const DB = struct {
             return foldNumeric(db, pinned, req, requests, candidates, result, null);
         }
 
-        fn foldNumeric(db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult, page: ?*RankedStatement.NumericPage) !void {
+        fn aggregationBudget(db: *DB, a: Allocator) ?resource_manager_mod.BudgetedAllocator {
             const Budget = resource_manager_mod.BudgetedAllocator;
-            // Reuse a caller's admission, including through an arena. A
-            // nested budget would charge the same scratch pages twice.
-            var budget: ?Budget = if (Budget.fromAllocator(result.alloc) == null)
-                if (db.core.index_manager.resource_manager) |manager|
-                    Budget.init(manager, .search_aggregation_working_set, result.alloc, 1)
-                else
-                    null
-            else
-                null;
+            // An enclosing admission also owns scratch allocated through an arena.
+            if (Budget.fromAllocator(a) != null) return null;
+            const manager = db.core.index_manager.resource_manager orelse return null;
+            return Budget.init(manager, .search_aggregation_working_set, a, 1);
+        }
+
+        fn foldNumeric(db: *DB, pinned: PinnedSearchRead, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, candidates: anytype, result: *types.SearchResult, page: ?*RankedStatement.NumericPage) !void {
+            var budget = aggregationBudget(db, result.alloc);
             defer if (budget) |*owner| owner.deinit();
             const working = if (budget) |*owner| owner.allocator() else result.alloc;
             reduceNumericBatches(working, db, pinned, req, requests, candidates, result, page) catch |err| {
@@ -51352,24 +51351,51 @@ pub const DB = struct {
         pub fn reduceUnitRows(a: Allocator, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *const types.SearchResult, owners: anytype) ![]aggregations_mod.SearchAggregationResult {
             if (result.total_hits_relation != .exact or result.hits.len != result.total_hits or
                 result.hits.len > types.max_canonical_hierarchy_total_matches) return error.QueryCandidateBudgetExceeded;
+            if (owners.len == 0) return error.CatalogGenerationChanged;
+            var budget = TextStatement.aggregationBudget(owners[0].value.reader.db, a);
+            defer if (budget) |*owner| owner.deinit();
+            const working = if (budget) |*owner| owner.allocator() else a;
+            return collectUnitRows(working, a, req, requests, result, owners) catch |err| {
+                if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return error.ResourceBudgetExceeded;
+                return err;
+            };
+        }
+
+        fn collectUnitRows(a: Allocator, output: Allocator, req: types.SearchRequest, requests: []const aggregations_mod.SearchAggregationRequest, result: *const types.SearchResult, owners: anytype) ![]aggregations_mod.SearchAggregationResult {
             var full = req;
             full.hierarchy_grouped_matches = false;
             full.include_stored = true;
             full.include_all_fields = true;
             full.fields = &.{};
-            const rows = try a.alloc(types.SearchHit, result.hits.len);
+            const Metric = aggregations_mod.NumericMetric;
+            const numeric = Metric.supports(requests);
+            const metrics = try a.alloc(Metric, if (numeric) requests.len else 0);
+            defer a.free(metrics);
+            @memset(metrics, .{});
+            // Numeric reductions only keep one unit body at a time. Other
+            // reducers own their full domain until the final bucket pass.
+            const rows = try a.alloc(types.SearchHit, if (numeric) 1 else result.hits.len);
             defer a.free(rows);
             var used: usize = 0;
             defer for (rows[0..used]) |*row| row.deinit(a);
-            for (rows, result.hits) |*row, hit| {
+            for (result.hits) |hit| {
                 try db_query_search.checkSearchRequestDeadline(req);
+                const row = &rows[used];
                 row.* = try hit.clone(a);
                 used += 1;
                 for (owners) |*owner| {
                     if (try owner.value.hydrateShardUnit(a, row, full)) break;
                 } else return error.IndexRebuilding;
+                if (numeric) {
+                    const stored = row.stored_data orelse return error.IndexRebuilding;
+                    for (requests, metrics) |request, *metric| try metric.add(a, request.field, stored);
+                    row.deinit(a);
+                    used = 0;
+                }
             }
-            return aggregations_mod.reduceStatementRows(a, requests, .{ .alloc = a, .hits = rows, .total_hits = result.total_hits }, .{
+            try db_query_search.checkSearchRequestDeadline(req);
+            if (numeric) return Metric.results(output, requests, metrics);
+            return aggregations_mod.reduceStatementRows(output, requests, .{ .alloc = a, .hits = rows, .total_hits = result.total_hits }, .{
                 .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
             });
         }
