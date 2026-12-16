@@ -1546,6 +1546,16 @@ pub fn searchComposed(
     return base;
 }
 
+/// Transfer page ownership after consumers finish reducing the window.
+pub fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize) !void {
+    const kept = try result.alloc.dupe(types.SearchHit, result.hits[start..end]);
+    for ([_][]types.SearchHit{ result.hits[0..start], result.hits[end..] }) |discarded| {
+        for (discarded) |*hit| hit.deinit(result.alloc);
+    }
+    result.alloc.free(result.hits);
+    result.hits = kept;
+}
+
 fn validateComposedExactSortComponent(req: types.SearchRequest, result: types.SearchResult) !void {
     const field_count = effectiveSortFieldCountForRequest(req);
     const plan = SortExecutionPlan{ .kind = .native_doc_values_top_n };
