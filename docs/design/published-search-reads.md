@@ -40,7 +40,7 @@ Keep this list aligned on main and v0.3.x. Check a row only when its stated scop
 - [x] Verify scoped significant terms on named text lists with an explicit complete primary reader on each shard.
 - [x] Check the aggregate candidate limit across resident owners and cleanup after the second owner rejects admission.
 - [ ] Verify candidate limits and partial cleanup for remote owners and nonresident readers.
-- [ ] Check independent index sets during a concurrent replay stall.
+- [x] Check independent index sets during a concurrent replay stall.
 - [x] Highlight each named text list from its retained analyzer and hydrate excerpts after deletion on Lite and LSM.
 - [x] Verify implicit and explicit primary aggregation in the Lite C API, including freshness during paused replay. Verify text, count-only, vector and hybrid responses via the bound API.
 - [x] Pin term statistics and identity visibility through deletion. Main `2d356d758f` and v0.3.x `6207f25673` passed 33 storage tests each and 30 additional rounds per engine and branch. The stripped reader suites also passed 74 and 71 cases respectively, including 200 extra statistics cases combined.
@@ -1019,3 +1019,51 @@ and permit fresh admission. Each shard returns one authorized hit.
 A coordinator limit of one rejects the combined result before metrics
 or observations escape. A limit of two returns both rows, background
 population two and restricted population one despite subsequent writes.
+
+### Independent publication during replay lag
+
+Previously, the owner attempted to publish one set for every text and
+dense index requested at the same target. An unrelated stalled worker
+could prevent a second pair from retaining its searchable revision even
+after both readers had answered successfully. Both branches reproduced
+this in all four multi-text cases. The first fix passed 45 storage cases
+per branch, including the second pair reading 15 at revision 2 while
+its own replay was paused at target 3 and then 28 after convergence.
+
+Admissions now register dependencies under the existing publication
+mutex. At one target, requests sharing a text or vector participant
+join the same set. Disjoint sets publish independently. A mixed request
+uses a complete primary from its own set. The owner collects references
+outside the mutex and rechecks the member list before the exchange.
+Each participant still owns only one common fallback. Overlapping
+requests can therefore delay one another. A successful new admission
+does not reserve a separate snapshot pool.
+
+For a single text reader with several vectors, or for standalone vector
+search, the common generation uses the same bounded demand window as
+before. Each connected set now has its own identifier for that window.
+Expired membership cannot join a new request to a previous group.
+A vector participating in a named text group publishes with that group
+at the requested revision.
+
+The cold vector regression starts four indexes and pauses one worker.
+On each branch two Lite tests failed to retain the unrelated pair and
+two LSM tests reported `IndexRebuilding`. LSM scoring requires the shared
+exact payload generation to cover the same sequence as the postings.
+An earlier compatible reader must be available when that generation
+lags. Publication therefore revisits unseeded peers on completion,
+even when no query has registered demand. A query cannot combine new
+postings with an older vector payload generation.
+
+A local trace caught the final two posting workers with no exact vector
+generation. Five seconds later their payloads were ready but neither had
+a statement reader. The background projection owner, explicit stable-tip
+drain and online rebuild now check the shared generation counter on exit.
+If it changed, the owner revisits the published sequence after releasing
+the build and apply locks. Each candidate must still pass the sequence,
+precision, primary and incarnation checks. This proves a local failure
+mode. No trace ties this particular ordering to a hosted 503.
+
+Run `zig build antfly-storage-db-text-query-test -Dstrip=true -j1 --summary all`
+in each Zig tree. Both passed 45 cases. The eight multi-index tests also
+passed twelve consecutive runs on each branch (192 cases, no leaks).
