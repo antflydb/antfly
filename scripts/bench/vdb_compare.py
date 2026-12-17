@@ -369,7 +369,11 @@ def checkpoint_work(path):
     work = {}
     counted = {
         "staging": ("deferred_patches",),
-        "completion blockers": ("lock_deferrals", "during_source_capture"),
+        "completion blockers": (
+            "lock_deferrals",
+            "during_source_capture",
+            "skipped_observations",
+        ),
         "published": (
             "bytes",
             "patches",

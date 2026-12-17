@@ -478,7 +478,7 @@ class CompareTests(unittest.TestCase):
             log.write_text(
                 "dense checkpoint patch costs sequence=3 attempts=5 hits=2 hit_bytes=81 node_lookup_ns=1000000 quantized_lookup_ns=5000000 encode_ns=1000000\n"
                 "dense checkpoint patch costs sequence=4 attempts=4 hits=0 hit_bytes=0 node_lookup_ns=3000000 quantized_lookup_ns=7000000 encode_ns=2000000\n"
-                "dense checkpoint completion blockers lock_deferrals=7 during_source_capture=1 source_capture_overlap_ns=5000000\n"
+                "dense checkpoint completion blockers lock_deferrals=7 during_source_capture=1 skipped_observations=3 source_capture_overlap_ns=5000000\n"
                 "dense checkpoint completion blockers lock_deferrals=2 source_capture_overlap_ns=1000000\n"
                 "dense posting checkpoint published kind=delta patches=6\n"
             )
@@ -490,6 +490,7 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(work["patch costs.hit_bytes"]["total"], 81)
         self.assertEqual(work["published.delta.patches"]["total"], 6)
         self.assertEqual(work["completion blockers.lock_deferrals"]["total"], 9)
+        self.assertEqual(work["completion blockers.skipped_observations"]["total"], 3)
         self.assertEqual(
             work["completion blockers.during_source_capture"]["samples"], 1
         )
