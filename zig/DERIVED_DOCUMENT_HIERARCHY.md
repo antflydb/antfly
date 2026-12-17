@@ -375,6 +375,12 @@ The parent manifest should make this bounded and restartable even when child ran
 
 ## Query Semantics
 
+Unit children accept a concrete `artifact` or an `index_alias` with one
+extraction ancestor. With neither, the existing combined view remains available.
+Member children require their own artifact. Resolve aliases before dispatch and
+select unit producers before computing the revision or paging. A cursor from a
+different producer must restart. See [pipeline migrations](../docs/design/artifact-pipeline-migrations.md).
+
 Queries should be able to target different levels:
 
 - File-level filters: filename, MIME type, owner, timestamps, source metadata.

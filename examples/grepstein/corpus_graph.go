@@ -56,10 +56,15 @@ type corpusGraphProgress struct {
 
 func corpusGraphCmd(args []string) error {
 	flags := flag.NewFlagSet("corpus graph", flag.ContinueOnError)
+	suffix := flags.String("pipeline", "", "Versioned extraction producer for graph materialization")
 	state := flags.String("state", "./grepstein-corpus", "Prepared corpus state directory")
 	endpoint := flags.String("url", DefaultAntflyURL, "Antfly API URL")
 	table := flags.String("table", "grepstein_corpus", "Corpus table created with corpus load --graph")
 	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	pipeline, err := selectPipeline(*suffix)
+	if err != nil {
 		return err
 	}
 	unlock, err := corpusLock(*state)
@@ -97,6 +102,9 @@ func corpusGraphCmd(args []string) error {
 	}
 	binding := sha256.Sum256([]byte(*endpoint + "\x00" + identity.TableID + "\x00" + hex.EncodeToString(digest.Sum(nil))))
 	checkpoint := filepath.Join(*state, "graph.json")
+	if pipeline != originalPipeline {
+		checkpoint = filepath.Join(*state, "graph-"+*suffix+".json")
+	}
 	var previous corpusProgress
 	if err = readCorpusJSON(checkpoint, &previous); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -124,6 +132,7 @@ func corpusGraphCmd(args []string) error {
 		if e != nil {
 			return e
 		}
+		record.unitsArtifact = pipeline.units
 		submitted, deleted, unchanged, e := reconcileCorpusGraphSourceWithRetry(client, tableURL, record)
 		if e != nil {
 			return fmt.Errorf("source %s: %w", record.ID, e)
@@ -189,7 +198,7 @@ func corpusGraphRetryableError(err error) bool {
 
 func readCorpusGraphManifest(client *http.Client, tableURL string, record corpusRecord) (corpusGraphManifest, error) {
 	var manifest corpusGraphManifest
-	raw, err := corpusRequest(client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+corpusUnits, nil)
+	raw, err := corpusRequest(client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+record.unitProducer(), nil)
 	if err != nil {
 		return manifest, fmt.Errorf("not ready; retry after enrichment: %w", err)
 	}
@@ -208,6 +217,9 @@ func corpusGraphRevision(record corpusRecord, manifest corpusGraphManifest) stri
 		Record   corpusRecord
 		Manifest corpusGraphManifest
 	}{corpusGraphVersion, record, manifest})
+	if record.unitProducer() != corpusUnits {
+		data = append(data, "\x00"+record.unitProducer()...)
+	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -261,7 +273,7 @@ func reconcileCorpusGraphSource(client *http.Client, tableURL string, record cor
 	units := 0
 	var cursor []any
 	for {
-		payload := map[string]any{"fields": []string{"unit_id", "unit_type", "text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "parent": map[string]any{"level": "source", "id": record.ID}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 50}
+		payload := map[string]any{"fields": []string{"unit_id", "unit_type", "text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": record.unitProducer(), "parent": map[string]any{"level": "source", "id": record.ID}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 50}
 		if cursor != nil {
 			payload["search_after"] = cursor
 		}
@@ -417,7 +429,7 @@ func reconcileCorpusGraphSource(client *http.Client, tableURL string, record cor
 	if err = checkCorpusGraphRevision(client, tableURL, record, revision); err != nil {
 		return submitted, deleted, false, err
 	}
-	markerDoc := map[string]any{"metadata": map[string]any{"source_record_id": record.ID, "corpus_graph_revision": revision, "corpus_graph_materialization_version": corpusGraphVersion, "corpus_graph_unit_count": len(desired)}}
+	markerDoc := map[string]any{"metadata": map[string]any{"source_record_id": record.ID, "corpus_graph_revision": revision, "corpus_graph_units_artifact": record.unitProducer(), "corpus_graph_materialization_version": corpusGraphVersion, "corpus_graph_unit_count": len(desired)}}
 	if err = writer.commit(map[string]any{"inserts": map[string]any{markerKey: markerDoc}}); err != nil {
 		return submitted, deleted, false, err
 	}

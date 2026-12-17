@@ -1,0 +1,202 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestMigrationStagingAndAdmission(t *testing.T) {
+	state := t.TempDir()
+	reader := filepath.Join(state, "reader.json")
+	rev := "@" + strings.Repeat("a", 40)
+	if err := atomicCorpusJSON(reader, map[string]string{"model": "fast" + rev, "provider": "antfly"}); err != nil {
+		t.Fatal(err)
+	}
+	var step atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus/artifacts")
+		var b map[string]any
+		if r.Method != "GET" {
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+				t.Error(err)
+			}
+		}
+		switch step.Add(1) {
+		case 1:
+			if r.Method != "GET" || path != "" {
+				t.Error(path)
+			}
+			fmt.Fprint(w, `{"artifacts":[]}`)
+		case 2:
+			if path != "/document_units_v2/enrichment" || r.Method != "PUT" {
+				t.Error(path)
+			}
+			raw, _ := json.Marshal(b)
+			if !strings.Contains(string(raw), "model_input") || !strings.Contains(string(raw), "accurate"+rev) {
+				t.Error(string(raw))
+			}
+			ex, _ := b["execution"].(map[string]any)
+			if ex["max_output_tokens_per_item"] != float64(8192) || ex["batch_items"] != float64(1) || ex["max_ocr_recovery_regions"] != float64(4) {
+				t.Error(ex)
+			}
+		case 3:
+			if path != "/document_chunks_v2/enrichment" || b["source_artifact_name"] != "document_units_v2" {
+				t.Error(path, b)
+			}
+		case 4:
+			fmt.Fprint(w, `{"artifacts":[{"name":"document_units_v2"}]}`)
+		case 5:
+			if path != "/document_units_v2/reprocess-jobs" || b["advance"] != false || b["selection"] != "incomplete" || b["limit"] != float64(2) || b["to_key"] != "x" {
+				t.Error(path, b)
+			}
+			fmt.Fprint(w, `{"job_id":7}`)
+		case 6:
+			if path != "/document_units_v2/reprocess-jobs/7/advance" || r.Method != "POST" {
+				t.Error(path)
+			}
+		default:
+			t.Error("unexpected request", path)
+		}
+	}))
+	defer server.Close()
+	run := func(a ...string) error {
+		return migrateCmd(append([]string{"--url", server.URL, "--pipeline", "v2"}, a...))
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if run("--action", "start", "--batch-size", "0") == nil || run("--action", "advance") == nil || run("--action", "stage", "--reader-config", reader, "--recovery-model", "a@b") == nil {
+		t.Fatal("unsafe migration admitted")
+	}
+	stage := []string{"--action", "stage", "--reader-config", reader, "--recovery-model", "accurate" + rev}
+	if err := run(stage...); err != nil {
+		t.Fatal(err)
+	}
+	if run(stage...) == nil {
+		t.Fatal("overwrote existing producer")
+	}
+	if err := run("--action", "start", "--batch-size", "2", "--to-key", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("--action", "advance", "--job", "7"); err != nil {
+		t.Fatal(err)
+	}
+	if step.Load() != 6 {
+		t.Fatal(step.Load())
+	}
+}
+
+func TestMigrationCutover(t *testing.T) {
+	state := t.TempDir()
+	hash := strings.Repeat("a", 64)
+	doc := map[string]any{"url": "gs://originals/objects/sha256/" + hash + ".pdf?generation=123", "version": hash + ":123", "metadata": map[string]any{"page_start": 1, "page_end": 1}}
+	row := corpusRecord{ID: "doc", Document: doc}
+	writeAppendState(t, state, []corpusRecord{row}, corpusConfig{Profile: "pdf"})
+	before := corpusGraphRevision(row, corpusGraphManifest{})
+	row.unitsArtifact = "document_units_v2"
+	if before == corpusGraphRevision(row, corpusGraphManifest{}) {
+		t.Fatal("graph marker crossed pipelines")
+	}
+	var writes, creates atomic.Int32
+	for _, problem := range []string{"miswired", "partial", "pending", "wrong", "attach", "ok", "restore"} {
+		t.Run(problem, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus")
+				switch {
+				case path == "/artifacts":
+					source := "document_units_v2"
+					if problem == "miswired" {
+						source = "document_units_v1"
+					}
+					fmt.Fprintf(w, `{"artifacts":[{"name":"document_units_v2","kind":"asset"},{"name":"document_chunks_v2","kind":"chunk","source_artifact_name":"%s"}]}`, source)
+				case path == "/documents/doc":
+					json.NewEncoder(w).Encode(doc)
+				case path == "/documents/doc/artifacts/document_units_v2":
+					json.NewEncoder(w).Encode(map[string]any{"source_url": doc["url"], "generation": 1, "unit_count": 1, "ocr_attempted_count": 1, "ocr_failed_count": 0, "route_type": "pdf", "merge_status": "converged", "manifest_json": `{"ocr_attempted_count":1,"ocr_failed_count":0,"incomplete_unit_count":0,"retryable_incomplete_unit_count":0}`})
+				case strings.HasPrefix(path, "/indexes/"):
+					if problem == "attach" && path != "/indexes/full_text_index_v0" {
+						if r.Method == "GET" {
+							http.NotFound(w, r)
+							return
+						}
+						var idx struct{ Sources []struct{ Artifact string } }
+						if err := json.NewDecoder(r.Body).Decode(&idx); err != nil {
+							t.Error(err)
+						}
+						want := map[string]string{"/indexes/document_units_text_v2": "document_units_v2", "/indexes/document_text_v2": "document_chunks_v2"}[path]
+						if r.Method != "POST" || want == "" || len(idx.Sources) != 1 || idx.Sources[0].Artifact != want {
+							t.Error(path, idx)
+						}
+						creates.Add(1)
+						return
+					}
+					count := 1
+					if problem == "partial" {
+						count = 2
+					}
+					artifact := "document_chunks_v2"
+					if path == "/indexes/document_units_text_v2" {
+						artifact = "document_units_v2"
+					}
+					if problem == "wrong" || problem == "restore" {
+						artifact = "document_chunks_v1"
+					}
+					ready := problem != "pending" || path != "/indexes/document_text_v2"
+					fmt.Fprintf(w, `{"config":{"type":"full_text","sources":[{"artifact":"%s"}]},"status":{"doc_count":%d,"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":%t,"queryable":true}}}}`, artifact, count, ready)
+				case path == "/index-aliases/document_search" && r.Method == "PUT":
+					writes.Add(1)
+					var b map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&b)
+					target, old, require := "document_text_v2", "document_text", "complete"
+					if problem == "restore" {
+						target, old, require = old, target, "queryable"
+					}
+					if b["index"] != target || b["require"] != require || b["expected_index"] != old || b["idempotency_key"] != "request" {
+						t.Error(b)
+					}
+				default:
+					t.Error(path)
+				}
+			}))
+			defer server.Close()
+			action, pipeline, expected := "promote", "v2", "document_text"
+			if problem == "restore" {
+				action, pipeline, expected = "restore", "v1", "document_text_v2"
+			}
+			if problem == "attach" {
+				action = "attach"
+			}
+			err := migrateCmd([]string{"--url", server.URL, "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"})
+			if (err == nil) != (problem == "ok" || problem == "attach" || problem == "restore") {
+				t.Fatal(problem, err)
+			}
+		})
+	}
+	if creates.Load() != 2 {
+		t.Fatal(creates.Load())
+	}
+	if writes.Load() != 2 {
+		t.Fatal(writes.Load())
+	}
+}

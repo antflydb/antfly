@@ -9732,10 +9732,11 @@ components:
             properties:
               level:
                 enum: [unit]
-          - required: [artifact]
+          - required: [artifact, index_alias]
+          - required: [index_alias]
             properties:
               level:
-                enum: [unit]
+                enum: [member]
           - properties:
               level:
                 enum: [unit]
@@ -9765,7 +9766,11 @@ components:
         artifact:
           type: string
           minLength: 1
-          description: Producer name; required for member traversal and omitted for unit traversal.
+          description: Producer name. Required for members. For units, select one extraction producer before paging.
+        index_alias:
+          type: string
+          minLength: 1
+          description: For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact.
         literal_hint:
           type: object
           additionalProperties: false

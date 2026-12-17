@@ -267,7 +267,7 @@ func explorerProfileQuery(q, mode, profile string) (map[string]any, error) {
 	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata"}}
 	switch mode {
 	case "", "text":
-		payload["full_text_index"] = corpusTextIndex
+		payload["full_text_index"] = envDefault("GREPSTEIN_TEXT_INDEX", corpusTextIndex)
 		payload["full_text_search"] = map[string]any{"match": q, "field": "text"}
 	case "semantic":
 		payload["semantic_search"] = q

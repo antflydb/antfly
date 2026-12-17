@@ -1298,3 +1298,81 @@ review. Grep checks the current source revision in the same snapshot as the
 text, including when using an old binding. A changed revision asks for a
 fresh review. The extraction manifest continues to report its actual OCR
 outcome. Only a verified whole-page transcription qualifies for page repair.
+
+## Versioned PDF migration
+
+Use a sealed, generation-pinned GCS publication and a source-only table with
+unique keys. Upgrade all servers first. The [migration design](../../docs/design/artifact-pipeline-migrations.md)
+covers cost, concurrency, failure recovery and retirement. Run one operator at
+a time. Budget for both pipelines and for new writes to trigger both readers.
+The example uses a pinned 0.8B reader with 4B on eligible recovery crops,
+150 dpi bounded to 1600 pixels on the long edge and 2 MP, one image per batch,
+8192 output tokens per item and up to four recovery regions. This policy
+cannot guarantee that a dense page fits or that every cell is correct.
+
+Set `ANTFLY_API_KEY`, `ANTFLY_URL` (including `/db/v1`), `PDF_TABLE`,
+`INFERENCE_URL`, `SOURCE_CONNECTION` and `INFERENCE_SECRET` for the installation.
+The last two are server references. Keep credentials out of the reader JSON.
+Only the default plan action is offline.
+
+```bash
+migrate_pdf() {
+  ./grepstein migrate --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+    --state ./grepstein-corpus --pipeline "$1" --action "$2" "${@:3}"
+}
+migrate_pdf v2 plan
+# Initially bind the alias to the existing queryable index.
+migrate_pdf v1 restore --idempotency-key initial-v1
+export GREPSTEIN_TEXT_INDEX=document_search
+# Restart the explorer with this setting before staging.
+migrate_pdf v2 stage --reader-config migration-reader.example.json \
+  --inference-url "$INFERENCE_URL" --inference-secret "$INFERENCE_SECRET" \
+  --source-connection "$SOURCE_CONNECTION" \
+  --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a
+migrate_pdf v2 start --batch-size 1 --to-key "${PILOT_LAST_KEY:?set the inclusive pilot upper bound}"
+```
+
+Use `--from-key` for an exclusive lower bound. Save the returned job ID in
+`JOB_ID`. An advance is one scan pass per shard, with a variable number of
+pages per record. Stop advancing to pause. Use `cancel --job "$JOB_ID"` to
+cancel at a pass boundary. Inspect durable status after timeouts.
+
+```bash
+migrate_pdf v2 advance --job "$JOB_ID"
+migrate_pdf v2 status --job "$JOB_ID"
+```
+
+After pilot publication, inspect raw manifests and compare the same PDF with
+`./grepstein compare-ocr BEFORE.json AFTER.json`. Different producers require
+matching PDF digests. Review any reported fingerprint or page changes. After
+approval, run `migrate_pdf v2 start --batch-size 25` without key bounds and
+advance the **new** job through the corpus. Accepted complete pages from the
+pilot can be reused. Job success alone does not prove coverage.
+
+Freeze source writes and catalog changes for the final inventory and cutover.
+Attach checks all sealed records and the source count before creating physical
+indexes. If an index is pending, wait for publication. A partial stage requires
+manual inspection. An interrupted attach can be rerun.
+
+```bash
+migrate_pdf v2 attach
+./grepstein qualify --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE" --output v2.json
+./grepstein grep --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE"
+# Compare grep-v2.json and grep.json, search results, page order and citations.
+migrate_pdf v2 promote --expected-index document_text --idempotency-key promote-v2
+```
+
+The explorer's text alias and unit requests using `index_alias: document_search`
+follow the switch. Update pinned grep bindings separately. Graph reconciliation
+with `./grepstein graph --pipeline v2` rewrites shared graph rows and belongs
+in a separate maintenance window after qualification. Vector indexes keep their
+own bindings. Keep the original indexes for rollback. To restore a queryable
+v1 even with known incomplete pages, run the following conditional switch and
+revert any separately deployed bindings.
+
+```bash
+migrate_pdf v1 restore --expected-index document_text_v2 --idempotency-key rollback-v2
+```
+
+Use fresh idempotency keys for distinct changes. Reuse a key only for the same
+request. No migration action deletes artifacts or indexes.

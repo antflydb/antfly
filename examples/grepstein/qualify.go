@@ -94,6 +94,7 @@ func (f ocrFailure) guidance() string {
 }
 
 type extractionQualification struct {
+	UnitsArtifact      string  `json:"units_artifact"`
 	PublicationSHA256  string  `json:"publication_sha256"`
 	Profile            string  `json:"profile"`
 	At                 string  `json:"at"`
@@ -119,6 +120,7 @@ func qualifyCmd(args []string) error {
 	state := f.String("state", "./grepstein-corpus", "Published corpus state")
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
 	table := f.String("table", "grepstein_corpus", "Corpus table")
+	suffix := f.String("pipeline", "", "Candidate suffix, e.g. v2 (empty selects the original pipeline)")
 	output := f.String("output", "", "Save the extraction qualification receipt, including failures")
 	concurrency := f.Int("concurrency", 4, "Maximum concurrent document verification requests (1-32)")
 	if err := f.Parse(args); err != nil {
@@ -134,7 +136,11 @@ func qualifyCmd(args []string) error {
 		return err
 	}
 	defer unlock()
-	q, err := qualifyCorpusWithConcurrency(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency)
+	pipeline, err := selectPipeline(*suffix)
+	if err != nil {
+		return err
+	}
+	q, err := qualifyPipeline(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, true)
 	if *output != "" {
 		if writeErr := atomicCorpusJSON(*output, q); writeErr != nil {
 			return writeErr
@@ -151,8 +157,11 @@ func qualifyCorpus(client *http.Client, tableURL, state string) (extractionQuali
 }
 
 func qualifyCorpusWithConcurrency(ctx context.Context, client *http.Client, tableURL, state string, concurrency int) (q extractionQualification, resultErr error) {
+	return qualifyPipeline(ctx, client, tableURL, state, concurrency, originalPipeline, true)
+}
+func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool) (q extractionQualification, resultErr error) {
 	started := time.Now()
-	q = extractionQualification{At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
+	q = extractionQualification{UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
 	if concurrency < 1 || concurrency > 32 {
 		return q, fmt.Errorf("concurrency must be between 1 and 32")
@@ -179,17 +188,19 @@ func qualifyCorpusWithConcurrency(ctx context.Context, client *http.Client, tabl
 	q.PublicationSHA256 = publication.SHA256
 	// Both public grep streams must be ready. Chunk completion alone does not
 	// establish that the extraction-unit index has published its new revision.
-	for _, index := range []string{corpusTextIndex, corpusUnitsIndex} {
-		raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/indexes/"+index, nil)
-		if err != nil {
-			return q, err
-		}
-		ready, err := indexComplete(raw)
-		if err != nil {
-			return q, err
-		}
-		if !ready {
-			return q, fmt.Errorf("index %s is not complete and queryable", index)
+	if checkIndexes {
+		for _, index := range []string{pipeline.text, pipeline.pages} {
+			raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/indexes/"+index, nil)
+			if err != nil {
+				return q, err
+			}
+			ready, err := indexComplete(raw)
+			if err != nil {
+				return q, err
+			}
+			if !ready {
+				return q, fmt.Errorf("index %s is not complete and queryable", index)
+			}
 		}
 	}
 	file, err := os.Open(filepath.Join(state, "published.ndjson"))
@@ -221,7 +232,7 @@ func qualifyCorpusWithConcurrency(ctx context.Context, client *http.Client, tabl
 			if err := workerCtx.Err(); err != nil {
 				return err
 			}
-			result, err := qualifyCorpusRecord(workerCtx, client, tableURL, record, profile)
+			result, err := qualifyCorpusRecord(workerCtx, client, tableURL, record, profile, pipeline.units)
 			counts.Lock()
 			q.Records += result.Records
 			q.Pages += result.Pages
@@ -255,7 +266,7 @@ func qualifyCorpusWithConcurrency(ctx context.Context, client *http.Client, tabl
 }
 
 // Each worker proves both the current source and its native extraction evidence.
-func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile) (q extractionQualification, resultErr error) {
+func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -296,7 +307,7 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if doc["url"] != source || doc["version"] != version {
 		return q, fmt.Errorf("%s: current source differs from the sealed publication", record.ID)
 	}
-	raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+corpusUnits+"?detail=raw", nil)
+	raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
 	if err != nil {
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
@@ -366,13 +377,13 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 		if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
 			return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 		}
-		segments, err := qualifyMediaUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile)
+		segments, err := qualifyProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact)
 		if err != nil {
 			return q, err
 		}
 		// The unit cursor is retained, but it must also describe the current
 		// artifact generation rather than an accepted predecessor.
-		latest, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+corpusUnits+"?detail=raw", nil)
+		latest, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
 		if err != nil {
 			return q, err
 		}
