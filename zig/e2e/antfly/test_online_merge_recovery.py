@@ -2846,6 +2846,22 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
 def test_online_merge_moves_active_graph_index(
     faulted_merge_cluster, owner_link_fault, authority
 ):
+    _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend(test_id="quepaxa-five", data_voters=5)],
+    indirect=True,
+)
+@pytest.mark.parametrize("owner_link_fault", ["snapshot"], indirect=True)
+def test_five_voter_merge_recovers_donor_owned_dag(
+    faulted_merge_cluster, owner_link_fault
+):
+    _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, "donor")
+
+
+def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority):
     dag = authority is not None
     cluster = faulted_merge_cluster
     if cluster.backend == "quepaxa":
@@ -3034,19 +3050,21 @@ def test_online_merge_moves_active_graph_index(
         ), cluster.debug_logs()
 
         if dag:
-            # Reopen two of the three original disks. Exclude the last
-            # reported Raft leader so its local projection cannot serve reads.
+            # Reopen an exact majority. Exclude the last reported Raft
+            # leader so its local projection cannot serve reads.
             assert surviving_group is not None
             excluded = cluster.data_node_ids[0]
             if cluster.backend == "raft":
                 leader = cluster.wait_for_group_leader(surviving_group)
                 excluded = int(leader["leader_store_id"])
                 assert excluded in cluster.data_node_ids, leader
+            majority = len(cluster.data_node_ids) // 2 + 1
             voters = tuple(
                 index
                 for index, node_id in enumerate(cluster.data_node_ids)
                 if node_id != excluded
-            )
+            )[:majority]
+            assert len(voters) == majority
             cluster.restart_cold_majority(metadata=False, voters=voters)
             assert wait_until(
                 lambda: has_edge(cluster, session, table, target, voters=voters),
