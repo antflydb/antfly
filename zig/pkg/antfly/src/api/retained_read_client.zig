@@ -31,6 +31,7 @@ pub const Client = struct {
     route: []u8,
     schema_version: u32,
     deadline_ns: u64,
+    ranked_admission_deadline_ns: ?u64 = null,
     token: registry.Token,
     connection: u128,
     sequence: u64 = 0,
@@ -103,14 +104,15 @@ pub const Client = struct {
             var response = try self.client.callAllocWithCancellation(a, request, self.cancelled);
             errdefer response.deinit(a);
             if (self.cancelled) |token| try token.check();
-            if (time.monotonicNs() >= self.client.deadline_ns) return error.DeadlineExceeded;
+            if (time.monotonicNs() >= self.client.rpcDeadline(request)) return error.DeadlineExceeded;
             return response;
         }
 
-        pub fn prepare(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !@This() {
+        pub fn prepare(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, admission_deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !@This() {
             const client = try Client.create(a, executor, base_uri, table, route, schema, deadline);
             errdefer client.destroy();
             errdefer client.cancelUnknown();
+            client.ranked_admission_deadline_ns = admission_deadline_ns;
             var value = @This(){ .client = client, .cancelled = cancellation, .proof = .{ .table_id = route.table_id, .group_id = route.route.group_id, .topology_epoch = route.topology_epoch, .schema_version = schema, .read_revision = 0, .target_revision = 0, .identity_generation = 0 } };
             const ttl = @min(rpc.max_lease_ms, @max(1, (client.deadline_ns -| time.monotonicNs()) / std.time.ns_per_ms));
             var response = try value.invoke(a, .{ .operation = .ranked_prepare, .schema_version = schema, .connection = client.connection, .lease_ms = @intCast(ttl), .ranked_body = body });
@@ -244,13 +246,23 @@ pub const Client = struct {
     fn callAlloc(self: *Client, a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
         return self.callAllocWithCancellation(a, request, null);
     }
+    // Admission polls share a single time budget. Ranking, hydration and
+    // the owner's retained lease still have the caller's execution deadline.
+    fn rpcDeadline(self: *const Client, request: rpc.Request) u64 {
+        return switch (request.operation) {
+            .ranked_prepare, .ranked_pin, .ranked_align => @min(self.deadline_ns, self.ranked_admission_deadline_ns orelse self.deadline_ns),
+            else => self.deadline_ns,
+        };
+    }
+
     fn callAllocWithCancellation(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken) !http.HttpResponse {
         var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
         if (self.poisoned and !cleanup) return error.RetainedReadRestartRequired;
         const now = time.monotonicNs();
-        if (now >= self.deadline_ns and !cleanup) return error.DeadlineExceeded;
-        const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (self.deadline_ns -| now) / std.time.ns_per_ms)));
+        const deadline = self.rpcDeadline(request);
+        if (now >= deadline and !cleanup) return error.DeadlineExceeded;
+        const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (deadline -| now) / std.time.ns_per_ms)));
         const body = try std.json.Stringify.valueAlloc(a, request, .{});
         defer a.free(body);
         if (body.len > rpc.max_request_bytes) return error.InvalidRetainedReadQuery;
@@ -522,6 +534,17 @@ fn consumerTests() type {
             try std.testing.expectError(error.Cancelled, Client.validate(client));
             try std.testing.expectEqual(@as(usize, 3), probe.interrupted);
             try std.testing.expectEqual(@as(usize, 1), probe.cleanups);
+            // The cancelled call above poisons its transport. Check the
+            // independent deadline path on a newly admitted client.
+            const fresh = try Client.create(a, executor, "http://peer", "docs", route, 5, null);
+            defer fresh.destroy();
+            const execution = fresh.deadline_ns;
+            fresh.ranked_admission_deadline_ns = 0;
+            var ranked = Client.Ranked{ .client = fresh, .proof = undefined };
+            for ([_]@FieldType(rpc.Request, "operation"){ .ranked_prepare, .ranked_pin, .ranked_align }) |operation| {
+                try std.testing.expectError(error.DeadlineExceeded, ranked.invoke(a, .{ .operation = operation, .schema_version = 5 }));
+                try std.testing.expectEqual(execution, fresh.rpcDeadline(.{ .operation = .ranked_search, .schema_version = 5 }));
+            }
             var exhausted = std.heap.FixedBufferAllocator.init(&.{});
             var copy = client.*;
             copy.alloc = exhausted.allocator();

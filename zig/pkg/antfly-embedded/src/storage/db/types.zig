@@ -2002,6 +2002,7 @@ pub const ReadMode = enum { published, at_least, snapshot };
 /// Per-group lower bounds, sorted once at admission. The caller does
 /// not certify a cut. Only the storage cohort can establish one.
 pub const ShardMinimum = struct {
+    revision_domain: ?[16]u8 = null,
     table_id: u64 = 0,
     group_id: u64,
     read_revision: u64,

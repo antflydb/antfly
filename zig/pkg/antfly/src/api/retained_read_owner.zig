@@ -677,7 +677,7 @@ fn consumerTests() type {
             const Client = @import("retained_read_client.zig").Client;
             const payload = "{\"full_text_search\":{\"match\":\"needle\",\"field\":\"body\"}}";
             {
-                var remote = try Client.Ranked.prepare(a, transport, "http://peer", "rows", route, 5, payload, time.monotonicNs() + 5 * std.time.ns_per_s, null);
+                var remote = try Client.Ranked.prepare(a, transport, "http://peer", "rows", route, 5, payload, time.monotonicNs() + 5 * std.time.ns_per_s, null, null);
                 defer remote.deinit();
                 {
                     const fence = (try Client.capture(a, transport, "http://peer", "rows", route, 5, null)).?;

@@ -681,6 +681,7 @@ pub const QueryResponseMeta = struct {
     /// Borrowed concrete execution sources; encoding copies and deduplicates.
     resolved_indexes: ?[]const []const u8 = null,
     revision_table_id: u64 = 0,
+    revision_domain: ?[16]u8 = null,
     shard_reads: []const ShardRead = &.{},
     shard_count: u32 = 1,
     merged: bool = false,
@@ -3439,12 +3440,13 @@ test "api query contract published consistency reports independent shard revisio
         }
     }
     try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", .{ .read_mode = .at_least, .minimum_revision = 8 }, meta, result));
-    const token = (try Revision.encode(a, "docs", 71, null, reads)).?;
+    meta.revision_domain = @as([16]u8, @splat(7));
+    const token = (try Revision.encode(a, "docs", 71, meta.revision_domain, null, reads)).?;
     defer a.free(token);
     const raw = try std.fmt.allocPrint(a, "{{\"consistency\":{{\"mode\":\"at_least\",\"minimum_revision_token\":\"{s}\"}},\"full_text_search\":{{\"match\":\"needle\",\"field\":\"body\"}}}}", .{token});
     defer a.free(raw);
     try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "other", raw));
-    const scalar = (try Revision.encode(a, "docs", 0, 0, &.{})).?;
+    const scalar = (try Revision.encode(a, "docs", 0, null, 0, &.{})).?;
     defer a.free(scalar);
     var local: db_mod.types.SearchRequest = .{};
     try Revision.decode(a, "docs", scalar, &local);
@@ -3458,9 +3460,22 @@ test "api query contract published consistency reports independent shard revisio
     defer decoded.deinit(a);
     try std.testing.expectEqual(@as(u64, 19), decoded.req.minimum_shard_revisions[0].group_id);
     try std.testing.expectEqual(@as(u64, 71), decoded.req.minimum_shard_revisions[0].table_id);
+    try std.testing.expectEqual(meta.revision_domain, decoded.req.minimum_shard_revisions[0].revision_domain);
+    meta.revision_domain = @as([16]u8, @splat(8));
+    try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", decoded.req, meta, result));
+    meta.revision_domain = @as([16]u8, @splat(7));
     meta.revision_table_id = 72;
     try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", decoded.req, meta, result));
     meta.revision_table_id = 71;
+    // Internal callers can construct floors without the wire decoder.
+    var mixed = decoded.req;
+    var floors = decoded.req.minimum_shard_revisions[0..2].*;
+    mixed.minimum_shard_revisions = &floors;
+    floors[1].revision_domain = null;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", mixed, meta, result));
+    floors[1] = decoded.req.minimum_shard_revisions[1];
+    floors[1].table_id += 1;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", mixed, meta, result));
     var satisfied = try encodeQueryResponses(a, "docs", decoded.req, meta, result);
     defer satisfied.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, satisfied.json, "\"at_least\"") != null);
@@ -4807,14 +4822,19 @@ test "api query contract response timing includes coordinator planning" {
 // Stateless freshness hints only. The checksum catches corruption, not forgery.
 // Always acquire an authorized, independently proven statement before applying bounds.
 const Revision = struct {
-    const prefix = "rev1_";
+    const legacy = "rev1_";
+    const scoped = "rev2_";
     const max_groups = 4096;
     const Hash = std.crypto.hash.Blake3;
 
-    fn encode(a: std.mem.Allocator, table: []const u8, table_id: u64, scalar: ?u64, reads: []const QueryResponseMeta.ShardRead) !?[]const u8 {
+    fn encode(a: std.mem.Allocator, table: []const u8, table_id: u64, domain: ?[16]u8, scalar: ?u64, reads: []const QueryResponseMeta.ShardRead) !?[]const u8 {
         if (reads.len == 0 and scalar == null) return null;
         if (reads.len > max_groups or (reads.len != 0 and table_id == 0)) return null;
-        const bytes = try a.alloc(u8, 16 + @max(1, reads.len) * 16 + 16);
+        const prefix = if (domain != null) scoped else legacy;
+        const header: usize = if (domain != null) 32 else 16;
+        if (domain != null and reads.len == 0) return error.InvalidQueryRequest;
+        const bytes = try a.alloc(u8, header + @max(1, reads.len) * 16 + 16);
+        if (domain) |id| @memcpy(bytes[16..32], &id);
         defer a.free(bytes);
         var digest: [32]u8 = undefined;
         Hash.hash(table, &digest, .{});
@@ -4825,11 +4845,11 @@ const Revision = struct {
             std.mem.writeInt(u64, bytes[24..32], scalar.?, .big);
         }
         for (reads, 0..) |read, i| {
-            const pair = bytes[16 + i * 16 ..];
+            const pair = bytes[header + i * 16 ..];
             std.mem.writeInt(u64, pair[0..8], read.group_id, .big);
             std.mem.writeInt(u64, pair[8..16], read.read_revision, .big);
         }
-        Hash.hash(bytes[0 .. bytes.len - 16], &digest, .{});
+        checksum(bytes[0 .. bytes.len - 16], domain != null, &digest);
         @memcpy(bytes[bytes.len - 16 ..], digest[0..16]);
         const enc = std.base64.url_safe_no_pad.Encoder;
         const out = try a.alloc(u8, prefix.len + enc.calcSize(bytes.len));
@@ -4838,17 +4858,27 @@ const Revision = struct {
         return out;
     }
 
+    fn checksum(bytes: []const u8, bound: bool, out: *[32]u8) void {
+        var h = Hash.init(.{});
+        if (bound) h.update(scoped);
+        h.update(bytes);
+        h.final(out);
+    }
+
     fn decode(a: std.mem.Allocator, table: ?[]const u8, token: []const u8, req: *db_mod.types.SearchRequest) !void {
+        const bound_token = std.mem.startsWith(u8, token, scoped);
+        const prefix = if (bound_token) scoped else legacy;
+        const header: usize = if (bound_token) 32 else 16;
         if (!std.mem.startsWith(u8, token, prefix) or token.len > 90000) return error.InvalidQueryRequest;
         const dec = std.base64.url_safe_no_pad.Decoder;
         const payload = token[prefix.len..];
         const size = dec.calcSizeForSlice(payload) catch return error.InvalidQueryRequest;
-        if (size < 48 or size % 16 != 0 or size > 32 + max_groups * 16) return error.InvalidQueryRequest;
+        if (size < header + 32 or size % 16 != 0 or size > header + 16 + max_groups * 16) return error.InvalidQueryRequest;
         const bytes = try a.alloc(u8, size);
         defer a.free(bytes);
         dec.decode(bytes, payload) catch return error.InvalidQueryRequest;
         var digest: [32]u8 = undefined;
-        Hash.hash(bytes[0 .. size - 16], &digest, .{});
+        checksum(bytes[0 .. size - 16], bound_token, &digest);
         if (!std.mem.eql(u8, bytes[size - 16 ..], digest[0..16])) return error.InvalidQueryRequest;
         if (table) |name| {
             Hash.hash(name, &digest, .{});
@@ -4862,11 +4892,11 @@ const Revision = struct {
         }
         const Minimum = db_mod.types.ShardMinimum;
         if (table_id == 0) return error.InvalidQueryRequest;
-        const bounds = try a.alloc(Minimum, size / 16 - 2);
+        const bounds = try a.alloc(Minimum, (size - header - 16) / 16);
         errdefer a.free(bounds);
         for (bounds, 0..) |*bound, i| {
-            const pair = bytes[16 + i * 16 ..];
-            bound.* = .{ .table_id = table_id, .group_id = std.mem.readInt(u64, pair[0..8], .big), .read_revision = std.mem.readInt(u64, pair[8..16], .big) };
+            const pair = bytes[header + i * 16 ..];
+            bound.* = .{ .revision_domain = if (bound_token) bytes[16..32].* else null, .table_id = table_id, .group_id = std.mem.readInt(u64, pair[0..8], .big), .read_revision = std.mem.readInt(u64, pair[8..16], .big) };
             if (bound.group_id == 0) return error.InvalidQueryRequest;
         }
         std.mem.sort(Minimum, bounds, {}, Minimum.less);
@@ -4882,7 +4912,11 @@ fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, met
     const bounds = req.minimum_shard_revisions;
     if (mode == .snapshot or req.minimum_revision != null or (mode == .at_least) != (bounds.len != 0))
         return error.UnsupportedQueryRequest;
-    if (bounds.len != 0 and (bounds.len != meta.shard_reads.len or bounds[0].table_id != meta.revision_table_id)) return error.InvalidQueryRequest;
+    if (bounds.len != 0 and bounds.len != meta.shard_reads.len) return error.InvalidQueryRequest;
+    for (bounds) |bound| {
+        if (bound.table_id != meta.revision_table_id or !std.meta.eql(bound.revision_domain, meta.revision_domain))
+            return error.InvalidQueryRequest;
+    }
     if (meta.shard_reads.len != meta.shard_count or result.read_revision != null or result.target_revision != null)
         return error.InvalidQueryRequest;
     const reads = try a.alloc(metadata_openapi.SearchShardRead, meta.shard_reads.len);
@@ -5015,7 +5049,7 @@ pub fn encodeValidatedQueryResponses(
                 .table = req.response_table_name orelse table_name,
                 .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
                 .live_read = if (req.response_live_read) true else null,
-                .revision_token = try Revision.encode(arena, table_name, meta.revision_table_id, result.read_revision, meta.shard_reads),
+                .revision_token = try Revision.encode(arena, table_name, meta.revision_table_id, meta.revision_domain, result.read_revision, meta.shard_reads),
                 .shard_reads = try observedShardReads(arena, req, meta, result),
                 .consistency = if (meta.shard_reads.len == 0) try observedRead(arena, req, result) else null,
                 .freshness = if (result.read_revision) |rev| .{ .target_revision = result.target_revision orelse return error.UnsupportedQueryRequest, .caught_up = rev == result.target_revision.? } else null,
