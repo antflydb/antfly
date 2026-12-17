@@ -1474,6 +1474,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "simple vector shard request lowers to vector worker envelope",
             "api http client forwards internal query controls and maps remote timeout",
             "api http client encodes lookup route and query components",
+            "remote credential-filtered lookup requires owner acknowledgement",
             "api http client preserves remote storage read contention",
             "api http client preserves stale hierarchy cursor conflicts",
             "api http client preserves storage read contention across group read endpoints",

@@ -284,6 +284,8 @@ pub const TableReadSource = struct {
         return self.lookup(alloc, table_name, range_key, .{ .relational_topology_json = request_json }, .read_index);
     }
 
+    /// Set only by owners/routers enforcing the resolved filter before projection.
+    supports_credential_filtered_lookup: bool = false,
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -852,6 +854,7 @@ pub const TableReadSource = struct {
         opts: db_types.LookupOptions,
         consistency: read_gate.ReadConsistency,
     ) !?LookupResponse {
+        if (opts.credential_filter_json.len != 0 and !self.supports_credential_filtered_lookup) return error.UnsupportedCredentialFilter;
         var fenced = opts;
         if (!opts.privacy_original and PrivateLookup.classify(key, opts) == null) fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
 
@@ -1161,6 +1164,7 @@ pub const TableReadSource = struct {
         opts: db_types.LookupOptions,
         consistency: read_gate.ReadConsistency,
     ) !?LookupResponse {
+        if (opts.credential_filter_json.len != 0 and !self.supports_credential_filtered_lookup) return error.UnsupportedCredentialFilter;
         var fenced_opts = opts;
         if (!opts.privacy_original and PrivateLookup.classify(key, opts) == null) fenced_opts.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
         if (self.route_fence) |fence| {

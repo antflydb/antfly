@@ -26160,7 +26160,9 @@ pub const DB = struct {
         if (opts.relational_integrity_jobs_json.len != 0) return self.lookupRelationalIntegrityJobs(alloc, opts.relational_integrity_jobs_json, opts);
         // Derived-field loaders scan companion keys. Pin their snapshot before reading the primary.
         const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
-        var probe = if (opts.include_primary_digest or special.any())
+        var probe = if (special.any())
+            try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient)
+        else if (opts.include_primary_digest or opts.credential_filter_json.len != 0)
             try self.core.store.beginReadTxn()
         else
             try self.core.store.beginProbeTxn();
@@ -26219,11 +26221,7 @@ pub const DB = struct {
         const page = if (stored_primary == null) try virtualPdfPageUnit(self, alloc, probe, store_key, if (protected) policy else null) else null;
         defer if (page) |bytes| alloc.free(bytes);
         const raw = stored_primary orelse page orelse return null;
-        if (protected) {
-            if (opts.include_primary_digest) return error.PrivacyUnsupportedMutation;
-            const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
-            if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
-        }
+        if (protected and opts.include_primary_digest) return error.PrivacyUnsupportedMutation;
         const safe_raw = if (page != null) raw else if (protected and internal_keys.isInternalUserKey(key)) try privacy.projectArtifact(privacy_arena.allocator(), policy.?, store_key, probe) else if (protected) privacy.project(privacy_arena.allocator(), policy.?, key, raw, probe) catch |err| {
             if (privacy.pending(err)) return null;
             return err;
@@ -26282,6 +26280,12 @@ pub const DB = struct {
             }
         }
         try checkLookupOptionsActive(opts);
+        if (opts.credential_filter_json.len != 0) {
+            const logical = if (ordinal_row) |row| try row.reconstructValueAlloc(alloc) else null;
+            defer if (logical) |bytes| alloc.free(bytes);
+            if (!try db_query_graph.storedDocMatchesPatternFilter(alloc, key, logical orelse safe_raw, opts.credential_filter_json)) return null;
+        }
+        if (protected and db_query_projection.buildLookupFieldSelectionPlan(opts).special.any()) return error.PrivacyUnsupportedProjection;
         const direct_fields = if (relational)
             ordinalProjectionFields(opts.fields, opts.include_all_fields)
         else
@@ -150177,7 +150181,10 @@ test "db lookup includes primary and derived fields from one pinned revision" {
     try putDenseEmbeddingArtifactForTest(&db, alloc, embedding, null, &.{2});
 
     const opts: types.LookupOptions = .{ .fields = &.{ "revision", "_chunks", "_embeddings" }, .include_all_fields = false, .include_primary_digest = true };
-    var first = (try db.lookupPrimarySnapshot(alloc, key, opts, &pinned)).?;
+    var restricted = opts;
+    restricted.credential_filter_json = "{\"term\":{\"revision\":1}}";
+    try std.testing.expect((try db.lookup(alloc, key, restricted)) == null);
+    var first = (try db.lookupPrimarySnapshot(alloc, key, restricted, &pinned)).?;
     defer first.deinit(alloc);
     var second = (try db.lookup(alloc, key, opts)).?;
     defer second.deinit(alloc);
@@ -178931,6 +178938,34 @@ test "source semantic media input rejects PDF ancestry on nonempty sources and p
     try std.testing.expectEqual(@as(usize, 1), dense_requests);
 }
 
+test "db lookup includes filtered virtual PDF page fields without a physical primary" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var directory = try TestDirectory.init("virtual-page-filter");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "images", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":3,\"generator\":{\"source_field\":\"url\",\"input\":\"pdf_page_images\",\"artifact_name\":\"pages\",\"embedding_name\":\"visual\"}}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"ordinal\":1}" }}, .sync_level = .write });
+    const page = try internal_keys.documentUnitArtifactKeyAlloc(scratch, "doc", "pages", "page:000001");
+    const vector = try internal_keys.derivedEmbeddingArtifactKeyAlloc(scratch, page, "visual");
+    try putDenseEmbeddingArtifactForTest(&db, scratch, vector, 19, &.{ 1, 2, 3 });
+
+    try std.testing.expect((try db.lookup(scratch, page, .{ .include_primary_digest = true })) == null);
+    var opts: types.LookupOptions = .{ .fields = &.{ "unit_id", "_embeddings" }, .include_all_fields = false, .credential_filter_json = "{\"term\":{\"unit_id\":\"page:000001\"}}" };
+    const visible = (try db.lookup(scratch, page, opts)) orelse return error.MissingVirtualPage;
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, scratch, visible.json, .{});
+    try std.testing.expectEqualStrings("page:000001", value.object.get("unit_id").?.string);
+    var unfiltered = opts;
+    unfiltered.credential_filter_json = "";
+    const baseline = (try db.lookup(scratch, page, unfiltered)) orelse return error.MissingVirtualPage;
+    try std.testing.expectEqualStrings(baseline.json, visible.json);
+    opts.credential_filter_json = "{\"term\":{\"unit_id\":\"page:000002\"}}";
+    try std.testing.expect((try db.lookup(scratch, page, opts)) == null);
+}
+
 test "source semantic media input virtual PDF pages require the physical vector privacy receipt" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -178968,6 +179003,7 @@ test "source semantic media input virtual PDF pages require the physical vector 
         if (index == 1) {
             try std.testing.expect(lookup != null and single != null and batch[0] != null);
             try std.testing.expectEqualStrings(single.?, batch[0].?);
+            try std.testing.expectError(error.PrivacyUnsupportedProjection, db.lookup(scratch, unit, .{ .fields = &.{"_embeddings"}, .include_all_fields = false, .credential_filter_json = "{\"term\":{\"unit_id\":\"page:000001\"}}" }));
             const citation = try std.json.parseFromSliceLeaky(std.json.Value, scratch, single.?, .{});
             try std.testing.expectEqualStrings("page:000001", citation.object.get("unit_id").?.string);
             try std.testing.expectEqual(@as(i64, 1), citation.object.get("provenance").?.object.get("page_number").?.integer);

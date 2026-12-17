@@ -2573,6 +2573,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     pub fn readSource(self: *ProvisionedKernelOwnerSource) table_read_source.TableReadSource {
         return .{
+            .supports_credential_filtered_lookup = true,
             .opening_observer = .{ .ptr = self, .sample = openingGroups },
             .ptr = self,
             .strict_read_index_absence = true,

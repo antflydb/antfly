@@ -1729,6 +1729,8 @@ pub const LookupOptions = struct {
     /// Private metadata-coordinator probe. Public HTTP lookup parsing must
     /// never populate this field; it exposes no row data.
     row_policy_receipt: ?RowPolicyReceipt = null,
+    /// Resolved credential filter; evaluated on the full visible document before field projection.
+    credential_filter_json: []const u8 = "",
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,

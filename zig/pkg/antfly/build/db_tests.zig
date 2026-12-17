@@ -990,6 +990,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "document mutation revision capture owns allocation failures and coalesces owners",
             "normalizeChunkArtifactForQuery strips private unit revision metadata",
             "db lookup includes primary and derived fields from one pinned revision",
+            "db lookup includes filtered virtual PDF page fields without a physical primary",
             "db lookup includes chunk artifacts when _chunks is requested",
             "db lookup includes unified artifact projection when _artifacts is requested",
             "stored structured filters preserve one-key field name collisions",
