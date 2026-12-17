@@ -7646,6 +7646,27 @@ test "table topology mutation atomically creates and drops catalog ranges" {
     try std.testing.expectEqual(@as(usize, 0), ranges_after_delayed_upsert.len);
 }
 
+test "metadata raft apply store statement frontier decoder floor is strict and independent" {
+    const incarnation = "0123456789abcdef0123456789abcdef".*;
+    var fixture: [54]u8 = @splat(0);
+    @memcpy(fixture[0..32], &incarnation);
+    @memcpy(fixture[32..37], "afmi1");
+    fixture[37] = 5;
+    fixture[53] = 1;
+    try std.testing.expect((try decodeMetadataIncarnationRecord(&fixture)).statement_frontier);
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(fixture[0 .. fixture.len - 1]));
+    fixture[fixture.len - 1] = 0;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
+    fixture[fixture.len - 1] = 1;
+    fixture[37] = 6;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
+    fixture[37] = 3;
+    try std.testing.expect(!(try decodeMetadataIncarnationRecord(fixture[0..45])).statement_frontier);
+    fixture[37] = 5;
+    fixture[45] = 1;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
+}
+
 test "metadata raft apply store statement frontier rejects stale proposals and survives cold open" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7718,6 +7739,10 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         var encoded: [table_transition_fence_encoded_len]u8 = undefined;
         encodeTableTransitionFence(&encoded, fence);
         try txn.put(try tableTransitionFenceKeyForGroup(&buf, group, 9), &encoded);
+        // Rejected candidates also require the decoder on log replay.
+        try store.publishStatementFrontierTxn(&txn, group, "{}");
+        const activated = try txn.get(try metadataIncarnationKeyForGroup(&buf, group));
+        try std.testing.expect((try decodeMetadataIncarnationRecord(activated)).statement_frontier);
         try store.publishStatementFrontierTxn(&txn, group, proposal.publish_statement_frontier);
         try txn.commit();
         open = false;
@@ -7764,6 +7789,20 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     defer replica.deinit();
     const snapshot = try reopened.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
+    {
+        const stripped = try decodeMetadataSnapshotAlloc(a, snapshot);
+        defer freeMetadataSnapshotRows(a, stripped);
+        var id_buf: [160]u8 = undefined;
+        const id_key = try metadataIncarnationKeyForGroup(&id_buf, group);
+        for (stripped) |*row| {
+            if (!std.mem.eql(u8, row.key, id_key)) continue;
+            const original = row.value;
+            defer row.value = original;
+            row.value = original[0..incarnation.len];
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, stripped));
+            break;
+        } else return error.MissingMetadataIncarnation;
+    }
     try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, snapshot));
     const installed = (try replica.getStatementFrontier(a, group, 9)) orelse return error.MissingStatementFrontier;
     defer a.free(installed);
@@ -7789,6 +7828,11 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     defer a.free(replacement);
     try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 2, replacement));
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
+    var check = try replica.store.beginReadTxn();
+    defer check.abort();
+    var identity_buf: [160]u8 = undefined;
+    const identity_bytes = try check.get(try metadataIncarnationKeyForGroup(&identity_buf, group));
+    try std.testing.expect((try decodeMetadataIncarnationRecord(identity_bytes)).statement_frontier);
 }
 test "metadata backup cohort atomically admits immutable plans and releases exact table locks" {
     const alloc = std.testing.allocator;
@@ -16026,6 +16070,15 @@ pub const RaftApplyStore = struct {
     }
 
     fn publishStatementFrontierTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
+        // Even a lost CAS commits the command format. Activate in the
+        // same transaction before checking the candidate or predecessor.
+        var identity_buf: [160]u8 = undefined;
+        const identity_key = try metadataIncarnationKeyForGroup(&identity_buf, group);
+        var record = try decodeMetadataIncarnationRecord(try txn.get(identity_key));
+        if (!record.statement_frontier) {
+            record.statement_frontier = true;
+            try writeMetadataIncarnationRecordTxn(txn, group, record);
+        }
         var decoded = statement_frontier.decode(self.alloc, bytes) catch |err| switch (err) {
             error.InvalidTableTransitionFence => return,
             else => return err,
@@ -19387,7 +19440,7 @@ pub const RaftApplyStore = struct {
             .upsert_restore_job, .create_restore_job, .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .create_restore_job_with_staging => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.restore_staging),
             .compare_and_set_job_state => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
-            .publish_statement_frontier => metadataSnapshotProjectionBit(.statement_frontier_head),
+            .publish_statement_frontier => metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.metadata_incarnation),
             .compare_and_set_backup_cohort => metadataSnapshotProjectionBit(.backup_cohort) | metadataSnapshotProjectionBit(.backup_cohort_progress) | metadataSnapshotProjectionBit(.backup_cohort_lock),
             .upsert_reallocation_request, .remove_reallocation_request => metadataSnapshotProjectionBit(.reallocation_request) |
                 metadataSnapshotProjectionBit(.reallocation_request_pending),
@@ -19503,6 +19556,12 @@ pub const RaftApplyStore = struct {
         const rows = try decodeMetadataSnapshotAlloc(alloc, encoded);
         defer freeMetadataSnapshotRows(alloc, rows);
         try validateMetadataSnapshotRows(alloc, group_id, rows);
+        var floor_buf: [160]u8 = undefined;
+        const floor_key = try metadataIncarnationKeyForGroup(&floor_buf, group_id);
+        const incoming_floor = for (rows) |row| {
+            if (std.mem.eql(u8, row.key, floor_key))
+                break (decodeMetadataIncarnationRecord(row.value) catch return error.InvalidMetadataSnapshot).statement_frontier;
+        } else false;
 
         var reconciliation_key_buf: [128]u8 = undefined;
         const reconciliation_key = try relation_reconciliation.jobKey(&reconciliation_key_buf, group_id);
@@ -19548,6 +19607,12 @@ pub const RaftApplyStore = struct {
             defer read_txn.abort();
             // Preparation ran off-lock. Another install/apply may have won.
             if (try snapshotInstallAlreadyAppliedTxn(&read_txn, group_id, install_cut)) return;
+            if (!incoming_floor) {
+                if (try stagingGet(&read_txn, floor_key)) |previous| {
+                    if ((try decodeMetadataIncarnationRecord(previous)).statement_frontier)
+                        return error.InvalidMetadataSnapshot;
+                }
+            }
             if (try stagingGet(&read_txn, source_key)) |bytes| {
                 const revision = incoming_source orelse return error.InvalidMetadataSnapshot;
                 if (revision < try relation_reconciliation.sourceRevision(bytes)) return error.InvalidMetadataSnapshot;
@@ -28642,7 +28707,12 @@ const store_record_extension_root_signing_version: u16 = 8;
 const reallocation_request_extension_magic = "afrr1";
 const reallocation_request_extension_version: u16 = 1;
 
+// v5 is common to both release lines. It preserves the two v4 schema
+// words (reserved and zero on 0.3) even when no schema floor is active.
+// The version itself records decoder admission independently of any table.
+const metadata_incarnation_extension_frontier_version: u16 = 5;
 const MetadataIncarnationRecord = struct {
+    statement_frontier: bool = false,
     incarnation: metadata_incarnation.MetadataClusterIncarnation,
     runtime_status_record_version: u16 = 0,
     dense_native_storage_protocol_activated_version: u16 = 0,
@@ -28671,17 +28741,23 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     var pos: usize = incarnation_len + metadata_incarnation_extension_magic.len;
     const extension_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
-    if (extension_version != metadata_incarnation_extension_runtime_status_version and
+    const frontier = extension_version == metadata_incarnation_extension_frontier_version;
+    if (!frontier and extension_version != metadata_incarnation_extension_runtime_status_version and
         extension_version != metadata_incarnation_extension_version and
         extension_version != metadata_incarnation_extension_relational_topology_version) return error.InvalidMetadataIncarnation;
-    const trailing_len: usize = if (extension_version >= metadata_incarnation_extension_relational_topology_version)
+    const trailing_len: usize = if (frontier)
+        2 * @sizeOf(u16) + 2 * @sizeOf(u32)
+    else if (extension_version >= metadata_incarnation_extension_relational_topology_version)
         2 * @sizeOf(u16)
     else if (extension_version >= metadata_incarnation_extension_version)
         @sizeOf(u16)
     else
         0;
-    const expected_len = incarnation_len + minimum_extension_len + trailing_len;
+    const expected_len = incarnation_len + minimum_extension_len + trailing_len + @as(usize, @intFromBool(frontier));
     if (encoded.len != expected_len) return error.InvalidMetadataIncarnation;
+    // A version-bit change on an old schema record cannot activate the feature.
+    if (frontier and encoded[expected_len - 1] != 1) return error.InvalidMetadataIncarnation;
+    if (frontier and std.mem.readInt(u64, encoded[expected_len - 9 ..][0..8], .little) != 0) return error.InvalidMetadataIncarnation;
     const runtime_status_record_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
     if (runtime_status_record_version != 0 and
@@ -28702,6 +28778,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     if (relational_topology_protocol_activated_version > metadata_table_manager.relational_topology_protocol_version) return error.InvalidMetadataIncarnation;
     return .{
         .incarnation = incarnation,
+        .statement_frontier = frontier,
         .runtime_status_record_version = runtime_status_record_version,
         .dense_native_storage_protocol_activated_version = dense_native_storage_protocol_activated_version,
         .relational_topology_protocol_activated_version = relational_topology_protocol_activated_version,
@@ -28717,14 +28794,14 @@ fn writeMetadataIncarnationRecordTxn(
     const key = try metadataIncarnationKeyForGroup(&key_buf, group_id);
     const incarnation_len = @sizeOf(metadata_incarnation.MetadataClusterIncarnation);
     const encoded_len = incarnation_len + metadata_incarnation_extension_magic.len +
-        @sizeOf(u16) + @sizeOf(u16) + @sizeOf(u16) + @sizeOf(u16);
-    var encoded: [encoded_len]u8 = undefined;
+        @sizeOf(u16) + @sizeOf(u16) + @sizeOf(u16) + @sizeOf(u16) + 2 * @sizeOf(u32);
+    var encoded: [encoded_len + 1]u8 = undefined;
     @memcpy(encoded[0..incarnation_len], &record.incarnation);
     var pos: usize = incarnation_len;
     @memcpy(encoded[pos..][0..metadata_incarnation_extension_magic.len], metadata_incarnation_extension_magic);
     pos += metadata_incarnation_extension_magic.len;
     const has_topology_floor = record.relational_topology_protocol_activated_version != 0;
-    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
+    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
     pos += @sizeOf(u16);
     std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], record.runtime_status_record_version, .little);
     pos += @sizeOf(u16);
@@ -28735,9 +28812,17 @@ fn writeMetadataIncarnationRecordTxn(
         .little,
     );
     pos += @sizeOf(u16);
-    if (has_topology_floor) {
+    if (has_topology_floor or record.statement_frontier) {
         std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], record.relational_topology_protocol_activated_version, .little);
         pos += @sizeOf(u16);
+    }
+    if (record.statement_frontier) {
+        @memset(encoded[pos..][0..8], 0);
+        pos += 8;
+    }
+    if (record.statement_frontier) {
+        encoded[pos] = 1;
+        pos += 1;
     }
     try txn.put(key, encoded[0..pos]);
 }
@@ -33719,12 +33804,22 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
     var seen = std.StringHashMapUnmanaged([]const u8).empty;
     defer seen.deinit(alloc);
     try seen.ensureTotalCapacity(alloc, @intCast(rows.len));
+    var prefix_buf: [160]u8 = undefined;
+    const frontier_prefix = try statementFrontierPrefix(&prefix_buf, group_id);
+    var has_frontier = false;
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (!metadataSnapshotKeyBelongsToGroup(group_id, row.key)) return error.InvalidMetadataSnapshot;
         const result = try seen.getOrPut(alloc, row.key);
         if (result.found_existing) return error.InvalidMetadataSnapshot;
         result.value_ptr.* = row.value;
+        if (std.mem.startsWith(u8, row.key, frontier_prefix)) has_frontier = true;
+    }
+    if (has_frontier) {
+        var floor_buf: [160]u8 = undefined;
+        const bytes = seen.get(try metadataIncarnationKeyForGroup(&floor_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        const floor = decodeMetadataIncarnationRecord(bytes) catch return error.InvalidMetadataSnapshot;
+        if (!floor.statement_frontier) return error.InvalidMetadataSnapshot;
     }
     validateRelationSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
         error.OutOfMemory, error.SnapshotBuildCancelled => return err,
