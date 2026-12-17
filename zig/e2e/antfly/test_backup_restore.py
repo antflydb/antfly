@@ -30,6 +30,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 import pytest
@@ -268,10 +269,13 @@ def _lookup_doc_from_url(
     key: str,
     *,
     timeout_s=10.0,
+    consistency: str | None = None,
 ) -> dict | None:
     try:
         response = session.get(
-            f"{api_url}/tables/{table_name}/documents/{key}", timeout=timeout_s
+            f"{api_url}/tables/{table_name}/documents/{quote(key, safe='')}",
+            params={"consistency": consistency} if consistency is not None else None,
+            timeout=timeout_s,
         )
         if response.status_code >= 400:
             return None
@@ -1044,7 +1048,7 @@ def _batch_cluster_docs_when_writable(
         if index not in offline_data
     )
 
-    def attempt() -> dict | None:
+    def attempt() -> dict | Literal["outcome_unknown"] | None:
         nonlocal last_response
         cluster.assert_processes_alive(**health_check)
         try:
@@ -1073,6 +1077,8 @@ def _batch_cluster_docs_when_writable(
             time.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
             return None
         if last_response.status_code == 409:
+            if last_response.text == "write outcome unknown":
+                return "outcome_unknown"
             try:
                 payload = last_response.json()
             except ValueError:
@@ -1082,7 +1088,7 @@ def _batch_cluster_docs_when_writable(
                 and payload.get("code") == "transaction_outcome_unknown"
                 and payload.get("retryable") is False
             ):
-                return payload
+                return "outcome_unknown"
         return _check_response(last_response)
 
     try:
@@ -1093,7 +1099,7 @@ def _batch_cluster_docs_when_writable(
             ready_when=lambda result: result is not None,
         )
         assert batch is not None, f"table {table_name} did not become writable"
-        if batch.get("code") == "transaction_outcome_unknown":
+        if batch == "outcome_unknown":
 
             def committed() -> bool:
                 cluster.assert_processes_alive(**health_check)
@@ -1107,6 +1113,7 @@ def _batch_cluster_docs_when_writable(
                         table_name,
                         key,
                         timeout_s=min(10.0, remaining),
+                        consistency="read_index",
                     )
                     if actual != expected:
                         return False
@@ -1116,7 +1123,8 @@ def _batch_cluster_docs_when_writable(
                         return False
                     try:
                         response = session.get(
-                            f"{api_url}/tables/{table_name}/documents/{key}",
+                            f"{api_url}/tables/{table_name}/documents/{quote(key, safe='')}",
+                            params={"consistency": "read_index"},
                             timeout=min(10.0, remaining),
                         )
                     except requests.RequestException:
@@ -1133,6 +1141,7 @@ def _batch_cluster_docs_when_writable(
             ), "uncertain transaction did not expose every expected document mutation"
             print("batch effects confirmed by document reads; batch was not replayed")
             return None
+        assert isinstance(batch, dict)
         return batch
     except (AssertionError, requests.RequestException) as exc:
         # Preserve routing and proposal diagnostics for unresolved outcomes
@@ -2932,6 +2941,54 @@ def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
             timeout_s=0.05,
         )
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"write outcome unknown",
+        b'{"code":"transaction_outcome_unknown","retryable":false}',
+    ],
+)
+def test_setup_batch_observes_unknown_outcomes_without_replaying(body):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def post(url, **_):
+        calls.append(("POST", url))
+        response = requests.Response()
+        response.status_code = 409
+        response._content = body
+        return response
+
+    def get(url, *, params, **_):
+        assert params == {"consistency": "read_index"}
+        calls.append(("GET", url))
+        response = requests.Response()
+        response.status_code = 200 if url.endswith("/inserted") else 404
+        response._content = b'{"value":1}'
+        return response
+
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://fixture"],
+    )
+    assert (
+        _batch_cluster_docs_when_writable(
+            cluster,
+            SimpleNamespace(post=post, get=get),
+            "rows",
+            inserts={"inserted": {"value": 1}},
+            deletes=("deleted",),
+        )
+        is None
+    )
+    assert calls == [
+        ("POST", "http://fixture/tables/rows/batch"),
+        ("GET", "http://fixture/tables/rows/documents/inserted"),
+        ("GET", "http://fixture/tables/rows/documents/deleted"),
+    ]
 
 
 @pytest.mark.parametrize("count", [0, 1, 8, 9, 35, 36])
