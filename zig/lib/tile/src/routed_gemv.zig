@@ -108,7 +108,9 @@ fn words(comptime lang: Lang) type {
         const params = if (metal) "constant antfly_metal_linear_id_params &p" else "unsigned int groups_unused";
         fn bits(comptime off: []const u8) []const u8 {
             return if (metal)
-                fmt("ushort bits = (ushort(weight[{0s} + 1u]) << 8) | ushort(weight[{0s}]); float d = float(as_type<half>(bits));", .{off})
+                // An 18-byte Q4_0 block keeps its scale 2-byte aligned: one
+                // half load reads the same bits as the two byte loads.
+                fmt("float d = float(*reinterpret_cast<const device half *>(weight + {0s}));", .{off})
             else
                 fmt("unsigned short bits = (unsigned short)(((unsigned short)weight[{0s} + 1u] << 8) | (unsigned short)weight[{0s}]); float d = __half2float(__ushort_as_half(bits));", .{off});
         }
