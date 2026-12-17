@@ -4330,6 +4330,14 @@ fn scoreNativeLeafScan(
     if (scan.row_snapshot) |rows| {
         profile.native_row_scans += 1;
         profile.native_row_resident_hits += @intFromBool(scan.lease.ctx != null);
+        // Consolidation has already restored a contiguous scoring plane.
+        // Reuse the ordinary native scorer, including its no-copy ID batches
+        // and extended-code refinement. A sliced run omits deleted rows.
+        // Multiple spans still share one prepared query and admission sink.
+        if (rows.runs.len == 1) {
+            const span = rows.runs[0].scan();
+            return scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now, elapsed);
+        }
         // Dirty/native row manifests have no subgroup permutation or duplicate
         // float16 plane. Preserve the global planner's fallback/order contract.
         if (scratch.global_subgroups.active) try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now, elapsed);
