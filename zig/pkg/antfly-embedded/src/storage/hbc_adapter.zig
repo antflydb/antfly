@@ -6784,6 +6784,9 @@ pub const HBCIndex = struct {
     // stripe remain usable because only miss admission consults this fence.
     vector_cache_fill_epochs: [vector_cache_fill_stripe_count]@import("antfly_platform").atomic.Value(u64) = @splat(@import("antfly_platform").atomic.Value(u64).init(0)),
     vector_cache_fill_dirty: [vector_cache_fill_dirty_word_count]@import("antfly_platform").atomic.Value(u64) = @splat(@import("antfly_platform").atomic.Value(u64).init(0)),
+    // Local map ownership only. Reservations and detached leases are
+    // charged separately. Update under cache_mu even before attachment.
+    local_cache_bytes: [hbc_cache_kind_count]u64 = @splat(0),
     hbc_cache_bytes_accounted: u64 = 0,
     detached_hbc_accounting: HbcPhysicalAccounting = .{},
     search_workspace_bytes_accounted: u64 = 0,
@@ -9606,28 +9609,12 @@ pub const HBCIndex = struct {
 
     fn hbcCacheBytes(self: *const HBCIndex) u64 {
         var total: u64 = 0;
-        var node_it = self.node_cache.iterator();
-        while (node_it.next()) |entry| total +|= estimateNodeCacheBytes(&entry.value_ptr.*.node);
-        var quantized_it = self.quantized_cache.iterator();
-        while (quantized_it.next()) |entry| total +|= estimateQuantizedCacheBytes(&entry.value_ptr.*.quantized);
-        var vector_it = self.vector_cache.iterator();
-        while (vector_it.next()) |entry| total +|= estimateVectorCacheBytes(entry.value_ptr.*.vector);
-        var metadata_it = self.metadata_cache.iterator();
-        while (metadata_it.next()) |entry| total +|= estimateMetadataCacheBytes(entry.value_ptr.*.metadata);
+        for (self.local_cache_bytes) |bytes| total +|= bytes;
         return total;
     }
 
     fn refreshHbcCacheKindBytes(self: *HBCIndex) u64 {
-        var bytes: [hbc_cache_kind_count]u64 = @splat(0);
-        var node_it = self.node_cache.iterator();
-        while (node_it.next()) |entry| bytes[@backingInt(HbcCacheKind.node)] +|= estimateNodeCacheBytes(&entry.value_ptr.*.node);
-        var quantized_it = self.quantized_cache.iterator();
-        while (quantized_it.next()) |entry| bytes[@backingInt(HbcCacheKind.quantized)] +|= estimateQuantizedCacheBytes(&entry.value_ptr.*.quantized);
-        var vector_it = self.vector_cache.iterator();
-        while (vector_it.next()) |entry| bytes[@backingInt(HbcCacheKind.vector)] +|= estimateVectorCacheBytes(entry.value_ptr.*.vector);
-        var metadata_it = self.metadata_cache.iterator();
-        while (metadata_it.next()) |entry| bytes[@backingInt(HbcCacheKind.metadata)] +|= estimateMetadataCacheBytes(entry.value_ptr.*.metadata);
-
+        const bytes = self.local_cache_bytes;
         var total: u64 = 0;
         for (bytes, 0..) |used_bytes, i| {
             total +|= used_bytes;
@@ -9786,6 +9773,7 @@ pub const HBCIndex = struct {
 
     fn releaseLocalNodeEntry(self: *HBCIndex, entry: *NodeCacheEntry) void {
         const bytes = estimateNodeCacheBytes(&entry.node);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.node)] -= bytes;
         if (entry.refs.load(.acquire) > 1 and entry.accounting == null) {
             self.detached_hbc_accounting.observeAllocate(bytes);
             entry.accounting = &self.detached_hbc_accounting;
@@ -9797,6 +9785,7 @@ pub const HBCIndex = struct {
 
     fn releaseLocalQuantizedEntry(self: *HBCIndex, entry: *QuantizedCacheEntry) void {
         const bytes = estimateQuantizedCacheBytes(&entry.quantized);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.quantized)] -= bytes;
         if (entry.refs.load(.acquire) > 1 and entry.accounting == null) {
             self.detached_hbc_accounting.observeAllocate(bytes);
             entry.accounting = &self.detached_hbc_accounting;
@@ -9808,6 +9797,7 @@ pub const HBCIndex = struct {
 
     fn releaseLocalVectorEntry(self: *HBCIndex, entry: *VectorCacheEntry) void {
         const bytes = estimateVectorCacheBytes(entry.vector);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.vector)] -= bytes;
         if (entry.refs.load(.acquire) > 1 and entry.accounting == null) {
             self.detached_hbc_accounting.observeAllocate(bytes);
             entry.accounting = &self.detached_hbc_accounting;
@@ -9819,6 +9809,7 @@ pub const HBCIndex = struct {
 
     fn releaseLocalMetadataEntry(self: *HBCIndex, entry: *MetadataCacheEntry) void {
         const bytes = estimateMetadataCacheBytes(entry.metadata);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.metadata)] -= bytes;
         if (entry.refs.load(.acquire) > 1 and entry.accounting == null) {
             self.detached_hbc_accounting.observeAllocate(bytes);
             entry.accounting = &self.detached_hbc_accounting;
@@ -16367,6 +16358,7 @@ pub const HBCIndex = struct {
         entry.* = .{ .node = owned };
         const slot = claimLocalClockSlot(self.node_clock_keys, self.node_clock_states, self.node_clock_hand, owned.id, reserved_slot) orelse return error.CacheDisabled;
         self.node_cache.putAssumeCapacity(owned.id, entry);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.node)] += estimateNodeCacheBytes(&entry.node);
         self.node_cache_slots.putAssumeCapacity(owned.id, slot);
     }
 
@@ -16386,6 +16378,7 @@ pub const HBCIndex = struct {
         entry.* = .{ .quantized = owned };
         const slot = claimLocalClockSlot(self.quantized_clock_keys, self.quantized_clock_states, self.quantized_clock_hand, node_id, reserved_slot) orelse return error.CacheDisabled;
         self.quantized_cache.putAssumeCapacity(node_id, entry);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.quantized)] += estimateQuantizedCacheBytes(&entry.quantized);
         self.quantized_cache_slots.putAssumeCapacity(node_id, slot);
     }
 
@@ -16453,6 +16446,7 @@ pub const HBCIndex = struct {
         self.invalidateLocalVectorCacheLocked(vector_id);
         const slot = claimLocalClockSlot(self.vector_clock_keys, self.vector_clock_states, self.vector_clock_hand, vector_id, reserved_slot) orelse return error.CacheDisabled;
         self.vector_cache.putAssumeCapacity(vector_id, entry);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.vector)] += estimateVectorCacheBytes(entry.vector);
         self.vector_cache_slots.putAssumeCapacity(vector_id, slot);
         return entry.vector;
     }
@@ -16470,6 +16464,7 @@ pub const HBCIndex = struct {
         self.invalidateLocalMetadataCacheLocked(vector_id);
         const slot = claimLocalClockSlot(self.metadata_clock_keys, self.metadata_clock_states, self.metadata_clock_hand, vector_id, reserved_slot) orelse return error.CacheDisabled;
         self.metadata_cache.putAssumeCapacity(vector_id, entry);
+        self.local_cache_bytes[@backingInt(HbcCacheKind.metadata)] += estimateMetadataCacheBytes(entry.metadata);
         self.metadata_cache_slots.putAssumeCapacity(vector_id, slot);
     }
 
@@ -41607,6 +41602,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             if (lifecycle) try fragmentation(idx, arm, "drained");
             overlap.report(arm, "building");
             if (lifecycle and overlap.n == 0) return error.NoConsolidationOverlap;
+            if (lifecycle and platform.env.getenvBool("ANTFLY_BENCH_REQUIRE_WORKER_P95") and overlap.n < 20)
+                return error.InsufficientWorkerSamples;
             std.debug.print("checkpoint_idle turns={} written={} work_ns={} remaining_due=0 worker_ns={} handoff_wait_ns={} publish_ns={} submitted={} arm={s} wait_ns={}\n", .{ turns, written, wall_ns, worker_ns, handoff_wait_ns, publish_ns, submitted, arm, age_wait_ns });
         }
 
@@ -42885,7 +42882,19 @@ test "spooled bulk local cache clocks remain bounded after eviction including ze
             return err;
         };
         _ = try index.cacheVectorLocalLocked(id, &values);
-        try index.cacheMetadataLocalLocked(id, std.mem.asBytes(&id));
+        try index.cacheMetadataLocalLocked(id, std.mem.asBytes(&id)[0 .. 1 + i % 8]);
+        // Independent recount catches both missed decrements and replacement
+        // double charging, including a zero key and variable-width payloads.
+        var actual: [hbc_cache_kind_count]u64 = @splat(0);
+        var nodes = index.node_cache.valueIterator();
+        while (nodes.next()) |entry| actual[@backingInt(HbcCacheKind.node)] += estimateNodeCacheBytes(&entry.*.node);
+        var codes = index.quantized_cache.valueIterator();
+        while (codes.next()) |entry| actual[@backingInt(HbcCacheKind.quantized)] += estimateQuantizedCacheBytes(&entry.*.quantized);
+        var vectors = index.vector_cache.valueIterator();
+        while (vectors.next()) |entry| actual[@backingInt(HbcCacheKind.vector)] += estimateVectorCacheBytes(entry.*.vector);
+        var metadata = index.metadata_cache.valueIterator();
+        while (metadata.next()) |entry| actual[@backingInt(HbcCacheKind.metadata)] += estimateMetadataCacheBytes(entry.*.metadata);
+        try std.testing.expectEqualSlices(u64, &actual, &index.local_cache_bytes);
         inline for (.{
             .{ index.node_clock_keys, index.node_clock_states, &index.node_cache_slots, index.node_cache.count() },
             .{ index.quantized_clock_keys, index.quantized_clock_states, &index.quantized_cache_slots, index.quantized_cache.count() },
@@ -42908,6 +42917,11 @@ test "spooled bulk local cache clocks remain bounded after eviction including ze
     try std.testing.expect(index.evictOneVectorCacheEntry(.one(.vector, 0)));
     try std.testing.expect(index.vector_cache.contains(0));
     try std.testing.expectEqual(@as(usize, 1), index.vector_cache.count());
+    index.clearLocalMetadataCacheLocked();
+    index.clearLocalVectorCacheLocked();
+    index.clearLocalNodeCacheLocked();
+    index.clearLocalQuantizedCacheLocked();
+    try std.testing.expectEqual(@as(u64, 0), index.hbcCacheBytes());
 }
 
 test "spooled bulk adaptive publication retries only staging allocation failure" {

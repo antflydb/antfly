@@ -231,6 +231,27 @@ release. The ingestion stream always holds its previous-prefix snapshot
 for the insert round so its ordered oracle remains valid across publication.
 Compare both arms in the same mode and report the mode with the results.
 
+For a short consolidation comparison, use the lifecycle settings above
+with the following environment and no external fixture.
+
+```sh
+export ANTFLY_BENCH_PIN_REQUEST=1 ANTFLY_BENCH_BATCH_RERANK=1
+export ANTFLY_BENCH_SYNTHETIC_ROWS=8192 ANTFLY_CHECKPOINT_PREFIX=6144
+export ANTFLY_BENCH_REQUIRE_WORKER_P95=1
+```
+
+The last setting fails a lifecycle run if either arm records fewer than
+20 searches overlapping actual checkpoint construction. Increase the
+synthetic size if needed. Report the sample count with p95. Count the
+entire duration of each overlapping query and exclude requests that only
+overlap the idle timer. Record the wait for that timer separately from
+active build and publication time. Compare total written bytes per
+inserted row across arms because their WAL sizes can differ.
+
+The leak-checked test allocator is the default. For a separate diagnostic,
+`ANTFLY_BENCH_SMP_ALLOCATOR=1` runs the checkpoint fixture with the SMP
+allocator. Keep leak checks enabled for correctness runs.
+
 * **Ingest** holds the previous prefix in a pinned reader during each of
   four commits. Compare each ordered top 100 with its prefix oracle.
   After each commit check the new searchable frontier and ranking.
