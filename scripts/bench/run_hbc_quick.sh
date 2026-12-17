@@ -17,11 +17,14 @@
 # Build a common HBC-only driver on a clean copy of the requested revision.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-rev=$(git rev-parse --verify "${1:?usage: run_hbc_quick.sh REV [INSERTS] [MODE] [local|bypass] [memory|mapped|cold]}^{commit}")
+rev=$(git rev-parse --verify "${1:?usage: run_hbc_quick.sh REV [INSERTS] [MODE] [local|bypass] [memory|mapped|cold] [SAMPLES]}^{commit}")
 size=${2:-4096}
 mode=${3:-mixed}
 policy=${4:-local}
 source_mode=${5:-memory}
+samples=${6:-64}
+target=${HBC_BUILD_TARGET:-native}
+case "$target" in native|aarch64-linux-musl|x86_64-linux-musl) ;; *) exit 2;; esac
 case "$source_mode" in
   memory|mapped) ;;
   cold) [[ "$policy" == bypass && "$(uname -s)" == Linux && -n "${ANTFLY_BENCH_DENSE_IO_DEVICE:-}" ]] || { echo "cold requires Linux, bypass and ANTFLY_BENCH_DENSE_IO_DEVICE" >&2; exit 2; } ;;
@@ -34,10 +37,17 @@ trap 'rm -rf -- "$work"' EXIT
 opt=${OPTIMIZE:-Debug}
 device=zig/pkg/antfly-embedded/src/storage/benchmark_device_io.zig
 driver=$(cat "$0" zig/tools/bench_hbc_quick.zig "$device" | shasum -a 256 | cut -d" " -f1)
-cache="$PWD/zig/zig-out/quick/$rev-$driver-$(zig version)-$(uname -sm | tr " " _)-$opt"
-echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size cache=$policy source=$source_mode"
+cache="$PWD/zig/zig-out/quick/$rev-$driver-$(zig version)-$(uname -sm | tr " " _)-$target-$opt"
+echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size cache=$policy source=$source_mode samples=$samples target=$target"
+run_or_export() {
+  if [[ "$target" != native ]]; then
+    echo "binary=$cache"
+    return
+  fi
+  "$cache" "$work/index" "$size" "$mode" "$policy" "$source_mode" "$samples"
+}
 if test -x "$cache"; then
-  "$cache" "$work/index" "$size" "$mode" "$policy" "$source_mode"
+  run_or_export
   exit
 fi
 mkdir -p "$(dirname "$cache")"
@@ -69,7 +79,9 @@ pub fn quickWait(idx: *HBCIndex) !void {
     std.debug.print("quick_build wal={} bytes={} readers_ns={} append_ns={}\n", .{ job.flattened_wal_bytes, result.segment_len, job.readers_stage_ns, job.delta_append_ns });
 }
 ZIG
-zig build bench-hbc-publication -j3 -Doptimize="$opt"
+set -- bench-hbc-publication -j3 -Doptimize="$opt"
+if [[ "$target" != native ]]; then set -- "$@" "-Dtarget=$target"; fi
+zig build "$@"
 cp zig-out/bin/bench_hbc_publication "$cache.$$"
 mv "$cache.$$" "$cache"
-"$cache" "$work/index" "$size" "$mode" "$policy" "$source_mode"
+run_or_export
