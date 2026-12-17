@@ -127,8 +127,14 @@ pub const RaftApplyStore = struct {
         self.* = undefined;
     }
 
+    fn bindMetadataAdmission(ptr: *anyopaque, group: u64) !@import("raft_engine").core.ProposalAdmission {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        return self.frontier_admission.bind(self, group);
+    }
+
     pub fn snapshotBuilder(self: *RaftApplyStore) raft_state_machine.SnapshotBuilder {
         return .{ .ptr = self, .vtable = &.{
+            .proposal_admission = bindMetadataAdmission,
             .build_snapshot = buildSnapshot,
             .prepare_snapshot = prepareSnapshot,
             .install_snapshot = installSnapshot,
@@ -157,6 +163,7 @@ pub const RaftApplyStore = struct {
             .commit_index = index,
             .entries = .fromSlice(entries),
         }, &prior, &next));
+        self.frontier_admission.afterApply(self, group, index, entries);
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
@@ -179,6 +186,7 @@ pub const RaftApplyStore = struct {
             .commit_index = index,
             .snapshot = .fromSlice(bytes),
         }, if (prior) |*p| p else null, &next));
+        self.frontier_admission.afterApply(self, group, 0, null);
     }
 
     fn installSnapshot(

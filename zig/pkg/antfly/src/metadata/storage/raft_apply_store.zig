@@ -15717,8 +15717,43 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             break;
         } else return error.MissingMetadataIncarnation;
     }
-    try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, snapshot));
-    try std.testing.expect(replica.frontier_admission.activated.load(.acquire));
+    const guard = (try replica.snapshotBuilder().proposalAdmission(group)).?;
+    try std.testing.expect(guard.ptr == @as(*anyopaque, @ptrCast(&replica.frontier_admission)));
+    try std.testing.expectError(error.ConflictingMetadataAdmission, replica.snapshotBuilder().proposalAdmission(group + 1));
+    {
+        // Raft has restored index 1 and dropped the old log, but the
+        // metadata application worker has not yet drained that Ready.
+        const machine = @import("../../raft/state_machine/mod.zig");
+        var metadata_worker = machine.MetadataStateMachine{
+            .alloc = a,
+            .applied_sink = machine.noopAppliedIndexSink(),
+            .snapshot_builder = replica.snapshotBuilder(),
+        };
+        var worker = raft_engine.runtime.apply_worker.QueuedApplyWorker.init(a, metadata_worker.stateMachine());
+        defer worker.deinit();
+        const queue = worker.queue();
+        const learner = try (raft_engine.core.ConfChange{ .change_type = .add_learner_node, .node_id = 17 }).encode(a);
+        defer a.free(learner);
+        const request = raft_engine.core.ProposalAdmission.Context{
+            .group_id = group,
+            .conf_state = .{},
+            .first_index = 2,
+            .applied_index = 1,
+            .pending_conf_index = 0,
+            .origin = .local,
+            .proposed_entries = &.{.{ .entry_type = .conf_change, .data = learner }},
+            .retained_entries = &.{},
+        };
+        try queue.enqueueApply(group, .{ .metadata = .{ .index = 1, .term = 1 }, .data = snapshot }, &.{}, &.{});
+        try std.testing.expect(!replica.frontier_admission.activated.load(.acquire));
+        try std.testing.expectError(error.MembershipChangeFenced, guard.check(guard.ptr, request));
+        const completed = queue.drain();
+        if (completed.failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), completed.completed);
+        try std.testing.expectEqual(@as(u64, 1), replica.frontier_admission.checkpoint.load(.acquire));
+        try std.testing.expect(replica.frontier_admission.activated.load(.acquire));
+        try std.testing.expectError(error.MembershipChangeFenced, guard.check(guard.ptr, request));
+    }
     const installed = (try replica.getStatementFrontier(a, group, 9)) orelse return error.MissingStatementFrontier;
     defer a.free(installed);
     try std.testing.expectEqualSlices(u8, next, installed);
@@ -21290,10 +21325,16 @@ pub const RaftApplyStore = struct {
         try self.store.sync(true);
     }
 
+    fn bindMetadataAdmission(ptr: *anyopaque, group: u64) !@import("raft_engine").core.ProposalAdmission {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        return self.frontier_admission.bind(self, group);
+    }
+
     pub fn snapshotBuilder(self: *RaftApplyStore) replication_apply.SnapshotBuilder {
         return .{
             .ptr = self,
             .vtable = &.{
+                .proposal_admission = bindMetadataAdmission,
                 .build_snapshot = buildSnapshot,
                 .prepare_snapshot = prepareSnapshot,
                 .install_snapshot = installSnapshotFromRaft,
@@ -38789,7 +38830,8 @@ pub const RaftApplyStore = struct {
     /// The host has authenticated the snapshot and checked its prefix against
     /// the local WAL. Fence a concurrent projection change in the owner too.
     pub fn installQuePaxaSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, bytes: []const u8, prior: ?[32]u8, next: [32]u8) !void {
-        return self.installMetadataSnapshot(alloc, group_id, index, bytes, .{ .prior = prior, .next = next });
+        try self.installMetadataSnapshot(alloc, group_id, index, bytes, .{ .prior = prior, .next = next });
+        self.frontier_admission.afterApply(self, group_id, 0, null);
     }
 
     fn installMetadataSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, commit_index: u64, encoded: []const u8, history: ?SnapshotHistory) !void {
@@ -57197,7 +57239,15 @@ pub const FrontierAdmission = struct {
     // Raft can advance log.applied before the application queue drains.
     // Publish the checkpoint only after observing the decoder floor.
     checkpoint: std.atomic.Value(u64) = .init(0),
+    unverified: std.atomic.Value(bool) = .init(false),
     activated: std.atomic.Value(bool) = .init(false),
+
+    pub fn bind(self: *@This(), store: anytype, group: u64) !raft_engine.core.ProposalAdmission {
+        if (self.group_id != null and self.group_id != group) return error.ConflictingMetadataAdmission;
+        try self.observe(store, group);
+        self.group_id = group;
+        return .{ .ptr = self, .check = checkStatementFrontierAppend };
+    }
 
     pub fn observe(self: *@This(), store: anytype, group: u64) !void {
         if (self.activated.load(.acquire)) return;
@@ -57205,18 +57255,21 @@ pub const FrontierAdmission = struct {
         const status = try store.statementProtocol(group, .{});
         if (status.activated) self.activated.store(true, .release);
         _ = self.checkpoint.fetchMax(status.checkpoint orelse 0, .release);
+        self.unverified.store(false, .release);
     }
 
     pub fn afterApply(self: *@This(), store: anytype, group: u64, index: u64, entries: ?[]const u8) void {
         if (self.activated.load(.acquire)) return;
-        if (self.group_id != null and self.group_id != group) return;
+        // Until bind() primes the gate, there is no admission reader.
+        // Never borrow a checkpoint from a different group on this store.
+        if (self.group_id != group) return;
         // Committed entries length-frame the original command bytes.
         // A coincidental prefix in a field only causes an extra read.
-        if (entries) |encoded| if (std.mem.indexOf(u8, encoded, frontier_command_prefix[0..]) == null) {
+        if (entries) |encoded| if (!self.unverified.load(.acquire) and std.mem.indexOf(u8, encoded, frontier_command_prefix[0..]) == null) {
             _ = self.checkpoint.fetchMax(index, .release);
             return;
         };
-        self.observe(store, group) catch self.activated.store(true, .release);
+        self.observe(store, group) catch self.unverified.store(true, .release);
     }
 
     fn removesOnly(entry: raft_engine.core.Entry) bool {
@@ -57227,6 +57280,26 @@ pub const FrontierAdmission = struct {
         };
     }
 };
+
+/// Legacy builders have no durable admission observation. They can
+/// continue handling ordinary commands, but cannot originate a frontier.
+pub fn withoutFrontierPublisher() raft_engine.core.ProposalAdmission {
+    const Unsupported = struct {
+        var marker: u8 = 0;
+        fn check(_: *anyopaque, context: raft_engine.core.ProposalAdmission.Context) !void {
+            for (context.proposed_entries) |entry| {
+                if (entry.entry_type == .normal and std.mem.startsWith(u8, entry.data, frontier_command_prefix[0..]))
+                    return error.MembershipChangeFenced;
+                if (!FrontierAdmission.removesOnly(entry)) {
+                    for (context.retained_entries) |prior|
+                        if (prior.entry_type == .normal and std.mem.startsWith(u8, prior.data, frontier_command_prefix[0..]))
+                            return error.MembershipChangeFenced;
+                }
+            }
+        }
+    };
+    return .{ .ptr = &Unsupported.marker, .check = Unsupported.check };
+}
 
 // A decoder probe observes applied membership. Do not let a forwarded
 // publication skip that probe, or let an unapplied membership change
@@ -57260,7 +57333,7 @@ pub fn checkStatementFrontierAppend(raw: *anyopaque, context: raft_engine.core.P
         } else return;
         cutoff = @min(cutoff, gate.checkpoint.load(.acquire));
         // A compacted prefix may include a still-queued snapshot.
-        if (context.first_index -| 1 > cutoff or gate.activated.load(.acquire)) return error.MembershipChangeFenced;
+        if (context.first_index -| 1 > cutoff or gate.unverified.load(.acquire) or gate.activated.load(.acquire)) return error.MembershipChangeFenced;
     }
     // Only inspect the unapplied suffix. A new leader can inherit either
     // kind of entry without any process-local state from its predecessor.
@@ -57295,6 +57368,8 @@ test "metadata raft apply store statement frontier append serializes pending mem
         .proposed_entries = &.{publish},
         .retained_entries = &.{},
     };
+    const legacy = withoutFrontierPublisher();
+    try std.testing.expectError(error.MembershipChangeFenced, legacy.check(legacy.ptr, ctx));
     try checkStatementFrontierAppend(&marker, ctx);
     ctx.origin = .forwarded;
     try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
@@ -57307,13 +57382,31 @@ test "metadata raft apply store statement frontier append serializes pending mem
     ctx.retained_entries = &.{publish};
     ctx.proposed_entries = &.{change};
     try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
+    try std.testing.expectError(error.MembershipChangeFenced, legacy.check(legacy.ptr, ctx));
     ctx.applied_index = 8;
     // Raft has advanced, but the metadata owner has not applied the entry.
     try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
     ctx.retained_entries = &.{};
     ctx.first_index = 9;
     try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
-    marker.checkpoint.store(8, .release);
+    const Mock = struct {
+        fail: bool = true,
+        pub fn statementProtocol(self: *@This(), _: u64, _: RaftApplyStore.StatementBudget) !apply_contract.StatementProtocolObservation {
+            if (self.fail) return error.CatalogRoutingSnapshotTimeout;
+            return .{ .state = .unidentified, .checkpoint = 8, .incarnation = null, .activated = false };
+        }
+    };
+    var mock = Mock{};
+    marker.afterApply(&mock, 2, 100, "");
+    try std.testing.expectEqual(@as(u64, 0), marker.checkpoint.load(.acquire));
+    marker.group_id = 1;
+    marker.afterApply(&mock, 2, 100, "");
+    try std.testing.expectEqual(@as(u64, 0), marker.checkpoint.load(.acquire));
+    marker.afterApply(&mock, 1, 8, null);
+    try std.testing.expect(marker.unverified.load(.acquire));
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementFrontierAppend(&marker, ctx));
+    mock.fail = false;
+    marker.afterApply(&mock, 1, 8, "");
     try checkStatementFrontierAppend(&marker, ctx);
     ctx.proposed_entries = &.{ change, publish };
     try std.testing.expectError(error.PendingConfChange, checkStatementFrontierAppend(&marker, ctx));

@@ -6677,7 +6677,8 @@ test "selected owner readiness compiled frontier survives store replacement with
     defer a.free(bytes);
     var reopened = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
     defer reopened.deinit();
-    try reopened.frontier_admission.observe(&reopened, group);
+    const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
+    try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
     try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
     const observed = try reopened.statementProtocol(group, .{});
     try std.testing.expect(observed.activated);

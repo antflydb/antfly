@@ -3918,8 +3918,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_raft_unit_tests = addFilteredTestRunArtifact(b, raft_unit_tests);
     const checkpoint_host_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = antfly_test_mod,
-        .filters = &.{"managed host default"},
+        .root_module = raft_restore_test_mod,
+        .filters = &.{ "managed host default", "managed host routes metadata and data groups through distinct apply builders" },
     });
     b.step("antfly-system-catalog-host-test", "Run metadata checkpoint host persistence regressions").dependOn(&b.addRunArtifact(checkpoint_host_tests).step);
 

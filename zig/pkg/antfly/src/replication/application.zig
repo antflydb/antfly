@@ -31,10 +31,18 @@ pub const DecodedCommittedEntry = struct {
 };
 
 pub const SnapshotBuilder = struct {
+    /// Bound before the host starts. Only the owner that applies committed
+    /// entries and installs snapshots can attest its durable checkpoint.
+    pub fn proposalAdmission(self: SnapshotBuilder, group: u64) !?raft_engine.core.ProposalAdmission {
+        const bind = self.vtable.proposal_admission orelse return null;
+        return try bind(self.ptr, group);
+    }
+
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
+        proposal_admission: ?*const fn (*anyopaque, u64) anyerror!raft_engine.core.ProposalAdmission = null,
         build_snapshot: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) anyerror![]u8,
         prepare_snapshot: ?*const fn (
             ptr: *anyopaque,
