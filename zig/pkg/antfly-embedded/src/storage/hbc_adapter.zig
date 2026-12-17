@@ -2795,37 +2795,43 @@ const ExperimentalPostingReadState = struct {
 
     // Only the immutable lookup can populate this cache. Even a byte-valid
     // WAL overlay is the wrong patch base for the next delta segment.
-    fn resolveWalBase(self: *ExperimentalPostingReadState, alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind) !?ExperimentalPostingResolvedValue {
-        const result = try self.resolveValueAlloc(alloc, id, kind) orelse return null;
-        if (kind == .base and self.patch_cache_manager != null and self.patch_cache_manager.?.dense_cache_wal_nodes) {
-            const key = experimentalPostingValueKey(id, kind);
-            if (!self.materialized.contains(key)) self.rememberWalNode(key, result.bytes);
+    fn resolveWalBase(self: *@This(), alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind) !?CheckpointPatchBase {
+        const key = experimentalPostingValueKey(id, kind);
+        // The patch cache describes only the immutable chain. A newer WAL
+        // value (including a tombstone) always takes precedence.
+        const cacheable = kind == .base and self.patch_cache_manager != null and
+            self.patch_cache_manager.?.dense_cache_wal_nodes and !self.materialized.contains(key);
+        if (cacheable) {
+            if (self.cachedCheckpointBase(id, kind)) |cached| return cached;
         }
+        var result = CheckpointPatchBase{ .value = try self.resolveValueAlloc(alloc, id, kind) orelse return null };
+        if (cacheable) self.rememberWalNode(alloc, key, &result);
         return result;
     }
 
-    // The WAL encoder is about to consume this value. Retain a small,
-    // reclaimable copy in the generation's existing patch cache instead
-    // of refaulting a cold chain during checkpoint preparation.
-    fn rememberWalNode(self: *@This(), key: u128, bytes: []const u8) void {
+    // Transfer a decoded patch when its allocator matches. Keep the encoder's
+    // own reference even if admission races with another fill or eviction.
+    fn rememberWalNode(self: *@This(), alloc: Allocator, key: u128, result: *CheckpointPatchBase) void {
+        const bytes = result.value.bytes;
         if (bytes.len == 0 or bytes.len > 16 * 1024) return;
-        if (self.acquireCachedPatch(key, false)) |existing| {
-            existing.release();
-            return;
-        }
         const charge = bytes.len + @sizeOf(PostingPatchEntry);
         if (!self.patch_cache_accounting.reserveWithLimit(charge, experimental_posting_patch_cache_max_bytes / 4)) return;
         const entry = self.alloc.create(PostingPatchEntry) catch {
             self.patch_cache_accounting.release(charge, false);
             return;
         };
-        const copy = self.alloc.dupe(u8, bytes) catch {
+        const transfer = result.value.owned != null and alloc.ptr == self.alloc.ptr and alloc.vtable == self.alloc.vtable;
+        const buffer = if (transfer) result.value.owned.? else self.alloc.dupe(u8, bytes) catch {
             self.alloc.destroy(entry);
             self.patch_cache_accounting.release(charge, false);
             return;
         };
-        entry.* = .{ .alloc = self.alloc, .bytes = copy, .accounting = &self.patch_cache_accounting };
-        defer entry.release();
+        entry.* = .{ .alloc = self.alloc, .bytes = buffer, .accounting = &self.patch_cache_accounting };
+        if (transfer) {
+            result.value.owned = null;
+            result.pin = entry;
+        }
+        defer if (!transfer) entry.release();
         if (self.cachePatch(key, entry, false, false) catch null) |winner| winner.release();
     }
 
@@ -5306,11 +5312,15 @@ const ExperimentalPostingReadGeneration = struct {
         return self.resolveForPurpose(alloc, posting_id, kind, false);
     }
 
-    fn resolveForPurpose(self: *ExperimentalPostingReadGeneration, alloc: Allocator, posting_id: u64, kind: vectorindex_posting_wal.RecordKind, comptime wal: bool) !?ExperimentalPostingResolvedValue {
+    fn resolveForPurpose(self: *ExperimentalPostingReadGeneration, alloc: Allocator, posting_id: u64, kind: vectorindex_posting_wal.RecordKind, comptime wal: bool) !?(if (wal) ExperimentalPostingReadState.CheckpointPatchBase else ExperimentalPostingResolvedValue) {
         const key = experimentalPostingValueKey(posting_id, kind);
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
-            if (current.values.get(key)) |stored| return if (stored) |blob| .{ .bytes = blob.bytes() } else null;
+            if (current.values.get(key)) |stored| {
+                const blob = stored orelse return null;
+                const overlay = ExperimentalPostingResolvedValue{ .bytes = blob.bytes() };
+                return if (wal) .{ .value = overlay } else overlay;
+            }
             if (current.root) |root| {
                 if (wal) return root.resolveWalBase(alloc, posting_id, kind);
                 return root.resolveValueAlloc(alloc, posting_id, kind);
@@ -13130,8 +13140,8 @@ pub const HBCIndex = struct {
                         // The base is already resolved for patch construction.
                         // An identical value needs neither a WAL record nor an
                         // overlay that would invalidate its native scan plane.
-                        if (std.mem.eql(u8, base.bytes, value)) continue;
-                        const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(self.alloc, kind, base.bytes, value);
+                        if (std.mem.eql(u8, base.value.bytes, value)) continue;
+                        const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(self.alloc, kind, base.value.bytes, value);
                         if (patch.len < value.len) {
                             commit_workspace.owned_patches.appendAssumeCapacity(patch);
                             commit_workspace.records.appendAssumeCapacity(.{
@@ -28994,19 +29004,60 @@ test "checkpoint patch window retains only immutable WAL input and respects leas
     defer lease.deinit(alloc);
     const size = state.patch_cache_accounting.current();
     try std.testing.expectEqual(original.len + @sizeOf(PostingPatchEntry), size);
-    try std.testing.expect(lease.value.bytes.ptr != resolved.bytes.ptr);
+    try std.testing.expect(lease.value.bytes.ptr != resolved.value.bytes.ptr);
     try std.testing.expectEqual(0, state.reclaimPatchCache(1));
     try std.testing.expectEqual(size, state.patch_cache_accounting.current());
     try std.testing.expectEqualSlices(u8, &original, lease.value.bytes);
     try state.set(41, .base, "newer WAL override");
     var newer = (try state.resolveWalBase(alloc, 41, .base)).?;
     defer newer.deinit(alloc);
-    try std.testing.expectEqualStrings("newer WAL override", newer.bytes);
+    try std.testing.expectEqualStrings("newer WAL override", newer.value.bytes);
     try std.testing.expect(state.cachedCheckpointBase(41, .base) == null);
     try state.set(41, .base, null);
     try std.testing.expect(try state.resolveWalBase(alloc, 41, .base) == null);
     try std.testing.expect(!state.patch_cache_accounting.reserveWithLimit(1, size));
     try std.testing.expectEqual(size, state.patch_cache_accounting.current());
+}
+
+test "checkpoint patch window WAL reuse leases decoded nodes across eviction and respects overrides" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    manager.dense_cache_wal_nodes = true;
+    const original = @as([4096]u8, @splat(7));
+    var updated = original;
+    updated[41] = 9;
+    const base = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, &original);
+    defer alloc.free(base);
+    const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, .base, &original, &updated);
+    defer alloc.free(patch);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 41, experimentalPostingSegmentPatchKind(.base).?, 2, patch);
+    defer alloc.free(delta);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    try state.attachPatchCacheManager(&manager);
+    {
+        var first = (try state.resolveWalBase(alloc, 41, .base)).?;
+        defer first.deinit(alloc);
+        try std.testing.expect(first.pin != null and first.value.owned == null);
+        var second = (try state.resolveWalBase(alloc, 41, .base)).?;
+        defer second.deinit(alloc);
+        try std.testing.expect(first.pin == second.pin);
+        try state.set(41, .base, "override");
+        var newer = (try state.resolveWalBase(alloc, 41, .base)).?;
+        defer newer.deinit(alloc);
+        try std.testing.expectEqualStrings("override", newer.value.bytes);
+        try state.set(41, .base, null);
+        try std.testing.expect(try state.resolveWalBase(alloc, 41, .base) == null);
+        try std.testing.expectEqual(0, state.reclaimPatchCache(1));
+        try std.testing.expectEqualSlices(u8, &updated, second.value.bytes);
+    }
+    try std.testing.expectEqual(0, state.patch_cache_accounting.current());
 }
 
 test "checkpoint patch base pins only immutable values and bypasses newer deltas for compaction" {

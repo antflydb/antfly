@@ -554,6 +554,70 @@ def summarize(log, *, payload_only=False):
                 )
             return [int(r["p95_ns"]) / 1e6 for r in probes]
 
+        # Keep the full rewrite visible even if earlier, smaller delta turns
+        # dominate the pooled worker distribution. Older logs only had a pool.
+        builds = []
+        if any(k == "search" and r.get("phase") == "building" for k, r in records):
+            builds = get("search", arm, "building", n)
+            # The pooled distribution also includes probes that overlapped
+            # checkpoint work before the final drain.
+            outside = int(worker["probes"]) - total(builds, "probes")
+            require(outside >= 0, "worker probe mismatch")
+        costs = []
+        prior_rows = prior_ns = prior_bytes = 0
+        for i, sample in enumerate(cumulative):
+            rows = int(sample["inserts"]) - prior_rows
+            elapsed = int(sample["apply_ns"]) - prior_ns
+            written = int(sample["logical_bytes"]) - prior_bytes
+            wal_bytes = int(drained[i]["wal"])
+            require(
+                rows > 0
+                and elapsed > 0
+                and wal_bytes > 0
+                and written == wal_bytes + int(drained[i]["written"]),
+                "invalid window accounting",
+            )
+            prior_rows += rows
+            prior_ns += elapsed
+            prior_bytes += written
+            cost = {
+                "window": i + 1,
+                "through": through[i],
+                "turns": drains[arm][i] if drains[arm] else None,
+                "debt_leaves": int(loaded[i]["debt_leaves"]),
+                "chunks": int(loaded[i]["chunks"]),
+                "apply_rows_s": rows * 1e9 / elapsed,
+                "work_ms": int(idle[i]["work_ns"]) / 1e6,
+                "wait_ms": int(idle[i]["wait_ns"]) / 1e6,
+                "logical_bytes_per_wal_byte": written / wal_bytes,
+                "device": {
+                    phase: {
+                        k: int(trace[i][k])
+                        for k in ("reads", "writes", "read_bytes", "write_bytes")
+                    }
+                    for phase, trace in devices.items()
+                },
+            }
+            if builds:
+                build = builds[i]
+                count = int(build["probes"])
+                percentile = build["p95_ns"]
+                require(
+                    count >= 0
+                    and (
+                        percentile == "null"
+                        if count < 20
+                        else 0 < int(percentile) <= int(build["max_ns"])
+                    ),
+                    "invalid worker percentile",
+                )
+                cost.update(
+                    worker_probes=count,
+                    worker_p95_ms=None if count < 20 else int(percentile) / 1e6,
+                    worker_max_ms=int(build["max_ns"]) / 1e6 if count else None,
+                )
+            costs.append(cost)
+
         apply_ns = int(cumulative[-1]["apply_ns"])
         work_ns = total(idle, "work_ns")
         wait_ns = total(idle, "wait_ns")
@@ -598,6 +662,8 @@ def summarize(log, *, payload_only=False):
             "handoff_wait_s": total(idle, "handoff_wait_ns") / 1e9,
             "worker_s": total(idle, "worker_ns") / 1e9,
             "window_boundaries": through,
+            "window_costs": costs,
+            "non_drain_worker_probes": outside if builds else None,
             "inserts": inserted,
             "worker_probes": int(worker["probes"]),
             "worker_overlap_ms": int(worker["overlap_ns"]) / 1e6,
