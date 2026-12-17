@@ -21130,12 +21130,30 @@ pub const DB = struct {
         if (opts.relational_integrity_catalog) return self.lookupRelationalIntegrityCatalog(alloc);
         if (opts.relational_integrity_action) return self.lookupRelationalIntegrityAction(alloc, key);
         if (opts.relational_integrity_jobs_json.len != 0) return self.lookupRelationalIntegrityJobs(alloc, opts.relational_integrity_jobs_json, opts);
-        var probe = if (opts.include_primary_digest)
+        // Derived-field loaders scan companion keys. Pin their snapshot before reading the primary.
+        const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
+        var probe = if (special.any())
+            try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient)
+        else if (opts.include_primary_digest or opts.credential_filter_json.len != 0)
             try self.core.store.beginReadTxn()
         else
             try self.core.store.beginProbeTxn();
         defer probe.abort();
+        if (special.any() or opts.credential_filter_json.len != 0)
+            return self.lookupVersionedSnapshot(alloc, key, opts, &probe);
         return self.lookupPrimarySnapshot(alloc, key, opts, &probe);
+    }
+
+    // A null version makes the API read the timestamp again after this
+    // snapshot closes. Keep the response version with its projected bytes.
+    fn lookupVersionedSnapshot(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions, probe: *docstore_mod.DocStore.Txn) !?types.LookupResult {
+        var result = (try self.lookupPrimarySnapshot(alloc, key, opts, probe)) orelse return null;
+        errdefer result.deinit(alloc);
+        if (result.version == null) {
+            result.version = if (internal_keys.isInternalUserKey(key)) 0 else try lookupSnapshotTimestamp(alloc, key, probe);
+            try checkLookupOptionsActive(opts);
+        }
+        return result;
     }
 
     fn lookupPrimarySnapshot(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions, probe: *@import("../docstore.zig").DocStore.Txn) !?types.LookupResult {
@@ -21181,11 +21199,7 @@ pub const DB = struct {
         const policy = if (opts.privacy_original) null else try privacy.capture(self, privacy_arena.allocator());
         if (!opts.privacy_original) try privacy.requireExpected(privacy_arena.allocator(), opts.privacy_policy_version, policy);
         const protected = policy != null and policy.?.prepared.policy.mode != .monitor;
-        if (protected) {
-            if (opts.include_primary_digest) return error.PrivacyUnsupportedMutation;
-            const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
-            if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
-        }
+        if (protected and opts.include_primary_digest) return error.PrivacyUnsupportedMutation;
         const safe_raw = if (protected and internal_keys.isInternalUserKey(key)) try privacy.projectArtifact(privacy_arena.allocator(), policy.?, store_key, probe) else if (protected) privacy.project(privacy_arena.allocator(), policy.?, key, raw, probe) catch |err| {
             if (privacy.pending(err)) return null;
             return err;
@@ -21245,6 +21259,20 @@ pub const DB = struct {
             ordinalProjectionFields(opts.fields, opts.include_all_fields)
         else
             null;
+        // Reuse the logical row for filtering and projection. An unfiltered
+        // ordinal projection still reads just the requested columns.
+        const filtered = opts.credential_filter_json.len != 0;
+        const materialized = if (ordinal_row != null and (filtered or direct_fields == null))
+            try ordinal_row.?.reconstructValueAlloc(alloc)
+        else
+            null;
+        defer if (materialized) |bytes| alloc.free(bytes);
+        const logical_document = materialized orelse safe_raw;
+        if (filtered) {
+            if (!try db_query_graph.storedDocMatchesPatternFilter(alloc, key, logical_document, opts.credential_filter_json)) return null;
+            try checkLookupOptionsActive(opts);
+        }
+        if (protected and db_query_projection.buildLookupFieldSelectionPlan(opts).special.any()) return error.PrivacyUnsupportedProjection;
         const stored = if (direct_fields) |fields| blk: {
             const row = ordinal_row.?;
             if (prepared) |plans| break :blk try (try plans.forRow(row, fields)).projectWithOutputPolicy(alloc, output, row, opts.output_exact);
@@ -21257,24 +21285,9 @@ pub const DB = struct {
             defer projection.deinit();
             break :blk try projection.projectWithOutputPolicy(alloc, output, row, opts.output_exact);
         } else blk: {
-            if (opts.fields.len == 0 and opts.include_all_fields) {
-                if (ordinal_row) |row| {
-                    const bytes = try row.reconstructValueAlloc(alloc);
-                    defer alloc.free(bytes);
-                    break :blk try output.dupe(u8, bytes);
-                }
-                break :blk try output.dupe(u8, safe_raw);
-            }
-            const materialized = if (ordinal_row) |row| try row.reconstructValueAlloc(alloc) else null;
-            defer if (materialized) |bytes| alloc.free(bytes);
-            break :blk try db_query_projection.projectLookupStoredBytesWithPlanAndOutput(alloc, output, key, materialized orelse safe_raw, opts, .{
-                .ctx = self,
-                .load_chunks = loadChunkFieldValueCallback,
-                .load_embeddings = loadEmbeddingFieldValueCallback,
-                .open_embeddings = openEmbeddingStreamCallback,
-                .load_embeddings_compact = loadEmbeddingFieldsCallback,
-                .load_artifacts = loadArtifactFieldValueCallback,
-            }, if (prepared) |plans| try plans.getPlain() else null);
+            if (opts.fields.len == 0 and opts.include_all_fields) break :blk try output.dupe(u8, logical_document);
+            var projection: read_projection.TransactionProjectionContext = .{ .source = .{ .core = self.core }, .read_txn = probe };
+            break :blk try db_query_projection.projectLookupStoredBytesWithPlanAndOutput(alloc, output, key, logical_document, opts, projection.loader(), if (prepared) |plans| try plans.getPlain() else null);
         };
         errdefer output.free(stored);
         try checkLookupOptionsActive(opts);
@@ -136709,6 +136722,117 @@ test "db ordered artifact inventory chunk projection streams pinned snapshots an
     defer freeJsonValue(alloc, &current);
     try std.testing.expectEqualStrings("new", current.object.get("chunks").?.array.items[0].object.get("body").?.string);
     try std.testing.expect((try loadChunkFieldValueTxn(&db, alloc, "absent", &read)) == null);
+}
+
+test "db lookup includes filtered virtual PDF page fields without a physical primary" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var directory = try TestDirectory.init("virtual-page-filter");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "images", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":3,\"generator\":{\"source_field\":\"url\",\"input\":\"pdf_page_images\",\"artifact_name\":\"pages\",\"embedding_name\":\"visual\"}}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"ordinal\":1}" }}, .sync_level = .write });
+    const page = try internal_keys.documentUnitArtifactKeyAlloc(scratch, "doc", "pages", "page:000001");
+    const vector = try internal_keys.derivedEmbeddingArtifactKeyAlloc(scratch, page, "visual");
+    try putDenseEmbeddingArtifactForTest(&db, scratch, vector, 19, &.{ 1, 2, 3 });
+
+    try std.testing.expect((try db.lookup(scratch, page, .{ .include_primary_digest = true })) == null);
+    var opts: types.LookupOptions = .{ .fields = &.{ "unit_id", "_embeddings" }, .include_all_fields = false, .credential_filter_json = "{\"term\":{\"unit_id\":\"page:000001\"}}" };
+    const visible = (try db.lookup(scratch, page, opts)) orelse return error.MissingVirtualPage;
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, scratch, visible.json, .{});
+    try std.testing.expectEqualStrings("page:000001", value.object.get("unit_id").?.string);
+    var unfiltered = opts;
+    unfiltered.credential_filter_json = "";
+    const baseline = (try db.lookup(scratch, page, unfiltered)) orelse return error.MissingVirtualPage;
+    try std.testing.expectEqualStrings(baseline.json, visible.json);
+    opts.credential_filter_json = "{\"term\":{\"unit_id\":\"page:000002\"}}";
+    try std.testing.expect((try db.lookup(scratch, page, opts)) == null);
+}
+
+test "db lookup includes filtered relational fields from the logical row" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("lookup-relational-filter");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const columns = [_]schema_mod.RelationalColumn{
+        .{ .name = "tenant", .path = "tenant", .column_type = .integer },
+        .{ .name = "id", .path = "id", .column_type = .integer },
+    };
+    try db.setSchema(.{ .version = 1, .storage_mode = .relational, .relational_columns = &columns });
+    try db.batch(.{ .writes = &.{.{ .key = "row", .value = "{\"tenant\":7,\"id\":42}" }} });
+    var baseline = (try db.lookup(alloc, "row", .{})).?;
+    defer baseline.deinit(alloc);
+    var opts: types.LookupOptions = .{ .credential_filter_json = "{\"term\":{\"tenant\":7}}" };
+    var full = (try db.lookup(alloc, "row", opts)).?;
+    defer full.deinit(alloc);
+    try std.testing.expectEqualStrings(baseline.json, full.json);
+    opts.fields = &.{"id"};
+    opts.include_all_fields = false;
+    var selected = (try db.lookup(alloc, "row", opts)).?;
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"id\":42}", selected.json);
+    opts.credential_filter_json = "{\"term\":{\"tenant\":8}}";
+    try std.testing.expect((try db.lookup(alloc, "row", opts)) == null);
+}
+
+test "db lookup includes primary and derived fields from one pinned revision" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("lookup-projection");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{ .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    const key = "doc:a";
+    const chunk = try expectedChunkArtifactKeyAlloc(alloc, key, "parts", 0);
+    defer alloc.free(chunk);
+    const embedding = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, key, "dense");
+    defer alloc.free(embedding);
+
+    try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"revision\":1}" }} });
+    try db.core.store.put(chunk, "{\"body\":\"first\",\"_chunk_id\":0}");
+    try putDenseEmbeddingArtifactForTest(&db, alloc, embedding, null, &.{1});
+    try ttl_mod.writeTimestamp(db.core.store, key, 11);
+    var pinned = try db.core.store.beginReadTxn();
+    defer pinned.abort();
+    try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"revision\":2}" }} });
+    try db.core.store.put(chunk, "{\"body\":\"second\",\"_chunk_id\":0}");
+    try putDenseEmbeddingArtifactForTest(&db, alloc, embedding, null, &.{2});
+
+    try ttl_mod.writeTimestamp(db.core.store, key, 22);
+    const opts: types.LookupOptions = .{ .fields = &.{ "revision", "_chunks", "_embeddings" }, .include_all_fields = false, .include_primary_digest = true };
+    var restricted = opts;
+    restricted.credential_filter_json = "{\"term\":{\"revision\":1}}";
+    try std.testing.expect((try db.lookup(alloc, key, restricted)) == null);
+    // Ordinary HTTP reads do not request a digest. Their version must still
+    // belong to the revision that passed the filter and supplied the fields.
+    var projected = restricted;
+    projected.include_primary_digest = false;
+    var old = (try db.lookupVersionedSnapshot(alloc, key, projected, &pinned)).?;
+    defer old.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 11), old.version);
+    projected.credential_filter_json = "";
+    var current = (try db.lookup(alloc, key, projected)).?;
+    defer current.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 22), current.version);
+    var filtered = (try db.lookup(alloc, key, .{ .credential_filter_json = "{\"term\":{\"revision\":2}}" })).?;
+    defer filtered.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 22), filtered.version);
+    var first = (try db.lookupPrimarySnapshot(alloc, key, restricted, &pinned)).?;
+    defer first.deinit(alloc);
+    var second = (try db.lookup(alloc, key, opts)).?;
+    defer second.deinit(alloc);
+    try std.testing.expect(!std.mem.eql(u8, &first.expected_content_digest.?, &second.expected_content_digest.?));
+    for ([_][]const u8{ first.json, second.json }, [_]i64{ 1, 2 }, [_][]const u8{ "first", "second" }) |body, revision, expected_chunk| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const fields = parsed.value.object;
+        try std.testing.expectEqual(revision, fields.get("revision").?.integer);
+        try std.testing.expectEqualStrings(expected_chunk, fields.get("_chunks").?.object.get("parts").?.array.items[0].object.get("body").?.string);
+        try expectJsonNumber(fields.get("_embeddings").?.object.get("dense").?.array.items[0], @floatFromInt(revision));
+    }
 }
 
 test "db lookup includes chunk artifacts when _chunks is requested" {

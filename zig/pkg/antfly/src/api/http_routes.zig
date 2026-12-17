@@ -48,16 +48,29 @@ pub const DocumentReadRequest = struct {
     pub const Operation = enum { lookup, manifest, manifests };
     operation: Operation,
     key_base64: []const u8,
+    credential_filter_json: ?[]const u8 = null,
     query: []const u8 = "",
     artifact_name: []const u8 = "",
 
     pub fn encode(a: std.mem.Allocator, op: Operation, key: []const u8, query: []const u8, artifact: []const u8) ![]u8 {
+        return encodeWithFilter(a, op, key, query, artifact, "");
+    }
+
+    pub fn requireShape(self: @This()) !void {
+        if (self.credential_filter_json) |filter| {
+            if (self.operation != .lookup or filter.len == 0 or filter.len > @import("antfly_public_limits").max_request_body_bytes) return error.InvalidArgument;
+        }
+    }
+
+    pub fn encodeWithFilter(a: std.mem.Allocator, op: Operation, key: []const u8, query: []const u8, artifact: []const u8, filter: []const u8) ![]u8 {
         if (key.len > @import("antfly_public_limits").max_internal_document_key_bytes) return error.InvalidArgument;
         const encoder = std.base64.url_safe_no_pad.Encoder;
         const encoded = try a.alloc(u8, encoder.calcSize(key.len));
         defer a.free(encoded);
         _ = encoder.encode(encoded, key);
-        return std.json.Stringify.valueAlloc(a, @This(){ .operation = op, .key_base64 = encoded, .query = query, .artifact_name = artifact }, .{});
+        const request: @This() = .{ .operation = op, .key_base64 = encoded, .query = query, .artifact_name = artifact, .credential_filter_json = if (filter.len == 0) null else filter };
+        try request.requireShape();
+        return std.json.Stringify.valueAlloc(a, request, .{ .emit_null_optional_fields = false });
     }
     pub fn decodeKey(self: @This(), a: std.mem.Allocator) ![]u8 {
         const maximum = @import("antfly_public_limits").max_internal_document_key_bytes;
