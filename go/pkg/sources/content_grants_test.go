@@ -288,13 +288,14 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}}
 	request := Request{Mode: ImportModeSource, Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
 	inv := Inventory{Objects: []Item{{Metadata: map[string]any{"acquisition": `{"resource":"gmail","container":"alice@example.com","id":"retained","attachment":"part"}`}}}}
-	removed := false
+	account := "alice@example.com"
+	repeated, removed := false, false
 	status := 200
 	pages := 0
 	c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
 		switch r.URL.Path {
 		case "/profile":
-			return 200, map[string]any{"emailAddress": "alice@example.com"}
+			return 200, map[string]any{"emailAddress": account}
 		case "/labels/INBOX":
 			return 200, map[string]any{}
 		case "/messages":
@@ -308,6 +309,9 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 				return 200, map[string]any{"messages": []map[string]string{{"id": "new"}}, "nextPageToken": "second"}
 			}
 			require.Equal(t, "second", q.Get("pageToken"))
+			if repeated {
+				return 200, map[string]any{"messages": []map[string]string{{"id": "retained"}}, "nextPageToken": "second"}
+			}
 			if removed {
 				return 200, map[string]any{}
 			}
@@ -326,4 +330,31 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	require.ErrorAs(t, c.AuthorizeInventory(t.Context(), request, inv), &provider)
 	require.True(t, provider.Retryable())
 	require.Equal(t, 6, pages)
+
+	// Rate limiting must preserve the provider retry window. A partial page
+	// sequence cannot renew the grant even if it contains the parent ID.
+	base := c.HTTPClient.Transport
+	c.HTTPClient.Transport = collaborationTransport(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil && resp.StatusCode == 429 {
+			resp.Header.Set("Retry-After", "60")
+		}
+		return resp, err
+	})
+	status = 429
+	// Let the scheduler own a cooldown longer than this audit attempt.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	require.ErrorAs(t, c.AuthorizeInventory(ctx, request, inv), &provider)
+	require.True(t, provider.RateLimited())
+	require.False(t, provider.AntflyRetryAfter().Before(start.Add(time.Minute)))
+	status = 200
+	repeated = true
+	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInventoryIncomplete)
+	repeated = false
+	account = "bob@example.com"
+	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInvalidInput)
+	account = "alice@example.com"
+	require.NoError(t, c.AuthorizeInventory(t.Context(), request, inv))
 }
