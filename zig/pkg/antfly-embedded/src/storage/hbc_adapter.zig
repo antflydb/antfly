@@ -5908,7 +5908,10 @@ const ExperimentalPostingCheckpointBuild = struct {
             return null;
         }
         const finish_start = nowNs();
-        const finish = try writer.writer.finish(writer.sink);
+        const finish = try writer.writer.finishChecked(writer.sink, PostingFinishControl{
+            .manager = self.resource_manager,
+            .pacing = &self.pacing,
+        });
         const staged = try staged_writer.finish(finish.admission_checksum);
         self.delta_finish_ns = elapsedSince(finish_start);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
@@ -5940,6 +5943,18 @@ const ExperimentalPostingCheckpointBuild = struct {
             _ = future.await(self.io);
             self.future = null;
         }
+    }
+};
+
+const PostingFinishControl = struct {
+    manager: ?*resource_manager_mod.ResourceManager = null,
+    pacing: ?*PostingCheckpointPacing = null,
+    callback: ?*const fn (*anyopaque) anyerror!void = null,
+    context: ?*anyopaque = null,
+
+    pub fn check(self: @This()) !void {
+        if (self.callback) |active| try active(self.context.?);
+        if (self.pacing) |worker| if (worker.stopping(self.manager)) return error.Canceled;
     }
 };
 
@@ -13050,7 +13065,12 @@ pub const HBCIndex = struct {
         base_reclaimer.reclaimObserved();
 
         const directory_finished_ns = nowNs();
-        const finish = try writer.finish(sink);
+        const finish = try writer.finishChecked(sink, PostingFinishControl{
+            .manager = foreground_manager,
+            .pacing = pacing,
+            .callback = check,
+            .context = context,
+        });
         const staged = try staged_writer.finish(finish.admission_checksum);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
         std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={}", .{
@@ -13835,8 +13855,10 @@ pub const HBCIndex = struct {
         }
         const directory_finish = try directory.finish(sink);
         try writer.appendWrittenValueAt(sink, 0, .vector_directory, sequence, directory_finish.offset, directory_finish.len, directory_finish.outer_checksum);
-        if (check) |active| try active(context.?);
-        const finish = try writer.finish(sink);
+        const finish = try writer.finishChecked(sink, PostingFinishControl{
+            .callback = check,
+            .context = context,
+        });
         const staged = try staged_writer.finish(finish.admission_checksum);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
         return .{ .staged = staged, .posting_count = posting_count };
@@ -29893,6 +29915,8 @@ test "independent maintenance stops before another cold compaction value between
         flag.store(true, .release);
         defer flag.store(false, .release);
         try std.testing.expectError(error.Canceled, PendingPostingRead.resolve(&batch, &reader, &latest, &scan));
+        const finish: PostingFinishControl = .{ .manager = &manager, .pacing = &worker };
+        try std.testing.expectError(error.Canceled, finish.check());
         try std.testing.expect(latest.get(key).? == null);
     }
     try PendingPostingRead.resolve(&batch, &reader, &latest, &scan);

@@ -410,18 +410,39 @@ pub const StreamingWriter = struct {
         });
     }
 
+    const directory_batch_entries = 128;
+
     pub fn finish(self: *StreamingWriter, sink: anytype) !Finish {
+        return self.finishChecked(sink, struct {
+            pub fn check(_: @This()) error{}!void {}
+        }{});
+    }
+
+    /// On failure the caller must abort the unpublished atomic sink. Check
+    /// before sorting, between index writes and immediately before the caller
+    /// may seal the file. No cancellation enters the durable publication step.
+    pub fn finishChecked(self: *StreamingWriter, sink: anytype, control: anytype) !Finish {
         if (self.finished) return error.PostingSegmentWriterFinished;
         self.finished = true;
+        try control.check();
         std.mem.sort(IndexEntry, self.entries.items, {}, indexEntryLessThan);
         try rejectDuplicateIndexEntries(self.entries.items);
 
         const index_offset = sink.len();
         var admission_crc = Crc32.init();
-        for (self.entries.items) |entry| {
-            const encoded = encodeIndexEntry(entry);
-            try sink.appendSlice(&encoded);
-            admission_crc.update(&encoded);
+        // Native sinks can issue a positional write per append. Keep the
+        // scratch size independent of the number of records in the WAL.
+        var batch: [directory_batch_entries][index_entry_size]u8 = undefined;
+        var remaining: []const IndexEntry = self.entries.items;
+        while (remaining.len != 0) {
+            try control.check();
+            const count = @min(remaining.len, batch.len);
+            for (batch[0..count], remaining[0..count]) |*encoded, entry|
+                encoded.* = encodeIndexEntry(entry);
+            const bytes = std.mem.sliceAsBytes(batch[0..count]);
+            try sink.appendSlice(bytes);
+            admission_crc.update(bytes);
+            remaining = remaining[count..];
         }
 
         var footer: [footer_size]u8 = undefined;
@@ -432,7 +453,9 @@ pub const StreamingWriter = struct {
         std.mem.writeInt(u16, footer[22..24], 0, .big);
         std.mem.writeInt(u32, footer[24..28], Crc32.hash(footer[0..24]), .big);
         @memcpy(footer[28..32], &magic);
+        try control.check();
         try sink.appendSlice(&footer);
+        try control.check();
 
         // Admission fingerprints the authenticated index and footer. It is
         // deliberately independent of payload size, so restart can admit a
@@ -1207,6 +1230,85 @@ test "posting segment nested container avoids eager payload verification" {
     try std.testing.expectEqual(@as(usize, 0), quantized_entry.offset % nested_container_alignment);
     try std.testing.expectEqualStrings("quantized payload", quantized);
     try std.testing.expectError(error.NotNestedPostingContainer, reader.getNestedContainer(0, .base));
+}
+
+test "posting segment streaming directory batches writes without changing bytes" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        calls: usize = 0,
+
+        fn len(self: *const @This()) usize {
+            return self.out.items.len;
+        }
+
+        fn appendSlice(self: *@This(), bytes: []const u8) !void {
+            self.calls += 1;
+            try self.out.appendSlice(std.testing.allocator, bytes);
+        }
+    };
+    var sink: Sink = .{};
+    defer sink.out.deinit(alloc);
+    var control = Writer.init(alloc);
+    defer control.deinit();
+    var writer = StreamingWriter.init(alloc);
+    defer writer.deinit();
+    // Reverse the directory order and include a partial final batch.
+    // Sorting must preserve all payload offsets.
+    const count = 4097;
+    for (0..count) |i| {
+        const value: []const u8 = if (i % 2 == 0) "even" else "odd";
+        try control.appendValueAt(i, .base, 8, value);
+        try writer.appendValueAt(&sink, i, .base, 8, value);
+    }
+    std.mem.reverse(IndexEntry, writer.entries.items);
+    const expected = try control.build();
+    defer alloc.free(expected);
+    sink.calls = 0;
+    const result = try writer.finish(&sink);
+    try std.testing.expectEqualSlices(u8, expected, sink.out.items);
+    try std.testing.expectEqual(try admissionChecksum(expected), result.admission_checksum);
+    try std.testing.expectEqual(@as(usize, 34), sink.calls);
+}
+
+test "posting segment streaming cancellation prevents sealing the directory" {
+    const Probe = struct {
+        written: usize = 0,
+        stop_at: usize,
+        fail_write: bool = false,
+
+        fn len(self: *const @This()) usize {
+            return self.written;
+        }
+        fn appendSlice(self: *@This(), bytes: []const u8) !void {
+            if (self.fail_write and self.written >= self.stop_at) return error.NoSpaceLeft;
+            self.written += bytes.len;
+        }
+        pub fn check(self: *const @This()) !void {
+            if (self.written >= self.stop_at) return error.Canceled;
+        }
+    };
+    const count = 257;
+    // A device failure after one batch must not append a footer or allow
+    // the caller to resume the same partially written directory.
+    {
+        var probe: Probe = .{ .stop_at = StreamingWriter.directory_batch_entries * index_entry_size, .fail_write = true };
+        var writer = StreamingWriter.init(std.testing.allocator);
+        defer writer.deinit();
+        for (0..count) |i| try writer.appendValueAt(&probe, i, .tombstone, 1, "");
+        try std.testing.expectError(error.NoSpaceLeft, writer.finish(&probe));
+        try std.testing.expectEqual(probe.stop_at, probe.written);
+        try std.testing.expectError(error.PostingSegmentWriterFinished, writer.finish(&probe));
+    }
+    for ([_]usize{ 0, StreamingWriter.directory_batch_entries * index_entry_size, count * index_entry_size, count * index_entry_size + footer_size }) |stop_at| {
+        var probe: Probe = .{ .stop_at = stop_at };
+        var writer = StreamingWriter.init(std.testing.allocator);
+        defer writer.deinit();
+        for (0..count) |i| try writer.appendValueAt(&probe, i, .tombstone, 1, "");
+        try std.testing.expectError(error.Canceled, writer.finishChecked(&probe, &probe));
+        try std.testing.expectEqual(stop_at, probe.written);
+        try std.testing.expectError(error.PostingSegmentWriterFinished, writer.finish(&probe));
+    }
 }
 
 test "posting segment streaming writer is byte-compatible and admission-safe" {
