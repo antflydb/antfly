@@ -80,9 +80,9 @@ pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibilit
         return .already_applied;
     }
     if (prior) |last| {
-        if (entry.term < last.term or (command != .baseline and last.index != entry.predecessor))
+        if (entry.term < last.term or last.index != entry.predecessor)
             return error.InvalidTimelinePosition;
-    } else if (command != .baseline) return error.MissingTimelineBaseline;
+    } else if (command != .baseline or entry.predecessor != 0) return error.MissingTimelineBaseline;
     try visibility.stage(txn, entry, command);
     var buf: [ordered_apply_receipt_value_len]u8 = undefined;
     const write = orderedApplyReceiptWrite(marker, &buf);

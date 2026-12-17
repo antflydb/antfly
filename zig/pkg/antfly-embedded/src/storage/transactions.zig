@@ -635,15 +635,85 @@ pub const DagUploadCompletion = struct {
 
 const visibility_receipts = @import("db/apply_receipts.zig");
 const range_visibility = visibility_receipts.visibility;
+const VisibilityTime = @import("statement_timeline.zig").Time;
+pub const TimelineVote = struct {
+    id: TxnId,
+    participant: []const u8,
+    at: VisibilityTime,
+};
+
+// Coordinator is participant zero. Bind every vote to the durable BEGIN
+// roster, checking uniqueness without sorting or changing its identity.
+fn coordinatorTime(alloc: Allocator, id: TxnId, roster: []const []const u8, votes: []const TimelineVote) !VisibilityTime {
+    if (roster.len == 0 or votes.len != roster.len) return error.IncompletePrepare;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    const times = try alloc.alloc(VisibilityTime, votes.len);
+    defer alloc.free(times);
+    for (roster, votes, times) |participant, vote, *at| {
+        if (participant.len == 0 or !std.meta.eql(id, vote.id) or !std.mem.eql(u8, participant, vote.participant) or
+            (try seen.getOrPut(alloc, participant)).found_existing) return error.InvalidVote;
+        at.* = vote.at;
+    }
+    return @import("statement_timeline.zig").decision(roster.len, times);
+}
+
+pub const CoordinatorDecision = struct {
+    id: TxnId,
+    status: TxnStatus,
+    version: u64,
+    logical: ?VisibilityTime,
+    participants: [][]u8,
+
+    pub fn deinit(self: CoordinatorDecision, alloc: Allocator) void {
+        freeParticipantList(alloc, self.participants);
+    }
+
+    // Recovery consumes one authority root, including the exact BEGIN
+    // order. No cached votes or coordinator memory are necessary.
+    pub fn read(alloc: Allocator, txn: anytype, id: TxnId) !CoordinatorDecision {
+        const record = try decodeRecord(try txn.get(&makeRecordKey(id)));
+        if (!record.coordinator_known or !record.coordinator or record.status == .pending or
+            !record.intents_resolved_known or !record.intents_resolved) return error.InvalidTimelineDecision;
+        const evidence = (try range_visibility.outcome(txn, id)) orelse return error.MissingTimelineDecision;
+        if ((record.status == .committed) != (evidence.commit != null)) return error.InvalidTimelineDecision;
+        const members = try decodeParticipantList(alloc, try txn.get(&makeSidecarKey(participants_prefix, id)));
+        errdefer freeParticipantList(alloc, members);
+        if (members.len == 0) return error.IncompletePrepare;
+        return .{ .id = id, .status = record.status, .version = record.commit_version, .logical = evidence.commit, .participants = members };
+    }
+};
+
 const TimelineEffect = struct {
+    votes: []const TimelineVote = &.{},
     entry: range_visibility.Entry,
     command: range_visibility.Command,
 
-    fn stage(self: TimelineEffect, batch: anytype, writes: []const docstore.KVPair, deletes: []const []const u8) !void {
+    fn stage(self: TimelineEffect, alloc: Allocator, batch: anytype, writes: []const docstore.KVPair, deletes: []const []const u8) !void {
         // Never allow an independently supplied receipt to overwrite this
         // decision. Duplicate entries are handled before entering phase two.
         for (writes) |pair| if (range_visibility.reserved(pair.key)) return error.InvalidTimelineRecord;
         for (deletes) |key| if (range_visibility.reserved(key)) return error.InvalidTimelineRecord;
+        const id = switch (self.command) {
+            .prepare => |v| v.id,
+            .resolve => |v| v.id,
+            .confirm => |v| v.id,
+            else => return error.InvalidTimelineRecord,
+        };
+        const roster_key = makeSidecarKey(participants_prefix, id);
+        for (writes) |pair| if (std.mem.eql(u8, pair.key, &roster_key)) return error.InvalidTimelineRecord;
+        for (deletes) |key| if (std.mem.eql(u8, key, &roster_key)) return error.InvalidTimelineRecord;
+        if (self.command == .resolve and self.command.resolve.commit != null) {
+            const record = try decodeRecord(try batch.get(&makeRecordKey(id)));
+            if (!record.coordinator_known) return error.InvalidTimelineRecord;
+            if (record.coordinator) {
+                const roster = try decodeParticipantList(alloc, try batch.get(&roster_key));
+                defer freeParticipantList(alloc, roster);
+                const chosen = try coordinatorTime(alloc, id, roster, self.votes);
+                if (chosen != self.command.resolve.commit.? or self.votes[0].at != try range_visibility.reservation(batch, id))
+                    return error.InvalidTimelineDecision;
+            } else if (self.votes.len != 0) return error.InvalidVote;
+        } else if (self.votes.len != 0) return error.InvalidVote;
         if (try visibility_receipts.stageVisibility(batch, self.entry, self.command) != .apply)
             return error.InvalidTimelinePosition;
     }
@@ -651,7 +721,7 @@ const TimelineEffect = struct {
 
 pub const ResolutionExtraBatch = struct {
     /// Only an authenticated durable phase-two decision may supply this.
-    timeline_decision: ?struct { entry: range_visibility.Entry, commit: ?@import("statement_timeline.zig").Time } = null,
+    timeline_decision: ?struct { entry: range_visibility.Entry, commit: ?VisibilityTime, votes: []const TimelineVote = &.{} } = null,
     /// Internal phase-two evidence obtained from the pinned authority route.
     dag_source_acceptances: []const DagPreparedSource.Acceptance = &.{},
     /// Present only when the trusted publication writer supplies the artifact
@@ -2713,7 +2783,7 @@ pub const TxnManager = struct {
                     return error.InvalidTimelineDecision;
                 break :blk .{ .entry = decision.entry, .command = .{ .confirm = .{ .id = txn_id, .commit = decision.commit } } };
             }
-            break :blk .{ .entry = decision.entry, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit } } };
+            break :blk .{ .entry = decision.entry, .votes = decision.votes, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit } } };
         } else null;
         if (record.external_decision_owner) |owner| {
             if (extra_batch.external_decision_owner) |requested| {
@@ -5622,7 +5692,7 @@ pub const TxnManager = struct {
         };
         if (reservation) |change| if (change.timeline) |effect| {
             if (recording) return error.InvalidTimelineRecord;
-            try effect.stage(&raw_batch, writes, deletes);
+            try effect.stage(self.alloc, &raw_batch, writes, deletes);
         };
         if (reservation) |change| if (change.dag_source_resolution) |resolve| if (resolve.upload_completion) |generated| {
             const transport = @import("db/artifact_publication_transport.zig");
@@ -9147,6 +9217,117 @@ test "recoverTransactions keeps recent pending transactions" {
     const intent_val = try store.get(alloc, intent_key);
     defer alloc.free(intent_val);
     try std.testing.expect(intent_val.len > 0);
+}
+
+test "docstore statement timeline cold coordinator rejects a partial batch and recovers one instant" {
+    const a = std.testing.allocator;
+    const tl = @import("statement_timeline.zig");
+    const id: TxnId = @splat(43);
+    const roster = [_][]const u8{ "A", "B" };
+    const votes = [_]TimelineVote{
+        .{ .id = id, .participant = "A", .at = tl.Time.tick(3) },
+        .{ .id = id, .participant = "B", .at = tl.Time.tick(6) },
+    };
+    const Harness = struct {
+        fn owner(i: usize) range_visibility.Owner {
+            return .{ .lineage = @splat(45), .incarnation = @splat(@intCast(i + 1)) };
+        }
+        fn entry(i: usize, n: u64) range_visibility.Entry {
+            return .{ .owner = owner(i), .term = 7, .index = n, .predecessor = n - 1 };
+        }
+        fn admitted(left: *DocStore, right: *DocStore) !?tl.Time {
+            var l = try left.beginReadTxn();
+            defer l.abort();
+            var r = try right.beginReadTxn();
+            defer r.abort();
+            var spans: [2][1]tl.Interval = undefined;
+            var cursors: [2]usize = undefined;
+            const selected = try tl.select(&.{
+                try range_visibility.primary(&l, owner(0), &spans[0]),
+                try range_visibility.primary(&r, owner(1), &spans[1]),
+            }, tl.Time.tick(6), &cursors);
+            const key = try internal_keys.documentKeyAlloc(a, "batch");
+            defer a.free(key);
+            try std.testing.expectEqualStrings("new", try l.get(key));
+            if (selected == null) {
+                try std.testing.expectError(error.NotFound, r.get(key));
+            } else {
+                try std.testing.expectEqualStrings("new", try r.get(key));
+            }
+            return selected;
+        }
+    };
+    const left = try tempTestPath(a, "logical-left");
+    defer a.free(left);
+    defer cleanupTestDir(left);
+    const right = try tempTestPath(a, "logical-right");
+    defer a.free(right);
+    defer cleanupTestDir(right);
+    try std.testing.expectError(error.InvalidVote, coordinatorTime(a, id, &roster, &.{ votes[1], votes[0] }));
+    try std.testing.expectError(error.InvalidVote, coordinatorTime(a, id, &.{ "A", "A" }, &.{ votes[0], votes[0] }));
+    try std.testing.expectError(error.InvalidVote, coordinatorTime(a, @splat(9), &roster, &votes));
+    for ([_][:0]const u8{ left, right }, 0..) |path, i| {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        {
+            var w = try store.beginWriteTxn();
+            errdefer w.abort();
+            _ = try visibility_receipts.stageVisibility(&w, Harness.entry(i, 1), .{ .baseline = tl.Time.tick(1) });
+            try w.commit();
+        }
+        try mgr.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, i == 0);
+        try mgr.writeIntentsExtraBatch(id, &.{.{ .key = "batch", .value = "new" }}, &.{}, .{ .timeline_vote = .{
+            .entry = Harness.entry(i, 2),
+            .assignment = .{ .dependency = tl.Time.tick(1), .physical = 1, .proposed = votes[i].at },
+        } });
+        {
+            var w = try store.beginWriteTxn();
+            errdefer w.abort();
+            _ = try visibility_receipts.stageVisibility(&w, Harness.entry(i, 3), .{ .close = tl.Time.tick(10 - i) });
+            try w.commit();
+        }
+    }
+    {
+        var store = try DocStore.open(a, left, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        const chosen = try coordinatorTime(a, id, &roster, &votes);
+        try std.testing.expectError(error.IncompletePrepare, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+            .timeline_decision = .{ .entry = Harness.entry(0, 4), .commit = chosen, .votes = votes[0..1] },
+        }));
+        _ = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+            .timeline_decision = .{ .entry = Harness.entry(0, 4), .commit = chosen, .votes = &votes },
+        });
+    }
+    var first = try DocStore.open(a, left, .{});
+    defer first.close();
+    var second = try DocStore.open(a, right, .{});
+    defer second.close();
+    try std.testing.expectEqual(@as(?tl.Time, null), try Harness.admitted(&first, &second));
+    var coordinator = try TxnManager.init(a, &first);
+    defer coordinator.deinit();
+    try std.testing.expect(!try coordinator.cleanupTransactionMetadataIfEligible(id, 500, 500));
+    const recovered = blk: {
+        var read = try first.beginReadTxn();
+        defer read.abort();
+        break :blk try CoordinatorDecision.read(a, &read, id);
+    };
+    defer recovered.deinit(a);
+    try std.testing.expectEqual(tl.Time.tick(6), recovered.logical.?);
+    try std.testing.expectEqual(2, recovered.participants.len);
+    try std.testing.expectEqualStrings("B", recovered.participants[1]);
+    var follower = try TxnManager.init(a, &second);
+    defer follower.deinit();
+    _ = try follower.resolveIntentsWithExtraBatch(recovered.id, recovered.status, recovered.version, .{
+        .timeline_decision = .{ .entry = Harness.entry(1, 4), .commit = recovered.logical },
+    });
+    try std.testing.expectEqual(@as(?tl.Time, tl.Time.tick(9)), try Harness.admitted(&first, &second));
+    try coordinator.markParticipantsResolvedExtraBatch(id, &roster, .{});
+    try std.testing.expect(try coordinator.cleanupTransactionMetadataIfEligible(id, 500, 500));
+    try std.testing.expect(!try coordinator.keyExists(&range_visibility.decisionKey(id)));
 }
 
 test "docstore statement timeline reserves and resolves with real transaction intents" {

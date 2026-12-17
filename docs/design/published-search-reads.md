@@ -115,8 +115,19 @@ release transaction module reproduced the old counter mismatch.
 Both focused suites subsequently verified lost-response recovery
 across reopen, including conflicting and unstamped terminal retries.
 The ordered storage primitive remains opt-in.
-Replicated negotiation, coordinator decision persistence, all-writer
-coverage and a real multi-owner restart test remain activation blockers.
+The two-store test on both drafts validates the exact BEGIN roster,
+rejects missing, foreign, duplicate and reordered votes, reopens after
+one commit and refuses the mixed cut. It recovers the durable decision
+at tick 6 and reads both new documents at tick 9 after follower apply.
+This exercises primary roots with synthetic log positions. Replicated
+negotiation, all-writer coverage, authenticated delivery and a live
+multi-owner restart remain activation blockers.
+
+Lake frontier tests passed 42 embedded and 142 API cases on each draft
+at main `eaf737f62c` and release `3da2bac652`. A fresh published receipt
+may follow a compatible publication before lease acquisition. A cursor
+or a bound scope may not. Repeat the failing HTTP workload before
+attributing the intermittent 503 to this race.
 
 The previous two-shard 422 reproduced with a text-postings collector
 and a short resumed window. Main `2bd49811fa` and release `37110c3cc5`

@@ -144,6 +144,28 @@ requires the prior baseline, all writer paths, range transfer, full
 replay coverage and a durable coordinator decision carrying the exact
 same instant to every participant.
 
+### Cold recovery and coverage
+
+In the participant-coordinator protocol the durable BEGIN roster fixes
+the participant order. The first participant coordinates. Validate all
+vote identities against that roster in the transaction applying the
+decision. Each must match the transaction, occur exactly once and carry a
+valid instant. Verify the local vote against its reservation. The maximum
+is the only acceptable commit time. Recover the terminal status,
+logical instant, legacy version and ordered roster from one pinned
+primary read. Only a trusted decision channel may propagate this value.
+The storage hook does not authenticate network messages.
+
+For the current primary root a conservative readable interval starts
+at its greatest assignment and ends just after the durable close.
+Every change installed in the root precedes or equals the lower endpoint.
+Once closed, no new proposal can land inside that interval. Advertise
+an empty interval if the endpoints cross or a reservation remains
+unresolved. Historical roots and individual indexes can have narrower
+or disjoint intervals. Never use this primary estimate as evidence of
+index coverage. A successful selection requires holding all corresponding
+native readers through execution.
+
 ## Migration and failure tests
 
 Version the Raft command, durable decision, replay record and storage
