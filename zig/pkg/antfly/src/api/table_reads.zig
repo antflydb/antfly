@@ -6115,8 +6115,8 @@ pub const ProvisionedTableReadSource = struct {
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         try rejectPreRerankHitGraph(req);
-        if (prepared.full_ranked_span and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
-            try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
+        if (prepared.full_ranked_span)
+            try requireStatementRoute(alloc, req, &routing_session, table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
         // A single routed owner still crosses the storage boundary. Use
         // the same proof and delivery validation as a multi-group read.
         const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
@@ -9010,8 +9010,8 @@ pub const HostedProvisionedTableReadSource = struct {
         // Coordinator-owned transforms always use raw retrieval below. Do not
         // resolve the same carrier once here and again for that retrieval.
         try rejectPreRerankHitGraph(req);
-        if (!isDocumentLookupBatch(req) and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
-            try routing_session.requireFullRoute(table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
+        if (!isDocumentLookupBatch(req))
+            try requireStatementRoute(alloc, req, &routing_session, table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), publishedRankedFrontier(&routing_session, route_snapshot.table_id, req, consistency), req, consistency, start_ns, delivery)) |page| return page;
         if (req.minimum_shard_revisions.len != 0) return error.UnsupportedQueryRequest;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
@@ -11229,6 +11229,15 @@ fn reducePinnedBackground(
     var all: std.ArrayListUnmanaged(aggregation_contract.DistributedBackgroundTextStats) = .empty;
     try collectPinnedBackground(a, alloc, req, readers, shapes, domain.hits, &analysis, &all);
     try applyAggregationResults(alloc, req, domain, .{ .text_analysis = &analysis, .statement_background = true, .distributed_background_text_stats = all.items }, meta);
+}
+
+fn requireStatementRoute(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, session: *const table_catalog.RoutingSession, table_name: []const u8, span: anytype, budget: table_catalog.RoutingBudget) !void {
+    if (req.native_query_cut != null) return;
+    // Classify the same request used to capture the shard readers. A
+    // coordinator-only select must not weaken keyspace coverage.
+    const input = statementProjectionInput(req);
+    if (queryNeedsDistributedTextStats(input) or statement_fusion.vectorOnly(input) or primaryReduction(input) or try temporalReduction(alloc, input))
+        try session.requireFullRoute(table_name, span, budget);
 }
 
 // Admission and ranking must agree on the exact private row shape. Keep
@@ -34662,6 +34671,22 @@ fn implementationTests() type {
 
         test "aggregation completeness preserves global ranked cover before owner capture" {
             const a = std.testing.allocator;
+            var selected = try query_api.parsePublicQueryRequest(a, null, "docs",
+                \\{"fields":["missing"],"select":{"label":{"field":"body"}}}
+            );
+            defer selected.deinit(a);
+            var dense = db_mod.types.SearchRequest{
+                .include_stored = true,
+                .limit = 1,
+                .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+            };
+            const plain = dense;
+            dense.include_all_fields = false;
+            dense.fields = selected.req.fields;
+            dense.field_projection_json = selected.req.field_projection_json;
+            dense.field_projection_plan = selected.req.field_projection_plan;
+            try std.testing.expect(!statement_fusion.vectorOnly(dense));
+            try std.testing.expect(statement_fusion.vectorOnly(statementProjectionInput(dense)));
             var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs" }};
             var ranges = [_]metadata_table_manager.RangeRecord{
                 .{ .table_id = 1, .group_id = 32, .range_id = 32, .start_key = "", .end_key = "m" },
@@ -34674,6 +34699,10 @@ fn implementationTests() type {
                 defer session.deinit();
                 var span = try table_catalog.routedSpanSnapshotUntil(a, session.catalog(), "docs", "", "", null);
                 defer span.deinit(a);
+                for ([_]db_mod.types.SearchRequest{ plain, dense }) |request| {
+                    const admission = requireStatementRoute(a, request, &session, "docs", &span, .{});
+                    if (i == 0) try admission else try std.testing.expectError(error.CatalogGenerationChanged, admission);
+                }
                 if (i != 0) {
                     try std.testing.expectError(error.CatalogGenerationChanged, session.requireFullRoute("docs", &span, .{}));
                     continue;
