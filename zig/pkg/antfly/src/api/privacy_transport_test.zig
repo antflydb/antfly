@@ -225,7 +225,7 @@ test "privacy long document keys use bounded POST routes and preserve read contr
     };
     var fake = Fake{ .key = key };
     var client = @import("http_client.zig").ApiHttpClient.init(a, .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } });
-    var lookup = try client.fetchGroupLookupWithMode("http://peer", 7, "docs", key, "body", "stale", 37, null, false, false, "", "", "", "", "", null, null, false, true, null, "");
+    var lookup = try client.fetchGroupLookupWithMode("http://peer", 7, "docs", key, "body", "stale", 37, null, false, false, "", "", "", "", "", null, null, false, true, null);
     defer lookup.deinit(a);
     var manifest = try client.fetchGroupDocumentArtifactManifest("http://peer", 7, "docs", key, "_privacy_document");
     defer manifest.deinit(a);

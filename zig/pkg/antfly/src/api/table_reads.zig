@@ -16509,7 +16509,7 @@ fn lookupRemote(
         .leader_lease => "leader_lease",
         .read_index => "read_index",
     };
-    var result = client.fetchGroupLookupWithMode(
+    var result = client.fetchGroupLookupWithFilter(
         base_uri,
         group_id,
         table_name,

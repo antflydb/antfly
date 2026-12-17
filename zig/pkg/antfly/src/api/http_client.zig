@@ -505,10 +505,58 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
     ) !LookupResponse {
-        return self.fetchGroupLookupWithMode(base_uri, group_id, table_name, key, fields, read_consistency, timeout_ms, cancellation, false, false, "", "", "", "", "", null, null, false, false, null, "");
+        return self.fetchGroupLookupWithMode(base_uri, group_id, table_name, key, fields, read_consistency, timeout_ms, cancellation, false, false, "", "", "", "", "", null, null, false, false, null);
     }
 
     pub fn fetchGroupLookupWithMode(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        key: []const u8,
+        fields: ?[]const u8,
+        read_consistency: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+        relational_integrity_catalog: bool,
+        relational_integrity_action: bool,
+        relational_integrity_jobs_json: []const u8,
+        relational_activation_json: []const u8,
+        relational_index_status_json: []const u8,
+        relational_topology_json: []const u8,
+        group_source_query_json: []const u8,
+        restore_staging_scope: ?[32]u8,
+        restore_staging_plan_id: ?[16]u8,
+        include_primary_digest: bool,
+        privacy_original: bool,
+        privacy_policy_version: ?[64]u8,
+    ) !LookupResponse {
+        return self.fetchGroupLookupWithFilter(
+            base_uri,
+            group_id,
+            table_name,
+            key,
+            fields,
+            read_consistency,
+            timeout_ms,
+            cancellation,
+            relational_integrity_catalog,
+            relational_integrity_action,
+            relational_integrity_jobs_json,
+            relational_activation_json,
+            relational_index_status_json,
+            relational_topology_json,
+            group_source_query_json,
+            restore_staging_scope,
+            restore_staging_plan_id,
+            include_primary_digest,
+            privacy_original,
+            privacy_policy_version,
+            "",
+        );
+    }
+
+    pub fn fetchGroupLookupWithFilter(
         self: *ApiHttpClient,
         base_uri: []const u8,
         group_id: u64,
@@ -4999,9 +5047,9 @@ fn consumerTests() type {
             var fixture: Fixture = .{};
             const a = std.testing.allocator;
             var client = ApiHttpClient.init(a, .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } });
-            try std.testing.expectError(error.InvalidResponse, client.fetchGroupLookupWithMode("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, false, false, "", "", "", "", "", null, null, false, false, null, filter));
+            try std.testing.expectError(error.InvalidResponse, client.fetchGroupLookupWithFilter("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, false, false, "", "", "", "", "", null, null, false, false, null, filter));
             fixture.acknowledge = true;
-            var result = try client.fetchGroupLookupWithMode("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, false, false, "", "", "", "", "", null, null, false, false, null, filter);
+            var result = try client.fetchGroupLookupWithFilter("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, false, false, "", "", "", "", "", null, null, false, false, null, filter);
             defer result.deinit(a);
             try std.testing.expectEqualStrings("{}", result.body);
         }
