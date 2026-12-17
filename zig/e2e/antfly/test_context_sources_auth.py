@@ -1181,6 +1181,8 @@ def test_artifact_row_filter_checks_bound_source_image(
         ("encrypted-raft", "partial"),
         ("encrypted-raft", "document"),
         ("encrypted-raft", "live"),
+        ("encrypted-raft", "generated_hit"),
+        ("encrypted-raft", "generated_document"),
     ],
     indirect=["derived_artifact_auth_api"],
 )
@@ -1206,45 +1208,9 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             "indexes": {"public_search": {"type": "full_text", "field": "statement"}},
         },
     )
-    # When filtering, a higher-scoring hit from another organization must
-    # be removed before the limit. The reader still needs the whole corpus.
-    other_title = (
-        "unrelated corpus member" if predicate == "none" else "horizon horizon"
-    )
-    api.batch_write(
-        "ranked_inputs",
-        {
-            "inserts": {
-                "visible": {
-                    "org": "one",
-                    "org-id": "one",
-                    "title": "horizon visible member",
-                },
-                "other": {"org": "two", "org-id": "two", "title": other_title},
-            },
-            "sync_level": "full_index",
-        },
-    )
-    ranking = {
-        "table": "ranked_inputs",
-        "full_text_index": "titles",
-        "full_text_search": {"field": "title", "match": "horizon"},
-        "limit": 1,
-    }
     mixed = predicate in ("document", "live")
-    if mixed or predicate in ("term", "multiple", "partial"):
-        ranking["filter_query"] = {"term": {"org": "one"}}
-    elif predicate == "boolean":
-        ranking["filter_query"] = {
-            "conjuncts": [
-                {"field": "org", "term": "one"},
-                {"term": {"org": "one"}},
-            ],
-        }
-    elif predicate == "unproven":
-        ranking["filter_query"] = {"term": {"org-id": "one"}}
-    sources = {"ranked": {"query": ranking, "fields": ["title"]}}
-    multiple = mixed or predicate in ("multiple", "partial")
+    generated = predicate in ("generated_hit", "generated_document")
+    multiple = generated or mixed or predicate in ("multiple", "partial")
     if multiple:
         api.create_table(
             "ranked_articles",
@@ -1266,6 +1232,80 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 "sync_level": "full_index",
             },
         )
+    if generated:
+        api.put(
+            "/tables/ranked_inputs/artifacts/note/enrichment",
+            _enrichment(
+                echo_generator,
+                {
+                    "reference": {
+                        "document": {
+                            "table": "ranked_articles",
+                            "key_from": "/article",
+                        },
+                        "fields": ["title"],
+                    }
+                },
+            ),
+        )
+    # When filtering, a higher-scoring hit from another organization must
+    # be removed before the limit. The reader still needs the whole corpus.
+    other_title = (
+        "unrelated corpus member" if predicate == "none" else "horizon horizon"
+    )
+    api.batch_write(
+        "ranked_inputs",
+        {
+            "inserts": {
+                "visible": {
+                    "org": "one",
+                    "org-id": "one",
+                    "title": "horizon visible member",
+                    **(
+                        {"body": "reference source", "article": "article"}
+                        if generated
+                        else {}
+                    ),
+                },
+                "other": {"org": "two", "org-id": "two", "title": other_title},
+            },
+            "sync_level": "full_index",
+        },
+    )
+    ranking = {
+        "table": "ranked_inputs",
+        "full_text_index": "titles",
+        "full_text_search": {"field": "title", "match": "horizon"},
+        "limit": 1,
+    }
+    if multiple or predicate == "term":
+        ranking["filter_query"] = {"term": {"org": "one"}}
+    elif predicate == "boolean":
+        ranking["filter_query"] = {
+            "conjuncts": [
+                {"field": "org", "term": "one"},
+                {"term": {"org": "one"}},
+            ],
+        }
+    elif predicate == "unproven":
+        ranking["filter_query"] = {"term": {"org-id": "one"}}
+    sources = {"ranked": {"query": ranking, "fields": ["title"]}}
+    if generated:
+        assert _wait_until(
+            lambda: (
+                "moon reference article"
+                in (_statement(api, "ranked_inputs", "visible", "note") or "")
+            ),
+            timeout=30,
+        ), api._server.debug_logs()
+        if predicate == "generated_hit":
+            sources["ranked"]["fields"].append("_artifacts.note")
+        else:
+            sources["details"] = {
+                "document": {"table": "ranked_inputs", "key_from": "/details"},
+                "fields": ["_artifacts.note"],
+            }
+    elif multiple:
         second = {
             "table": "ranked_articles",
             "full_text_index": "titles",
@@ -1298,7 +1338,12 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         "ranked_outputs",
         {
             "inserts": {
-                "origin": {"body": "ranked source", "article": "article", "org": "one"}
+                "origin": {
+                    "body": "ranked source",
+                    "article": "article",
+                    "org": "one",
+                    "details": "visible",
+                }
             },
             "sync_level": "enrichments",
         },
@@ -1462,7 +1507,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         timeout=30,
     ), api._server.debug_logs()
 
-    filtered_table = "ranked_articles" if mixed else "ranked_inputs"
+    filtered_table = "ranked_articles" if mixed or generated else "ranked_inputs"
     warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/{filtered_table}"
     for restart in (False, True):
         if restart:
@@ -1478,7 +1523,9 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             publication = api.get(origin_report)["versions"][-1]
             assert not publication.get("inherited_rows")
             queries = publication["queries"]
-            assert len(queries) == len(corpora) - int(predicate == "document")
+            assert len(queries) == (
+                2 if predicate in ("multiple", "partial", "live") else 1
+            )
             assert sum(q["complete"] for q in queries) == int(predicate == "live")
             if mixed:
                 assert any(entry["key"] == "article" for entry in publication["inputs"])
@@ -1519,10 +1566,13 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             assert "brief" in api.get(origin + "?fields=body,_artifacts")["_artifacts"]
             assert api.get(origin_report)["versions"]
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-            api.put(warmed_reader_filter, {"term": {"org": "two" if mixed else "one"}})
+            api.put(
+                warmed_reader_filter,
+                {"term": {"org": "two" if mixed or generated else "one"}},
+            )
             _as(api, unfiltered, unfiltered)
         assert_ranked_denied()
-        if mixed:
+        if mixed or generated:
             assert_digest_hidden()
             assert api.request_raw("GET", origin_report).status_code == 404
         _as(api, reader, reader)
@@ -2185,7 +2235,9 @@ def test_context_sources_honor_auth_and_row_policies(
     api.batch_write(
         "people",
         {
-            "inserts": {"person:1": {"org": "acme", "body": "person one"}},
+            "inserts": {
+                "person:1": {"org": "acme", "org_key": "org:gold", "body": "person one"}
+            },
             "sync_level": "enrichments",
         },
     )
@@ -2200,6 +2252,19 @@ def test_context_sources_honor_auth_and_row_policies(
     assert "Acme Silver" not in brief, brief
     assert not echo_generator.errors, echo_generator.errors
     assert not any("Acme Silver" in value for value in echo_generator.inputs)
+
+    # Registering another producer triggers a structural reconciliation.
+    # Require the new producer to honor the declarer's permissions on an
+    # existing row before exercising a foreground write with the new layout.
+    def check_backfill(name):
+        value = _wait_until(
+            lambda: _statement(api, "people", "person:1", name), timeout=60
+        )
+        assert value and "Acme Gold" in value and "Acme Silver" not in value, (
+            name,
+            value,
+            api._server.debug_logs(),
+        )
 
     # A Cypher source runs as its declarer too: graph execution applies the
     # writer's row policy, so the silver org is never a member.
@@ -2233,6 +2298,7 @@ def test_context_sources_honor_auth_and_row_policies(
         "reason": "cypher",
     }, registered
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    check_backfill("org_card")
     api.batch_write(
         "people",
         {
@@ -2270,6 +2336,7 @@ def test_context_sources_honor_auth_and_row_policies(
     )
     assert registered["context_sources"]["orgs"]["reason"] == "sql", registered
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    check_backfill("org_rows")
     api.batch_write(
         "people",
         {
@@ -2342,6 +2409,7 @@ def test_context_sources_honor_auth_and_row_policies(
             },
         ),
     )
+    check_backfill("missing_card")
     api.batch_write(
         "people",
         {

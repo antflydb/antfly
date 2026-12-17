@@ -1271,3 +1271,85 @@ test "ranked primary source requires negotiated evidence for the exact corpus" {
         try std.testing.expect(!result.queries[0].complete);
     }
 }
+
+test "ranked primary and captured artifact audiences activate together and remain inseparable" {
+    const resolution = local.storage_db_enrichment_context_resolution;
+    const Fixture = struct {
+        active: bool = true,
+        probes: usize = 0,
+        qualified: bool = true,
+        scope: []const []const u8 = &.{"srv:17"},
+        corpus: ?u64 = 42,
+
+        fn get(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn ready(ptr: *anyopaque, _: Allocator) anyerror!bool {
+            const self = get(ptr);
+            self.probes += 1;
+            return self.active;
+        }
+        fn capture(ptr: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!resolution.CapturedArtifactInputs {
+            const self = get(ptr);
+            if (!self.active) return error.TestUnexpectedResult;
+            return .{ .values_json = "{\"brief\":\"same\"}", .inherited_source_table_ids = self.scope, .complete = self.qualified };
+        }
+        fn legacy(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror![]u8 {
+            return a.dupe(u8, "{\"brief\":\"same\"}");
+        }
+        fn request(ptr: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: u32) anyerror!resolution.Page {
+            const rows = try a.alloc(resolution.Row, 1);
+            errdefer a.free(rows);
+            const key = try a.dupe(u8, "hit");
+            errdefer a.free(key);
+            rows[0] = .{ .key = key, .value = try a.dupe(u8, "{}") };
+            return .{ .rows = rows, .exhausted = true, .ranked_primary_table_id = get(ptr).corpus };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var tables = resolution.MemoryTables{ .alloc = a };
+    defer tables.deinit();
+    var reader = tables.reader("srv:11");
+    reader.ptr = &fixture;
+    reader.frontier_fn = null;
+    reader.request_fn = Fixture.request;
+    reader.artifact_inputs_fn = Fixture.capture;
+    reader.artifacts_fn = Fixture.legacy;
+    reader.artifact_inputs_ready_fn = Fixture.ready;
+    var config = try ctx.parsePublicJson(a,
+        \\{"ranked":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["_artifacts.brief"]}}
+    , "");
+    defer config.deinit();
+    @constCast(&config.sources[0]).table_id = "srv:42";
+    var bindings = try ctx.bindForKeyAlloc(a, &config, "dep", .{ .object = .empty });
+    defer bindings.deinit();
+    var first = try resolution.resolveAlloc(a, reader, &bindings, .{});
+    defer first.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), fixture.probes);
+    try std.testing.expect(first.inherited_audience_complete);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:17", "srv:42" }), first.inherited_source_table_ids);
+    try std.testing.expectEqual(@as(usize, 0), first.inherited_rows.len);
+    try std.testing.expect(!first.queries[0].complete);
+    for (0..4) |i| {
+        fixture = switch (i) {
+            0 => .{ .active = false },
+            1 => .{ .corpus = null },
+            2 => .{ .qualified = false },
+            else => .{ .scope = &.{"srv:18"} },
+        };
+        var next = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer next.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), fixture.probes);
+        try std.testing.expectEqualStrings(first.rendered.json, next.rendered.json);
+        try std.testing.expect(!std.mem.eql(u8, &first.rendered.fingerprint, &next.rendered.fingerprint));
+        try std.testing.expectEqual(i == 3, next.inherited_audience_complete);
+        const ids = next.inherited_source_table_ids;
+        if (i == 0) {
+            try std.testing.expectEqual(@as(usize, 0), ids.len);
+        } else if (i != 3) {
+            try std.testing.expectEqualStrings("srv:17", ids[0]);
+            try std.testing.expectEqualStrings(local.storage_db_enrichment_context_dependency_store.incomplete_inherited_audience, ids[ids.len - 1]);
+        }
+    }
+}

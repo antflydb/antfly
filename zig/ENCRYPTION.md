@@ -4379,25 +4379,43 @@ distinct table identities in the publication fingerprint and manifest.
 If any search lacks evidence, the producer cannot pass a partial set of
 permissions to a descendant. Direct documents and live filters keep their
 own table identities in the source frontier. A descendant inherits the
-union of those tables and the ranked corpora. Generated input artifacts,
-graph traversal and additional query stages still require independent
-evidence.
+union of those tables and the ranked corpora.
+
+When the projection reads a generated asset from a ranked hit or a
+separate document, the resolver checks publication support once for
+the whole operation. It combines the captured asset's source tables
+with the ranked corpus. A change to either audience changes the
+publication fingerprint even if the rendered bytes are identical.
+An incomplete capture or missing corpus proof leaves an explicit
+incomplete marker on the captured dependencies. A generated index used
+to rank hits, a graph traversal or additional query stages still need
+independent evidence.
 
 A top-k result never proves the entire corpus satisfies a reader's row
 filter. The query records incomplete membership even when every returned
 hit is visible. A descendant requires unfiltered access to every corpus.
 Earlier manifests without that evidence cannot be upgraded by a read.
 
-The stripped Debug CLI passed one directory and eight encrypted Raft
+The stripped Debug CLI passed one directory and ten encrypted Raft
 ranked snapshot cases. The encrypted runs covered an unfiltered match,
 term and Boolean filters, an unsupported predicate, two proven sources,
 one proven plus one unproven source, and ranked search paired with a
-direct document or a live filter. The two mixed cases restricted the
-second table after the reader had already queried the generated index.
-Both required denial through restart and restored access after the
-restriction was removed. A reader missing the second table grant
-could still read public descendant fields, but could neither retrieve
-the digest nor query its generated index through an alias.
+direct document or a live filter. Two further cases projected a generated
+note from a ranked hit or a separate document. In all four mixed
+cases the reader queried the generated index before a filter restricted
+the second table. The tests required denial through restart and restored
+access after the restriction was removed. A reader missing the second
+table grant could still read public descendant fields, but could neither
+retrieve the digest nor query its generated index through an alias.
+
+A broader directory and encrypted Raft run passed 36 of 37 cases.
+The directory test of declarer policies hit a Raft apply timeout after
+producer registration. A fresh run timed out before write admission.
+The test now checks the new producer's output on an existing row before
+writing another row. This verifies the declarer's filter during backfill.
+Both storage modes passed that check on stripped Debug CLI
+`54c904b21875`. Writes racing structural reconciliation still need
+separate qualification.
 
 Ranked search checks generated fields requested for highlights, grouped
 matches and source and unit ancestors independently of the top-level

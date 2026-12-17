@@ -317,6 +317,48 @@ pub fn queryEnvelopeAlloc(alloc: Allocator, bound: *const ctx.Bound) ![]u8 {
     return std.fmt.allocPrint(alloc, "{{\"search\":{s},\"scan\":{s}}}", .{ search, if (scan.len == 0) "null" else scan });
 }
 
+/// Select one audience policy for the entire publication. Ranked pages
+/// and generated values must agree on the same activation decision. A
+/// ranked corpus always requires table-wide access, even if every other
+/// input could supply exact rows.
+fn negotiateAudience(a: Allocator, reader: *Reader, bindings: *const ctx.Bindings) !bool {
+    var artifacts = false;
+    var generated_edges = false;
+    var ranked = false;
+    var eligible = true;
+    for (bindings.items) |bound| {
+        const source = bound.source;
+        artifacts = artifacts or source.artifact_names.len != 0;
+        switch (source.kind) {
+            .document, .query => {},
+            .graph => {
+                generated_edges = generated_edges or source.graph.include_generated;
+                eligible = false;
+            },
+            .search => {
+                ranked = true;
+                if (bound.unsatisfiable) eligible = false;
+            },
+        }
+    }
+    const capture = artifacts or generated_edges;
+    var attest = false;
+    if (reader.artifact_inputs_ready_fn) |ready| {
+        const candidate = ranked and eligible and reader.artifact_inputs_fn != null;
+        const active = (capture or candidate) and try ready(reader.ptr, a);
+        attest = active and candidate;
+        if (!active or !capture) reader.artifact_inputs_fn = null;
+    }
+    if (artifacts and !ranked and reader.artifact_inputs_fn != null) {
+        if (reader.artifact_input_row_evidence_fn) |with_rows| {
+            if (reader.inherited_rows_ready_fn) |ready| {
+                if (try ready(reader.ptr, a)) reader.artifact_inputs_fn = with_rows;
+            }
+        }
+    }
+    return attest;
+}
+
 /// Resolve every bound source and render the producer input. Errors:
 /// `RequiredContextMissing`, `ContextBudgetExceeded` (explicit refusal, never
 /// truncated output) and any host read error.
@@ -339,47 +381,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             break;
         }
     }
-    if (reader.artifact_inputs_ready_fn) |ready| {
-        reader.artifact_inputs_fn = null;
-        for (bindings.items) |bound| {
-            const source = bound.source;
-            const reads_generated_edges = source.kind == .graph and source.graph.include_generated;
-            if (source.artifact_names.len == 0 and !reads_generated_edges) continue;
-            if (try ready(reader.ptr, a)) reader.artifact_inputs_fn = host.artifact_inputs_fn;
-            break;
-        }
-    }
-    if (reader.artifact_inputs_fn != null) {
-        if (reader.artifact_input_row_evidence_fn) |capture| {
-            if (reader.inherited_rows_ready_fn) |ready| {
-                for (bindings.items) |bound| {
-                    if (bound.source.artifact_names.len == 0) continue;
-                    if (try ready(reader.ptr, a)) reader.artifact_inputs_fn = capture;
-                    break;
-                }
-            }
-        }
-    }
-    // Direct documents and live filters already declare their tables in
-    // the frontier. Only ranked inputs need additional corpus evidence.
-    // Keep generated inputs on their separate capture path.
-    const attest_ranked = blk: {
-        if (host.artifact_inputs_fn == null) break :blk false;
-        const ready = host.artifact_inputs_ready_fn orelse break :blk false;
-        var ranked = false;
-        for (bindings.items) |bound| {
-            if (bound.source.artifact_names.len != 0) break :blk false;
-            switch (bound.source.kind) {
-                .document, .query => {},
-                .graph => break :blk false,
-                .search => {
-                    if (bound.unsatisfiable) break :blk false;
-                    ranked = true;
-                },
-            }
-        }
-        break :blk ranked and try ready(host.ptr, a);
-    };
+    const attest_ranked = try negotiateAudience(a, &reader, bindings);
     var resolved = try a.alloc(ctx.ResolvedSource, bindings.items.len);
     var inputs = std.ArrayListUnmanaged(store.ManifestInput).empty;
     var queries = std.ArrayListUnmanaged(store.ManifestQuery).empty;
@@ -483,7 +485,10 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     }
     // A partial list would make an unproven search look qualified to a
     // downstream producer. Preserve the legacy absence of evidence instead.
-    if (attest_ranked and !audience.complete) audience.identities.clearRetainingCapacity();
+    // When generated values were captured, retain their identities and
+    // the explicit incomplete marker, including for a failed corpus proof.
+    if (attest_ranked and !audience.complete and reader.artifact_inputs_fn == null)
+        audience.identities.clearRetainingCapacity();
     const record_audience = reader.artifact_inputs_fn != null or (attest_ranked and audience.complete);
     var rendered = try ctx.renderAlloc(alloc, resolved);
     errdefer {
@@ -777,7 +782,10 @@ fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
 /// Ranked snapshot retrieval in rank order.
 fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, audience: *InputAudience, capture_row_images: bool, attest: bool) ![]ctx.ConsumedInput {
     const source = bound.source;
-    if (bound.unsatisfiable) return &.{};
+    if (bound.unsatisfiable) {
+        audience.complete = false;
+        return &.{};
+    }
     const s = source.search;
     var page = if (s.request.len != 0) blk: {
         const request_fn = reader.request_fn orelse return error.ContextSearchUnavailable;
