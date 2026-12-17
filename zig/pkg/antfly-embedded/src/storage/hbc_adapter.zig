@@ -5597,6 +5597,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     /// opportunistic build to mandatory progress so foreground queries cannot
     /// indefinitely hold durability/shutdown behind the soft-priority gate.
     pacing: PostingCheckpointPacing = .{},
+    replay_deferred: bool = false, // Protected by checkpoint build mutex.
     future: ?std.Io.Future(void) = null,
     completed: std.atomic.Value(bool) = .init(false),
     queued_ns: u64 = 0,
@@ -6048,6 +6049,23 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
     var suffix_bytes = wal_bytes;
     for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.bytes().len;
     return suffix_bytes <= limit;
+}
+
+/// A classic delta rebuilds a complete serving row for each affected
+/// leaf in addition to reconstructing and patching its old encoded value.
+/// Count one overlay at a time: the largest map is a lower bound on the
+/// distinct touched IDs, even if every child updates the same leaves.
+/// Never walk the leaf maps or fault payloads under checkpoint admission.
+fn broadPostingOverlay(generation: *const ExperimentalPostingReadGeneration) bool {
+    const nodes = generation.search_view.node_count;
+    if (nodes <= 1) return false;
+    const floor = nodes - nodes / 4;
+    var cursor: ?*const ExperimentalPostingReadGeneration = generation;
+    while (cursor) |current| : (cursor = current.parent) {
+        if (current.root != null) break;
+        if (current.leaf_scan_bytes.count() >= floor) return true;
+    }
+    return false;
 }
 
 fn shouldStartExperimentalPostingCheckpoint(wal_bytes: u64, delta_segment_count: usize) bool {
@@ -10659,7 +10677,19 @@ pub const HBCIndex = struct {
         const source_sequence = source_generation.covered_source_sequence.load(.acquire);
         const root = experimentalPostingRootState(source_generation);
         const compact_obsolete_scans = if (root) |state| state.compact_obsolete_scans else false;
-        const kind = kind_override orelse if (checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans)
+        // Only compare layouts on sustained WAL checkpoints. Explicit
+        // recovery, readiness, incremental rows and small deltas retain
+        // their own policies. The full writer needs a native base directory.
+        const would_append_delta = checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans;
+        const broad = would_append_delta and kind_override == null and trigger == .wal and
+            source_wal_bytes >= managedPostingDeltaCheckpointWalBytes and
+            root != null and root.?.vector_directory != null and
+            self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE") and
+            broadPostingOverlay(source_generation);
+        const kind = kind_override orelse if (broad)
+            ExperimentalPostingCheckpointKind.full
+        else if (would_append_delta)
             ExperimentalPostingCheckpointKind.delta
         else if (shouldFoldPostingSuffix(root, checkpoint.delta_segment_count, source_wal_bytes))
             ExperimentalPostingCheckpointKind.compact_deltas
@@ -10784,7 +10814,7 @@ pub const HBCIndex = struct {
         // successful publication should restart the row quiet period.
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
-        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s}", .{
+        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             build.flattened_wal_bytes,
@@ -10792,6 +10822,7 @@ pub const HBCIndex = struct {
             checkpoint.delta_segment_count,
             if (root) |state| state.obsolete_delta_scan_bytes else 0,
             @tagName(trigger),
+            broad,
         });
         return true;
     }
@@ -11723,6 +11754,31 @@ pub const HBCIndex = struct {
         self.experimental_posting_capture_enabled = true;
         self.experimental_posting_capture_owner = owner;
         self.experimental_posting_capture_started_ns = nowNs();
+    }
+
+    /// Called with index apply admission before a new replay window owns
+    /// any mutations. Never wait here or gate the primary durability path.
+    pub fn deferReplayForPostingCapacity(self: *HBCIndex) bool {
+        const manager = self.resource_manager orelse return false;
+        if (!manager.dense_replay_headroom or self.experimental_posting_capture_enabled or
+            !self.experimental_posting_wal_authoritative.load(.acquire)) return false;
+        const store = if (self.experimental_posting_write_store) |*value| value else return false;
+        if (store.poisoned or !store.replayNeedsHeadroom()) return false;
+        if (!self.experimental_posting_checkpoint_build_mu.tryLock()) return false;
+        defer self.experimental_posting_checkpoint_build_mu.unlock();
+        const build = self.experimental_posting_checkpoint_build orelse return false;
+        // A completed build may need this caller to advance publication.
+        // A scan-only or obsolete build cannot release this WAL's bytes.
+        if (build.wal_generation != store.wal_generation or build.flattened_wal_bytes == 0 or
+            build.completed.load(.acquire)) return false;
+        build.pacing.forced.store(true, .release);
+        if (!build.replay_deferred) {
+            build.replay_deferred = true;
+            std.log.info("dense checkpoint replay headroom sequence={} wal_bytes={} last_batch_bytes={}", .{
+                build.covered_source_sequence, store.wal_committed_bytes, store.last_state_batch_bytes,
+            });
+        }
+        return true;
     }
 
     pub fn beginExperimentalPostingMutationCapture(self: *HBCIndex) !void {
@@ -29079,6 +29135,41 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind));
             const build = idx.experimental_posting_checkpoint_build.?;
             build.awaitCompletion();
+            if (kind == .full and build.covered_source_sequence == 2) {
+                // The worker has joined. Model its in-flight state before
+                // publishing this real, sealed generation, then restore it.
+                const resources = idx.resource_manager.?;
+                const store = &idx.experimental_posting_write_store.?;
+                const saved_bytes = store.wal_committed_bytes;
+                const saved_forced = build.pacing.forced.load(.acquire);
+                try std.testing.expect(store.last_state_batch_bytes > 0);
+                try std.testing.expect(build.flattened_wal_bytes != 0);
+                defer {
+                    build.completed.store(true, .release);
+                    build.pacing.forced.store(saved_forced, .release);
+                    store.wal_committed_bytes = saved_bytes;
+                    resources.dense_replay_headroom = false;
+                }
+                build.completed.store(false, .release);
+                build.pacing.forced.store(false, .release);
+                resources.dense_replay_headroom = false;
+                store.wal_committed_bytes = posting_segment_store_mod.max_wal_bytes - store.last_state_batch_bytes;
+                try std.testing.expect(!idx.deferReplayForPostingCapacity());
+                resources.dense_replay_headroom = true;
+                store.wal_committed_bytes = saved_bytes;
+                try std.testing.expect(!idx.deferReplayForPostingCapacity());
+                store.wal_committed_bytes = posting_segment_store_mod.max_wal_bytes - store.last_state_batch_bytes;
+                {
+                    try std.testing.expect(idx.experimental_posting_checkpoint_build_mu.tryLock());
+                    defer idx.experimental_posting_checkpoint_build_mu.unlock();
+                    try std.testing.expect(!idx.deferReplayForPostingCapacity());
+                }
+                try std.testing.expect(idx.deferReplayForPostingCapacity());
+                try std.testing.expect(build.pacing.forced.load(.acquire));
+                try std.testing.expect(!idx.experimentalPostingMutationCaptureActive());
+                build.completed.store(true, .release);
+                try std.testing.expect(!idx.deferReplayForPostingCapacity());
+            }
             if (kind == .full) try build.stageReaders(idx.alloc);
             const readers = build.staged_readers orelse return error.TestMissingStagedReaders;
             if (kind == .delta and idx.experimental_posting_write_store.?.deltaSegmentCount() == 0) {
@@ -29472,6 +29563,28 @@ fn testPostingRebaseOwnership(alloc: Allocator) !void {
 test "posting reader rebase retains blobs tombstones and coverage without replay" {
     try testPostingRebaseOwnership(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, testPostingRebaseOwnership, .{});
+}
+
+test "independent maintenance broad checkpoint selection never sums repeated overlay keys" {
+    const alloc = std.testing.allocator;
+    const bytes = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, "base");
+    defer alloc.free(bytes);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{bytes});
+    const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+    defer root.release();
+    const first = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, 2, 0, 0);
+    defer first.release();
+    const second = try ExperimentalPostingReadGeneration.createOverlay(alloc, first, 3, 0, 0);
+    defer second.release();
+    second.search_view.node_count = 9;
+    for (1..7) |id| {
+        try first.leaf_scan_bytes.put(alloc, id, .{ .filtered = 10, .unfiltered = 20 });
+        try second.leaf_scan_bytes.put(alloc, id, .{ .filtered = 10, .unfiltered = 20 });
+    }
+    try std.testing.expect(!broadPostingOverlay(second));
+    try first.leaf_scan_bytes.put(alloc, 7, .{ .filtered = 10, .unfiltered = 20 });
+    try std.testing.expect(broadPostingOverlay(second));
+    try std.testing.expect(!broadPostingOverlay(root));
 }
 
 test "independent maintenance stops before another cold compaction value between pacing checks" {

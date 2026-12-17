@@ -19339,6 +19339,7 @@ pub const IndexManager = struct {
         /// unrelated enrichment or repair writer must never infer ownership
         /// merely from observing an open HBC session.
         borrow_active_source: bool = false,
+        replay_window: bool = false,
         /// Construction-only capability for a complete pinned backfill. The
         /// fresh posting base is empty at sequence zero, while the shared exact-
         /// vector authority may already be certified at the snapshot sequence.
@@ -19391,6 +19392,8 @@ pub const IndexManager = struct {
                 .none => return error.ExperimentalPostingCaptureOwnershipInvalid,
             }
         }
+        if (options.replay_window and entry.index.deferReplayForPostingCapacity())
+            return error.PostingRowBackpressure;
         var capture_exact_vectors = false;
         if (self.vector_block_storage != null) {
             if (entry.index.experimentalPostingDurableAppliedSequence()) |posting_sequence| {

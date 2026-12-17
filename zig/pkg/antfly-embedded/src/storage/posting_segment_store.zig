@@ -34,7 +34,7 @@ const current_name = "CURRENT";
 pub const authority_name = "AUTHORITY";
 pub const authority_value = "antfly-hbc-native-v1\n";
 const max_control_bytes = posting_wal.Checkpoint.encoded_len;
-const max_wal_bytes: usize = 512 * 1024 * 1024;
+pub const max_wal_bytes: usize = 512 * 1024 * 1024;
 const max_segment_bytes: usize = if (@sizeOf(usize) >= 8) 4 * 1024 * 1024 * 1024 else std.math.maxInt(usize);
 
 pub fn checkpointCurrentPathAlloc(alloc: Allocator, root_dir: []const u8) ![]u8 {
@@ -384,6 +384,15 @@ pub const Store = struct {
     covered_source_sequence: u64,
     segment_bytes: u64,
     poisoned: bool,
+    // Volatile admission estimate only. Reopening starts without a sample.
+    last_state_batch_bytes: u64 = 0,
+
+    pub fn replayNeedsHeadroom(self: *const Store) bool {
+        // Leave room for two similar windows, capped at an eighth of the
+        // format limit so a single bulk write cannot throttle a fresh tail.
+        const reserve = @min(self.last_state_batch_bytes *| 2, max_wal_bytes / 8);
+        return reserve > max_wal_bytes -| self.wal_committed_bytes;
+    }
 
     pub fn open(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
         return try openInternal(alloc, storage, root_dir, null, .writer);
@@ -662,12 +671,11 @@ pub const Store = struct {
             return err;
         };
         self.wal_committed_bytes = next_committed_bytes;
-        if (!self.wal_has_state_records) {
-            for (records) |record| {
-                if (record.kind != .coverage) {
-                    self.wal_has_state_records = true;
-                    break;
-                }
+        for (records) |record| {
+            if (record.kind != .coverage) {
+                self.wal_has_state_records = true;
+                self.last_state_batch_bytes = writer.bytes().len;
+                break;
             }
         }
         self.last_committed_batch = batch_id;

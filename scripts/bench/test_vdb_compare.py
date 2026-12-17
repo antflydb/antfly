@@ -20,6 +20,8 @@ from pathlib import Path
 
 from vdb_compare import (
     ARMS,
+    CHECKPOINT_ARMS,
+    arm_args,
     MATCH,
     checkpoint_work,
     compare,
@@ -81,6 +83,64 @@ class CompareTests(unittest.TestCase):
                 inputs["candidate"][0][k] = None
                 with self.assertRaisesRegex(ValueError, k):
                     compare(inputs)
+
+    def test_checkpoint_policy_isolation(self):
+        from vdb_scale import parse_args
+
+        for arm in CHECKPOINT_ARMS:
+            args = parse_args(
+                [
+                    "--dataset",
+                    "in",
+                    "--output",
+                    "out",
+                    "--binary",
+                    "server",
+                    "--arm",
+                    arm,
+                ]
+            )
+            self.assertEqual(args.arm, arm)
+        inputs = {name: fixture(name) for name in CHECKPOINT_ARMS}
+        with self.assertRaisesRegex(ValueError, "unmatched comparison arms"):
+            compare(inputs)
+        result = compare(inputs, checkpoint_policies=True)
+        self.assertEqual(set(result["arms"]), set(CHECKPOINT_ARMS))
+        self.assertIn(
+            "checkpoint_policy_not_exercised", result["arms"]["headroom"]["review"]
+        )
+        inputs["headroom"][1]["checkpoint_work"] = {
+            "events": {"headroom_blocked_builds": 1}
+        }
+        result = compare(inputs, checkpoint_policies=True)
+        self.assertNotIn(
+            "checkpoint_policy_not_exercised", result["arms"]["headroom"]["review"]
+        )
+        self.assertEqual(arm_args("shipping"), [])
+        self.assertEqual(
+            arm_args("headroom"), ["-e", "ANTFLY_EXPERIMENT_REPLAY_HEADROOM=1"]
+        )
+        self.assertEqual(
+            arm_args("broad"), ["-e", "ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE=1"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense posting checkpoint build started broad_rewrite=true\n"
+                "dense posting checkpoint build started broad_rewrite=false\n"
+                "dense checkpoint replay headroom sequence=40\n"
+                "dense posting WAL publication failed before applied watermark err=PostingWalTooLarge\n"
+                "dense posting WAL publication failed before applied watermark err=Other\n"
+                "worker err=PostingWalTooLarge\n"
+            )
+            self.assertEqual(
+                checkpoint_work(log)["events"],
+                {
+                    "broad_rewrite_started": 1,
+                    "headroom_blocked_builds": 1,
+                    "wal_capacity_rejection": 1,
+                },
+            )
 
     def test_checkpoint_attempts_do_not_merge_failed_builds_or_missing_cpu(self):
         with tempfile.TemporaryDirectory() as tmp:
