@@ -10928,9 +10928,10 @@ pub const HBCIndex = struct {
         return true;
     }
 
-    // Join before releasing the captured generation. An optional full rewrite
-    // can leave its sealed WAL for reopen. Publish a completed build, including
-    // one that finishes between the stop request and the join.
+    // Join before releasing the captured generation. Whether a sealed WAL
+    // can be replayed depends on its durable prefix, independent of which
+    // layout the optional worker selected. A completed build still publishes
+    // if it raced the stop request.
     fn joinPostingCheckpointForClose(self: *HBCIndex) bool {
         // Bound recovery debt. Large tails were slower to replay than
         // finishing the build. Only abandon an optional, reconstructible
@@ -10943,7 +10944,7 @@ pub const HBCIndex = struct {
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return false;
         if (self.experimental_posting_write_store) |*store| {
-            if (build.kind == .full and self.experimentalPostingWalAuthoritative() and
+            if (self.experimentalPostingWalAuthoritative() and
                 !(builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT")) and
                 store.checkpoint != null and !store.poisoned and
                 store.wal_generation == build.wal_generation and
@@ -10956,7 +10957,7 @@ pub const HBCIndex = struct {
         build.pacing.forced.store(true, .release);
         build.awaitCompletion();
         if (build.pacing.stop.load(.acquire) and build.build_error != null and build.build_error.? == error.Canceled) {
-            std.log.info("dense optional full checkpoint deferred on close sequence={} wal_bytes={}", .{ build.covered_source_sequence, build.flattened_wal_bytes });
+            std.log.info("dense optional checkpoint deferred on close kind={s} sequence={} wal_bytes={}", .{ @tagName(build.kind), build.covered_source_sequence, build.flattened_wal_bytes });
             return false;
         }
         return true;
@@ -30509,17 +30510,23 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         // Leave an optional full rewrite in flight at close. The sealed
         // tail must reopen with both the deletion and the latest insert.
         try std.testing.expectEqual(0, manager.dense_checkpoint_builders.load(.acquire));
-        // Another index owns the database-wide checkpoint slot. Closing
-        // this index must cancel its queued rewrite without waiting for that
-        // other builder or shutting down the shared manager.
-        for ([_]bool{ false, true }) |discard| {
+        // A sibling owns the only checkpoint slot. The durability fence
+        // is the same for all three ways to repack a small sealed tail.
+        const Queued = struct { kind: ExperimentalPostingCheckpointKind, discard: bool = false };
+        for ([_]Queued{
+            .{ .kind = .full },
+            .{ .kind = .delta },
+            .{ .kind = .compact_deltas },
+            .{ .kind = .full, .discard = true },
+        }) |case| {
+            const discard = case.discard;
             const Budget = resource_manager_mod.StorageIo;
             const saved = manager.storage_io.enabled;
             manager.storage_io.enabled = true;
             defer manager.storage_io.enabled = saved;
             var blocker = try Budget.acquireFor(&manager, .checkpoint, runtime.io());
             defer blocker.release();
-            try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(published, .full));
+            try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(published, case.kind));
             const lane = &manager.storage_io.lanes[@backingInt(Budget.Class.checkpoint)];
             const start = nowNs();
             while (true) {
@@ -30557,6 +30564,9 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             try std.testing.expectEqual(0, lane.active);
             try std.testing.expect(!manager.physical_maintenance_stopping.load(.acquire));
             try std.testing.expect(idx.experimentalPostingCheckpointBuildPresent() == !discard);
+            try std.testing.expectEqual(4, published.checkpoint.?.covered_source_sequence);
+            try std.testing.expectEqual(5, published.covered_source_sequence);
+            try std.testing.expect(published.wal_committed_bytes > 0);
             idx.discardExperimentalPostingCheckpointBuild();
             try std.testing.expectEqual(0, manager.dense_checkpoint_builders.load(.acquire));
         }
