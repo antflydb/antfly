@@ -69,6 +69,39 @@ document IDs across the load, final vector and lexical visibility, and the
 original ordered serving results. They complement crash tests. The restart
 timer includes Docker startup. Keep matched OfficeQA qualification separate.
 
+### Compare checkpoints at the same row boundaries
+
+Run `zig build antfly-checkpoint-layout-test -Doptimize=ReleaseFast`
+from `zig/`. With no environment overrides this uses a deterministic
+1,024-vector fixture. Set `ANTFLY_SEGMENT_FIXTURE` to the absolute path
+of the public prefix generated in the next section for a larger test.
+The row count must be divisible by eight. Use a prefix small enough to
+stay below the mandatory WAL limit.
+
+Each layout builds a common full base on half the input. Four more
+publications each add one eighth of the input with up to 768 supplied
+vectors per apply. The test drives optional publication explicitly.
+It keeps the hard WAL limit and uses an external loader with HBC cache
+bypass. It compares ordered top-100 IDs for the first eight queries
+before and after every publication and after a clean reopen. It also
+checks row counts and the covered sequence of every checkpoint.
+
+Exclude the common base from totals. Use `checkpoint_apply` for the
+mutation and WAL interval, then add `build_ns` and `publish_ns` from
+`checkpoint_layout` for the whole path. Other timers overlap these stages.
+Compare WAL bytes plus written segment bytes separately from elapsed time.
+These are logical bytes. The fixture omits concurrent traffic and query
+checks can warm the page cache. Use the sustained trial for physical I/O,
+scheduler interactions and release decisions.
+
+For an isolated encoder comparison run the same layout test with
+`ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER=1` and again with it unset.
+The optional 4 KiB bitmap skips impossible matches when encoding a
+fragmented replacement with at least 4 KiB on both sides and a base
+of at most 512 KiB. A positive bit still requires a full key comparison.
+Compare `encode_ns` and total build time. Run `zig build lib-vectorindex-test`
+to verify identical encoded patches, including deliberate bit collisions.
+
 ### Isolate the cost of HBC construction
 
 Run `zig build antfly-segmented-hbc-test` from `zig/` for a deterministic
@@ -356,6 +389,13 @@ Each experimental arm changes one setting from shipping.
   A collapse retains the union and a new checkpoint starts a fresh count
   with only the rebased suffix. Only WAL-triggered builds with at least
   128 MiB of committed WAL and a native vector directory qualify. Incremental row mode retains its existing policy.
+
+Use `checkpoint_work.layouts_by_trigger_depth` to separate successful
+publications by layout, trigger and number of preceding deltas. For
+example, `delta.wal.1` has one predecessor and a WAL trigger. Missing
+fields form an explicit `unknown` group. Compare equivalent triggers
+before interpreting build seconds per GiB. Readiness and space reclamation
+can rewrite a large index from a tiny WAL prefix.
 
 Inspect `checkpoint_work.events` for `headroom_blocked_builds` (once per
 deferred builder), `headroom_rejected` (a hard rejection preceded that

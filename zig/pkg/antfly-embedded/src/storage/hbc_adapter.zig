@@ -6371,6 +6371,7 @@ pub const HBCIndex = struct {
     after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
     idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    manual_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// Serializes ownership transfer of the asynchronous checkpoint build.
     /// Write, idle-maintenance, and recovery lanes can all observe one
     /// completed build; only one may detach and destroy it.
@@ -11574,6 +11575,9 @@ pub const HBCIndex = struct {
                 });
             }
         }
+        // The matched-layout test explicitly drives publication at fixed
+        // prefixes. Leave hard WAL pressure and overlay limits intact.
+        if (builtin.is_test and self.manual_checkpoint_test and posting_store.wal_committed_bytes < managedPostingCheckpointHardWalBytes) return;
         const wal_due = shouldStartExperimentalPostingCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent() and
             posting_store.checkpoint != null and (wal_due or self.rowRepackDue(.ingest, posting_store.deltaSegmentCount(), posting_store.wal_committed_bytes)))
@@ -13644,6 +13648,7 @@ pub const HBCIndex = struct {
         row_repack: ?struct { generation: u64 },
     ) !ExperimentalPostingCheckpointBuildResult {
         var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
+        const filter_anchors = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER");
         var latest: ExperimentalPostingLatestValues = .empty;
         defer latest.deinit(alloc);
         var deferred_patches: ExperimentalPostingDeferredPatches = .empty;
@@ -13802,12 +13807,10 @@ pub const HBCIndex = struct {
                             patch_stats.hit_bytes +|= base.value.bytes.len;
                         }
                         const encode_start = nowNs();
-                        const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(
-                            alloc,
-                            record_kind,
-                            base.value.bytes,
-                            value_bytes,
-                        );
+                        const patch = if (filter_anchors)
+                            try vectorindex_posting_wal.encodeFilteredReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes)
+                        else
+                            try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes);
                         patch_stats.encode_ns +|= elapsedSince(encode_start);
                         if (patch.len < value_bytes.len) {
                             patch_count = std.math.add(u64, patch_count, 1) catch return error.PostingSegmentTooLarge;
@@ -40749,6 +40752,40 @@ test "HBC runtime batch mode preserves bulk only for non-direct LSM bulk session
 
 test "segmented HBC compares independent bulk builds with incremental inserts" {
     try @import("segmented_hbc_bench.zig").run();
+}
+
+test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
+    const fixture = @import("segmented_hbc_bench.zig");
+    const Layout = enum { full, delta, rows };
+    const F = struct {
+        pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !void {
+            const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
+            const started = nowNs();
+            if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind)) return error.BuildNotStarted;
+            const build = idx.experimental_posting_checkpoint_build.?;
+            build.awaitCompletion();
+            if (build.build_error) |err| return err;
+            const prepared = nowNs();
+            const result = build.result orelse return error.MissingCheckpoint;
+            const wal = build.flattened_wal_bytes;
+            const readers = build.readers_stage_ns;
+            const append = build.delta_append_ns;
+            const broad = broadPostingOverlay(build.source_generation);
+            if (build.covered_source_sequence != through or wal == 0) return error.WrongCheckpointBoundary;
+            if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.CheckpointNotPublished;
+            const installed = nowNs();
+            const frontier = idx.postingFrontier() orelse return error.NoFrontier;
+            if (frontier.applied != through or frontier.durable < through or frontier.consolidated != through) return error.IncompleteCheckpoint;
+            const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
+            defer gen.release();
+            const patches = result.patch_stats;
+            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={}\n", .{
+                @tagName(layout),       through,                     broad,             wal,                          result.segment_len,               prepared - started, installed - prepared, readers, append,
+                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns, result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(),
+            });
+        }
+    };
+    try fixture.checkpoints(Layout, F);
 }
 
 const TestPath = struct {
