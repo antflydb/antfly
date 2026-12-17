@@ -119,6 +119,39 @@ Historical task lists below describe individual experiments only.
   The complete fixture also checks same-size overwrite, missing old
   files, replacement during reads, and reopen after restart.
 
+- [x] At `42c3c79b6c` and `2fb11f0e02`, run
+  `zig build lake-text-frontier-test -Dstrip=true -j1` in `zig`.
+  Both branches passed 39 local and 138 API cases with zero reported
+  skips or leaks.
+- [x] Both branches passed 181 cases (42 local, 139 API) with
+  zero reported skips or leaks after adding the typed delivery test
+  to the Lake frontier suite. Public requests default to ungrouped
+  members. They can use the same pinned, deferred column hydration
+  as ungrouped parents. Grouping and hierarchy-dependent transforms
+  retain their separate eligibility checks.
+- [x] With the same local binaries used for the delivery regression,
+  ten runs per branch of the concurrent Parquet case completed 1,012
+  main and 1,035 release reads. Two readers overlapped 16 atomic file
+  appends at 50 ms intervals per run. Every response contained a whole
+  prefix and its exact sum, both readers caught up, and earlier tokens
+  reopened with unchanged results. Run the parameterized
+  `native_remote_incremental_generations` fixture with `-s` for counts.
+  This checks append convergence, not long-term resource pressure.
+- [x] Colony passed 14 local Slack and ranked-access tests using
+  disposable PostgreSQL migrated through 175, including personal grant
+  isolation, rotation, revocation and enforcement at both boundaries.
+  The live Engineering query returned one hit. Live Slack still needs
+  a separate personal grant and cross-account verification.
+- [x] The Lake and aggregation HTTP subset passed 20 cases on main
+  and 19 on v0.3.x. Both now stream the 600 highlighted hits and reject
+  a stale retained cursor with 409. Only the release branch needed the
+  error mapping backport. Both final binaries also passed the four-shard
+  indexed and 16-shard fallback hourly cases. To repeat, set ANTFLY_BIN
+  to the built server, enter zig/e2e/antfly and run
+  `pytest test_lake_sql.py test_aggregations.py -k "native_remote_text_corpus or native_remote_incremental or native_nullable_parquet or vector_only_remote or real_join_filters or snapshot_manifest_refresh or hybrid or fusion or distributed_minimum"`
+  followed by
+  `pytest test_hourly_statement.py -k "distributed_fallback or (indexed and 8192)"`.
+
 The prefix optimization applies only to required ranked reads over
 current, read-only raw Parquet. Fresh discovery must prove strict growth
 and membership of every published file by ID, URI, size and strong
