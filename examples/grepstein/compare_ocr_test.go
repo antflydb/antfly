@@ -80,6 +80,17 @@ func TestCompareOCR(t *testing.T) {
 	if _, err := compareOCR(before, changed); err == nil {
 		t.Fatal("accepted truncated page evidence")
 	}
+	bound := snapshot(2, 5)
+	inventory = ocrInventory{}
+	if err := json.Unmarshal([]byte(bound.Raw), &inventory); err != nil {
+		t.Fatal(err)
+	}
+	inventory.PDFDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	setRaw()
+	bound.Raw = changed.Raw
+	if _, err := compareOCR(bound, snapshot(3)); err == nil {
+		t.Fatal("accepted missing PDF digest")
+	}
 	clean := snapshot(3)
 	if diff, err := compareOCR(before, clean); err != nil || diff.Incomplete != 0 || len(diff.NoLongerFailed) != 5 {
 		t.Fatalf("%+v %v", diff, err)

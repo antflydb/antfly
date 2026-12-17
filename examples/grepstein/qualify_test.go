@@ -142,6 +142,9 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 }
 
 func TestOCRFailureGuidance(t *testing.T) {
+	if got := (ocrFailure{Message: "pdf_ocr failed: PdfRenderTimeout; private"}).guidance(); !strings.Contains(got, "PdfRenderTimeout") || strings.Contains(got, "private") {
+		t.Fatalf("missing legacy PDF guidance %q", got)
+	}
 	for _, code := range []string{"DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
 		f := ocrFailure{Code: code, Message: "ocr_text failed: Other; private"}
 		if got := f.guidance(); !strings.Contains(got, code) || strings.Contains(got, "private") {

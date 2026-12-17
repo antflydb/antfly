@@ -22,7 +22,7 @@ from check_ocr_pilot import ALIAS, ROLES, audit, check, compare, score_grid
 class PilotEvidence(unittest.TestCase):
     def test_repetitive_tail_is_diagnostic_only_on_truncation(self):
         item = {"status": "truncated", "text": "abc" * 200}
-        self.assertIn("repeating", list(audit({"data": [item]}))[0]["reason"])
+        self.assertIn("repeating", next(iter(audit({"data": [item]})))["reason"])
         item["status"] = "complete"
         self.assertEqual(list(audit({"data": [item]})), [])
 

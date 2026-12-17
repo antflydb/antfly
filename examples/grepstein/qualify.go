@@ -64,8 +64,11 @@ type ocrFailure struct {
 func (f ocrFailure) guidance() string {
 	code := f.Code
 	if code == "" {
-		if text, ok := strings.CutPrefix(f.Message, "ocr_text failed: "); ok {
-			code, _, _ = strings.Cut(text, ";")
+		for _, prefix := range []string{"ocr_text failed: ", "pdf_ocr failed: "} {
+			if text, ok := strings.CutPrefix(f.Message, prefix); ok {
+				code, _, _ = strings.Cut(text, ";")
+				break
+			}
 		}
 	}
 	var advice string

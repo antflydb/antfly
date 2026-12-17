@@ -18,15 +18,15 @@
 
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -163,8 +163,8 @@ def run_window(items, workers, process):
                     return
                 done, _ = wait(active, return_when=FIRST_COMPLETED)
                 for future in done:
-                    active.remove(future)
                     future.result()
+                    active.remove(future)
         finally:
             stop.set()
             # Drain outstanding work and surface failed cancellations even if
@@ -248,7 +248,24 @@ def read_page(call, model, tokens, data, timeout, stop):
         or len(response.get("data", [])) != 1
     ):
         raise ValueError("unexpected model or page count")
+    doc = response.get("document")
+    sources = doc.get("sources") if isinstance(doc, dict) else None
+    item = response["data"][0]
+    if (
+        not isinstance(sources, list)
+        or len(sources) != 1
+        or not isinstance(sources[0], dict)
+        or sources[0].get("sha256") != digest
+        or sources[0].get("id") != "image-0"
+        or sources[0].get("page_count") != 1
+        or not isinstance(item, dict)
+        or item.get("source_id") != "image-0"
+        or item.get("number") != 1
+    ):
+        raise ValueError("read result does not match submitted page")
     findings = list(audit(response))
+    if not findings and doc.get("status") != "complete":
+        findings.append({"position": 0, "reason": "incomplete document"})
     return {"image_sha256": digest, "findings": findings, "response": response}
 
 

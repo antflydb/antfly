@@ -60,6 +60,7 @@ const ManifestHeader = struct {
     unsupported_reason: ?[]const u8 = null,
     incomplete_unit_count: u64 = 0,
     retryable_incomplete_unit_count: u64 = 0,
+    pdf_sha256: ?[]const u8 = null,
     ocr_attempted_count: ?u64 = null,
     ocr_failed_count: u64 = 0,
     ocr_retryable_failed_count: u64 = 0,
@@ -162,9 +163,16 @@ pub const Snapshot = struct {
     // Distinguish all-failed PDFs (safe to regenerate) from partial results.
     // An older manifest without counts must not authorize discarding text.
     retained_ocr: ?u64 = 0,
+    pdf_sha256: ?[64]u8 = null,
     reprocess_sequence: u64 = 0,
     generation: u64 = 0,
     state: PublicationState = .pending,
+
+    pub fn matchesPdf(self: Snapshot, digest: *const [64]u8) bool {
+        const stored = self.pdf_sha256 orelse return true;
+        return std.mem.eql(u8, &stored, digest);
+    }
+
     pub fn complete(self: Snapshot) bool {
         return self.state == .complete;
     }
@@ -179,7 +187,12 @@ pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
         std.math.sub(u64, attempts, h.ocr_failed_count) catch null
     else
         null;
-    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained };
+    const digest: ?[64]u8 = if (h.pdf_sha256) |hex| blk: {
+        if (hex.len != 64) return error.InvalidDocumentExtractionManifest;
+        for (hex) |byte| if (!std.ascii.isHex(byte)) return error.InvalidDocumentExtractionManifest;
+        break :blk hex[0..64].*;
+    } else null;
+    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .pdf_sha256 = digest };
 }
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
@@ -329,9 +342,16 @@ test "incomplete PDF resume requires converged merge with OCR failures" {
     ;
     const a = std.testing.allocator;
     try std.testing.expect((try snapshot(a, timeout)).state == .failed);
+    const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     try std.testing.expect(!try canResumePdf(a, timeout, "source"));
     try std.testing.expect(try canResumePdf(a, partial, "source"));
     try std.testing.expect(!try canResumePdf(a, partial, "changed"));
+    const bound = partial[0 .. partial.len - 1] ++ ",\"pdf_sha256\":\"" ++ digest ++ "\"}";
+    const stored = try snapshot(a, bound);
+    try std.testing.expect(stored.matchesPdf(digest));
+    try std.testing.expect(!stored.matchesPdf("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    try std.testing.expect((try snapshot(a, partial)).matchesPdf(digest));
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, snapshot(a, "{\"pdf_sha256\":\"bad\"}"));
 }
 
 test "incomplete PDF resume identifies previously successful pages independently of failure samples" {
