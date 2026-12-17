@@ -38,9 +38,10 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
 test "metadata table topology protocol requires exact independent frontier decoder proof" {
-    const H = struct { name: []const u8 = frontier_decoder_header, value: []const u8 = "1" };
+    const H = struct { name: []const u8 = frontier_decoder_header, value: []const u8 = "2" };
     try std.testing.expect(!observedFrontierDecoder(&[_]H{}));
     try std.testing.expect(observedFrontierDecoder(&[_]H{.{ .name = "x-antfly-statement-frontier-decoder" }}));
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{.{ .value = "1" }}));
     try std.testing.expect(!observedFrontierDecoder(&[_]H{.{ .value = "10" }}));
     try std.testing.expect(!observedFrontierDecoder(&[_]H{ .{}, .{} }));
 }
@@ -51,7 +52,7 @@ pub fn observedFrontierDecoder(headers: anytype) bool {
     var seen = false;
     for (headers) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, frontier_decoder_header)) continue;
-        if (seen or !std.mem.eql(u8, header.value, "1")) return false;
+        if (seen or !std.mem.eql(u8, header.value, "2")) return false;
         seen = true;
     }
     return seen;

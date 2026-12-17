@@ -278,6 +278,7 @@ pub const StatementProtocolObservation = struct {
     checkpoint: ?u64,
     incarnation: ?[32]u8,
     activated: bool,
+    history_activated: bool = false,
 };
 
 pub const CatalogProjectionRequest = union(enum) {
