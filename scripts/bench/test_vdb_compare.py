@@ -1200,17 +1200,23 @@ class CompareTests(unittest.TestCase):
             arm_args("row_directory")
             + ["-e", "ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS=1"],
         )
+        self.assertEqual(
+            arm_args("row_overflow"),
+            arm_args("row_bounds") + ["-e", "ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW=1"],
+        )
         for policy in (
             "row_edges",
             "row_io",
             "row_cache",
             "row_directory",
             "row_bounds",
+            "row_overflow",
         ):
             parent = {
                 "row_cache": "row_edges",
                 "row_directory": "row_cache",
                 "row_bounds": "row_directory",
+                "row_overflow": "row_bounds",
             }.get(policy, "row_pack")
             arms = ("shipping", parent, policy)
             trials = {a: fixture(a) for a in arms}
@@ -1247,7 +1253,12 @@ class CompareTests(unittest.TestCase):
                     ]["total"],
                     512,
                 )
-                if policy in ("row_cache", "row_directory", "row_bounds"):
+                if policy in (
+                    "row_cache",
+                    "row_directory",
+                    "row_bounds",
+                    "row_overflow",
+                ):
                     self.assertIn("no_published_compact_hints", issues())
                     path.write_text(
                         prefix
@@ -1256,21 +1267,21 @@ class CompareTests(unittest.TestCase):
                         + " compact_hint_bytes=4096"
                     )
                     candidate["checkpoint_work"] = checkpoint_work(path)
-                if policy in ("row_directory", "row_bounds"):
+                if policy in ("row_directory", "row_bounds", "row_overflow"):
                     self.assertIn("no_published_directory_hints", issues())
                     path.write_text(
                         path.read_text()
                         + "\ndense posting checkpoint published kind=full edge_hint_bytes=4096 directory_hint_bytes=4096"
                     )
                     candidate["checkpoint_work"] = checkpoint_work(path)
-                if policy == "row_bounds":
-                    self.assertIn("no_reopened_warm_gain_vs_row_directory", issues())
+                if policy in ("row_bounds", "row_overflow"):
+                    self.assertIn(f"no_reopened_warm_gain_vs_{parent}", issues())
                     for phase in ("replacement_warm", "reopened_warm"):
                         candidate[phase]["ms"]["p95"] = 18
                     candidate["reads_per_row_through_validation"] = 3
                 self.assertEqual([], issues())
                 candidate["reads_per_row_through_validation"] = (
-                    4 if policy == "row_bounds" else 3
+                    4 if policy in ("row_bounds", "row_overflow") else 3
                 )
                 self.assertIn(
                     f"no_saving_reads_per_row_through_validation_vs_{parent}", issues()

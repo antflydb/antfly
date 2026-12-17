@@ -1028,6 +1028,63 @@ not reproduce the latency regression. Their third-window p95s were
 0.925 and 1.208 ms versus 1.673 and 1.548 ms for defaults. This is a
 diagnostic, and both failures in the longer experiment still stand.
 
+#### Stable overflow under four-bit scoring
+
+The opt-in `ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW=1` checks whether
+pushing a strictly worse overlapping candidate at capacity and removing
+it again would leave every heap slot unchanged. It falls back on ties or
+unordered comparisons along the path. This matters because an equivalent
+set in a different heap order can affect later cutoff decisions. Exhaustive
+search and the defaults arm keep the original admission path. For HTTP
+comparisons use `--policy row_overflow` with shipping and `row_bounds`
+controls from the same binary.
+
+Linux ARM64 ReleaseFast fixture SHA-256
+`089fcb7f74329c672dcc4be901a4ec5ad096949eefa5b9068ee406f8c34ccb51`
+used the same nine windows, two orders and two loads as above with the
+shortcut enabled for incremental rows. All ordered comparisons and 72/72
+first-cycle pairs per run matched. The table gives p95 ranges across runs
+in milliseconds. Ingestion and pre- and post-drain values use window nine.
+
+| Phase | PR defaults | Incremental rows with shortcut |
+|---|---:|---:|
+| Ingestion | 3.09–3.22 | 1.45–1.80 |
+| Fragmented, before drain | 1.71–1.99 | 1.24–1.34 |
+| Continuous during worker | 1.53–1.61 | 1.24–1.29 |
+| Intermittent during worker | 1.53–1.56 | 2.44–2.60 |
+| After drain | 1.28–1.37 | 1.15–1.24 |
+| Interleaved after restart | 1.30–1.51 | 1.12–1.37 |
+
+Both intermittent orders failed at 10,240 vectors. Window three rose
+from 1.119 to 1.364 ms and from 1.063 to 1.202 ms. The incremental p95
+samples occurred at positions 0 and 4 with no major faults. Both continuous
+orders passed. The full gate requires paired worker observations in every
+window. Inspect `failed_steady_checks` even when final p95 improves.
+
+Across the four runs, the incremental layout peaked at 228 fragmented
+leaves and 990 chunks. Active consolidation took 0.21–0.27 s versus
+3.56–3.77 s for defaults. Apply throughput rose from 6,468–6,808 to
+27,312–28,729 rows/s. Charging all forced idle waits reversed that
+comparison to 961–977 versus 2,786–2,904 rows/s. Guest reads fell
+from 3,289–3,290 to 270. Device write amplification fell from 2.67 to
+2.30 bytes per WAL byte while bytes per insert increased slightly.
+Both layouts retrieved 549/800 exhaustive hits. These synthetic searches
+load exact vectors from memory. The device counters exclude real payload
+fetches.
+
+Equal-idle diagnostics paired all 72 first-cycle probes in both orders.
+One passed, the other failed at 14,336 vectors (1.664 to 1.810 ms).
+The mean paired differences in worker overhead relative to each arm's
+own idle reference were +0.079 and −0.076 ms. Neither arm took a major
+fault during these probes. A consistent worker penalty remains unproven.
+
+Two more continuous runs of the same binary disabled only the shortcut.
+Incremental p95 during worker activity was 1.34 and 1.42 ms, compared
+with 1.24 and 1.29 ms enabled. Final drained p95 was 1.22 and 1.32 ms,
+compared with 1.15 and 1.21 ms enabled. Each order ran once per setting.
+This comparison supports further focused testing. Keep the optimization
+off by default and block scale promotion on the intermittent failures.
+
 ### Checkpoint isolation from the search cache
 
 A checkpoint that inspects a changed leaf validates the cursor, source

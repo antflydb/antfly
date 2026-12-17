@@ -1190,28 +1190,31 @@ def grouped_reads(work):
     return calls if calls < entries and 0 < size <= calls * 1048576 else 0
 
 
+POLICY_PARENT = {
+    "row_wal": "rows",
+    "row_repack": "row_wal",
+    "row_batch": "row_repack",
+    "row_pack": "row_batch",
+    "row_edges": "row_pack",
+    "row_io": "row_pack",
+    "row_cache": "row_edges",
+    "row_directory": "row_cache",
+    "row_bounds": "row_directory",
+    "row_overflow": "row_bounds",
+}
+
+
+CPU_POLICIES = ("row_bounds", "row_overflow")
+
+
 def comparison_arms(checkpoint_policies, policy):
     if policy is not None:
         check(
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
-        if policy == "row_bounds":
-            return ("shipping", "row_directory", policy)
-        if policy == "row_directory":
-            return ("shipping", "row_cache", policy)
-        if policy == "row_cache":
-            return ("shipping", "row_edges", policy)
-        if policy in ("row_io", "row_edges"):
-            return ("shipping", "row_pack", policy)
-        if policy == "row_pack":
-            return ("shipping", "row_batch", "row_pack")
-        if policy == "row_batch":
-            return ("shipping", "row_repack", "row_batch")
-        if policy == "row_repack":
-            return ("shipping", "row_wal", "row_repack")
-        if policy == "row_wal":
-            return ("shipping", "rows", "row_wal")
+        if policy in POLICY_PARENT:
+            return ("shipping", POLICY_PARENT[policy], policy)
         if policy == "layouts":
             return ("shipping", "broad", "rows")
         return ("shipping", policy)
@@ -1262,17 +1265,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
         report = review(r, m, control)
         # A combined improvement over shipping can conceal a regression
         # from the last switch. Compare against its actual parent too.
-        parent = {
-            "row_wal": "rows",
-            "row_repack": "row_wal",
-            "row_batch": "row_repack",
-            "row_pack": "row_batch",
-            "row_edges": "row_pack",
-            "row_io": "row_pack",
-            "row_cache": "row_edges",
-            "row_directory": "row_cache",
-            "row_bounds": "row_directory",
-        }.get(arm)
+        parent = POLICY_PARENT.get(arm)
         if parent in receipts:
             ref = receipts[parent][1]
             isolated = review(r, m, ref)
@@ -1323,7 +1316,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "row_io",
                 "row_cache",
                 "row_directory",
-                "row_bounds",
+                *CPU_POLICIES,
             ):
                 # Packing may remove the need for a wide idle repack.
                 # Require evidence of committed folds and matching orders.
@@ -1352,6 +1345,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                     "row_edges",
                                     "row_cache",
                                     "row_directory",
+                                    "row_bounds",
                                 )
                                 and actual == baseline > 0
                             )
@@ -1370,7 +1364,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     "row_io",
                     "row_cache",
                     "row_directory",
-                    "row_bounds",
+                    *CPU_POLICIES,
                 ):
                     work = counters.get("work", {})
                     if not any(
@@ -1380,11 +1374,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         for kind in ("delta", "compact_deltas")
                     ):
                         report["review"].append("no_published_edge_hints")
-                    if arm in ("row_directory", "row_bounds") and not work.get(
+                    if arm in ("row_directory", *CPU_POLICIES) and not work.get(
                         "published.full.directory_hint_bytes", {}
                     ).get("total", 0):
                         report["review"].append("no_published_directory_hints")
-                    if arm in ("row_cache", "row_directory", "row_bounds") and not any(
+                    if arm in ("row_cache", "row_directory", *CPU_POLICIES) and not any(
                         work.get(f"published.{kind}.compact_hint_bytes", {}).get(
                             "total", 0
                         )
@@ -1405,27 +1399,25 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         ):
                             actual = m.get(field, 0)
                             baseline = receipts[k][1].get(field, 0)
-                            # Counting witnesses changes CPU work only.
+                            # These policies change CPU work only.
                             if (
-                                arm == "row_bounds"
+                                arm in CPU_POLICIES
                                 and k == parent
                                 and actual == baseline > 0
                             ):
                                 continue
                             if not 0 < actual < baseline:
                                 report["review"].append(f"no_saving_{field}_vs_{k}")
-                    if arm == "row_bounds":
+                    if arm in CPU_POLICIES and parent is not None:
                         for phase in ("replacement_warm", "reopened_warm"):
                             latency = (m.get(phase) or {}).get("ms", {}).get("p95", 0)
                             prior = (
-                                (receipts["row_directory"][1].get(phase) or {})
+                                (receipts[parent][1].get(phase) or {})
                                 .get("ms", {})
                                 .get("p95", 0)
                             )
                             if not 0 < latency < prior:
-                                report["review"].append(
-                                    f"no_{phase}_gain_vs_row_directory"
-                                )
+                                report["review"].append(f"no_{phase}_gain_vs_{parent}")
             elif arm in ("rows", "row_wal", "row_repack", "row_batch"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
@@ -1660,7 +1652,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory. row_overflow uses row_bounds.",
     )
     mode.add_argument(
         "--checkpoint-policies",

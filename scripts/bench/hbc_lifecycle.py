@@ -738,6 +738,23 @@ def summarize(log):
         passes(w)
         for w in windows + intermediate + [get("live_pair")[0], get("interleaved")[0]]
     )
+    # Report every failed comparison, even if the final drained p95 improved.
+    result["failed_steady_checks"] = [
+        {
+            "phase": phase,
+            "window": n if phase in ("live_pair", "interleaved") else index,
+            "defaults_ns": int(pair["defaults_ns"]),
+            "candidate_ns": int(pair["candidate_ns"]),
+        }
+        for phase, samples in (
+            ("drained_warm", windows),
+            ("window_pair", intermediate),
+            ("live_pair", get("live_pair")),
+            ("interleaved", get("interleaved")),
+        )
+        for index, pair in enumerate(samples, 1)
+        if not passes(pair)
+    ]
     if "steady_ok" in gate:
         require(
             gate["steady_ok"] == str(all(passes(w) for w in windows)).lower(),
@@ -807,13 +824,13 @@ def check_orders(a, b):
 
 def check_cycle_coverage(run):
     cycle = run.get("worker_cycle")
-    if cycle is not None:
-        require(cycle["matched"] == cycle["same_position"], "shifted worker queries")
-        require(
-            cycle["matched"] >= 20
-            and cycle["matched_windows"] == len(run["defaults"]["window_boundaries"]),
-            "insufficient paired worker coverage",
-        )
+    require(cycle is not None, "missing paired worker coverage")
+    require(cycle["matched"] == cycle["same_position"], "shifted worker queries")
+    require(
+        cycle["matched"] >= 20
+        and cycle["matched_windows"] == len(run["defaults"]["window_boundaries"]),
+        "insufficient paired worker coverage",
+    )
 
 
 def check_lifecycle(a, b, c, d):
