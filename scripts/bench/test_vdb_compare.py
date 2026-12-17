@@ -191,6 +191,73 @@ class CompareTests(unittest.TestCase):
                 },
             )
 
+    def test_layouts_isolates_native_rows_and_measures_net_checkpoint_bytes(self):
+        self.assertEqual(
+            arm_args("rows"),
+            [
+                "-e",
+                "ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1",
+                "-e",
+                "ANTFLY_EXPERIMENT_TRIM_ROW_DELTA=1",
+            ],
+        )
+        inputs = {arm: fixture(arm) for arm in ("shipping", "broad", "rows")}
+        metrics = inputs["rows"][1]
+        metrics["checkpoint_bytes_per_row"] = (
+            1.25 * inputs["shipping"][1]["checkpoint_bytes_per_row"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for kind in ("full", "delta"):
+                log.write_text(
+                    f"dense posting checkpoint published kind={kind} trimmed_row_bytes=7000\n"
+                )
+                metrics["checkpoint_work"] = checkpoint_work(log)
+                report = compare(inputs, policy="layouts")["arms"]["rows"]
+                self.assertEqual(
+                    "checkpoint_policy_not_exercised" in report["review"],
+                    kind == "full",
+                )
+                self.assertAlmostEqual(
+                    report["percent_vs_shipping"]["checkpoint_bytes_per_row"], 25
+                )
+
+    def test_broad_policy_requires_eligible_publications_in_both_arms(self):
+        inputs = {arm: fixture(arm) for arm in ("shipping", "broad")}
+
+        def review():
+            return compare(inputs, policy="broad")["arms"]["broad"]["review"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for arm, kind, rewrite in (
+                ("broad", "full", "true"),
+                ("shipping", "delta", "false"),
+            ):
+                key = f"generation=3 sequence=9 kind={kind}"
+                start = f"dense posting checkpoint build started {key} wal_prefix_bytes=300 broad_rewrite={rewrite} broad_eligible=true\n"
+                worker = (
+                    f"dense checkpoint worker {key} success=true build_wall_ns=123\n"
+                )
+                install = f"dense checkpoint handoff {key} completed_wait_ns=7 written_bytes=400\n"
+                metrics = inputs[arm][1]
+                flag = (
+                    "checkpoint_policy_not_exercised"
+                    if arm == "broad"
+                    else "missing_broad_delta_control"
+                )
+                for invalid in (
+                    start + worker,
+                    start + worker * 2 + install,
+                    start.replace("eligible=true", "eligible=false") + worker + install,
+                ):
+                    log.write_text(invalid)
+                    metrics["checkpoint_work"] = checkpoint_work(log)
+                    self.assertIn(flag, review())
+                log.write_text(start + worker + install)
+                metrics["checkpoint_work"] = checkpoint_work(log)
+                self.assertNotIn(flag, review())
+
     def test_layout_normalization_excludes_ambiguous_or_unpublished_workers(self):
         def attempt(seq, size, kind="delta", success="true", extra=False):
             fields = f"generation=3 sequence={seq} kind={kind}"

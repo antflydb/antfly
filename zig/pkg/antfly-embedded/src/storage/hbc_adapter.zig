@@ -11010,12 +11010,12 @@ pub const HBCIndex = struct {
         // recovery, readiness, incremental rows and small deltas retain
         // their own policies. The full writer needs a native base directory.
         const would_append_delta = checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans;
-        const broad = would_append_delta and kind_override == null and trigger == .wal and
+        const broad_eligible = would_append_delta and kind_override == null and trigger == .wal and
             source_wal_bytes >= managedPostingDeltaCheckpointWalBytes and
             root != null and root.?.vector_directory != null and
             self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE") and
             broadPostingOverlay(source_generation);
+        const broad = broad_eligible and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE");
         const kind = kind_override orelse if (broad)
             ExperimentalPostingCheckpointKind.full
         else if (would_append_delta)
@@ -11143,7 +11143,7 @@ pub const HBCIndex = struct {
         // successful publication should restart the row quiet period.
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
-        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={}", .{
+        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             build.flattened_wal_bytes,
@@ -11152,6 +11152,7 @@ pub const HBCIndex = struct {
             if (root) |state| state.obsolete_delta_scan_bytes else 0,
             @tagName(trigger),
             broad,
+            broad_eligible,
         });
         return true;
     }
@@ -30718,8 +30719,8 @@ test "independent maintenance compares full and delta encoding on the same captu
             }
             try idx.persistExperimentalPostingSidecarAtAppliedSequence(last, .{});
         }
-        fn rewrite(idx: *HBCIndex) !u64 {
-            try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .full));
+        fn publish(idx: *HBCIndex, kind: ExperimentalPostingCheckpointKind) !u64 {
+            try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind));
             const build = idx.experimental_posting_checkpoint_build.?;
             build.awaitCompletion();
             if (build.build_error) |err| return err;
@@ -30743,50 +30744,56 @@ test "independent maintenance compares full and delta encoding on the same captu
     };
     const config: HBCConfig = .{ .dims = 64, .leaf_size = 16, .branching_factor = 4, .metric = .cosine, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
     for ([_]u64{ 1, 128 }) |added| {
-        var tp = TestPath{};
-        const path = tp.init();
-        defer tp.cleanup();
-        const last = 256 + added;
-        var context: u8 = 0;
-        var expected: [10]F.Hit = undefined;
-        {
-            var idx = try HBCIndex.open(alloc, path, config);
-            defer idx.close();
-            idx.setIo(runtime.io());
-            idx.attachResourceManager(&resources);
-            idx.setExternalVectorLoader(&context, F.load);
-            idx.setExperimentalPostingAuthorityTransitionPermitted(true);
-            try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
-            try F.append(&idx, 1, 256);
-            const base = try F.rewrite(&idx);
-            try F.append(&idx, 257, last);
-            expected = try F.rank(&idx);
-            const gen = idx.retainCurrentExperimentalPostingReadGeneration().?;
-            defer gen.release();
-            const delta = try HBCIndex.buildExperimentalPostingDeltaFromGeneration(alloc, gen, idx.metadata, last, &resources, null);
-            defer alloc.free(delta.segment_bytes);
-            const full = try F.rewrite(&idx);
-            try std.testing.expectEqualDeep(expected, try F.rank(&idx));
-            if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE"))
-                std.debug.print("checkpoint_pair added={} nodes={} changed={} broad={} base={} delta={} full={} patches={} scan_rows={}\n", .{
-                    added, gen.search_view.node_count, delta.scan_build.changed_leaves, broadPostingOverlay(gen), base, delta.segment_len, full, delta.patch_count, delta.scan_build.written_rows,
-                });
-            try std.testing.expect(delta.scan_build.changed_leaves > 0);
-            if (added == 1) {
-                try std.testing.expect(!broadPostingOverlay(gen));
-                try std.testing.expect(delta.segment_len < full);
-            } else {
-                try std.testing.expect(broadPostingOverlay(gen));
-                try std.testing.expect(delta.segment_len > full);
+        var reference: ?[10]F.Hit = null;
+        var full_bytes: u64 = 0;
+        for ([_]ExperimentalPostingCheckpointKind{ .full, .delta }) |kind| {
+            var tp = TestPath{};
+            const path = tp.init();
+            defer tp.cleanup();
+            const last = 256 + added;
+            var context: u8 = 0;
+            var expected: [10]F.Hit = undefined;
+            {
+                var idx = try HBCIndex.open(alloc, path, config);
+                defer idx.close();
+                idx.setIo(runtime.io());
+                idx.attachResourceManager(&resources);
+                idx.setExternalVectorLoader(&context, F.load);
+                idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+                try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+                try F.append(&idx, 1, 256);
+                const base = try F.publish(&idx, .full);
+                try F.append(&idx, 257, last);
+                expected = try F.rank(&idx);
+                if (reference) |hits| try std.testing.expectEqualDeep(hits, expected);
+                reference = expected;
+                const gen = idx.retainCurrentExperimentalPostingReadGeneration().?;
+                defer gen.release();
+                const started = nowNs();
+                const bytes = try F.publish(&idx, kind);
+                const elapsed = nowNs() -| started;
+                try std.testing.expectEqualDeep(expected, try F.rank(&idx));
+                if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE"))
+                    std.debug.print("checkpoint_pair added={} nodes={} broad={} base={} kind={s} written={} publish_ns={}\n", .{
+                        added, gen.search_view.node_count, broadPostingOverlay(gen), base, @tagName(kind), bytes, elapsed,
+                    });
+                try std.testing.expectEqual(added > 1, broadPostingOverlay(gen));
+                if (kind == .full) {
+                    full_bytes = bytes;
+                } else if (added == 1) {
+                    try std.testing.expect(bytes < full_bytes);
+                } else {
+                    try std.testing.expect(bytes > full_bytes);
+                }
             }
+            var reopened = try HBCIndex.open(alloc, path, config);
+            defer reopened.close();
+            reopened.setIo(runtime.io());
+            reopened.attachResourceManager(&resources);
+            reopened.setExternalVectorLoader(&context, F.load);
+            try reopened.activateExperimentalPostingReads(last);
+            try std.testing.expectEqualDeep(expected, try F.rank(&reopened));
         }
-        var reopened = try HBCIndex.open(alloc, path, config);
-        defer reopened.close();
-        reopened.setIo(runtime.io());
-        reopened.attachResourceManager(&resources);
-        reopened.setExternalVectorLoader(&context, F.load);
-        try reopened.activateExperimentalPostingReads(last);
-        try std.testing.expectEqualDeep(expected, try F.rank(&reopened));
     }
 }
 
