@@ -6352,6 +6352,7 @@ test "checkpoint patch window bounds full node fallback and excludes compaction"
 }
 
 const CheckpointPatchStats = struct {
+    scan_edge_bytes: usize = 0,
     direct_node_bytes: usize = 0,
     edge_hint_bytes: usize = 0,
     compact_hint_bytes: usize = 0,
@@ -6877,6 +6878,9 @@ const ExperimentalPostingCheckpointBuild = struct {
         defer staged_writer.deinit();
         var writer = StreamingPostingWriter.init(build_alloc, staged_writer.output(), self.resource_manager);
         defer writer.writer.deinit();
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES") and
+            platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") and !platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE"))
+            writer.sink.capEdgeBudgetForTest(384 * 1024);
         const append_start = nowNs();
         var result = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(
             build_alloc,
@@ -12076,7 +12080,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -12102,6 +12106,7 @@ pub const HBCIndex = struct {
             result.patch_stats.compact_hint_bytes,
             result.patch_stats.directory_hint_bytes,
             result.patch_stats.direct_node_bytes,
+            result.patch_stats.scan_edge_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -14693,6 +14698,15 @@ pub const HBCIndex = struct {
         } else null;
         const keys = try orderedPostingKeys(u128, alloc, &latest, &scan);
         defer alloc.free(keys);
+        // Classic deltas emit nodes before the singleton directories that
+        // staging opens immediately. Bound the estimate by the actual suffix
+        // so a small write to a large index can still retain node metadata.
+        // Native rows need those nodes and manifests for their own admission.
+        const streaming = @TypeOf(writer) == *StreamingPostingWriter;
+        if (streaming and writer.retain_edges and !compact_deltas and metadata != null and
+            foreground_manager != null and !foreground_manager.?.dense_posting_row_deltas and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES"))
+            writer.sink.reserveStreamEdges(@min(metadata.?.node_count, keys.len));
         const direct_nodes = if (foreground_manager) |rm| rm.dense_node_patch_budget else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET");
         var node_budget = NodePatchBudget.init(if (direct_nodes and pacing != null and row_repack != null) row_repack.?.wal_bytes else 0, compact_deltas);
         var window: ?PatchReadWindow = null;
@@ -14818,6 +14832,8 @@ pub const HBCIndex = struct {
         if (row_repack) |policy| if (repacked_leaves != 0) {
             std.log.info("dense posting row checkpoint generation={} sequence={} leaves={} selective=true", .{ policy.generation, covered_source_sequence, repacked_leaves });
         };
+        if (streaming and writer.retain_edges) writer.sink.reserveStreamEdges(0);
+        const prior_hints = if (streaming) writer.sink.retainedEdgeBytes() else 0;
         const scan_build = if (metadata) |index_metadata| try appendExperimentalDeltaScanBlocks(
             alloc,
             writer,
@@ -14830,6 +14846,7 @@ pub const HBCIndex = struct {
             projection_source,
             compact_deltas,
         ) else ExperimentalPostingScanBuildStats{};
+        if (streaming) patch_stats.scan_edge_bytes = writer.sink.retainedEdgeBytes() - prior_hints;
         patch_stats.direct_node_bytes = node_budget.spent;
         if (window) |*w| {
             patch_stats.window_calls = w.calls;
@@ -42375,10 +42392,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
-            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} direct_node_bytes={}\n", .{
-                @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started,        installed - prepared, readers,            append,
-                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,          patches.hits,         result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
-                patches.window_calls,   patches.window_entries,      patches.window_bytes, patches.window_warm,          patches.edge_hint_bytes,          patches.direct_node_bytes,
+            std.debug.print("checkpoint_layout layout={s} through={} broad={} wal={} written={} build_ns={} publish_ns={} readers_ns={} append_ns={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} scan_ns={} manifests={} patch_attempts={} patch_hits={} patches={} patch_savings={} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} direct_node_bytes={} scan_edge_bytes={}\n", .{
+                @tagName(layout),       through,                     broad,                wal,                          result.segment_len,               prepared - started,        installed - prepared,    readers,            append,
+                patches.node_lookup_ns, patches.quantized_lookup_ns, patches.encode_ns,    result.scan_build.rebuild_ns, gen.root.?.row_manifests.count(), patches.attempts,          patches.hits,            result.patch_count, result.patched_value_bytes - result.encoded_patch_bytes,
+                patches.window_calls,   patches.window_entries,      patches.window_bytes, patches.window_warm,          patches.edge_hint_bytes,          patches.direct_node_bytes, patches.scan_edge_bytes,
             });
             return .{ .wal = wal, .segment = result.segment_len, .build_ns = prepared - started, .publish_ns = installed - prepared };
         }

@@ -630,6 +630,7 @@ POLICY_FLAGS = {
     "slices": ("DENSE_REPLAY_SLICES",),
     "metadata_pages": ("DELTA_METADATA_PAGES",),
     "scan_edges": ("SCAN_EDGES",),
+    "reserve_scan_edges": ("SCAN_EDGES", "RESERVE_SCAN_EDGES"),
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),

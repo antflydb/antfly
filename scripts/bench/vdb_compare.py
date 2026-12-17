@@ -568,6 +568,7 @@ def checkpoint_work(path):
             "window_bytes",
             "window_warm",
             "edge_hint_bytes",
+            "scan_edge_bytes",
             "compact_hint_bytes",
             "directory_hint_bytes",
             "direct_node_bytes",
@@ -1868,6 +1869,7 @@ def grouped_reads(work):
 
 
 POLICY_PARENT = {
+    "reserve_scan_edges": "scan_edges",
     "row_wal": "rows",
     "row_repack": "row_wal",
     "row_batch": "row_repack",
@@ -2297,11 +2299,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     report["review"].append("scan_contention_unverified")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
-            elif arm in ("metadata_pages", "scan_edges"):
+            elif arm in ("metadata_pages", "scan_edges", "reserve_scan_edges"):
                 prefix = "worker.delta.true."
                 rates = []
                 triggered = 0
-                for trial in (control, m):
+                reference = receipts[parent][1] if parent else control
+                for trial in (reference, m):
                     stats = trial.get("checkpoint_work", {})
                     count = stats.get("events", {}).get("worker.delta.true", 0)
                     values = [
@@ -2322,7 +2325,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     latest, prior, hinted = (v["total"] for v in values)
                     if latest + prior <= 0 or duration["total"] <= 0:
                         break
-                    if arm == "scan_edges":
+                    if arm != "metadata_pages":
                         if hinted:
                             report["review"].append("unexpected_read_advice")
                         edges = stats.get("work", {}).get(
@@ -2339,6 +2342,21 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         ):
                             break
                         hinted = edges["total"]
+                        if parent:
+                            selected = stats.get("work", {}).get(
+                                "published.delta.scan_edge_bytes", {}
+                            )
+                            if (
+                                selected.get("samples") != edges["samples"]
+                                or not 0 <= selected["total"] <= hinted
+                                or not hinted
+                            ):
+                                report["review"].append("missing_scan_edge_counts")
+                                break
+                            report.setdefault("scan_edge_share", []).append(
+                                selected["total"] / hinted
+                            )
+                            hinted = selected["total"]
                         report.setdefault("latest_ms_per_directory", []).append(
                             latest_time["total"] / latest
                         )
@@ -2347,14 +2365,30 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     if trial is m:
                         triggered = hinted
                     rates.append(duration["total"] / (latest + prior))
-                if arm == "scan_edges":
+                if arm != "metadata_pages":
+                    if parent:
+                        shares = report.get("scan_edge_share", [])
+                        if len(shares) != 2 or shares[1] <= shares[0]:
+                            report["review"].append("no_scan_edge_priority_gain")
+                        if "_ranking_proof" not in receipts[parent][0] or receipts[
+                            parent
+                        ][0].get("_ranking_proof") != r.get("_ranking_proof"):
+                            report["review"].append("missing_or_different_parent_order")
+                        for key in (
+                            "guest_reads_per_row",
+                            "reads_per_row_through_validation",
+                        ):
+                            if not 0 < m.get(key, 0) < control.get(key, 0):
+                                report["review"].append(
+                                    "no_saving_" + key + "_vs_shipping"
+                                )
                     latest_rates = report.get("latest_ms_per_directory", [])
                     if len(latest_rates) != 2 or latest_rates[1] >= latest_rates[0]:
                         report["review"].append("no_latest_directory_saving")
                     if (
                         not 0
                         < m.get("reads_per_row_through_validation", 0)
-                        < control.get("reads_per_row_through_validation", 0)
+                        < reference.get("reads_per_row_through_validation", 0)
                     ):
                         report["review"].append("no_validation_read_saving")
                 if len(rates) != 2 or rates[1] >= rates[0]:
@@ -2362,7 +2396,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 if (
                     not 0
                     < m.get("guest_reads_per_row", 0)
-                    < control.get("guest_reads_per_row", 0)
+                    < reference.get("guest_reads_per_row", 0)
                 ):
                     report["review"].append("no_physical_read_saving")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
