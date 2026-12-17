@@ -1306,6 +1306,12 @@ Tradeoff in this migration slice:
 
 ## Artifact-Scoped Rebuild Contract
 
+A semantic replacement blocked by existing consumers returns HTTP 409
+`artifact_producer_in_use` with `retryable=false`. Stage a sibling producer,
+advance a durable incomplete-selection job and qualify the published output
+before attaching the new indexes. Execution-only policy updates preserve the
+recipe. See [pipeline migrations](../docs/design/artifact-pipeline-migrations.md).
+
 Any rebuild or reopen repair path for enrichment-backed indexes must enumerate
 only the artifact/chunk prefixes relevant to that derived index family. It must
 not scan the full primary document keyspace and then decode/filter unrelated

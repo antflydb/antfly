@@ -4072,6 +4072,10 @@ pub fn appendQueryHierarchyField(
                 try out.appendSlice(alloc, encoded);
             }
             try out.append(alloc, '}');
+        } else if (children.unit_artifact_name) |name| {
+            try out.appendSlice(alloc, "},\"level\":\"unit\",\"artifact\":");
+            try appendJsonString(alloc, out, name);
+            try out.append(alloc, '}');
         } else try out.appendSlice(alloc, "},\"level\":\"unit\"}");
     } else {
         // `group_by` is its own opt-in control (grouped matches, or explicit

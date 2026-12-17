@@ -366,7 +366,7 @@ pub fn addEnrichmentToTableIndexesJson(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
-    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null, false);
     alloc.free(admitted.enrichment_json);
     return admitted.indexes_json;
 }
@@ -382,6 +382,7 @@ pub fn addEnrichmentWithProviderBinding(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
     binding: ?@import("httpx").EquivalentRoute,
+    create_only: bool,
 ) !AdmittedEnrichment {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
@@ -396,6 +397,18 @@ pub fn addEnrichmentWithProviderBinding(
         else => return error.InvalidTableIndexMetadata,
     };
     if (config.value != .object) return error.InvalidExtensionEnrichment;
+    // Check the exact snapshot used as the expected value for catalog CAS.
+    // Inline declarations and table-level declarations share a namespace.
+    if (create_only) {
+        var entries = root.iterator();
+        while (entries.next()) |entry| {
+            const value = entry.value_ptr.*;
+            const definitions = if (value == .object) value.object.get("enrichments") else if (std.mem.eql(u8, entry.key_ptr.*, "enrichments")) value else null;
+            if (definitions) |items| if (items == .array) {
+                for (items.array.items) |item| if (enrichmentValueNameEquals(item, enrichment_name)) return error.ArtifactAlreadyExists;
+            };
+        }
+    }
     try validateEmbeddingCardinality(root, enrichment_name, config.value);
     try @import("enrichment_catalog_update.zig").inheritProducer(config.arena.allocator(), root, enrichment_name, &config.value);
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
@@ -8757,7 +8770,7 @@ fn consumerTests() type {
             const new = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ pinned ++ "\"}}}}";
             const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
             defer a.free(replacement);
-            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
+            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"), false);
             defer a.free(result.indexes_json);
             defer a.free(result.enrichment_json);
             var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});

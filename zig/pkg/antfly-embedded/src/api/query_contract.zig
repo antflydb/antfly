@@ -11971,6 +11971,7 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
         if (children.parent_id.len != 0) alloc.free(@constCast(children.parent_id));
         freeOwnedStringSlice(alloc, children.parent_ids);
         if (children.artifact_name) |name| alloc.free(@constCast(name));
+        if (children.unit_artifact_name) |name| alloc.free(@constCast(name));
         if (children.literal_hint) |hint| {
             alloc.free(hint.index);
             alloc.free(hint.field);
@@ -13146,6 +13147,8 @@ fn applyPublicHierarchyControls(
             const artifact = value.object.get("artifact");
             if (member) {
                 if (value.object.count() != @as(usize, 3) + @intFromBool(value.object.contains("literal_hint")) or artifact == null or artifact.? != .string or artifact.?.string.len == 0) return error.InvalidQueryRequest;
+            } else if (artifact) |name| {
+                if (value.object.count() != 3 or name != .string or name.string.len == 0) return error.InvalidQueryRequest;
             } else if (value.object.count() != 2) return error.InvalidQueryRequest;
             const parent_level = parent.object.get("level") orelse return error.InvalidQueryRequest;
             const parent_id = parent.object.get("id");
@@ -13171,6 +13174,7 @@ fn applyPublicHierarchyControls(
                     .parent_id = owned_parent,
                     .parent_ids = owned_ids,
                     .artifact_name = if (member) try alloc.dupe(u8, artifact.?.string) else null,
+                    .unit_artifact_name = if (!member and artifact != null) try alloc.dupe(u8, artifact.?.string) else null,
                     .parent_level = .source,
                     .level = .unit,
                 };
@@ -21164,6 +21168,27 @@ test "member literal hint survives a worker round trip without admitting the par
     try std.testing.expectEqualStrings("text", hint.field);
     try std.testing.expectEqualStrings("Needle", hint.contains);
     try std.testing.expect(!worker.req.hierarchy_parent_admitted);
+}
+
+test "api query contract scoped unit traversal survives worker transport" {
+    const a = std.testing.allocator;
+    const body =
+        \\{"hierarchy":{"children":{"parent":{"level":"source","id":"doc"},"level":"unit","artifact":"units_v2"}},"fields":["text"],"order_by":[{"field":"_hierarchy.position"}]}
+    ;
+    var parsed = try parseQueryRequest(a, null, "docs", body);
+    defer parsed.deinit(a);
+    const encoded = try @import("query_execution_contract.zig").encodeQueryRequest(a, parsed.req);
+    defer a.free(encoded);
+    var worker = try parseQueryRequest(a, null, "docs", encoded);
+    defer worker.deinit(a);
+    try std.testing.expectEqual(db_mod.types.ReturnMode.unit, worker.req.return_mode);
+    try std.testing.expect(worker.req.hierarchy_children.?.artifact_name == null);
+    try std.testing.expectEqualStrings("units_v2", worker.req.hierarchy_children.?.unit_artifact_name.?);
+    for ([_][]const u8{ "\"\"", "null", "true", "\"units\",\"literal_hint\":{}" }) |bad| {
+        const invalid = try std.mem.replaceOwned(u8, a, body, "\"units_v2\"", bad);
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(a, null, "docs", invalid));
+    }
 }
 
 test "native member traversal requires producer and private parent admission" {
