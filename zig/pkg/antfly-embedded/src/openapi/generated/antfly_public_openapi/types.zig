@@ -6848,10 +6848,12 @@ pub const HierarchyChildren = struct {
     parent: HierarchyChildParent,
     /// Child level to enumerate. Unit traversal reads the versioned extraction hierarchy rather than a relevance index, so empty and failed units are included. Member traversal requires artifact and seeks that producer's native storage prefixes within the selected source or parent.ids batch (up to 100). One global cursor orders the selected members; it includes generic assets and chunks. Scalar member payloads are returned as {"$": value} in _source so every query hit retains an object-shaped projection. Continuation requires the remote_snapshot returned with the first page.
     level: []const u8,
-    /// Producer name; required for member traversal and omitted for unit traversal.
+    /// Producer name. Required for members. For units, select one extraction producer before paging.
     artifact: ?[]const u8 = null,
     /// Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal.
     literal_hint: ?std.json.Value = null,
+    /// For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact.
+    index_alias: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -6859,6 +6861,7 @@ pub const HierarchyChildren = struct {
         .{ "level", "level", false },
         .{ "artifact", "artifact", true },
         .{ "literal_hint", "literal_hint", true },
+        .{ "index_alias", "index_alias", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -6881,6 +6884,10 @@ pub const HierarchyChildren = struct {
         }
         if (self.literal_hint) |value| {
             try jw.objectField("literal_hint");
+            try jw.write(value);
+        }
+        if (self.index_alias) |value| {
+            try jw.objectField("index_alias");
             try jw.write(value);
         }
         try jw.endObject();

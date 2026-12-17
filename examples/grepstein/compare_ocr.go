@@ -18,6 +18,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 )
 
@@ -35,6 +36,8 @@ type ocrSnapshot struct {
 }
 
 type ocrInventory struct {
+	Name        string `json:"_artifact_name"`
+	URL         string `json:"source_url"`
 	ID          string `json:"_parent_doc_key"`
 	Generation  uint64 `json:"generation"`
 	Fingerprint string `json:"source_fingerprint"`
@@ -44,22 +47,26 @@ type ocrInventory struct {
 	Failed      *int   `json:"ocr_failed_count"`
 	Attempted   *int   `json:"ocr_attempted_count"`
 	Incomplete  *int   `json:"incomplete_unit_count"`
+	Retryable   *int   `json:"retryable_incomplete_unit_count"`
 	Truncated   bool   `json:"ocr_failed_pages_truncated"`
 	Pages       []int  `json:"ocr_failed_page_numbers"`
 }
+
+var pdfDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var pipelineUnitsName = regexp.MustCompile(`^document_units_[a-z][a-z0-9_]{0,47}$`)
 
 func (s ocrSnapshot) inventory() (ocrInventory, error) {
 	var m ocrInventory
 	if err := s.Refresh.check(s.ID, s.Generation); err != nil {
 		return m, err
 	}
-	if s.Generation == 0 || s.Merge != "converged" || s.LastError != "" || s.Count <= 0 || s.Name != corpusUnits || s.ID == "" || s.URL == "" || s.Fingerprint == "" {
+	if s.Generation == 0 || s.Merge != "converged" || s.LastError != "" || s.Count <= 0 || !pipelineUnitsName.MatchString(s.Name) || s.ID == "" || s.URL == "" || s.Fingerprint == "" {
 		return m, fmt.Errorf("expected a converged PDF artifact with source identity")
 	}
 	if err := json.Unmarshal([]byte(s.Raw), &m); err != nil {
 		return m, fmt.Errorf("expected detail=raw manifest: %w", err)
 	}
-	if m.ID != s.ID || m.Generation != s.Generation || m.Fingerprint != s.Fingerprint || m.Count != s.Count || m.Route != "pdf" {
+	if (m.Name != "" && m.Name != s.Name) || (m.URL != "" && m.URL != s.URL) || m.ID != s.ID || m.Generation != s.Generation || m.Fingerprint != s.Fingerprint || m.Count != s.Count || m.Route != "pdf" {
 		return m, fmt.Errorf("manifest does not match the PDF artifact")
 	}
 	if m.Truncated || m.Failed == nil || *m.Failed != len(m.Pages) || m.Attempted == nil || *m.Attempted < *m.Failed || *m.Attempted > s.Count || m.Incomplete == nil || *m.Incomplete < *m.Failed || *m.Incomplete > s.Count {
@@ -100,7 +107,13 @@ func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
 	if old.PDFDigest != "" && old.PDFDigest != next.PDFDigest {
 		return result, fmt.Errorf("PDF content changed or digest missing after retry")
 	}
-	if after.Refresh == nil || after.Refresh.Requested <= before.Generation {
+	// Separate producers have independent generation counters. Require the
+	// content digest on both sides before comparing across those namespaces.
+	if before.Name != after.Name {
+		if old.Name != before.Name || next.Name != after.Name || old.URL != before.URL || next.URL != after.URL || !pdfDigestPattern.MatchString(old.PDFDigest) {
+			return result, fmt.Errorf("cross-producer comparison requires matching PDF digests")
+		}
+	} else if after.Refresh == nil || after.Refresh.Requested <= before.Generation {
 		return result, fmt.Errorf("no new published retry after generation %d", before.Generation)
 	}
 

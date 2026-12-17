@@ -46988,6 +46988,7 @@ pub const DB = struct {
         // manifests and read unit payloads later for the selected page.
         for (self.core.index_manager.enrichments.items, 0..) |entry, entry_index| {
             if (entry_index % hierarchy_navigation_cancel_stride == 0) try checkHierarchyNavigationCancelled(req);
+            if (navigation.unit_artifact_name) |name| if (!std.mem.eql(u8, name, entry.name)) continue;
             if (entry.kind != .asset) continue;
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, entry.producer_json);
             defer producer_cfg.deinit(alloc);
@@ -94279,6 +94280,16 @@ test "db document extraction asset materializes unit artifacts from data url" {
     // predates all navigation metadata. Current-format state must never be
     // traversed through that fallback during a partial publication.
     try db.core.store.delete(navigation_summary_key);
+    // An unrelated producer's partial publication must not poison a scoped read.
+    var absent = try db.search(alloc, .{
+        .hierarchy_children = .{ .parent_id = "doc:a", .unit_artifact_name = "other" },
+        .return_mode = .unit,
+        .order_by = &navigation_order,
+        .limit = 20,
+        .include_all_fields = false,
+    });
+    defer absent.deinit();
+    try std.testing.expectEqual(@as(usize, 0), absent.hits.len);
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, db.search(alloc, .{
         .hierarchy_children = .{ .parent_id = "doc:a" },
         .return_mode = .unit,
@@ -94296,7 +94307,7 @@ test "db document extraction asset materializes unit artifacts from data url" {
         .include_all_fields = false,
     }));
     var navigation = try db.search(alloc, .{
-        .hierarchy_children = .{ .parent_id = "doc:a" },
+        .hierarchy_children = .{ .parent_id = "doc:a", .unit_artifact_name = "document_units_v1" },
         .return_mode = .unit,
         .order_by = &navigation_order,
         .limit = 20,
