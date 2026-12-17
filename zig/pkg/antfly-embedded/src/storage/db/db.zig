@@ -39548,18 +39548,14 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("markReplicatedTransactionParticipantResolvedAtOrderedReceipt", .{ self, txn_id, participant, identity });
         lockApply(self);
         defer self.core.unlockApply();
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
-            .already_applied => return,
-            .apply => {},
-        }
-        var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(identity, &value_buf);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = (try metadata.prepare(self.core.store, identity)) orelse return;
         self.core.markTransactionParticipantResolvedExtraBatch(
             txn_id,
             participant,
-            .{ .writes = &.{marker} },
+            .{ .writes = markers },
         ) catch |err| switch (err) {
-            transactions_mod.TxnError.TxnNotFound => try self.core.store.putBatch(&.{marker}, &.{}),
+            transactions_mod.TxnError.TxnNotFound => try self.core.store.putBatch(markers, &.{}),
             else => return err,
         };
     }
@@ -39568,18 +39564,14 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("markReplicatedTransactionParticipantsResolvedAtOrderedReceipt", .{ self, txn_id, participants, identity, completion });
         lockApply(self);
         defer self.core.unlockApply();
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
-            .already_applied => return,
-            .apply => {},
-        }
-        var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(identity, &value_buf);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = (try metadata.prepare(self.core.store, identity)) orelse return;
         self.core.markTransactionParticipantsResolvedExtraBatch(
             txn_id,
             participants,
             .{
                 .ordered_coordinator_ack = completion == null,
-                .writes = &.{marker},
+                .writes = markers,
                 .external_decision_owner = if (completion) |ack| ack.permit.decision_owner else null,
                 .replication_ack = if (completion) |ack| .{
                     .completion = ack,
@@ -39588,7 +39580,7 @@ pub const DB = struct {
                 } else null,
             },
         ) catch |err| switch (err) {
-            transactions_mod.TxnError.TxnNotFound => if (completion != null) return err else try self.core.store.putBatch(&.{marker}, &.{}),
+            transactions_mod.TxnError.TxnNotFound => if (completion != null) return err else try self.core.store.putBatch(markers, &.{}),
             else => return err,
         };
     }
@@ -39615,17 +39607,13 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("cleanupReplicatedTransactionAtOrderedReceipt", .{ self, txn_id, cutoff_timestamp, retained_cutoff_timestamp, identity });
         lockApply(self);
         defer self.core.unlockApply();
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
-            .already_applied => return false,
-            .apply => {},
-        }
-        var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(identity, &value_buf);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = (try metadata.prepare(self.core.store, identity)) orelse return false;
         return try self.core.cleanupTransactionMetadataIfEligibleExtraBatch(
             txn_id,
             cutoff_timestamp,
             retained_cutoff_timestamp,
-            .{ .writes = &.{marker} },
+            .{ .writes = markers },
         );
     }
 
