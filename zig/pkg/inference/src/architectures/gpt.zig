@@ -734,7 +734,7 @@ pub const PlainKvCache = struct {
     /// per layer for keys and for values (`ComputeBackend.pagedKvView`).
     /// Positions are the sequence's, and the storage owns the rows.
     pub fn initPaged(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, manager: *runtime.kv.manager.KvManager, kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime, sequence_id: runtime.kv.manager.SequenceId, pool_id: runtime.kv.block.KvPoolId, ring: Ring) !?PlainKvCache {
-        const layers: usize = @intCast(config.num_hidden_layers);
+        const layers = config.kvStorageLayerCount();
         const kv_width = @as(usize, config.effectiveKVHeads()) * config.headDim();
         const k = try allocator.alloc(CT, layers);
         errdefer allocator.free(k);
@@ -745,10 +745,16 @@ pub const PlainKvCache = struct {
             cb.free(key);
             cb.free(value);
         };
-        while (made < layers) : (made += 1) {
+        // Compact Qwen 3.5 storage holds only the full-attention layers.
+        var model_layer: usize = 0;
+        while (made < layers) : ({
+            made += 1;
+            model_layer += 1;
+        }) {
+            while (config.compactQwen35KvStorageLayerIndex(model_layer) == null) model_layer += 1;
             // Layers differ in width where a model mixes head sizes.
-            const kv_heads: usize = config.effectiveKVHeadsForLayer(made);
-            const head_dim: usize = config.effectiveHeadDimForLayer(made);
+            const kv_heads: usize = config.effectiveKVHeadsForLayer(model_layer);
+            const head_dim: usize = config.effectiveHeadDimForLayer(model_layer);
             k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring })) orelse {
                 for (k[0..made], v[0..made]) |key, value| {
                     cb.free(key);
@@ -785,6 +791,116 @@ pub const PlainKvCache = struct {
         if (layer >= self.k.len or self.positions + q_rows > self.capacity) return error.SequenceTooLong;
         if (!skip_write) return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window);
         return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true, window);
+    }
+};
+
+/// Whether a planned step serves Qwen 3.5: its linear layers advance
+/// `PlainRecurrentState` through `gatedDeltaStep` and its full-attention layers
+/// read the compact paged KV. Text positions only: a sequence whose M-RoPE
+/// positions run ahead of its rows (`plainKvStepServes`) decodes eagerly.
+pub fn qwen35PlainStepServes(config: *const Config) bool {
+    return config.family == .qwen3_5 and config.position_encoding == .rope and config.sliding_window == 0 and
+        !config.usesMoe() and config.qwen35_linear_key_head_dim == 128 and config.qwen35_linear_value_head_dim == 128 and
+        config.qwen35_linear_conv_kernel_dim == 4 and config.norm_eps == 1e-6;
+}
+
+/// Each recurrent layer's state (a Gated DeltaNet layer's conv history and
+/// recurrent matrix) in two slots, for a sequence's planned steps: the step at position `p` reads
+/// slot `p % 2` and writes the other. A step run again (a declined or
+/// retried frame, a dropped step ahead) reads the same input, so it gives
+/// the same state; a plan records one step per parity, each with fixed
+/// operands. The slots start as copies of the sequence's eager state, and
+/// `writeBack` returns the committed state to it.
+pub const PlainRecurrentState = struct {
+    allocator: std.mem.Allocator,
+    cache: *Qwen35LinearCache,
+    conv: [][2]?CT,
+    recurrent: [][2]?CT,
+    /// Positions whose state the slots hold: `committed % 2` is the state
+    /// after the last accepted step.
+    committed: usize,
+    conv_elements: usize,
+    recurrent_elements: usize,
+
+    fn views(cb: *const ComputeBackend, state: *Qwen35LinearLayerState) !?[2]CT {
+        if (comptime build_options.enable_cuda) {
+            if (cb.kind() == .cuda) return @import("../ops/cuda/cuda_compute.zig").CudaCompute.recurrentStateViews(cb, &state.cuda_device);
+        }
+        if (comptime build_options.enable_metal) return metal_compute_mod.MetalCompute.recurrentStateViews(cb, &state.device);
+        return null;
+    }
+
+    fn copy(cb: *const ComputeBackend, dst: CT, src: CT, elements: usize) !void {
+        if (!try cb.copyRows2D(std.heap.page_allocator, dst, 0, src, 0, 1, elements)) return error.UnsupportedOperation;
+    }
+
+    /// Null when the backend keeps no device state to copy. `position` is
+    /// the first row the planned steps will write.
+    pub fn borrow(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, cache: *Qwen35LinearCache, position: usize) !?PlainRecurrentState {
+        const layers = cache.layers.len;
+        const conv = try allocator.alloc([2]?CT, layers);
+        errdefer allocator.free(conv);
+        const recurrent = try allocator.alloc([2]?CT, layers);
+        errdefer allocator.free(recurrent);
+        @memset(conv, .{ null, null });
+        @memset(recurrent, .{ null, null });
+        const key_heads: usize = @intCast(config.qwen35_linear_num_key_heads);
+        const value_heads: usize = @intCast(config.qwen35_linear_num_value_heads);
+        const key_dim: usize = @intCast(config.qwen35_linear_key_head_dim);
+        const value_dim: usize = @intCast(config.qwen35_linear_value_head_dim);
+        var made = PlainRecurrentState{
+            .allocator = allocator,
+            .cache = cache,
+            .conv = conv,
+            .recurrent = recurrent,
+            .committed = position,
+            .conv_elements = (key_heads * key_dim * 2 + value_heads * value_dim) * config.qwen35_linear_conv_kernel_dim,
+            .recurrent_elements = value_heads * key_dim * value_dim,
+        };
+        errdefer made.release(cb);
+        const slot = position % 2;
+        for (cache.layers, 0..) |*state, layer| {
+            if (!config.layerHasRecurrentState(layer)) continue;
+            const pair = (try views(cb, state)) orelse {
+                made.deinit(cb);
+                return null;
+            };
+            defer for (pair) |view| cb.free(view);
+            for ([_]*[2]?CT{ &conv[layer], &recurrent[layer] }, pair, [_]usize{ made.conv_elements, made.recurrent_elements }) |slots, view, elements| {
+                for (slots) |*value| value.* = (try cb.allocUninitF32Shape(&.{ 1, @intCast(elements) })) orelse {
+                    made.deinit(cb);
+                    return null;
+                };
+                try copy(cb, slots[slot].?, view, elements);
+            }
+        }
+        return made;
+    }
+
+    /// Copy the committed state into the sequence's eager state, which
+    /// eager decode and later requests read.
+    pub fn writeBack(self: *const PlainRecurrentState, cb: *const ComputeBackend) !void {
+        const slot = self.committed % 2;
+        for (self.cache.layers, self.conv, self.recurrent) |*state, conv, recurrent| {
+            if (conv[0] == null) continue;
+            const pair = (try views(cb, state)) orelse return error.UnsupportedOperation;
+            defer for (pair) |view| cb.free(view);
+            try copy(cb, pair[0], conv[slot].?, self.conv_elements);
+            try copy(cb, pair[1], recurrent[slot].?, self.recurrent_elements);
+        }
+    }
+
+    fn release(self: *PlainRecurrentState, cb: *const ComputeBackend) void {
+        for (self.conv, self.recurrent) |*conv, *recurrent| for ([_]*[2]?CT{ conv, recurrent }) |slots| for (slots) |*value| {
+            if (value.*) |tensor| cb.free(tensor);
+            value.* = null;
+        };
+    }
+
+    pub fn deinit(self: *PlainRecurrentState, cb: *const ComputeBackend) void {
+        self.release(cb);
+        self.allocator.free(self.conv);
+        self.allocator.free(self.recurrent);
     }
 };
 
@@ -831,6 +947,12 @@ pub const DecodeContext = struct {
     /// One plain cache per sequence of a batched step: item b of the batch
     /// is one query row of sequence b, at that cache's `positions`.
     plain_kv_batch: ?[]const *const PlainKvCache = null,
+    /// Recurrent layers' state for a step over `plain_kv`.
+    plain_recurrent: ?*const PlainRecurrentState = null,
+    /// How far a plain step's rotary position runs ahead of its cache row:
+    /// Qwen 3.5's M-RoPE text positions after an image, whose three axes
+    /// agree and so rotate as one ordinary position.
+    position_delta: i64 = 0,
     cleanup: @import("../execution/cleanup_context.zig").Context = .{},
 
     /// Set only by a reader whose admission includes retained decode plans.
@@ -9880,6 +10002,40 @@ fn qwen35LinearAttentionWithResidual(
     const norm_w = try getModelWeight(cb, config, norm_w_name);
     defer cb.free(norm_w);
 
+    if (decode_context) |dc| if (dc.plain_kv != null or dc.plain_kv_batch != null) {
+        // A planned step's state lives in `plain_recurrent`, never the eager cache.
+        const plain = dc.plain_recurrent orelse return error.UnsupportedPlainKvAttention;
+        if (packed_lengths != null or batch != 1 or total != 1 or layer >= plain.conv.len) return error.UnsupportedPlainKvAttention;
+        // The step at row `p` reads slot `p % 2` (`PlainRecurrentState`).
+        const parity = (dc.total_sequence_len - 1) % 2;
+        const core = (try cb.gatedDeltaStep(&.{
+            .mixed = mixed,
+            .z = z,
+            .beta = beta_proj,
+            .a = a_proj,
+            .conv_weight = conv_w,
+            .a_log = a_log_w,
+            .dt_bias = dt_bias_w,
+            .norm_weight = norm_w,
+            .conv_in = plain.conv[layer][parity] orelse return error.UnsupportedPlainKvAttention,
+            .conv_out = plain.conv[layer][1 - parity] orelse return error.UnsupportedPlainKvAttention,
+            .recurrent_in = plain.recurrent[layer][parity] orelse return error.UnsupportedPlainKvAttention,
+            .recurrent_out = plain.recurrent[layer][1 - parity] orelse return error.UnsupportedPlainKvAttention,
+            .rows = total,
+            .key_heads = key_heads,
+            .value_heads = value_heads,
+            .key_head_dim = key_head_dim,
+            .value_head_dim = value_head_dim,
+            .kernel = config.qwen35_linear_conv_kernel_dim,
+            .eps = config.norm_eps,
+        })) orelse return error.UnsupportedPlainKvAttention;
+        defer cb.free(core);
+        const out_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.out_proj.weight", .{layer}) catch return error.NameTooLong;
+        const out_weight = try getModelWeight(cb, config, out_name);
+        defer cb.free(out_weight);
+        return qwen35OutputProjection(cb, core, out_weight, residual, total, value_dim, hidden_size);
+    };
+
     if (comptime build_options.enable_cuda) {
         if (packed_lengths == null and seq_len > 1 and batch > 1 and batch <= 16 and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_PREFIX") and cb.kind() == .cuda and config.qwen35_device_only_state) {
             var states: [16]*@import("../ops/cuda/gated_delta.zig").State = undefined;
@@ -10476,6 +10632,50 @@ fn qwen35ProjectedCore(
     return core_ct;
 }
 
+/// `ops.GatedDeltaStepRequest` over host slices, as the host decode path
+/// computes it: causal conv with SiLU from the carried history, the gated
+/// delta recurrence on the carried state, then the gated RMS norm. Both
+/// states are updated in place; zero states are a fresh sequence.
+pub fn gatedDeltaStepHost(
+    mixed: []const f32,
+    z: []const f32,
+    beta: []const f32,
+    a: []const f32,
+    conv_weight: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    norm_weight: []const f32,
+    conv_state: []f32,
+    recurrent_state: []f32,
+    output: []f32,
+    rows: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    kernel: usize,
+    eps: f32,
+    head_map: ops.GatedDeltaStepRequest.HeadMap,
+    gate: ops.GatedDeltaStepRequest.Gate,
+) !void {
+    const conv_dim = key_heads * key_head_dim * 2 + value_heads * value_head_dim;
+    const conv_out = try std.heap.page_allocator.alloc(f32, rows * conv_dim);
+    defer std.heap.page_allocator.free(conv_out);
+    try qwen35CausalDepthwiseConv1d(mixed, conv_weight, conv_state, true, conv_out, rows, conv_dim, kernel);
+    try gatedDeltaRuleHost(null, conv_out, beta, a, a_log, dt_bias, recurrent_state, true, output, rows, key_heads, value_heads, key_head_dim, value_head_dim, null, head_map == .tiled);
+    switch (gate) {
+        .silu => qwen35RmsNormGatedHost(output, z, norm_weight, eps, rows, value_heads, value_head_dim),
+        .sigmoid => for (0..rows * value_heads) |head| {
+            const chunk = output[head * value_head_dim ..][0..value_head_dim];
+            var sum_sq: f32 = 0;
+            for (chunk) |value| sum_sq += value * value;
+            const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(value_head_dim)) + eps);
+            for (chunk, z[head * value_head_dim ..][0..value_head_dim], 0..) |*value, gate_value, i|
+                value.* = value.* * inv_rms * norm_weight[i] * (1.0 / (1.0 + @exp(-gate_value)));
+        },
+    }
+}
+
 fn qwen35CausalDepthwiseConv1d(
     input: []const f32,
     weight: []const f32,
@@ -10548,6 +10748,29 @@ fn qwen35RecurrentGatedDeltaRuleHost(
     value_head_dim: usize,
     stencil: ?DeltaHeadStream.Stencil,
 ) !void {
+    return gatedDeltaRuleHost(io, input, beta_projection, a_projection, a_log, dt_bias, state, state_initialized, output, seq_len, key_heads, value_heads, key_head_dim, value_head_dim, stencil, false);
+}
+
+/// The Gated DeltaNet recurrence over a token stream on the host. With
+/// `tiled_heads` value head `h` reads key head `h % key_heads`.
+fn gatedDeltaRuleHost(
+    io: ?std.Io,
+    input: []const f32,
+    beta_projection: []const f32,
+    a_projection: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    state: ?[]f32,
+    state_initialized: bool,
+    output: []f32,
+    seq_len: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    stencil: ?DeltaHeadStream.Stencil,
+    tiled_heads: bool,
+) !void {
     const key_dim = key_heads * key_head_dim;
     const value_dim = value_heads * value_head_dim;
     const conv_dim = key_dim * 2 + value_dim;
@@ -10591,6 +10814,7 @@ fn qwen35RecurrentGatedDeltaRuleHost(
         .value_heads = value_heads,
         .key_head_dim = key_head_dim,
         .value_head_dim = value_head_dim,
+        .tiled_heads = tiled_heads,
     };
     const pool = @import("inference_linalg").pool;
     if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .aarch64 and
@@ -10633,6 +10857,8 @@ const DeltaHeadStream = struct {
     value_heads: usize,
     key_head_dim: usize,
     value_head_dim: usize,
+    /// Value head `h` reads key head `h % key_heads` instead of `h / repeat`.
+    tiled_heads: bool = false,
 
     const Range = struct {
         stream: *const DeltaHeadStream,
@@ -10664,7 +10890,7 @@ const DeltaHeadStream = struct {
         // self.recurrent matrix is hot in L1, instead of cycling through every head's
         // matrix for each token.
         for (begin..end) |vh| {
-            const kh = vh / repeat;
+            const kh = if (self.tiled_heads) vh % self.key_heads else vh / repeat;
             const offsets = [3]usize{ kh * self.key_head_dim, key_dim + kh * self.key_head_dim, 2 * key_dim + vh * self.value_head_dim };
             const Filter = @import("../ops/gated_delta_recurrence.zig").CausalFourTap128;
             var filters: if (fused) [3]Filter else void = undefined;
@@ -12347,7 +12573,9 @@ fn actualQuerySeqLen(seq_len: usize, decode_context: ?*const DecodeContext) usiz
 pub fn positionOffset(seq_len: usize, query_seq_len: usize, decode_context: ?*const DecodeContext) usize {
     const dc = decode_context orelse return 0;
     _ = seq_len;
-    return dc.total_sequence_len - query_seq_len;
+    const row = dc.total_sequence_len - query_seq_len;
+    if (dc.position_delta == 0) return row;
+    return @intCast(@as(i64, @intCast(row)) + dc.position_delta);
 }
 
 // --- Feed-forward network ---
@@ -17254,4 +17482,107 @@ test "forward env scope reads a switch once per forward and live outside one" {
         try std.testing.expect(!getenvBool(name));
     }
     try std.testing.expect(getenvBool(name));
+}
+
+test "gated delta step carries conv and recurrent state across chunks exactly" {
+    const a = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(a, &store);
+    var compute = native_compute_mod.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute_mod.vtable_impl };
+    const kh = 2;
+    const vh = 2;
+    const dk = 8;
+    const dv = 8;
+    const kernel = 4;
+    const rows = 8;
+    const conv_dim = kh * dk * 2 + vh * dv;
+    const value_dim = vh * dv;
+    var prng = std.Random.DefaultPrng.init(0x9a7ed);
+    const random = prng.random();
+    const fill = struct {
+        fn f(r: std.Random, buf: []f32, scale: f32) void {
+            for (buf) |*v| v.* = (r.float(f32) * 2 - 1) * scale;
+        }
+    }.f;
+    var mixed: [rows * conv_dim]f32 = undefined;
+    var z: [rows * value_dim]f32 = undefined;
+    var beta: [rows * vh]f32 = undefined;
+    var a_proj: [rows * vh]f32 = undefined;
+    var conv_w: [conv_dim * kernel]f32 = undefined;
+    var a_log: [vh]f32 = undefined;
+    var dt_bias: [vh]f32 = undefined;
+    var norm_w: [dv]f32 = undefined;
+    fill(random, &mixed, 1);
+    fill(random, &z, 1);
+    fill(random, &beta, 1);
+    fill(random, &a_proj, 1);
+    fill(random, &conv_w, 0.5);
+    fill(random, &a_log, 0.5);
+    fill(random, &dt_bias, 0.5);
+    fill(random, &norm_w, 1);
+    const Run = struct {
+        fn chunks(backend: *const ComputeBackend, allocator: std.mem.Allocator, sizes: []const usize, inputs: anytype, out: []f32) !void {
+            const zero_conv = @as([conv_dim * kernel]f32, @splat(0));
+            const zero_rec = @as([vh * dk * dv]f32, @splat(0));
+            const conv_states = [_]CT{ try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }), try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }) };
+            defer for (conv_states) |state| backend.free(state);
+            const rec_states = [_]CT{ try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }), try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }) };
+            defer for (rec_states) |state| backend.free(state);
+            var parity: usize = 0;
+            const conv_weight = try backend.fromFloat32Shape(inputs.conv_w, &.{ conv_dim, kernel });
+            defer backend.free(conv_weight);
+            const a_log_t = try backend.fromFloat32Shape(inputs.a_log, &.{vh});
+            defer backend.free(a_log_t);
+            const dt_t = try backend.fromFloat32Shape(inputs.dt_bias, &.{vh});
+            defer backend.free(dt_t);
+            const norm_t = try backend.fromFloat32Shape(inputs.norm_w, &.{dv});
+            defer backend.free(norm_t);
+            var at: usize = 0;
+            for (sizes) |n| {
+                const mixed_t = try backend.fromFloat32Shape(inputs.mixed[at * conv_dim ..][0 .. n * conv_dim], &.{ @intCast(n), conv_dim });
+                defer backend.free(mixed_t);
+                const z_t = try backend.fromFloat32Shape(inputs.z[at * value_dim ..][0 .. n * value_dim], &.{ @intCast(n), value_dim });
+                defer backend.free(z_t);
+                const beta_t = try backend.fromFloat32Shape(inputs.beta[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(beta_t);
+                const a_t = try backend.fromFloat32Shape(inputs.a_proj[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(a_t);
+                const core = (try backend.gatedDeltaStep(&.{
+                    .mixed = mixed_t,
+                    .z = z_t,
+                    .beta = beta_t,
+                    .a = a_t,
+                    .conv_weight = conv_weight,
+                    .a_log = a_log_t,
+                    .dt_bias = dt_t,
+                    .norm_weight = norm_t,
+                    .conv_in = conv_states[parity],
+                    .conv_out = conv_states[1 - parity],
+                    .recurrent_in = rec_states[parity],
+                    .recurrent_out = rec_states[1 - parity],
+                    .rows = n,
+                    .key_heads = kh,
+                    .value_heads = vh,
+                    .key_head_dim = dk,
+                    .value_head_dim = dv,
+                    .kernel = kernel,
+                    .eps = 1e-6,
+                })) orelse return error.TestUnexpectedResult;
+                defer backend.free(core);
+                const values = try backend.toFloat32(core, allocator);
+                defer allocator.free(values);
+                @memcpy(out[at * value_dim ..][0 .. n * value_dim], values);
+                at += n;
+                parity = 1 - parity;
+            }
+        }
+    };
+    const inputs = .{ .mixed = &mixed, .z = &z, .beta = &beta, .a_proj = &a_proj, .conv_w = &conv_w, .a_log = &a_log, .dt_bias = &dt_bias, .norm_w = &norm_w };
+    var whole: [rows * value_dim]f32 = undefined;
+    var stepped: [rows * value_dim]f32 = undefined;
+    try Run.chunks(&cb, a, &.{rows}, inputs, &whole);
+    try Run.chunks(&cb, a, &.{ 5, 1, 1, 1 }, inputs, &stepped);
+    try std.testing.expectEqualSlices(f32, &whole, &stepped);
 }

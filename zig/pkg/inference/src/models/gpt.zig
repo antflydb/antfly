@@ -440,6 +440,12 @@ pub const Config = struct {
         return self.family == .qwen3_5;
     }
 
+    /// Whether a layer keeps recurrent state (a Gated DeltaNet layer) in
+    /// place of KV rows. Each family with such layers answers here.
+    pub fn layerHasRecurrentState(self: Config, layer_index: usize) bool {
+        return self.layerUsesQwen35LinearAttention(layer_index);
+    }
+
     pub fn layerUsesQwen35LinearAttention(self: Config, layer_index: usize) bool {
         if (!self.isQwen35() or !self.qwen35_has_linear_attention) return false;
         const interval = if (self.qwen35_full_attention_interval > 0) self.qwen35_full_attention_interval else 4;

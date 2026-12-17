@@ -50,6 +50,46 @@ pub const DepthwiseGatedDeltaRequest = struct {
     kernel: u32,
     eps: f32,
 };
+/// One Gated DeltaNet step over `rows` new tokens (Qwen 3.5's linear
+/// attention) with its causal-conv history (`conv_state`,
+/// `[conv_dim, kernel]`, the last `kernel` inputs per channel) and recurrent
+/// state (`recurrent_state`, `[value_heads, key_head_dim, value_head_dim]`)
+/// carried in tensors and updated in place. Zero-filled states are a fresh
+/// sequence. Returns the gated-normalized core output `[rows, value_dim]`.
+/// One Gated DeltaNet step over `rows` tokens. The state before the step
+/// is read from `conv_in`/`recurrent_in` and the state after it written to
+/// `conv_out`/`recurrent_out`: with distinct operands the inputs survive, so
+/// running the same step again gives the same result.
+pub const GatedDeltaStepRequest = struct {
+    mixed: CT,
+    z: CT,
+    beta: CT,
+    a: CT,
+    conv_weight: CT,
+    a_log: CT,
+    dt_bias: CT,
+    norm_weight: CT,
+    conv_in: CT,
+    conv_out: CT,
+    recurrent_in: CT,
+    recurrent_out: CT,
+    rows: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    kernel: usize,
+    eps: f32,
+    /// Which key head value head `h` reads: `h / (value_heads / key_heads)`
+    /// (Qwen 3.5) or `h % key_heads` (Qwen4).
+    head_map: HeadMap = .grouped,
+    /// The output gate on the normalized core: `z * sigmoid(z)` (Qwen 3.5)
+    /// or `sigmoid(z)` (Qwen4).
+    gate: Gate = .silu,
+
+    pub const HeadMap = enum { grouped, tiled };
+    pub const Gate = enum { silu, sigmoid };
+};
 pub const kernel_descriptor = @import("kernel_descriptor.zig");
 pub const physical_storage = @import("physical_storage.zig");
 pub const DecoderWorkspace = @import("kernel_backend.zig").DecoderWorkspace;
@@ -3390,6 +3430,8 @@ pub const ComputeBackend = struct {
         /// Full-sequence zero-state recurrence: packed Q/K/V, sigmoid beta,
         /// and exponential decay. Outputs F32 before gated normalization.
         depthwiseGatedDelta: ?*const fn (ctx: *anyopaque, request: *const DepthwiseGatedDeltaRequest) anyerror!CT = null,
+        /// `GatedDeltaStepRequest`: a step that carries its states in place.
+        gatedDeltaStep: ?*const fn (ctx: *anyopaque, request: *const GatedDeltaStepRequest) anyerror!?CT = null,
 
         /// `[channels, time_steps, freq_bins]` -> `[time_steps, freq_bins * channels]`
         /// (the Gemma 4 audio conv-stack flatten).
@@ -6423,6 +6465,12 @@ pub const ComputeBackend = struct {
 
     pub fn depthwiseGatedDelta(self: *const ComputeBackend, request: *const DepthwiseGatedDeltaRequest) !?CT {
         const op = self.vtable.depthwiseGatedDelta orelse return null;
+        try self.checkExecutionControl();
+        return try op(self.ptr, request);
+    }
+
+    pub fn gatedDeltaStep(self: *const ComputeBackend, request: *const GatedDeltaStepRequest) !?CT {
+        const op = self.vtable.gatedDeltaStep orelse return null;
         try self.checkExecutionControl();
         return try op(self.ptr, request);
     }

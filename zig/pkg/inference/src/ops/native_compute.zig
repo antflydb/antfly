@@ -7875,6 +7875,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
     .cacheWrite = &cacheWriteOp,
+    .gatedDeltaStep = &gatedDeltaStepOp,
     .cacheAttention = &cacheAttentionOp,
     .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
     .cacheAttentionRows = &cacheAttentionRowsOp,
@@ -40563,6 +40564,51 @@ fn fromBorrowedFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const
     for (shape, logical[0..shape.len]) |dim, *dest| dest.* = dim;
     return self.withLogicalShape(result, logical[0..shape.len]);
 }
+fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const r = request.*;
+    const read = struct {
+        fn f(t: CT) ![]const f32 {
+            return (try hostFloat32ReadOp(undefined, t)) orelse error.InvalidTensorShape;
+        }
+    }.f;
+    const conv_state = (try hostFloat32WriteOp(ctx, r.conv_out)) orelse return null;
+    const recurrent_state = (try hostFloat32WriteOp(ctx, r.recurrent_out)) orelse return null;
+    const conv_in = try read(r.conv_in);
+    const recurrent_in = try read(r.recurrent_in);
+    if (conv_in.len != conv_state.len or recurrent_in.len != recurrent_state.len) return error.InvalidTensorShape;
+    if (conv_in.ptr != conv_state.ptr) @memcpy(conv_state, conv_in);
+    if (recurrent_in.ptr != recurrent_state.ptr) @memcpy(recurrent_state, recurrent_in);
+    const value_dim = r.value_heads * r.value_head_dim;
+    const shape = [_]i32{ @intCast(r.rows), @intCast(value_dim) };
+    const output = (try allocUninitF32ShapeOp(ctx, &shape)) orelse return null;
+    errdefer freeTensor(self, output);
+    const target = (try hostFloat32WriteOp(ctx, output)) orelse return error.InvalidTensorShape;
+    try @import("../architectures/gpt.zig").gatedDeltaStepHost(
+        try read(r.mixed),
+        try read(r.z),
+        try read(r.beta),
+        try read(r.a),
+        try read(r.conv_weight),
+        try read(r.a_log),
+        try read(r.dt_bias),
+        try read(r.norm_weight),
+        conv_state,
+        recurrent_state,
+        target,
+        r.rows,
+        r.key_heads,
+        r.value_heads,
+        r.key_head_dim,
+        r.value_head_dim,
+        r.kernel,
+        r.eps,
+        r.head_map,
+        r.gate,
+    );
+    return output;
+}
+
 fn hostFloat32ReadOp(_: *anyopaque, tensor: CT) !?[]const f32 {
     const buf = toBuf(tensor);
     if (buf.view_strides != null or buf.source_tensor != null or buf.quantized_storage != null or buf.data.len == 0) return null;

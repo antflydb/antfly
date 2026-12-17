@@ -2574,8 +2574,8 @@ test "CUDA RMS Q8 tiled launch rejects overlapping outputs before GPU work" {
     const input = buffer_mod.DeviceBuffer{ .ptr = 0x10000, .len = 2560 * @sizeOf(f32) };
     const weight = buffer_mod.DeviceBuffer{ .ptr = 0x30000, .len = 2560 * @sizeOf(f32) };
     const q8 = buffer_mod.DeviceBuffer{ .ptr = 0x50000, .len = 80 * 36 };
-    try std.testing.expectError(error.InvalidCudaState, module.launchRmsQ8Mirror2560(&context, .norm, .{ .ptr = input.ptr + 4, .len = input.len }, q8, input, weight, .{}, .{}, 1e-6));
-    try std.testing.expectError(error.InvalidCudaState, module.launchRmsQ8Mirror2560(&context, .norm, .{ .ptr = 0x70000, .len = input.len }, .{ .ptr = q8.ptr, .len = 1 }, input, weight, .{}, .{}, 1e-6));
+    try std.testing.expectError(error.InvalidCudaState, module.launchRmsQ8Mirror(&context, .norm, 2560, .{ .ptr = input.ptr + 4, .len = input.len }, q8, input, weight, .{}, .{}, 1e-6));
+    try std.testing.expectError(error.InvalidCudaState, module.launchRmsQ8Mirror(&context, .norm, 2560, .{ .ptr = 0x70000, .len = input.len }, .{ .ptr = q8.ptr, .len = 1 }, input, weight, .{}, .{}, 1e-6));
 }
 
 test "CUDA E4B prefetch keeps A100 on generic kernels and requires GB10 opt in" {
@@ -2690,6 +2690,9 @@ pub const KernelModule = struct {
     rms_q8_1_2560: driver_mod.CUfunction = null,
     rms_add_q8_1_2560: driver_mod.CUfunction = null,
     rms_add_scale_q8_1_2560: driver_mod.CUfunction = null,
+    rms_q8_1_1536: driver_mod.CUfunction = null,
+    rms_add_q8_1_1536: driver_mod.CUfunction = null,
+    rms_add_scale_q8_1_1536: driver_mod.CUfunction = null,
     rms_norm_f32_bf16: driver_mod.CUfunction = null,
     rms_norm_add_f32_bf16: driver_mod.CUfunction = null,
     rms_norm_add_f32_register_2816: driver_mod.CUfunction = null,
@@ -3214,6 +3217,9 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "rms_q8_1_2560")) return "antfly_rms_q8_1_2560_tile256";
         if (std.mem.eql(u8, field, "rms_add_q8_1_2560")) return "antfly_rms_add_q8_1_2560_tile256";
         if (std.mem.eql(u8, field, "rms_add_scale_q8_1_2560")) return "antfly_rms_add_scale_q8_1_2560_tile256";
+        if (std.mem.eql(u8, field, "rms_q8_1_1536")) return "antfly_rms_q8_1_1536_tile256";
+        if (std.mem.eql(u8, field, "rms_add_q8_1_1536")) return "antfly_rms_add_q8_1_1536_tile256";
+        if (std.mem.eql(u8, field, "rms_add_scale_q8_1_1536")) return "antfly_rms_add_scale_q8_1_1536_tile256";
         if (std.mem.eql(u8, field, "gqa_repeat_hd256")) return "antfly_gqa_repeat_prefill_exact_hd256_f32";
         if (std.mem.eql(u8, field, "gqa_repeat_hd512")) return "antfly_gqa_repeat_prefill_exact_hd512_f32";
         if (std.mem.eql(u8, field, "gqa_repeat_split_scores")) return "antfly_gqa_repeat_split_scores_f32";
@@ -6869,20 +6875,40 @@ pub const KernelModule = struct {
 
     pub const RmsQ8Operation = enum { norm, add, add_scale };
 
-    pub fn hasRmsQ8Mirror2560(self: *const KernelModule, operation: RmsQ8Operation) bool {
-        return switch (operation) {
-            .norm => self.rms_q8_1_2560 != null,
-            .add => self.rms_add_q8_1_2560 != null,
-            .add_scale => self.rms_add_scale_q8_1_2560 != null,
+    /// The widths with a fused single-row RMS and q8_1 kernel: E4B's 2560
+    /// and E2B's 1536 hidden rows.
+    pub fn rmsQ8MirrorWidth(dim: usize) bool {
+        return dim == 2560 or dim == 1536;
+    }
+
+    fn rmsQ8MirrorFunction(self: *const KernelModule, operation: RmsQ8Operation, dim: usize) driver_mod.CUfunction {
+        return switch (dim) {
+            2560 => switch (operation) {
+                .norm => self.rms_q8_1_2560,
+                .add => self.rms_add_q8_1_2560,
+                .add_scale => self.rms_add_scale_q8_1_2560,
+            },
+            1536 => switch (operation) {
+                .norm => self.rms_q8_1_1536,
+                .add => self.rms_add_q8_1_1536,
+                .add_scale => self.rms_add_scale_q8_1_1536,
+            },
+            else => null,
         };
     }
 
-    /// Qualified exact single-row E4B shape. The tiled reduction reads the
-    /// whole row in every CTA; all outputs must therefore be disjoint inputs.
-    pub fn launchRmsQ8Mirror2560(
+    pub fn hasRmsQ8Mirror(self: *const KernelModule, operation: RmsQ8Operation, dim: usize) bool {
+        return self.rmsQ8MirrorFunction(operation, dim) != null;
+    }
+
+    /// Qualified exact single-row E4B (2560) and E2B (1536) shapes. The
+    /// tiled reduction reads the whole row in every CTA; all outputs must
+    /// therefore be disjoint inputs.
+    pub fn launchRmsQ8Mirror(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
         operation: RmsQ8Operation,
+        dim: usize,
         dst: buffer_mod.DeviceBuffer,
         q8: buffer_mod.DeviceBuffer,
         input: buffer_mod.DeviceBuffer,
@@ -6891,19 +6917,16 @@ pub const KernelModule = struct {
         scalar: buffer_mod.DeviceBuffer,
         eps: f32,
     ) driver_mod.Error!void {
-        const function = switch (operation) {
-            .norm => self.rms_q8_1_2560,
-            .add => self.rms_add_q8_1_2560,
-            .add_scale => self.rms_add_scale_q8_1_2560,
-        } orelse return error.CudaKernelUnavailable;
-        try checkBytes(dst, 2560);
-        try checkBytes(input, 2560);
-        try checkBytes(weight, 2560);
-        if (q8.ptr == 0 or q8.len < 80 * 36) return error.InvalidCudaState;
-        if (operation != .norm) try checkBytes(residual, 2560);
+        const function = self.rmsQ8MirrorFunction(operation, dim) orelse return error.CudaKernelUnavailable;
+        const q8_bytes = dim / 32 * 36;
+        try checkBytes(dst, dim);
+        try checkBytes(input, dim);
+        try checkBytes(weight, dim);
+        if (q8.ptr == 0 or q8.len < q8_bytes) return error.InvalidCudaState;
+        if (operation != .norm) try checkBytes(residual, dim);
         if (operation == .add_scale) try checkBytes(scalar, 1);
-        const output_range = buffer_mod.DeviceBuffer{ .ptr = dst.ptr, .len = 2560 * @sizeOf(f32) };
-        const q8_range = buffer_mod.DeviceBuffer{ .ptr = q8.ptr, .len = 80 * 36 };
+        const output_range = buffer_mod.DeviceBuffer{ .ptr = dst.ptr, .len = dim * @sizeOf(f32) };
+        const q8_range = buffer_mod.DeviceBuffer{ .ptr = q8.ptr, .len = q8_bytes };
         if (rmsQ8RangesOverlap(output_range, q8_range)) return error.InvalidCudaState;
         for ([_]buffer_mod.DeviceBuffer{
             input,                                     weight,
@@ -6925,7 +6948,7 @@ pub const KernelModule = struct {
             @ptrCast(&input_ptr),  @ptrCast(&weight_ptr), @ptrCast(&residual_ptr),
             @ptrCast(&scalar_ptr), @ptrCast(&rows_u32),   @ptrCast(&eps_value),
         };
-        try launchBlocks(function, ctx, 10, 256, &params);
+        try launchBlocks(function, ctx, dim / 256, 256, &params);
     }
 
     pub fn launchRmsNormF32(

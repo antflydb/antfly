@@ -6563,12 +6563,14 @@ fn liveWholeModelExecutorRequested(
 /// decodes at 8 tok/s through the executor and 187 (BF16) to 336 (Q4_K_M)
 /// through the pipeline, with the same tokens. Gemma 4 E2B is the other way
 /// round, 139 tok/s here against 130 through the pipeline's decoder.
+/// Qwen 3.5 (LightOnOCR-3-0.8B) decodes at 124 tok/s here and 144 through
+/// the pipeline (153 on its planned step), with the same 256 tokens.
 /// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all,
 /// `=0` for none.
 fn liveWholeModelExecutorServesFamily(family: gpt_mod.ModelFamily) bool {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return envFlagEnabled("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
     return switch (family) {
-        .gemma, .qwen3_vl, .qwen3_5, .deepseek_v4 => true,
+        .gemma, .qwen3_vl, .deepseek_v4 => true,
         else => false,
     };
 }

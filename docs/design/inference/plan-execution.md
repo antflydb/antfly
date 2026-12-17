@@ -1154,6 +1154,56 @@ On host backends the gain is memory:
 - Nemotron 3: 15.9 MB of activations fit a 270 KB arena.
 - Parakeet: 885 MB of allocations are served from a 26.9 MB buffer.
 
+## Recurrent layers
+
+Gated DeltaNet layers carry a conv history and a recurrent matrix from
+token to token instead of KV rows. `ComputeBackend.gatedDeltaStep` advances
+them over `rows` tokens: it reads the state before the step from
+`conv_in`/`recurrent_in` and writes the state after it to
+`conv_out`/`recurrent_out`, with the head mapping (grouped, Qwen 3.5;
+tiled, Qwen4) and output gate (SiLU, Qwen 3.5; sigmoid, Qwen4) as request
+fields. Native implements all of it; Metal and CUDA wrap their qualified
+128-wide, kernel-4 grouped/SiLU cores and decline the rest.
+
+A planned step must be safe to run again: a declined pipelined step, a
+plan retry and a dropped step ahead all re-execute work. KV rows are simply
+rewritten, but a recurrence advanced twice is wrong. The first version
+advanced the state in place, and on LightOnOCR-3 its pipelined steps
+diverged from the eager decode after 14 tokens, while unpipelined steps
+matched. `PlainRecurrentState` therefore holds each layer's state in two
+slots: the step at row `p` reads slot `p % 2` and writes the other, so a
+re-run reads the same input. Each parity is its own plan recording with
+fixed operands. The slots start as copies of the sequence's eager state,
+and the state after the last accepted step is written back to it before
+any eager step and when the request ends. M-RoPE text positions after an
+image run ahead of the cache rows by a per-sequence delta; for text tokens
+the three axes agree, so the step rotates by row plus delta, which the plan
+takes as a third dynamic scalar (`PlanCompute.beginStepShifted`).
+
+On LightOnOCR-3-0.8B (Metal, Debug), the planned step gives the eager
+decode's 96 tokens exactly, pipelined and not. Compact Qwen 3.5 KV storage
+holds only the full-attention layers, and `PlainKvCache.initPaged` now views
+those.
+
+Release on an M4 Max, 256 tokens, the same text on every path:
+
+| Path | tok/s |
+|---|---|
+| Live whole-model executor (the old CLI default) | 124 |
+| Generation pipeline, eager decode | 144–150 |
+| Planned step | 153–159 |
+| Planned step, pipelined | 13.4 |
+
+Qwen 3.5 leaves `liveWholeModelExecutorServesFamily` as Qwen3 did. The
+pipelined step is slow because its token reaches the next step as a device
+id, and the embedding gather then uploads LightOnOCR's host-side table
+(about 600 MB as F32) on every token (`embeddingLookupTensorOp` falls to
+`primGatherOp`). A recurrent model therefore takes unpipelined planned
+steps (`ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE=1` tries pipelining) until
+the table can stay on the device. The step's side weights (conv kernel,
+`A_log`, `dt_bias`, norm) are cached by the model value's identity; read
+back on every step, they would also stall a pipelined frame.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
@@ -1165,9 +1215,9 @@ On host backends the gain is memory:
     E2B is faster there than through the pipeline's decoder and E4B is level
     (see Decode speed), so the family stays, and with it the short-prefix
     attention case for eight heads of width 256 or 512 that only its frames
-    reach. No Qwen 3.5 checkpoint was on a test host, so its
-    move, which needs the state it carries between steps as a tensor op, is
-    not written;
+    reach. Qwen 3.5 (and LightOnOCR-3, whose text decoder it is) now has a
+    planned step behind `ANTFLY_GPT_PLAIN_KV_QWEN35=1`; see Recurrent layers
+    below;
   - Qwen4 and Inkling 2, which are resident sessions with their own decoders
     outside `ComputeBackend` (`architectures/qwen4_session.zig`,
     `architectures/inkling2_session.zig`). Inkling 2 Mini decodes at 39.9

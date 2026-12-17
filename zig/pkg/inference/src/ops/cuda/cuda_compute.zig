@@ -181,6 +181,9 @@ pub const CudaTensor = struct {
     /// through resident_parent instead of copying this validity bit.
     q8_1_mirror: buffer_mod.DeviceBuffer = .{},
     q8_1_mirror_valid: bool = false,
+    /// Nonzero for a mirror in a `rms_q8_ring` slot: the slot's generation
+    /// when this tensor's row was written there.
+    q8_1_mirror_generation: u64 = 0,
     /// Stable page-locked storage used by repeated training-input uploads.
     /// Keeping the source alive lets cuMemcpyHtoDAsync remain asynchronous;
     /// compiled training steps synchronize before the next overwrite.
@@ -5143,6 +5146,16 @@ pub const CudaCompute = struct {
     decoder_runtime_linear_slots: std.AutoHashMapUnmanaged(usize, CudaDecoderRuntimeLinearSlot) = .empty,
     decoder_runtime_rms_norm_slots: std.AutoHashMapUnmanaged(usize, CudaDecoderRuntimeRmsNormSlot) = .empty,
     rms_q8_1_missing_reported: bool = false,
+    /// Retained q8_1 rows the fused RMS producers write in turn. Allocated
+    /// once outside capture, so captured and replayed decode keeps the
+    /// fusion; a slot's generation advances with each producer.
+    rms_q8_ring: buffer_mod.DeviceBuffer = .{},
+    /// F32 copies of `gatedDeltaStep`'s 16-bit side weights, by source.
+    gated_delta_step_weights: std.AutoHashMapUnmanaged(driver_mod.CUdeviceptr, buffer_mod.DeviceBuffer) = .{},
+    rms_q8_ring_unavailable: bool = false,
+    rms_q8_ring_next: usize = 0,
+    rms_q8_ring_serial: u64 = 0,
+    rms_q8_ring_generations: [rms_q8_ring_slots]u64 = @splat(0),
     decoder_runtime_next_dynamic_slot: usize = 1,
     decoder_runtime_family_state: CudaDecoderRuntimeFamilyState = .{},
     mapped_bf16_funding: ?readonly_bank.Funding = null,
@@ -7395,6 +7408,10 @@ pub const CudaCompute = struct {
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
         @import("plan_frame.zig").deinit(self);
+        if (self.rms_q8_ring.ptr != 0) releaseDeviceBuffer(self, &self.rms_q8_ring);
+        var step_weights = self.gated_delta_step_weights.valueIterator();
+        while (step_weights.next()) |weight| releaseDeviceBuffer(self, weight);
+        self.gated_delta_step_weights.deinit(self.allocator);
         self.resident_steps.deinit(self.allocator);
         @import("plan_arena.zig").deinit(self);
         var packed_weights = self.offloaded_nf4.iterator();
@@ -9613,6 +9630,7 @@ pub const CudaCompute = struct {
     pub const gatedDeltaLinearCoreRaggedBatch = gated_delta_core.gatedDeltaLinearCoreRaggedBatch;
     pub const gatedDeltaLinearCorePrefillBatch = gated_delta_core.gatedDeltaLinearCorePrefillBatch;
     pub const gatedDeltaLinearCore = gated_delta_core.gatedDeltaLinearCore;
+    pub const recurrentStateViews = gated_delta_core.stateViews;
 };
 
 pub fn deinitResidentWeights(self: *CudaCompute) void {
@@ -21014,11 +21032,30 @@ fn createTensorWithDTypeAndBf16Mirror(
     return result;
 }
 
-fn borrowRmsQ8Mirror(tensor: *const CudaTensor, rows: usize, in_dim: usize) ?buffer_mod.DeviceBuffer {
-    if (rows != 1 or in_dim != 2560 or tensor.elem_count != 2560 or tensor.buffer.len < 2560 * @sizeOf(f32) or tensor.dtype != .f32 or tensor.quant_type != null) return null;
+const rms_q8_ring_slots = 4;
+const rms_q8_ring_slot_bytes = 2560 / 32 * 36;
+
+/// The ring slot a tensor's mirror occupies, while no later producer has
+/// overwritten it.
+fn rmsQ8RingCurrent(self: *const CudaCompute, tensor: *const CudaTensor) bool {
+    const ring = self.rms_q8_ring;
+    if (ring.ptr == 0 or tensor.q8_1_mirror.ptr < ring.ptr) return false;
+    const slot = (tensor.q8_1_mirror.ptr - ring.ptr) / rms_q8_ring_slot_bytes;
+    return slot < rms_q8_ring_slots and self.rms_q8_ring_generations[slot] == tensor.q8_1_mirror_generation;
+}
+
+fn borrowRmsQ8Mirror(self: ?*const CudaCompute, tensor: *const CudaTensor, rows: usize, in_dim: usize) ?buffer_mod.DeviceBuffer {
+    if (rows != 1 or !kernels_mod.KernelModule.rmsQ8MirrorWidth(in_dim) or tensor.elem_count != in_dim or
+        tensor.buffer.len < in_dim * @sizeOf(f32) or tensor.dtype != .f32 or tensor.quant_type != null) return null;
     var current = tensor;
     while (true) {
-        if (current.q8_1_mirror_valid and current.q8_1_mirror.ptr != 0 and current.q8_1_mirror.len >= 80 * 36) return current.q8_1_mirror;
+        if (current.q8_1_mirror_valid and current.q8_1_mirror.ptr != 0 and current.q8_1_mirror.len >= in_dim / 32 * 36) {
+            if (current.q8_1_mirror_generation != 0) {
+                const compute = self orelse return null;
+                if (!rmsQ8RingCurrent(compute, current)) return null;
+            }
+            return current.q8_1_mirror;
+        }
         const parent = current.resident_parent orelse return null;
         // Only an unchanged full-buffer reshape can borrow this layout. A
         // slice must not silently reinterpret the original row's Q8 groups.
@@ -21058,9 +21095,9 @@ const PreparedQ8Input = struct {
 };
 
 fn prepareQ8Input(self: *CudaCompute, input: *const CudaTensor, rows: usize, in_dim: usize) !PreparedQ8Input {
-    if (borrowRmsQ8Mirror(input, rows, in_dim)) |mirror| {
+    if (borrowRmsQ8Mirror(self, input, rows, in_dim)) |mirror| {
         if (self.stats.rms_norm_q8_1_mirror_hits == 0)
-            std.log.info("cuda_rms_q8_1_mirror: consumer=active rows=1 dim=2560 cached_quantization=exact", .{});
+            std.log.info("cuda_rms_q8_1_mirror: consumer=active rows=1 dim={d} cached_quantization=exact", .{in_dim});
         self.stats.rms_norm_q8_1_mirror_hits += 1;
         return .{ .buffer = mirror, .owned = false };
     }
@@ -21082,32 +21119,42 @@ fn tryRmsQ8Mirror(
     dim: usize,
     eps: f32,
 ) !?CT {
-    if (dim != 2560 or input.elem_count != dim or self.capability_profile != .gemma4 or
+    if (!kernels_mod.KernelModule.rmsQ8MirrorWidth(dim) or self.capability_profile != .gemma4 or
         self.ctx.info.compute_major < 8 or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR", false)) return null;
-    if (!self.kernels.hasRmsQ8Mirror2560(operation)) {
+    // Prefill rows reach here first, outside capture: retain the ring then.
+    if (self.rms_q8_ring.ptr == 0 and !self.rms_q8_ring_unavailable) {
+        self.rms_q8_ring = allocRetainedDeviceBuffer(self, rms_q8_ring_slots * rms_q8_ring_slot_bytes) catch |err| switch (err) {
+            error.CudaGraphCaptureUnsafeTempAlloc => .{},
+            else => return err,
+        };
+        if (self.rms_q8_ring.ptr == 0) self.rms_q8_ring_unavailable = true;
+    }
+    if (input.elem_count != dim or self.rms_q8_ring.ptr == 0) return null;
+    if (!self.kernels.hasRmsQ8Mirror(operation, dim)) {
         if (!self.rms_q8_1_missing_reported) {
             self.rms_q8_1_missing_reported = true;
             std.log.warn("cuda_rms_q8_1_mirror: requested=1 active=0 reason=kernel_unavailable operation={s}", .{@tagName(operation)});
         }
         return null;
     }
-    var mirror = allocDeviceBuffer(self, 80 * 36) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return null,
-        else => return err,
-    };
-    var mirror_owned = true;
-    defer if (mirror_owned) releaseDeviceBuffer(self, &mirror);
-    self.kernels.launchRmsQ8Mirror2560(&self.ctx, operation, device, mirror, input.buffer, weight.buffer, if (residual) |value| value.buffer else .{}, if (scalar) |value| value.buffer else .{}, eps) catch |err| switch (err) {
+    const slot = self.rms_q8_ring_next;
+    const mirror = try self.rms_q8_ring.borrowRange(slot * rms_q8_ring_slot_bytes, dim / 32 * 36);
+    self.kernels.launchRmsQ8Mirror(&self.ctx, operation, dim, device, mirror, input.buffer, weight.buffer, if (residual) |value| value.buffer else .{}, if (scalar) |value| value.buffer else .{}, eps) catch |err| switch (err) {
         error.CudaKernelUnavailable, error.InvalidCudaState => return null,
         else => return err,
     };
     const output = try createTensor(self, device, shape, input.elem_count);
+    // The slot now holds this row: earlier tensors in it stop borrowing.
+    self.rms_q8_ring_serial += 1;
+    self.rms_q8_ring_generations[slot] = self.rms_q8_ring_serial;
+    self.rms_q8_ring_next = (slot + 1) % rms_q8_ring_slots;
     const tensor = tensorFromCt(output);
     tensor.q8_1_mirror = mirror;
     tensor.q8_1_mirror_valid = true;
-    mirror_owned = false;
+    tensor.q8_1_mirror_generation = self.rms_q8_ring_serial;
+    tensor.owns_q8_1_mirror = false;
     if (self.stats.rms_norm_q8_1_mirror_produces == 0)
-        std.log.info("cuda_rms_q8_1_mirror: producer=active rows=1 dim=2560 f32_output=retained q8_1=exact tiled_ctas=10", .{});
+        std.log.info("cuda_rms_q8_1_mirror: producer=active rows=1 dim={d} f32_output=retained q8_1=exact tiled_ctas={d} ring_slots={d}", .{ dim, dim / 256, rms_q8_ring_slots });
     self.stats.rms_norm_q8_1_mirror_produces += 1;
     self.stats.launch_norm += 1;
     switch (operation) {
@@ -21142,17 +21189,17 @@ test "CUDA RMS Q8 mirror views follow owner validity and preserve allocation acc
         .resident_parent = &owner,
         .owns_buffer = false,
     };
-    try std.testing.expectEqual(owner.q8_1_mirror.ptr, borrowRmsQ8Mirror(&view, 1, 2560).?.ptr);
-    try std.testing.expect(borrowRmsQ8Mirror(&view, 2, 1280) == null);
+    try std.testing.expectEqual(owner.q8_1_mirror.ptr, borrowRmsQ8Mirror(null, &view, 1, 2560).?.ptr);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &view, 2, 1280) == null);
     view.buffer.ptr += 4;
-    try std.testing.expect(borrowRmsQ8Mirror(&view, 1, 2560) == null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &view, 1, 2560) == null);
     view.buffer.ptr -= 4;
     view.elem_count -= 1;
-    try std.testing.expect(borrowRmsQ8Mirror(&view, 1, 2560) == null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &view, 1, 2560) == null);
     view.elem_count += 1;
     invalidateRmsQ8Mirror(&view);
     try std.testing.expect(!owner.q8_1_mirror_valid);
-    try std.testing.expect(borrowRmsQ8Mirror(&view, 1, 2560) == null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &view, 1, 2560) == null);
     // Invalidation cannot recycle storage used by earlier stream consumers.
     try std.testing.expectEqual(@as(u64, 0x20000), owner.q8_1_mirror.ptr);
     try std.testing.expectEqual(@as(usize, 2560 * @sizeOf(f32) + 80 * 36), cudaTensorDeviceBytes(&owner));
@@ -26357,13 +26404,16 @@ fn tryLinearQ4_0Q8_1ArgmaxE2BDevice(
 
     // All optional route checks are above this point. Once input packing
     // has been submitted, preserve the original launch error.
-    try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, scratch.quantized_input, input_tensor.buffer, rows, in_dim);
+    const head_input = borrowRmsQ8Mirror(self, input_tensor, rows, in_dim) orelse head_input: {
+        try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, scratch.quantized_input, input_tensor.buffer, rows, in_dim);
+        break :head_input scratch.quantized_input;
+    };
     try self.kernels.launchLinearQ4_0Q8_1ArgmaxRowsTile8E2B(
         &self.ctx,
         token_device.buffer,
         scratch.partial_values,
         scratch.partial_indices,
-        scratch.quantized_input,
+        head_input,
         weight_tensor.buffer,
         scratch.suppression,
         rows,
@@ -29310,14 +29360,14 @@ test "CUDA RMS Q8 consumed bias invalidates owner and sibling views before launc
     };
     var compute = metadataOnlyTestCompute();
     compute.kernels = .{};
-    try std.testing.expect(borrowRmsQ8Mirror(&consumed_view, 1, 2560) != null);
-    try std.testing.expect(borrowRmsQ8Mirror(&sibling_view, 1, 2560) != null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &consumed_view, 1, 2560) != null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &sibling_view, 1, 2560) != null);
     try std.testing.expectError(error.InvalidShape, addBiasRowsConsume(&compute, @ptrCast(&consumed_view), @ptrCast(&bias), 1, 2559));
     try std.testing.expect(owner.q8_1_mirror_valid);
     try std.testing.expectError(error.InvalidCudaState, addBiasRowsConsume(&compute, @ptrCast(&consumed_view), @ptrCast(&bias), 1, 2560));
     try std.testing.expect(!owner.q8_1_mirror_valid);
-    try std.testing.expect(borrowRmsQ8Mirror(&consumed_view, 1, 2560) == null);
-    try std.testing.expect(borrowRmsQ8Mirror(&sibling_view, 1, 2560) == null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &consumed_view, 1, 2560) == null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &sibling_view, 1, 2560) == null);
     // Invalidation must retain allocation used by already queued consumers.
     try std.testing.expectEqual(@as(u64, 0x20000), owner.q8_1_mirror.ptr);
     try std.testing.expectEqual(@as(usize, 80 * 36), owner.q8_1_mirror.len);
@@ -34901,8 +34951,13 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
         else => return err,
     };
     defer releaseDeviceBuffer(self, &scratch);
-    const q8_hidden, const q8_activated = try layout.bind(scratch);
-    {
+    const q8_scratch, const q8_activated = try layout.bind(scratch);
+    // A fused RMS producer already wrote this row's exact q8_1 form.
+    const q8_mirror = borrowRmsQ8Mirror(self, input_tensor, rows, request.hidden_size);
+    const q8_hidden = q8_mirror orelse q8_scratch;
+    if (q8_mirror != null) {
+        self.stats.rms_norm_q8_1_mirror_hits += 1;
+    } else {
         self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, q8_hidden, input_tensor.buffer, rows, request.hidden_size) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 return null;
@@ -36337,6 +36392,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
     .cacheWrite = &cacheWriteOp,
+    .gatedDeltaStep = &gated_delta_core.gatedDeltaStepOp,
     .kvCacheWrite = &kvCacheWriteOp,
     .cacheAppendAttention = &cacheAppendAttentionOp,
     .pagedKvView = &pagedKvViewOp,

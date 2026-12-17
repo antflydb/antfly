@@ -636,7 +636,16 @@ pub const PlanCompute = struct {
     /// device (`PlanSegmentRegion.step_ops`) runs every step by relaunching
     /// one recording.
     pub fn beginStep(self: *PlanCompute, key: u64, position: usize, length: usize) void {
-        self.beginDynamic(key, &.{ position, length });
+        self.beginStepShifted(key, position, length, 0);
+    }
+
+    /// A step whose rotary position runs `delta` ahead of its cache row
+    /// (M-RoPE text after an image): that position is a third dynamic.
+    pub fn beginStepShifted(self: *PlanCompute, key: u64, position: usize, length: usize, delta: i64) void {
+        const shifted: i64 = @as(i64, @intCast(position)) + delta;
+        if (delta == 0 or shifted < 0) {
+            self.beginDynamic(key, &.{ position, length });
+        } else self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
         self.step = .{ .position = position, .length = length };
     }
 

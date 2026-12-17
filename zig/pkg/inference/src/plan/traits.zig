@@ -145,6 +145,7 @@ pub fn entry(comptime op: Op) Entry {
         .concatPrimOp => .{ .trace = "primitiveConcat" },
         .backendTraits => .{ .behavior = .query },
         .cacheWrite => .{ .behavior = .write },
+        .gatedDeltaStep => .{ .behavior = .write },
         .kvCacheWrite => .{ .behavior = .write },
         .residentStage => .{ .behavior = .write },
         .ensureDeviceResident => .{ .behavior = .stateful },

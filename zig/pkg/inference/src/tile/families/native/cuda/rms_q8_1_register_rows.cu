@@ -56,24 +56,25 @@ __device__ __forceinline__ void antfly_quantize_q8_1_warp_store(unsigned char* b
 }
 
 // Op0 = weighted RMS; Op1 = weighted RMS + residual; Op2 = scale after add.
-// Tiled=false supports in-place F32 output: all inputs are retained before
-// publication. Tiled=true repeats reduction across10CTAs to expose output
-// quantization parallelism; its F32 output MUST NOT alias either input.
-template <unsigned Op, bool Tiled>
+// A row is N * 256 values, N per thread. Tiled=false supports in-place F32
+// output: all inputs are retained before publication. Tiled=true repeats
+// the reduction across N CTAs to expose output quantization parallelism;
+// its F32 output MUST NOT alias either input.
+template <unsigned Op, bool Tiled, unsigned N>
 __device__ __forceinline__ void antfly_rms_q8_1_register_rows_body(
     float* output, unsigned char* q8, unsigned short* bf16,
     const float* input, const float* weight, const float* residual,
     const float* scalar, unsigned rows, float eps
 ) {
-    const unsigned row = Tiled ? blockIdx.x / 10u : blockIdx.x;
-    const unsigned tile = Tiled ? blockIdx.x % 10u : 0u;
+    const unsigned row = Tiled ? blockIdx.x / N : blockIdx.x;
+    const unsigned tile = Tiled ? blockIdx.x % N : 0u;
     if (row >= rows) return;
     const unsigned tid = threadIdx.x;
-    const unsigned base = row * 2560u;
+    const unsigned base = row * (N * 256u);
     __shared__ float partial[256];
-    float values[10], weights[10], residuals[10];
+    float values[N], weights[N], residuals[N];
 #pragma unroll
-    for (unsigned j = 0; j < 10u; ++j) {
+    for (unsigned j = 0; j < N; ++j) {
         const unsigned index = tid + j * 256u;
         values[j] = input[base + index];
         if (!Tiled || j == tile) {
@@ -83,14 +84,14 @@ __device__ __forceinline__ void antfly_rms_q8_1_register_rows_body(
     }
     float sum = 0.0f;
 #pragma unroll
-    for (unsigned j = 0; j < 10u; ++j) sum += values[j] * values[j];
+    for (unsigned j = 0; j < N; ++j) sum += values[j] * values[j];
     const float sumsq = antfly_rms_shared256_shuffle_sum(sum, partial);
     float mean;
-    asm volatile("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sumsq), "f"(2560.0f));
+    asm volatile("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sumsq), "f"((float)(N * 256u)));
     const float norm_scale = rsqrtf(mean + eps);
     const float output_scale = Op == 2u ? scalar[0] : 1.0f;
 #pragma unroll
-    for (unsigned j = 0u; j < 10u; ++j) {
+    for (unsigned j = 0u; j < N; ++j) {
         if (Tiled && j != tile) continue;
         float value = values[j] * norm_scale * weights[j];
         if (Op != 0u) value += residuals[j];
@@ -101,21 +102,24 @@ __device__ __forceinline__ void antfly_rms_q8_1_register_rows_body(
             const unsigned bits = __float_as_uint(value);
             bf16[index] = (unsigned short)((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
         }
-        const unsigned block = row * 80u + j * 8u + (tid >> 5u);
+        const unsigned block = row * (N * 8u) + j * 8u + (tid >> 5u);
         antfly_quantize_q8_1_warp_store(q8 + block * 36u, value);
     }
 }
 
-#define RMS_Q8_ENTRY(name, operation, tiled) \
+#define RMS_Q8_ENTRY(name, operation, tiled, n) \
 extern "C" __global__ void name(float* output, unsigned char* q8, unsigned short* bf16, \
     const float* input, const float* weight, const float* residual, const float* scalar, \
     unsigned rows, float eps) { \
-    antfly_rms_q8_1_register_rows_body<operation, tiled>(output, q8, bf16, input, weight, residual, scalar, rows, eps); \
+    antfly_rms_q8_1_register_rows_body<operation, tiled, n>(output, q8, bf16, input, weight, residual, scalar, rows, eps); \
 }
-RMS_Q8_ENTRY(antfly_rms_q8_1_2560, 0u, false)
-RMS_Q8_ENTRY(antfly_rms_add_q8_1_2560, 1u, false)
-RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_2560, 2u, false)
-RMS_Q8_ENTRY(antfly_rms_q8_1_2560_tile256, 0u, true)
-RMS_Q8_ENTRY(antfly_rms_add_q8_1_2560_tile256, 1u, true)
-RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_2560_tile256, 2u, true)
+RMS_Q8_ENTRY(antfly_rms_q8_1_2560, 0u, false, 10u)
+RMS_Q8_ENTRY(antfly_rms_add_q8_1_2560, 1u, false, 10u)
+RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_2560, 2u, false, 10u)
+RMS_Q8_ENTRY(antfly_rms_q8_1_2560_tile256, 0u, true, 10u)
+RMS_Q8_ENTRY(antfly_rms_add_q8_1_2560_tile256, 1u, true, 10u)
+RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_2560_tile256, 2u, true, 10u)
+RMS_Q8_ENTRY(antfly_rms_q8_1_1536_tile256, 0u, true, 6u)
+RMS_Q8_ENTRY(antfly_rms_add_q8_1_1536_tile256, 1u, true, 6u)
+RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_1536_tile256, 2u, true, 6u)
 #undef RMS_Q8_ENTRY

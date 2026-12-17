@@ -1467,7 +1467,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         } else .{ .mapped = self.modelEmbeddingMap(mapped) };
         return metal_runtime.decoderRuntimeModelNative16EmbeddingLookup(bf16, self.provider_impl, bytes, source, key, ids, total, dim, rows);
     }
-    fn immutableModelValueIdentity(entry: *gpu_hosted_store_mod.LazyWeightEntry) u64 {
+    pub fn immutableModelValueIdentity(entry: *gpu_hosted_store_mod.LazyWeightEntry) u64 {
         const existing = entry.prepared_value_identity.load(.acquire);
         if (existing != 0) return existing;
         const candidate = nextPreparedValueIdentity();
@@ -1498,14 +1498,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// A value identity for slots kept on the shared provider across
     /// requests: a session projector's source, or an immutable model
     /// weight's published value (one monotonic namespace). A model weight
-    /// qualifies only for a mirrored slot: the slot then holds its own F16
-    /// copy, where an unmirrored slot's binding ends with the request's
-    /// weight handle.
+    /// qualifies only when the slot holds its own copy: a mirrored slot's F16
+    /// copy, or the private tensor an unmirrored slot builds from F32 data.
+    /// Native dense or quantized bytes may be bound without a copy, so that
+    /// binding ends with the request's weight handle.
     fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool) ?u64 {
         if (buf.mutable_state) return null;
         if (buf.session_projector_source) return buf.cache_identity;
-        if ((dense_mirror or getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS")) and !buf.owned and buf.lazy_entry != null) return immutableModelValueIdentity(buf.lazy_entry.?);
-        return null;
+        if (buf.owned or buf.lazy_entry == null) return null;
+        const owns_copy = dense_mirror or (buf.native_dense_bytes == null and buf.quantized_storage == null and
+            buf.runtime_quantized_storage == null and !getenvBool("ANTFLY_METAL_DISABLE_PROVIDER_UNMIRRORED_SLOTS"));
+        return if (owns_copy) immutableModelValueIdentity(buf.lazy_entry.?) else null;
     }
     pub fn parameterCacheReusable(identity: ?ParameterIdentity) bool {
         const value = identity orelse return false;
@@ -2017,6 +2020,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     lighton_activation_pool_enabled: bool = false,
     lighton_shared_core_weights_enabled: bool = false,
     lighton_shared_core_weights: std.AutoHashMapUnmanaged(usize, MetalTensor) = .empty,
+    /// F32 device copies of `gatedDeltaStep`'s side weights, by the model
+    /// value's immutable identity: a step reads them every token.
+    gated_delta_step_weights: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
     lighton_shared_core_weight_bytes: usize = 0,
     lighton_shared_core_weight_hits: usize = 0,
     lighton_shared_core_weight_misses: usize = 0,
@@ -6748,6 +6754,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var core_weight_it = self.lighton_shared_core_weights.valueIterator();
         while (core_weight_it.next()) |weight| weight.deinit();
         self.lighton_shared_core_weights.deinit(self.allocator);
+        var step_weight_it = self.gated_delta_step_weights.valueIterator();
+        while (step_weight_it.next()) |weight| weight.deinit();
+        self.gated_delta_step_weights.deinit(self.allocator);
         self.deinitWeightCaches();
         var unit_it = self.unit_rms_weight_device_cache.iterator();
         // These are actual per-receiver tensors (the direct graph L2 tail may
@@ -41898,6 +41907,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.allocUninitF32Shape = allocUninitF32ShapeOp;
         vt.copyRows2D = copyRows2DOp;
         vt.cacheWrite = cacheWriteOp;
+        vt.gatedDeltaStep = gated_delta_core.gatedDeltaStepOp;
         vt.pagedKvView = pagedKvViewOp;
         vt.cacheAttention = cacheAttentionOp;
         vt.cacheAppendAttention = cacheAppendAttentionOp;
@@ -42173,6 +42183,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub const lightOnPackedCore = lightonocr_family.lightOnPackedCore;
     pub const gatedDeltaSideWeight = gated_delta_core.gatedDeltaSideWeight;
     pub const gatedDeltaLinearCore = gated_delta_core.gatedDeltaLinearCore;
+    pub const recurrentStateViews = gated_delta_core.stateViews;
     pub const QwenWorkspaceMetadata = qwen3_family.QwenWorkspaceMetadata;
     const executeQwen3DensePrefillFrame = qwen3_family.executeQwen3DensePrefillFrame;
 } else struct {
