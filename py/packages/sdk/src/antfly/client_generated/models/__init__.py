@@ -389,6 +389,11 @@ from .doc_id_query import DocIdQuery
 from .document_artifact_child_range import DocumentArtifactChildRange
 from .document_artifact_manifest import DocumentArtifactManifest
 from .document_artifact_manifest_list import DocumentArtifactManifestList
+from .document_artifact_manifest_resolution import DocumentArtifactManifestResolution
+from .document_artifact_manifest_resolution_entities_item import DocumentArtifactManifestResolutionEntitiesItem
+from .document_artifact_manifest_resolution_entities_item_doc_ref import (
+    DocumentArtifactManifestResolutionEntitiesItemDocRef,
+)
 from .document_artifact_publication_failed_error import DocumentArtifactPublicationFailedError
 from .document_artifact_publication_failed_error_code import DocumentArtifactPublicationFailedErrorCode
 from .document_artifact_publication_failed_error_error import DocumentArtifactPublicationFailedErrorError
@@ -3315,6 +3320,9 @@ __all__ = (
     "DocumentArtifactChildRange",
     "DocumentArtifactManifest",
     "DocumentArtifactManifestList",
+    "DocumentArtifactManifestResolution",
+    "DocumentArtifactManifestResolutionEntitiesItem",
+    "DocumentArtifactManifestResolutionEntitiesItemDocRef",
     "DocumentArtifactPublicationFailedError",
     "DocumentArtifactPublicationFailedErrorCode",
     "DocumentArtifactPublicationFailedErrorError",
