@@ -406,6 +406,32 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn ownerReadiness(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/api.zig").OwnerReadinessRequest, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !@import("../metadata/api.zig").OwnerReadiness {
+        return self.controlledProjection(@import("../metadata/api.zig").OwnerReadiness, alloc, group_id, .{ .owner_readiness = request }, budget);
+    }
+
+    const StatementBase = @import("../metadata/storage/statement_frontier.zig").Base;
+    const ProjectionBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+
+    pub fn statementBase(self: *RaftApplyStore, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []StatementBase.Range, budget: ProjectionBudget) !?StatementBase {
+        if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var base = try self.controlledProjection(?StatementBase, arena.allocator(), group, .{ .statement_base = .{ .incarnation = incarnation, .table = table, .ids = ids } }, budget) orelse return null;
+        if (base.ranges.len != ids.len) return error.StorageKernelFailure;
+        for (ids, base.ranges) |id, entry| if (id != entry.group) return error.StorageKernelFailure;
+        @memcpy(ranges, base.ranges);
+        base.ranges = ranges;
+        return base;
+    }
+
+    pub fn getStatementFrontierWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const bytes = try self.controlledProjection(?[]u8, arena.allocator(), group, .{ .statement_frontier = table }, budget) orelse return null;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    fn controlledProjection(self: *RaftApplyStore, comptime T: type, alloc: std.mem.Allocator, group_id: u64, request: contract.CatalogProjectionRequest, budget: ProjectionBudget) !T {
         try budget.checkpoint();
         const deadline = (@import("antfly_local_sources").api_routing_budget.RoutingBudget{}).deadlineFrom(budget);
         const Callback = struct {
@@ -414,9 +440,9 @@ pub const RaftApplyStore = struct {
                 return @intFromBool(token.isCancelled());
             }
         };
-        const bytes = try std.json.Stringify.valueAlloc(alloc, contract.CatalogProjectionRequest{ .owner_readiness = request }, .{});
+        const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(bytes);
-        const result = try self.projectionWithAllocator(@import("../metadata/api.zig").OwnerReadiness, alloc, .{
+        const result = try self.projectionWithAllocator(T, alloc, .{
             .kind = .system_catalog,
             .group_id = group_id,
             .key = .fromSlice(bytes),

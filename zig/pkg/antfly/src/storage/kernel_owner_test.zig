@@ -6588,6 +6588,31 @@ test "time series owner query preserves invalid histogram class before runtime c
     defer healthy.deinit();
 }
 
+test "selected owner readiness compiled statement base owns the whole route" {
+    const a = std.testing.allocator;
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    const identity = "11111111111111111111111111111111".*;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
+    defer store.deinit();
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity });
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows" } });
+    try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
+    try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
+    var ranges: [2]@import("../metadata/storage/statement_frontier.zig").Base.Range = undefined;
+    try std.testing.expect(try store.statementBase(group, identity, 9, &.{301}, ranges[0..1], .{}) == null);
+    try std.testing.expect(try store.statementBase(group, identity, 9, &.{ 302, 301 }, &ranges, .{}) == null);
+    const base = try store.statementBase(group, identity, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementBase;
+    try std.testing.expect(base.ranges.ptr == ranges[0..].ptr);
+    try std.testing.expect(base.predecessor == null);
+    try std.testing.expectEqual(@as(u64, 301), base.ranges[0].group);
+    try std.testing.expectEqual(@as(u64, 302), base.ranges[1].group);
+    try std.testing.expect(!std.meta.eql(base.ranges[0].bounds, base.ranges[1].bounds));
+}
+
 test "selected owner readiness compiled projections retain independent query control versions" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6597,6 +6622,11 @@ test "selected owner readiness compiled projections retain independent query con
     var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
     defer store.deinit();
     const group = 7303;
+    // Cold reads must cross the compiled boundary even for an absent head.
+    var ranges: [1]@import("../metadata/storage/statement_frontier.zig").Base.Range = undefined;
+    try std.testing.expect(try store.statementBase(group, @splat(1), 7, &.{9}, &ranges, .{}) == null);
+    try std.testing.expect(try store.getStatementFrontierWithBudget(a, group, 7, .{}) == null);
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.getStatementFrontierWithBudget(a, group, 7, .{ .deadline_ns = 0 }));
     try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "rows" } });
     const input: @import("../metadata/api.zig").OwnerReadinessRequest = .{ .table_id = 7, .owners = &.{.{ .group_id = 3, .shard_id = 3, .range_id = 3 }} };
     try std.testing.expectEqual(.topology_changed, (try store.ownerReadiness(a, group, input, .{})).status);
@@ -6607,7 +6637,7 @@ test "selected owner readiness compiled projections retain independent query con
     // shared query control, even when the outer projection header is valid.
     const invalid_control_version = if (abi.abi_version != abi.query_abi_version) abi.abi_version else abi.query_abi_version + 1;
     const contract = @import("../metadata/storage/raft_apply_contract.zig");
-    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input } }) |projection| {
+    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input }, .{ .statement_base = .{ .incarnation = @splat(1), .table = 7, .ids = &.{9} } }, .{ .statement_frontier = 7 } }) |projection| {
         const bytes = try std.json.Stringify.valueAlloc(a, projection, .{});
         defer a.free(bytes);
         var rejected: abi.OwnedBytes = .{};
