@@ -172,8 +172,13 @@ each of the two alternating write sizes on both branches.
   skipped cases or reported leaks.
 - [x] Run the full public hourly suite on the stripped server from each
   branch. All 12 cases passed in 375.26 seconds on main and 496.60
-  seconds on v0.3.x. The original 120,000-row indexed case requires
-  materialized execution during concurrent writes. A separate unindexed
+  seconds on v0.3.x. The original 120,000-row indexed case required
+  materialized execution throughout. After adding the per-owner fold,
+  require identical quiet revision vectors for the indexed query and
+  its equivalent compound scan at both sizes. During writes require at
+  least one materialized read and permit only typed busy or stale
+  fallbacks with all 16 proofs and all hourly counts. Quiet reads before
+  and after the writes must still use the index. A separate unindexed
   control reproduced HTTP 422 before the shard fold and passed twice per
   branch afterward. The small 16-shard replay case permits only a typed
   busy or stale scan during writes and requires materialization before
@@ -197,9 +202,59 @@ each of the two alternating write sizes on both branches.
   repeat on the original pins. Require sum 10, zero-window sum 7 with
   three matches and no hits, and atomic rejection above the row budget.
   Both branches passed all 15 cases in `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
-- [ ] Prove the same behavior over the public API using default LSM
+- [x] Verify hybrid reads on default LSM over three populated owners.
+  The public `test_hybrid_statement_versions` passed on both stripped
+  servers. Each run pairs 12 cross-shard replacements with terms queries.
+  A separate writer session avoids the shared HTTP lock. Require at least
+  one measured overlap per run. An earlier version used the same session
+  for both operations and does not count toward concurrency qualification.
+  Require a single 60-row epoch bucket, five matching projected bodies,
+  three distinct shard observations and convergence after each write.
+- [x] Verify explicit match-all with vectors and vector-only reductions
+  on local and RPC owners with LSM and dedicated vector storage.
+  Match-all must include non-neighbors. Without text, include only the
+  deduplicated global vector windows. A zero window selects no vectors.
+  Require sums 110 for explicit match-all, 3 for two global prefixes,
+  2 for a single list, and 0 for the empty window. Both vector-only
+  reads still return the original projections after deletion and update.
+  Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`
+  from zig and repeat the resulting `api-ranked-cohort-tests` executable
+  ten times with no filter. All 170 main and 150 v0.3.x cases passed
+  without skips or reported leaks. The additional tests in the unfiltered
+  binaries include harness imports. This is a functional regression loop,
+  not a retained-memory or throughput measurement.
+- [x] Compare one owner with three populated ranges for fusion, including
+  tied text scores at the window boundary, filters and highlights. Using
+  only `doc:` keys masked a different top ten on the spread fixture.
+  Complete the text boundary tie on the pinned reader before truncating
+  by public ID. A candidate ceiling fails closed on an unresolved tie.
+  The single-vector path compares raw scores against a one-shard reference.
+- [x] Prove the same behavior over the public API using default LSM
   placement, including ranges with no writes. Require exact bucket keys
   and one published read proof per owner on both the page and reduction.
+  Both stripped servers passed all five selected HTTP cases in
+  `e2e/antfly/test_aggregations.py` covering hybrid domains, versioned
+  replacements, multi-list fusion and highlights. Both passed the seven
+  local native Sources tests including restart with
+  `python3 scripts/ci/check_source_native.py --no-build`. These synthetic
+  fixtures do not establish live provider access.
+- [x] Preserve named aggregation membership across offset and projection.
+  Require one proof per owner, the unchanged exact total of 40, and
+  matching page, retriever and fused buckets in `test_aggregations.py`.
+  With concurrent replacements the text list, vector list, fused rows
+  and page must report one epoch matching every projected body.
+  All 15 HTTP cases passed on the stripped main binary in 69.85 s.
+  This includes one and three owners with a range over the page of
+  an indexed match-all query. Keep the explicit text binding so the
+  storage owner never mistakes it for a primary-only scan.
+- [ ] Repeat the 120,000-row, 16-shard hourly rotations on main. One
+  run returned eight materialized responses and one HTTP 500 during
+  writes. The original fixture discarded the error body. Keep this
+  qualification open until the failure is explained and addressed.
+  Three isolated repeats passed in 146, 145 and 150 seconds with
+  `pytest -q e2e/antfly/test_hourly_statement.py -k 'distributed and 120000'`.
+  The fixture now retains a bounded synthetic response for HTTP 5xx.
+  Passing repeats do not identify the original error.
 - [ ] Qualify hosted and provisioned parity, hybrid aggregation and
   hierarchy, scoped exclusions, deferred projections and highlighting,
   and replacement during incompatible Lake recipe changes.
@@ -213,7 +268,7 @@ each of the two alternating write sizes on both branches.
   p99 tests on both branches, followed by live connector acceptance.
 
 Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1 --summary all`
-from `zig`. Both branches passed 12 coordinator cases and two contract
+from `zig`. Both branches passed 13 coordinator cases and two contract
 tests without skips or leaks. This is separate from server qualification.
 
 ### Storage and routing qualification, December 16
@@ -310,6 +365,26 @@ routing and require the full workload before closing this gate.
   loses the target. Test a cold coordinator, skewed replay, replacement
   and restart, plus a permanently paused owner. No query-history cache
   or separate application snapshot should be required for correctness.
+
+### Named relations on main
+
+A named aggregation can read a retriever list, the fused prefix,
+candidates, or the returned page. Retain the shard result arrays until
+the coordinator finishes all requested reductions. The ordinary
+statement merger computes global list membership before paging. An ID
+map borrows the original full rows, including losing candidates. Reject
+duplicate owners and missing rows. Group only the IDs in each relation,
+project the page after grouping and recheck authorization at delivery.
+No additional owner request is needed to resolve a relation member.
+
+For a single scored text list the first three hits can supply a page of
+two at offset one without changing an exact total of 40. For hybrid
+fusion, aggregating just the returned hits would silently omit members
+of the component lists. The concurrent test changes a field omitted
+from projection and compares the epoch in all four buckets to the
+projected body. This path excludes graph expansion, score transforms
+and mixed full-domain and named reductions. Those remain separate
+qualification work. The v0.3.x API has no named relation syntax.
 
 ### Fenced primary history
 

@@ -5860,9 +5860,9 @@ pub const ProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
         const local = origin.local_read_source orelse return null;
-        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or span.group_ids.len < 2 or
+        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and !statementRelations(req)) or
             req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
-            req.relation_aggregations_json.len != 0 or req.field_projection_json.len != 0 or
+            (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or req.field_projection_json.len != 0 or
             req.include_stored != (req.include_all_fields or req.fields.len != 0)) return null;
         const shard = (try ownerRankedShardRequest(alloc, req)) orelse return null;
         var adapter: ProvisionedTableReadSource = undefined;
@@ -5908,7 +5908,7 @@ pub const ProvisionedTableReadSource = struct {
         start_ns: u64,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
-        if (req.aggregations_json.len == 0 and !statement_fusion.enabled(req))
+        if (req.aggregations_json.len == 0 and !statement_fusion.enabled(req) and !statementRelations(req))
             return executeRankedPage(self, alloc, alloc, table, req, groups, pins, start_ns, delivery);
 
         // Row reductions and multi-list fusion retain every shard window.
@@ -5949,9 +5949,12 @@ pub const ProvisionedTableReadSource = struct {
     ) !query_api.QueryResponse {
         var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
         defer meta.deinit(alloc);
-        var merged = try executeRankedCohort(alloc, groups, req, pins, &meta);
+        const ranked = try statementWindow(req);
+        const runtime = self.managedReadRuntimeConfig().forTable(table);
+        const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
+        var merged = try executeRankedStatement(alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation);
         defer merged.deinit();
-        try applyQueryPostProcessing(alloc, req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table));
+        if (relation == null) try applyQueryPostProcessing(alloc, req, &merged, &meta, runtime);
         const Handoff = struct {
             cohort: @TypeOf(pins),
             request: *const db_mod.types.SearchRequest,
@@ -6014,9 +6017,9 @@ pub const ProvisionedTableReadSource = struct {
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         try rejectPreRerankHitGraph(req);
-        if (prepared.full_ranked_span and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
+        if (prepared.full_ranked_span and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
             try routing_session.requireFullRoute(table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
-        if (group_ids.len > 1 and prepared.full_ranked_span) {
+        if ((group_ids.len > 1 or statementRelations(req)) and prepared.full_ranked_span) {
             prepared.ranked_frontier = publishedRankedFrontier(&routing_session, prepared.table_id, req, consistency);
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), prepared.ranked_frontier, req, consistency, start_ns, delivery)) |page| return page;
             if (comptime !control_only_storage_sources) {
@@ -8902,7 +8905,7 @@ pub const HostedProvisionedTableReadSource = struct {
         // Coordinator-owned transforms always use raw retrieval below. Do not
         // resolve the same carrier once here and again for that retrieval.
         try rejectPreRerankHitGraph(req);
-        if (!isDocumentLookupBatch(req) and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
+        if (!isDocumentLookupBatch(req) and req.native_query_cut == null and (queryNeedsDistributedTextStats(req) or statement_fusion.vectorOnly(req) or primaryReduction(req) or try temporalReduction(alloc, req)))
             try routing_session.requireFullRoute(table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), publishedRankedFrontier(&routing_session, route_snapshot.table_id, req, consistency), req, consistency, start_ns, delivery)) |page| return page;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
@@ -10919,6 +10922,107 @@ fn temporalReduction(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !boo
 
 const statement_fusion = @import("statement_fusion.zig");
 
+fn projectRankedPage(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, merged: *db_mod.types.SearchResult) !void {
+    var projection: ?db_mod.document_query.SpanProjectionPlan = if (req.include_stored and !req.include_all_fields)
+        (try db_mod.document_query.SpanProjectionPlan.init(alloc, .{ .fields = req.fields, .include_all_fields = false })) orelse return error.UnsupportedQueryRequest
+    else
+        null;
+    defer if (projection) |*plan| plan.deinit();
+    for (merged.hits) |*hit| {
+        try checkQueryDeadline(req);
+        if (req.include_stored and req.include_all_fields) continue;
+        const bytes = hit.stored_data.?;
+        hit.stored_data = if (projection) |*plan|
+            (try db_mod.document_query.lookupJsonWithPlan(alloc, alloc, bytes, plan)).json
+        else
+            null;
+        alloc.free(bytes);
+    }
+}
+
+// Recover list membership before global fusion discards losing rows.
+// Only the final page receives field projection.
+fn statementRelations(req: db_mod.types.SearchRequest) bool {
+    return req.relation_aggregations_json.len != 0 and req.aggregations_json.len == 0 and
+        (req.full_text_queries.len != 0 or req.full_text != null or req.dense_queries.len != 0) and
+        req.sparse_queries.len == 0 and req.sparse == null and req.dense == null and
+        req.limit != 0 and !req.count_only and req.graph_retrievers.len == 0 and req.graph_queries.len == 0 and
+        req.reranker == null and req.pruner == null and !req.hasHitEvaluation() and req.graph_metric_rerank == null and
+        req.hierarchy_group_level != .unit and !req.hierarchy_grouped_matches and (req.return_mode == .parent or req.return_mode == .member) and
+        req.field_projection_json.len == 0 and (req.fields.len == 0 or db_mod.document_query.spanProjectionSupported(req.fields));
+}
+
+fn statementWindow(req: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
+    if (!statementRelations(req)) return req;
+    var window = req;
+    window.offset = 0;
+    window.limit = std.math.add(u32, req.limit, req.offset) catch return error.QueryCandidateBudgetExceeded;
+    if (window.limit > aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
+    window.include_stored = true;
+    window.include_all_fields = true;
+    window.fields = &.{};
+    window.defer_stored_projection = false;
+    window.relation_aggregations_json = "";
+    window.relation_aggregation_sources = .{};
+    window.captured_relations = &.{};
+    return window;
+}
+
+const StatementRelations = struct {
+    original: db_mod.types.SearchRequest,
+    runtime: ManagedReadRuntimeConfig,
+
+    fn reduce(self: @This(), alloc: std.mem.Allocator, parts: []const db_mod.types.SearchResult, merged: *db_mod.types.SearchResult, meta: *query_api.QueryResponseMeta) !void {
+        const req = self.original;
+        var rows = StatementRows{};
+        defer rows.by_id.deinit(alloc);
+        for (parts) |part| for (part.hits) |*hit| {
+            try checkQueryDeadline(req);
+            if (hit.stored_data == null) return error.InvalidRemoteResponse;
+            const slot = try rows.by_id.getOrPut(alloc, hit.id);
+            if (slot.found_existing) return error.CatalogGenerationChanged;
+            slot.value_ptr.* = hit;
+        };
+        if (!statement_fusion.enabled(req)) for (req.captured_relations) |name| {
+            if (!db_mod.types.isRetrieverListRelation(name)) continue;
+            if (!std.mem.eql(u8, name, "$full_text_results")) return error.InvalidQueryRequest;
+            try merged.recordRelationMembers(name, merged.hits);
+        };
+        if (req.relation_aggregation_sources.fused) try merged.recordRelationMembers("$fused_results", merged.hits);
+        if (req.relation_aggregation_sources.candidates) try merged.recordRelationMembers("$candidates", merged.hits);
+        var runtime = self.runtime;
+        runtime.relation_aggregations = .{ .ctx = &rows, .read = StatementRows.read };
+        try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, merged, merged.hits.len, req.offset, req.limit);
+        try query_post_processing.applyRelationAggregations(alloc, req, merged, meta, runtime);
+        try projectRankedPage(alloc, req, merged);
+    }
+};
+
+const StatementRows = struct {
+    by_id: std.StringHashMapUnmanaged(*const db_mod.types.SearchHit) = .empty,
+
+    fn read(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+        const self: *StatementRows = @ptrCast(@alignCast(ctx));
+        const requests = try query_api.parseAggregationRequestsJson(a, json);
+        defer query_api.freeAggregationRequests(a, requests);
+        if (!aggregation_contract.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
+        const hits = try a.alloc(db_mod.types.SearchHit, ids.len);
+        defer a.free(hits);
+        for (ids, hits) |id, *hit| {
+            try checkQueryDeadline(req);
+            hit.* = (self.by_id.get(id) orelse return error.CatalogGenerationChanged).*;
+        }
+        var input = try statementWindow(req);
+        input.aggregations_json = json;
+        var meta = query_api.QueryResponseMeta{};
+        defer meta.deinit(a);
+        try applyAggregationResults(a, input, .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len), .total_hits_relation = .exact }, .{}, &meta);
+        const results = meta.aggregation_results;
+        meta.aggregation_results = &.{};
+        return results;
+    }
+};
+
 fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
     if (req.dense_queries.len != 0) return rankedShardRequest(a, req);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
@@ -10938,8 +11042,12 @@ fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest
 }
 
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+    if (req.relation_aggregations_json.len != 0) {
+        if (!statementRelations(req)) return null;
+        return rankedShardRequest(alloc, try statementWindow(req));
+    }
     const temporal = try temporalReduction(alloc, req);
-    if ((!queryNeedsDistributedTextStats(req) and !primaryReduction(req) and !temporal) or req.native_query_cut != null or req.minimum_revision != null or
+    if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal) or req.native_query_cut != null or req.minimum_revision != null or
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or ((req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
@@ -11080,7 +11188,7 @@ const RoutedRankedPin = struct {
             .local => |read| try read.search(a, lists),
             .remote => |*read| try read.search(a, lists),
         };
-        const page = if (lists.len == 0 and self.request.limit == 0 and self.request.aggregations_json.len != 0)
+        const page = if (lists.len == 0 and self.request.dense_queries.len == 0 and self.request.limit == 0 and self.request.aggregations_json.len != 0)
             @import("antfly_local_sources").api_aggregation_plan.statementScanPage(self.request)
         else
             self.request;
@@ -11276,6 +11384,10 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
 /// A coordinator may admit fewer candidates than the combined shard
 /// windows. Charge every owner before merging or reducing any rows.
 pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
+    return executeRankedStatement(alloc, group_ids, req, ranked, out, requested_limit, null);
+}
+
+fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
     // Winner expansion, projection and cancellation can still fail after
     // reduction. Publish the owned metadata only with a complete page.
     var meta = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
@@ -11309,7 +11421,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     const Stats = []const distributed_stats_mod.TextFieldStats;
     const fields = try alloc.alloc(Stats, group_ids.len);
     defer alloc.free(fields);
-    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req)) 0 else @max(1, req.full_text_queries.len));
+    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req) or statement_fusion.vectorOnly(req)) 0 else @max(1, req.full_text_queries.len));
     defer alloc.free(terms);
     var initialized: usize = 0;
     defer for (terms[0..initialized]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
@@ -11378,7 +11490,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     var domain_rows: std.ArrayListUnmanaged(db_mod.types.SearchHit) = .empty;
     defer domain_rows.deinit(alloc);
     var merged = if (fuse_lists)
-        try statement_fusion.merge(alloc, req, results, if (aggregate) &domain_rows else null)
+        try statement_fusion.mergeCaptured(alloc, req, results, if (aggregate) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{})
     else if (numeric and (req.count_only or req.limit == 0))
         db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
     else
@@ -11397,21 +11509,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
             if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null) meta.aggregation_execution = "scan";
             try applyAggregationResults(alloc, req, domain, .{}, &meta);
             if (!fuse_lists) try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
-            var projection: ?db_mod.document_query.SpanProjectionPlan = if (req.include_stored and !req.include_all_fields)
-                (try db_mod.document_query.SpanProjectionPlan.init(alloc, .{ .fields = req.fields, .include_all_fields = false })) orelse return error.UnsupportedQueryRequest
-            else
-                null;
-            defer if (projection) |*plan| plan.deinit();
-            for (merged.hits) |*hit| {
-                try checkQueryDeadline(req);
-                if (req.include_stored and req.include_all_fields) continue;
-                const bytes = hit.stored_data.?;
-                hit.stored_data = if (projection) |*plan|
-                    (try db_mod.document_query.lookupJsonWithPlan(alloc, alloc, bytes, plan)).json
-                else
-                    null;
-                alloc.free(bytes);
-            }
+            try projectRankedPage(alloc, req, &merged);
         }
     } else {
         if (numeric) {
@@ -11494,6 +11592,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
             }
         }
     }
+    if (relation) |r| try r.reduce(alloc, results, &merged, &meta);
     if (results.len != 0 and merged.read_projection == null) {
         if (results[0].read_projection) |projection| merged.read_projection = try alloc.dupe(u8, projection);
     }

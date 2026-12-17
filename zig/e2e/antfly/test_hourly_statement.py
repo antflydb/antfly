@@ -180,7 +180,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         prefixes = ["a"] * 12
     expected = Counter(hours[i % 24] for i in range(n))
 
-    fallback = mode == "distributed_fallback"
+    distributed_indexed = mode in ("distributed_fallback", "distributed")
 
     def write(ids, shift):
         docs = {
@@ -194,13 +194,13 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             api,
             name,
             docs,
-            indexed=fallback or mode in ("indexed", "distributed", "empty_ranges"),
+            indexed=distributed_indexed or mode in ("indexed", "empty_ranges"),
         )
 
     for start in range(0, n, 5000):
         write(range(start, min(n, start + 5000)), 0)
 
-    bounded = fallback or mode in ("distributed", "bounded_scan")
+    bounded = distributed_indexed or mode == "bounded_scan"
     if mode == "bounded_scan":
         # Fixed outliers must not influence the filtered total, even if
         # another shard has already exported partials when the scan begins.
@@ -248,6 +248,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
             payload["exclusion_query"] = {"term": {"path": "/other", "value": hours[1]}}
         response = session.post(api.url + table + "/query", json=payload, timeout=180)
+        if response.status_code >= 500:
+            # Keep the server diagnostic when concurrent reads fail. A
+            # count alone loses the distinction between admission, owner
+            # and query execution errors. This fixture uses synthetic data.
+            return (f"http_{response.status_code}", response.text[:512])
         if response.status_code != 200:
             return (f"http_{response.status_code}",)
         payload = response.json()
@@ -288,15 +293,16 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         elif restrict and mode == "bounded_scan":
             if route != "scan_missing_temporal_index":
                 errors.append(f"unexpected_{route}")
-        # Only the small replay fixture fits the bounded exact fallback.
-        # Keep the large indexed workload strict throughout. Both paths
-        # must prove complete shard coverage and every bin above.
+        # The per-owner fold supports the full 120k-row fixture too.
+        # During replay accept only a typed lag or busy decline. Require
+        # full coverage and every bin on both paths, plus agreement of
+        # their independent revision vectors on the quiet dataset.
         elif (
             restrict
             and route != "materialized_temporal"
             and not (
                 writing
-                and fallback
+                and distributed_indexed
                 and route
                 in ("scan_stale_temporal_index", "scan_temporal_index_not_ready")
             )
@@ -310,7 +316,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             or str(outcome[0]).startswith("scan_")
         )
 
-    if (fallback or mode in ("indexed", "empty_ranges")) and shards > 1:
+    if (distributed_indexed or mode in ("indexed", "empty_ranges")) and shards > 1:
         accelerated, scanned = {}, {}
         indexed = read(api.s, restrict=True, proof=accelerated)
         assert indexed == ("materialized_temporal",), indexed
@@ -376,7 +382,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     results = sum((job.result() for job in jobs), Counter())
     final = read(api.s)
     assert successful(final), final
-    if fallback:
+    if distributed_indexed:
         assert results[("materialized_temporal",)] > 0, results
         assert final == ("materialized_temporal",), final
     assert sum(results.values()) > 4 and all(map(successful, results)), results
