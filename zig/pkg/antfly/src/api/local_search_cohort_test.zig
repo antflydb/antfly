@@ -1603,3 +1603,16 @@ test "retained read client search cohort rejects remounted group despite unchang
     try std.testing.expectError(error.NotLeader, original.validateRetained(replaced));
     try std.testing.expectError(error.NotLeader, original.requireMount(null));
 }
+
+test "retained read client search cohort rejects a rewound quorum and allows newer retained completions" {
+    const Barrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
+    const proof: Barrier.FrozenProof = .{ .incarnation = 5, .term = 9, .applied_index = 20, .local_mount = 7 };
+    try proof.validate(5, 9, true, 20);
+    try std.testing.expectError(error.ReadUnavailable, proof.validate(5, 9, true, 19));
+    try std.testing.expectError(error.ReadUnavailable, proof.validate(5, 9, true, 21));
+    try std.testing.expectError(error.NotLeader, proof.validate(5, 10, true, 20));
+    const prefix: Barrier.CompletedPrefix = .{ .incarnation = 5, .term = 9, .minimum_index = 20, .replica_epoch = 7 };
+    try std.testing.expectError(error.ReadUnavailable, prefix.qualify(5, 7, 9, true, 19, 22));
+    try std.testing.expect(try prefix.qualify(5, 7, 9, true, 21, 20) == null);
+    try proof.validateRetained((try prefix.qualify(5, 7, 9, true, 21, 22)).?);
+}

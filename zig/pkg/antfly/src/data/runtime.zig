@@ -14080,7 +14080,7 @@ pub const DataServer = struct {
         const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
         try self.seedCompletedDataReadIndexLocked(group_id);
         const applied = apply_sm.read_barriers.appliedIndex(group_id);
-        if (applied < status.hard.commit_index) return error.ReadUnavailable;
+        if (applied != status.hard.commit_index) return error.ReadUnavailable;
         return .{ .incarnation = apply_sm.read_barriers.incarnation, .term = status.hard.current_term, .applied_index = applied };
     }
 

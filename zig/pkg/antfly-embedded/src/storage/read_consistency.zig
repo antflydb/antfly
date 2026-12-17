@@ -95,7 +95,10 @@ pub const ReadSafetyBarrier = struct {
             if (self.incarnation == 0 or self.replica_epoch == 0 or self.term == 0 or self.minimum_index == 0) return error.InvalidControlReceiptPosition;
             if (!is_leader or incarnation != self.incarnation or replica_epoch != self.replica_epoch or term != self.term) return error.NotLeader;
             const quorum = quorum_index orelse return null;
-            if (completed_index < @max(self.minimum_index, quorum)) return null;
+            // Retained reads can observe later commits but a correlated
+            // quorum behind the captured prefix cannot prove ancestry.
+            if (quorum < self.minimum_index) return error.ReadUnavailable;
+            if (completed_index < quorum) return null;
             return .{ .incarnation = incarnation, .term = term, .applied_index = completed_index, .local_mount = self.replica_epoch };
         }
     };
@@ -189,7 +192,10 @@ pub const ReadSafetyBarrier = struct {
             if (self.native != null) return error.SqlRelationOwnerChanged;
             if (self.quepaxa != null) return error.ReadUnavailable;
             if (!is_leader or incarnation != self.incarnation or term != self.term) return error.NotLeader;
-            if (quorum_index > self.applied_index) return error.ReadUnavailable;
+            // A frozen proof is sampled while application is fenced. A
+            // smaller quorum cannot certify a restored or reused completion
+            // cursor ahead of committed history. A larger one needs replay.
+            if (quorum_index != self.applied_index) return error.ReadUnavailable;
         }
     };
 
