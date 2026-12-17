@@ -9324,7 +9324,7 @@ pub const Node = struct {
         const tables = try a.alloc(api.DocumentTable, existing.len + 1);
         @memcpy(tables[0..existing.len], existing);
         const cells = try a.alloc(api.DocumentTableCell, grid.count);
-        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .text = result.text[span.start..span.end] };
+        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .column_span = if (span.cell.column_span > 1) @intCast(span.cell.column_span) else null, .text = result.text[span.start..span.end] };
         tables[existing.len] = .{ .id = @intCast(existing.len), .rows = @intCast(grid.rows), .columns = @intCast(grid.columns), .cells = cells, .origin = "native" };
         item.tables = tables;
         return item;
@@ -63426,7 +63426,7 @@ test "reader OCR typed structure preserves the generated API wire representation
 
 test "dense ruled form reports native shape and cell text through the read API" {
     var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
-    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
+    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0, .column_span = 6 }, .start = 0, .end = 5 };
     const transcript = "27.50\nFORM01234567".*;
     const result = Node.GenerativeImageReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
     const json = try Node.gridDocument(std.testing.allocator, result, 0);
@@ -63439,6 +63439,7 @@ test "dense ruled form reports native shape and cell text through the read API" 
     try std.testing.expectEqualStrings("native", table.get("origin").?.string);
     const cell = table.get("cells").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 7), cell.get("row").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), cell.get("column_span").?.integer);
     try std.testing.expectEqualStrings("27.50", cell.get("text").?.string);
 }
 

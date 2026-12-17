@@ -16335,7 +16335,7 @@ pub const DB = struct {
     ) !types.DocumentArtifactReprocessAcceptance {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactAcceptance", .{ self, alloc, doc_key, artifact_name });
         var sequence: u64 = 0;
-        const handled = try self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, false, false, &sequence);
+        const handled = try self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, false, .all, &sequence);
         return .{ .handled = handled, .accepted_sequence = if (sequence != 0) sequence else null };
     }
 
@@ -16347,7 +16347,7 @@ pub const DB = struct {
         wait_for_completion: bool,
         only_incomplete: bool,
     ) !bool {
-        return self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, wait_for_completion, only_incomplete, null);
+        return self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, wait_for_completion, if (only_incomplete) .incomplete else .all, null);
     }
 
     fn reprocessDocumentArtifactWithSequence(
@@ -16356,9 +16356,10 @@ pub const DB = struct {
         doc_key: []const u8,
         requested_name: []const u8,
         wait_for_completion: bool,
-        only_incomplete: bool,
+        selection: execution_resources.ExtractionSelection,
         sequence_out: ?*u64,
     ) !bool {
+        const only_incomplete = selection == .incomplete or selection == .needs_review;
         const source_alias = try self.resolutionSourceAlloc(alloc, requested_name);
         defer if (source_alias) |source| alloc.free(source);
         const artifact_name = source_alias orelse requested_name;
@@ -16374,10 +16375,19 @@ pub const DB = struct {
         // A missing producer definition means this artifact cannot currently be
         // regenerated. A missing source document is a distinct, actionable
         // repair outcome and must reach the repair API as `missing_source_docs`.
-        const value = try self.get(alloc, doc_key) orelse return error.NotFound;
-        defer alloc.free(value);
-
-        const writes = [_]types.BatchWrite{.{ .key = doc_key, .value = value }};
+        // A reprocess rewrites the row. Fence all selections, including
+        // managed repairs, against updates that reuse a TTL timestamp.
+        var observed = (try self.getDocument(alloc, doc_key, .{
+            .include_primary_digest = true,
+            .include_json_null_fields = true,
+        })) orelse return error.NotFound;
+        defer observed.deinit(alloc);
+        const predicates: []const types.TransactionVersionPredicate = &.{.{ .key = doc_key, .expected_version = observed.version orelse return error.EnrichmentSourceChanged, .expected_content_digest = observed.expected_content_digest orelse return error.EnrichmentSourceChanged }};
+        const writes = [_]types.BatchWrite{.{
+            .key = doc_key,
+            .value = observed.json,
+            .json_null_fields = observed.json_null_fields,
+        }};
         const force_artifacts = [_][]const u8{artifact_name};
         var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
         defer producer.deinit(alloc);
@@ -16390,11 +16400,12 @@ pub const DB = struct {
         const deferred = !wait_for_completion and self.enrichment_runtime != null and producer.type == .document_extraction;
         try self.batchInternal(.{
             .writes = &writes,
+            .predicates = predicates,
             .sync_level = if (deferred) .write else .full_index,
         }, null, .{
             .wait_for_sync_level = wait_for_completion,
             .force_generated_artifact_names = &force_artifacts,
-            .force_only_incomplete_assets = only_incomplete,
+            .extraction_selection = selection,
             .reprocess_sequence_out = sequence_out,
         });
         return true;
@@ -18289,15 +18300,26 @@ pub const DB = struct {
         var cfg = (try self.getEnrichment(alloc, kind, issue.artifact_name)) orelse return false;
         defer cfg.deinit(alloc);
         const document = if (issue.parent_doc_key.len != 0) issue.parent_doc_key else issue.doc_key;
-        const value = try self.get(alloc, document) orelse return error.NotFound;
-        defer alloc.free(value);
+        var observed = (try self.getDocument(alloc, document, .{
+            .include_primary_digest = true,
+            .include_json_null_fields = true,
+        })) orelse return error.NotFound;
+        defer observed.deinit(alloc);
+        const predicates: []const types.TransactionVersionPredicate = &.{.{ .key = document, .expected_version = observed.version orelse return error.EnrichmentSourceChanged, .expected_content_digest = observed.expected_content_digest orelse return error.EnrichmentSourceChanged }};
+        const writes = [_]types.BatchWrite{.{
+            .key = document,
+            .value = observed.json,
+            .json_null_fields = observed.json_null_fields,
+        }};
         var visibility = execution_resources.BatchVisibilityCompletion{};
         defer visibility.deinit(self.alloc);
         try self.batchInternal(.{
-            .writes = &.{.{ .key = document, .value = value }},
+            .writes = &writes,
+            .predicates = predicates,
             .sync_level = .write,
         }, null, .{
             .force_generated_artifact_names = &.{issue.artifact_name},
+            .extraction_selection = if (kind == .asset and issue.reason == .enrichment_failed) .repair else .all,
             .visibility_completion = &visibility,
         });
         const sequence = visibility.sequence orelse return error.InvalidArgument;
@@ -18327,7 +18349,7 @@ pub const DB = struct {
     ) !bool {
         return switch (issue.artifact_kind) {
             .embedding => try self.reprocessEmbeddingArtifactIssue(alloc, issue, true),
-            .asset => try self.reprocessDocumentArtifactWithCompletionWait(alloc, if (issue.parent_doc_key.len > 0) issue.parent_doc_key else issue.doc_key, issue.artifact_name, true, false),
+            .asset => try self.reprocessDocumentArtifactWithSequence(alloc, if (issue.parent_doc_key.len > 0) issue.parent_doc_key else issue.doc_key, issue.artifact_name, true, if (issue.reason == .enrichment_failed) .repair else .all, null),
             .chunk => try self.reprocessChunkArtifactIssue(alloc, issue),
             .graph, .full_text, .algebraic => false,
         };
@@ -25472,6 +25494,8 @@ pub const DB = struct {
         req: types.DocumentArtifactTableReprocessRequest,
     ) !types.DocumentArtifactTableReprocessResult {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, requested_name, req });
+        // Reject invalid previews before dispatching any catalog activation.
+        if (req.selection != .all and @import("../../privacy/document.zig").isArtifactName(requested_name)) return error.InvalidArgument;
         if (@import("../../privacy/document.zig").isArtifactName(requested_name) and try self.maintenanceRequiresOrderedApply()) {
             var catalog = try self.artifactInventoryCommand(alloc);
             defer catalog.catalogs.deinit(alloc);
@@ -25500,7 +25524,9 @@ pub const DB = struct {
             (try self.getEnrichment(alloc, .embedding, artifact_name)) orelse return error.NotFound;
         defer cfg.deinit(alloc);
 
-        if (req.selection == .incomplete) {
+        if (req.reasons.len != 0 and req.selection != .needs_review and req.selection != .preview_review) return error.InvalidArgument;
+        if (req.selection != .all) {
+            if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return error.InvalidArgument;
             if (cfg.kind != .asset) return error.InvalidArgument;
             var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
             defer producer.deinit(alloc);
@@ -25516,6 +25542,7 @@ pub const DB = struct {
                 .resume_from_key = true,
                 .to_key = req.to_key,
                 .selection = req.selection,
+                .reasons = req.reasons,
                 .limit = if (cursor.limit != 0) cursor.limit else req.limit,
             };
         }
@@ -25525,7 +25552,7 @@ pub const DB = struct {
         if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return self.reprocessPrivacyRange(alloc, artifact_name, effective_req);
         const scan_limit = if (limit == std.math.maxInt(u32)) limit else limit + 1;
         var scanned = try self.scan(alloc, effective_req.from_key, effective_req.to_key, .{
-            .include_documents = true,
+            .include_documents = false,
             .limit = scan_limit,
             .resume_from_key = effective_req.resume_from_key,
         });
@@ -25542,9 +25569,44 @@ pub const DB = struct {
         };
         errdefer result.deinit(alloc);
 
-        const process_len = @min(scanned.documents.len, @as(usize, @intCast(limit)));
-        for (scanned.documents[0..process_len]) |doc| {
+        const process_len = @min(scanned.hashes.len, @as(usize, @intCast(limit)));
+        const review = effective_req.selection == .needs_review or effective_req.selection == .preview_review;
+        const review_mask = types.ReviewReason.mask(effective_req.reasons);
+        if (effective_req.selection == .preview_review) result.review_preview = .{};
+        for (scanned.hashes[0..process_len]) |doc| {
             result.scanned += 1;
+            if (review) {
+                const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
+                defer alloc.free(key);
+                const manifest = (try self.core.getStoreValue(alloc, key)) orelse {
+                    if (result.review_preview) |*preview| preview.unknown_documents += 1;
+                    result.skipped += 1;
+                    continue;
+                };
+                defer alloc.free(manifest);
+                const published = @import("enrichment/document_extraction_completion.zig").snapshot(alloc, manifest) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        result.failed += 1;
+                        try appendArtifactReprocessFailure(alloc, &failures, doc.id, err);
+                        continue;
+                    },
+                };
+                const selected = published.quality.selected(review_mask);
+                if (selected == 0 or !published.complete() or published.pdf_sha256 == null or published.review_pages == 0 or (published.retained_ocr orelse 0) < published.review_pages) {
+                    if (result.review_preview) |*preview| if (!published.quality_known) {
+                        preview.unknown_documents += 1;
+                    };
+                    result.skipped += 1;
+                    continue;
+                }
+                if (result.review_preview) |*preview| {
+                    preview.documents += 1;
+                    preview.pages += selected;
+                    preview.reused_ocr_pages += @intCast(published.retained_ocr.? - selected);
+                    continue;
+                }
+            }
             if (effective_req.selection == .incomplete) {
                 // Select against published coverage, not repair counters or
                 // merge convergence: a converged PDF can contain failed pages.
@@ -25566,7 +25628,7 @@ pub const DB = struct {
                     }
                 }
             }
-            const handled = self.reprocessDocumentArtifactWithCompletionWait(alloc, doc.id, artifact_name, false, effective_req.selection == .incomplete) catch |err| switch (err) {
+            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else .all, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     result.failed += 1;
@@ -25581,8 +25643,8 @@ pub const DB = struct {
             }
         }
 
-        if (scanned.documents.len > process_len and process_len > 0) {
-            result.next_key = try alloc.dupe(u8, scanned.documents[process_len - 1].id);
+        if (scanned.hashes.len > process_len and process_len > 0) {
+            result.next_key = try alloc.dupe(u8, scanned.hashes[process_len - 1].id);
         }
         result.failures = try failures.toOwnedSlice(alloc);
         return result;
@@ -69223,6 +69285,7 @@ fn documentArtifactManifestFromJsonAlloc(
         .unsupported_reason = unsupported_reason,
         .unit_count = try jsonObjectUsize(object, "unit_count"),
         .chunk_count = try jsonObjectUsize(object, "chunk_count"),
+        .quality_counts = if (object.get("quality_counts")) |v| try std.json.parseFromValueLeaky(types.QualitySummary, alloc, v, .{ .ignore_unknown_fields = true }) else null,
         .ocr_attempted_count = (try jsonObjectOptionalUsize(object, "ocr_attempted_count")) orelse 0,
         .ocr_selected_count = (try jsonObjectOptionalUsize(object, "ocr_selected_count")) orelse 0,
         .ocr_retained_embedded_count = (try jsonObjectOptionalUsize(object, "ocr_retained_embedded_count")) orelse 0,
@@ -108828,6 +108891,11 @@ test "db document extraction manifest inspection and reprocess API" {
     producer.execution = .{ .max_output_tokens_per_item = 8192 };
     try std.testing.expectEqual(semantic_hash, types.enrichmentConfigHash(producer));
     _ = try db.upsertEnrichment(producer);
+    var preview = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .preview_review });
+    defer preview.deinit(alloc);
+    try std.testing.expectEqual(0, preview.reprocessed);
+    try std.testing.expectEqual(0, preview.review_preview.?.pages);
+    try std.testing.expect(preview.scanned > 0);
     var incomplete = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .incomplete });
     defer incomplete.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), incomplete.skipped);
@@ -108843,6 +108911,31 @@ test "db document extraction manifest inspection and reprocess API" {
     var concurrent = (try db.getDocumentArtifactManifest(alloc, "doc:a", "document_units_v1")).?;
     defer concurrent.deinit(alloc);
     try std.testing.expectEqual(kept.generation, concurrent.generation);
+
+    // A legacy intent without its receipt cannot prove success. A managed
+    // repair needs a fresh publication even when the manifest is complete.
+    try db.core.store.delete(receipt_key);
+    var legacy = (try db.getDocumentArtifactManifest(alloc, "doc:a", "document_units_v1")).?;
+    defer legacy.deinit(alloc);
+    try std.testing.expect(legacy.reprocess.?.status == .unverified);
+    const repair_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "document_units_v1");
+    defer alloc.free(repair_key);
+    try recordArtifactRepairIssueContextDetailed(db.async_context, .asset, "dv_document_chunks", "doc:a", "", "", "document_units_v1", "", "document_units_v1", repair_key, null, 1, .enrichment_failed, 1, "ReadOutputTruncated");
+    var issues = try db.listArtifactRepairIssuesPage(alloc, .{ .index_name = "dv_document_chunks" });
+    defer issues.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), issues.issues.len);
+    const fence = try db.artifactRepairCompletionKeyForIssueAlloc(alloc, issues.issues[0]);
+    defer alloc.free(fence);
+    try std.testing.expect(try db.enqueueArtifactIssueRepair(alloc, issues.issues[0], fence, 99));
+    const receipt = try db.core.store.get(alloc, receipt_key);
+    defer alloc.free(receipt);
+    try std.testing.expect(intent.incompleteOnly(receipt));
+    try db.runUntilIdle();
+    var republished = (try db.getDocumentArtifactManifest(alloc, "doc:a", "document_units_v1")).?;
+    defer republished.deinit(alloc);
+    try std.testing.expect(republished.reprocess.?.status == .published);
+    try std.testing.expect(republished.reprocess.?.accepted_sequence.? > concurrent.reprocess.?.accepted_sequence.?);
+    try std.testing.expectEqual(legacy.generation + 1, republished.generation);
 
     // Publication convergence alone does not make a truncated page complete.
     const partial_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:b", "asset", "document_units_v1");
@@ -111717,7 +111810,7 @@ test "db document extraction skips stable unit local rewrites while replaying fu
     defer extracted[0].deinit(alloc);
     var precomputed = try prepareGeneratedEnrichments(&db, alloc, .{
         .writes = &.{.{ .key = "doc:a", .value = second_value }},
-    }, &extracted, .all, &.{}, false, null, null);
+    }, &extracted, .all, &.{}, .all, null, null);
     defer precomputed.deinit(alloc);
 
     const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:a", "document_units_v1", "document:000001");
