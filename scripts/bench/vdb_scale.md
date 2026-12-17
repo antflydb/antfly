@@ -4442,3 +4442,34 @@ series and warm control answer different questions.
 completion, and the remaining time until the driver observes completion.
 The three durations sum to `quick_checkpoint.build_us` before rounding.
 `start_call_ns` can overlap the worker. Publication is timed separately.
+
+### Reproduce immediate split routing without building the server
+
+Run this from a clean PR checkout with Zig available. It builds the HBC
+driver once, reuses the executable and opens a fresh index per arm.
+
+```bash
+set -e
+run_split() {
+  OPTIMIZE=ReleaseFast ANTFLY_BENCH_HBC_RECALL=1 \
+    ANTFLY_EXPERIMENT_IMMEDIATE_SPLIT_REUSE="$1" ANTFLY_HBC_SPLIT_REUSE="$2" \
+    scripts/bench/run_hbc_quick.sh HEAD 4096 ingest bypass mapped >"$3" 2>&1
+}
+out=$(mktemp -d)
+echo "$out"
+run_split 0 1 "$out/control"
+run_split 1 1 "$out/reuse"
+run_split 1 0 "$out/rollback"
+python3 scripts/bench/check_hbc_split.py 4096 "$out/control" "$out/reuse" --rollback "$out/rollback"
+```
+
+The opt-in arm defers the transient oversized payload for eligible
+append-only splits. Routing may change. After restart and outside timed
+phases, compare 256 synthetic queries to exhaustive cosine at k=10.
+The checker reports a paired bootstrap interval over queries and fails
+on a point loss over 0.5 percentage points, a provisional screening
+budget. It also checks the rollback's ordered probe hash, per-query
+hit counts and loader count. Use identical order for storage-only changes.
+The random vectors stress routing and cannot establish real-world recall.
+For physical reads use the Linux cold fixture above with the same flags.
+Mapped runs alone cannot establish cold I/O savings.
