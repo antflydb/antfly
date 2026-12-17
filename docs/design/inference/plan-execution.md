@@ -1220,18 +1220,28 @@ the model:
 - Gated DeltaNet layers through `gatedDeltaStep` with the tiled head map
   and sigmoid gate (two-slot state, as for Qwen 3.5), and every fourth
   layer gated attention through `cacheAppendAttention`.
-- Top 8 of 256 SwiGLU experts plus a sigmoid-gated shared expert. Each
-  routed expert is its own lazy weight (`blk.L.ffn_*_exps.weight#e`, a view
-  of the packed tensor), so a GPU backend loads only the experts a token
-  selects; no backend's `mulMatId` takes the packed 3D Q4_K/Q6_K tensors.
+- Top 8 of 256 SwiGLU experts plus a sigmoid-gated shared expert.
 
-Routing and the PLE stream gates read back to the host for now. The
-Gated DeltaNet step's tiled heads and sigmoid gate come from a generated
-kernel, `lib/tile` `gated_delta_step`: one description renders Metal and
-CUDA, a workgroup per value head with a thread per value column, the conv
-history in registers and the state read from one slot and written to the
-other. It serves every head map and gate (Qwen 3.5's grouped/SiLU keeps
-its qualified kernels unless `ANTFLY_METAL_GATED_DELTA_TILE=1` or
+Each packed expert tensor is registered as a packed-expert view over the
+mapped checkpoint, so Metal binds the 151 MB per-layer tensors without a
+copy and reads only the routed rows. The routed projections are the row
+GEMV description's routed form (`lib/tile/src/row_gemv.zig`): route `r`
+projects through expert `ids[r]`'s rows of the packed `[experts * out, in]`
+matrix with the plain schedule's arithmetic, reading its own input row or,
+for gate and up, a shared one. Metal generates it for Q4_K and Q6_K, the
+two formats the Q4_K_M checkpoint mixes. Routes stay on the device:
+`moeSelectRoutesTensor` (a plain one-thread-per-row selector on Metal, any
+expert count) writes the ids and softmax weights to tensors that
+`moeRoutedExperts` reads, and `moeScatterAdd` reads device weights too.
+Only the PLE stream gates still read back, once a token. Each step encodes
+into backend frames, submitted at that readback and at the step's end.
+
+The Gated DeltaNet step's tiled heads and sigmoid gate come from a
+generated kernel, `lib/tile` `gated_delta_step`: one description renders
+Metal and CUDA, a workgroup per value head with a thread per value column,
+the conv history in registers and the state read from one slot and written
+to the other. It serves every head map and gate (Qwen 3.5's grouped/SiLU
+keeps its qualified kernels unless `ANTFLY_METAL_GATED_DELTA_TILE=1` or
 `ANTFLY_CUDA_GATED_DELTA_TILE=1`), and matches native for tiled and
 grouped heads with a sigmoid gate. `antfly-inference-dev qwen4-ops
 <model dir> <prompt> --backend native|metal` decodes greedily and prints
@@ -1241,12 +1251,21 @@ On a GB10, native against the CUDA session's uncaptured prefill
 (`ANTFLY_QWEN4_DUMP=1`): per-stage statistics agree to about 1e-3 at
 positions 0 and 4, and within 1-2% in L2 through all 40 layers (CUDA
 quantizes activations to int8). "What is the capital of France?" decodes
-to "The capital of France is **Paris**." on native and Metal (the same
-ids) against CUDA's "The capital of France is Paris.". On a 36 GB M4 Max,
-Metal decodes at 1.5 tokens per second (1.1 with the step on the host):
-the 40 router readbacks a token and first-touch expert loads remain.
-Device routing needs a Q4_K/Q6_K routed `mulMatId` over the expert slot
-arena.
+to "The capital of France is **Paris**." on native and Metal, the start of
+llama.cpp's answer, against CUDA's "The capital of France is Paris.".
+
+Metal, release, a 36 GB M4 Max (the 34 GB checkpoint is not resident):
+
+| Step | Decode tok/s | Prefill, 30 tokens |
+|---|---|---|
+| Per-expert lazy weights, host routing | 1.5 | |
+| Packed routed row GEMV, host routing | 2.6 | 19.7 s |
+| + backend frames per step | 13.3 | 2.7 s |
+| llama.cpp (tg64, pp512) | 68 | 921 tok/s |
+
+The rest is per-op encoding: a step is about 2,800 eagerly encoded ops.
+A planned Qwen4 step would replay them, which needs the PLE rows gathered
+on the device (the table is 14 GB, past 32-bit offsets).
 
 ## Not done
 
@@ -1259,9 +1278,10 @@ arena.
     E2B is faster there than through the pipeline's decoder and E4B is level
     (see Decode speed), so the family stays, and with it the short-prefix
     attention case for eight heads of width 256 or 512 that only its frames
-    reach. Qwen 3.5 (and LightOnOCR-3, whose text decoder it is) now has a
-    planned step behind `ANTFLY_GPT_PLAIN_KV_QWEN35=1`; see Recurrent layers
-    below;
+    reach. Qwen 3.5 (and LightOnOCR-3, whose text decoder it is) decodes
+    through its planned step by default on Metal (155 against 144 tok/s,
+    the same tokens; `ANTFLY_GPT_PLAIN_KV_QWEN35=0` opts out); see
+    Recurrent layers;
   - Qwen4 and Inkling 2, which are resident sessions with their own decoders
     outside `ComputeBackend` (`architectures/qwen4_session.zig`,
     `architectures/inkling2_session.zig`). Inkling 2 Mini decodes at 39.9
@@ -1276,9 +1296,9 @@ arena.
     in place of its route slots for the call, CUDA in place of its scratch),
     and `plainKvServes` admits a qualified A4B model behind
     `ANTFLY_GPT_PLAIN_KV_MOE=1` until its planned step is measured against
-    the prepared runtime. Qwen4 has no Metal path (its graph and kernels
-    are CUDA's; the shared routed-expert slot arena now covers its 40
-    layers and 256 experts). Inkling 2 runs on Metal through its own
+    the prepared runtime. Qwen4 runs on Metal only through the ops step
+    of `qwen4-ops` (see Qwen4 on ComputeBackend ops); its server and chat
+    sessions remain CUDA's. Inkling 2 runs on Metal through its own
     resident decoder, outside `ComputeBackend`;
   - server requests the scheduler batches across sequences, and any batch
     above one;
