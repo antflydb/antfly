@@ -397,7 +397,16 @@ Release, back to back with the off switches, tokens per second
 
 The long-prompt rows decode 256 tokens, and their decode time also holds
 the end of the prefill's GPU work (about 0.7 s at 14.4k: 64 tokens there
-average 50 tokens per second). Gemma 4 E2B's planned step is level (138.5
+average 50 tokens per second). The marginal rate between 128 and 640
+decoded tokens leaves that out: on an M4 Max (release, Qwen3-0.6B Q4_K_M,
+llama.cpp `-fa 1` on the same machine) it is 119 tokens per second at
+14.4k against llama.cpp's 122 at 16k, and 72.7 at 28.8k against 84 at 28k.
+In a standalone benchmark the attention runs at about 300 GB/s at both
+lengths (198 us a layer at 14.4k, 393 at 28.8k); two query heads per
+workgroup and 256- to 1024-key chunks did not move it. Its combine joined
+up to 225 chunks with a load waiting before each FMA, 12% of a 28.8k-key
+layer; Metal now issues eight chunks' loads ahead of their FMAs in the
+same order (397 to 374 us). Gemma 4 E2B's planned step is level (138.5
 and 138.8 against 139.3 and 138.2); E4B does not reach it. On Qwen3 the Metal text over 512 tokens is the
 old kernel's and llama.cpp's.
 
