@@ -2731,6 +2731,23 @@ New receipts time that request separately. Older receipts include the
 unconfirmed interval in residual driver time. The last guest I/O sample
 can precede the failure by minutes. Do not report it as whole-trial I/O.
 
+The report bounds each checkpoint worker's overlap with an unconfirmed
+write using the guest monotonic samples immediately before and after it.
+This assumes a stable clock offset within those two observation brackets.
+Incompatible clocks, duplicate attempts and missing completions leave
+overlap unknown. A worker's eventual exit status is separate from its
+state at the failure observation.
+
+The shipping arm at 1ccb16bd9a acknowledged 95,360 of 250,000 additional
+inserts on the 1M snapshot. The next 128-row write timed out. A full
+checkpoint triggered by 1,754,323,960 obsolete scan bytes after three
+deltas overlapped 179.97–180.01 s of that request. The worker was still
+active when sampled and later exited unsuccessfully. This establishes
+overlap only. During that request, 26 of 360 scheduled searches were
+skipped. The entire prefix skipped 1,327 of 8,026 with zero search errors.
+This run used synchronous diagnostic probes. It cannot qualify the
+asynchronous driver or establish comparable time through consolidation.
+
 The capped shipping trial at e5f8158aa4 acknowledged 9,344 inserts, then
 timed out in a batch request. It skipped 97/890 scheduled arrivals and
 recorded no search errors. Of those skips, 24/263 occurred inside vector
@@ -3675,3 +3692,41 @@ arm wrote 0.67% more per insert. Its larger WAL denominator lowered the
 write ratio. The separate classic delta reservation and test-only pressure
 cap stayed off. The in-memory exact vectors exclude storage contention
 from fetching exact payloads on the server.
+
+### Foreground lifecycle retest with grouped-read planner support
+
+The same four Linux ReleaseFast comparisons on binary SHA-256
+`b9cc355d7a63e4e8e2f51e469434b65da14e7062fb749386f5392051042194bc`
+**failed the steady-state gate**. The separate direct node and grouped
+patch experiments were off in this comparison. All ordered results
+matched and both arms recovered 549/800 exhaustive neighbors. The search
+rows use the last window except for pooled worker overlap.
+
+| Measurement | PR defaults | Incremental rows |
+|---|---:|---:|
+| Ingestion search p95, ms | 3.26–3.39 | 1.40–1.65 |
+| Published before consolidation p95, ms | 1.78–1.96 | 1.21–1.31 |
+| Background worker overlap p95, ms | 1.58–1.61 | 1.07–1.09 |
+| After consolidation p95, ms | 1.47–1.67 | 1.00–1.08 |
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Active consolidation, s | 5.52–5.62 | 1.83–2.07 |
+| Drain including eligibility waits, s | 5.52–5.62 | 6.36–6.57 |
+| Apply and drain rows/s | 2,206–2,246 | 2,487–2,615 |
+| Guest reads | 3,289–3,290 | 269–270 |
+| Guest writes | 106–116 | 101–116 |
+| Device write bytes per insert | 1,460.00 | 1,469.78 |
+| Device write bytes per WAL byte | 2.666 | 2.300 |
+
+One of 36 steady windows exceeded the limit. In window eight with
+intermittent traffic and defaults first, p95 rose from 1.708 to 2.521 ms
+(+47.6%). The candidate probe at position 42 spent 2.522 ms on CPU,
+including 1.613 ms of elapsed scoring time, with no major faults or
+recorded task switches. Its quarter of the wave took 26.25 ms versus
+13.43–14.72 ms in the other quarters. In the continuous run at the
+same position, elapsed time was 1.047 ms with 0.490 ms scoring. The
+cause of the excess CPU time is unresolved.
+
+Newer receipts report the query position and mean times for its other
+repetitions within each wave. `changed_work` counts repetitions whose
+rerank candidate count or native row scan count differs from the p95
+probe. These diagnostics do not change the percentile or the gate.
