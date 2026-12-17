@@ -839,13 +839,19 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a QuePaxa data voter
 
-On macOS, run this scenario with both production server roles built with
-`-Dstrip=true`. The fixture mounts the initialized consensus WAL of
-data voter 100 on a private 256 MiB APFS disk image and ejects it on exit.
-The application store and process logs stay outside the image. Use a
-fresh root for each run. Pass `--quepaxa-wal-disk-full-scope voter` to put
-both the WAL and application files on the image, or
-`--quepaxa-wal-disk-full-scope projection` to put just the table store on it.
+Run this scenario with both production server roles built with
+`-Dstrip=true`. The fixture mounts a private 256 MiB filesystem for the
+consensus WAL of data voter 100 and unmounts it on exit. It uses an APFS
+disk image on macOS and a tmpfs mount on Linux. For Linux, run inside a
+disposable container with mount permission in its own mount namespace.
+Use a fresh runtime root for each run. On Linux, use container-local storage
+for this root. On macOS, choose a root outside any directory shared with a
+container, since a VM can keep files on the APFS image busy. The tmpfs
+experiment exercises Linux filesystem capacity errors.
+The application store and process logs stay outside the pressure filesystem.
+Pass `--quepaxa-wal-disk-full-scope voter` to put both the WAL and application
+files on the pressure filesystem, or `--quepaxa-wal-disk-full-scope projection`
+to put just the table store on it.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -971,12 +977,13 @@ restarts. The retry preserved the later update and deletion.
 
 #### A full disk on a QuePaxa metadata voter
 
-On macOS, use the production metadata binary built with `-Dstrip=true`. The
-fixture tests metadata voter 2 with its replica directory on a bounded APFS
-image, first with an original catalog WAL and then with a compacted WAL.
+Use the production metadata binary built with `-Dstrip=true`. The
+fixture tests metadata voter 2 with its replica directory on the same
+bounded filesystem used by the data fixture, first with an original catalog
+WAL and then with a compacted WAL.
 Two additional cases isolate just the catalog application store or just
-the consensus WAL on the image. The fixture keeps process logs outside
-the image.
+the consensus WAL on the mounted filesystem. The fixture keeps process logs
+outside it.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \

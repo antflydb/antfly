@@ -4376,38 +4376,58 @@ def isolated_full_disk_volume(home):
     """Mount a bounded scratch filesystem for one voter."""
     root = home.parent
     home.mkdir()
-    volume = root / "wal-pressure.sparseimage"
-    subprocess.run(
-        [
-            "hdiutil",
-            "create",
-            "-size",
-            f"{SCRATCH_VOLUME_BYTES // (1024 * 1024)}m",
-            "-fs",
-            "APFS",
-            "-volname",
-            "AntflyWALPressure",
-            "-type",
-            "SPARSE",
+    if sys.platform == "linux":
+        volume = None
+        attach = [
+            "mount",
+            "-t",
+            "tmpfs",
             "-o",
-            str(volume),
-        ],
-        check=True,
-    )
-    try:
+            f"size={SCRATCH_VOLUME_BYTES},mode=0700,nodev,nosuid,noexec",
+            "tmpfs",
+            str(home),
+        ]
+        detach = ["umount", str(home)]
+    else:
+        volume = root / "wal-pressure.sparseimage"
         subprocess.run(
-            ["hdiutil", "attach", str(volume), "-nobrowse", "-mountpoint", str(home)],
+            [
+                "hdiutil",
+                "create",
+                "-size",
+                f"{SCRATCH_VOLUME_BYTES // (1024 * 1024)}m",
+                "-fs",
+                "APFS",
+                "-volname",
+                "AntflyWALPressure",
+                "-type",
+                "SPARSE",
+                "-o",
+                str(volume),
+            ],
             check=True,
         )
+        attach = [
+            "hdiutil",
+            "attach",
+            str(volume),
+            "-nobrowse",
+            "-mountpoint",
+            str(home),
+        ]
+        detach = ["hdiutil", "detach", str(home)]
+    try:
+        subprocess.run(attach, check=True)
         if not home.is_mount() or home.stat().st_dev == root.stat().st_dev:
             raise RuntimeError(
-                "The disk image does not isolate the voter data directory"
+                "The scratch filesystem does not isolate the voter data directory"
             )
         yield
     finally:
         if home.is_mount():
-            subprocess.run(["hdiutil", "detach", str(home)], check=True)
-        volume.unlink(missing_ok=True)
+            subprocess.run(detach, check=True)
+        if volume is not None:
+            volume.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -4447,6 +4467,15 @@ def exhaust_scratch_volume(home, *, reserve=0):
                     break
     assert filler.stat().st_size > 0
     return filler
+
+
+def restore_scratch_volume_space(filler):
+    # A filesystem observer may hold the file open after unlink. Truncate it
+    # first so live WAL recovery can see the freed space immediately.
+    with filler.open("r+b") as out:
+        out.truncate()
+        os.fsync(out.fileno())
+    filler.unlink()
 
 
 class ConsensusLinkCut:
@@ -5511,7 +5540,7 @@ def assert_initial_placement(
         processes[writer].wait(timeout=15)
         full_process = processes[full]
         space_restored_at = time.monotonic()
-        filler.unlink()
+        restore_scratch_volume_space(filler)
 
         # The only surviving quorum includes the formerly full voter. Both
         # public gateways must recover the exact row before any cold restart.
@@ -10343,9 +10372,17 @@ def exercise_catalog_disk_full(
                 ), (voter, status, body[:300])
                 time.sleep(0.1)
 
+        def success_receipt(status, body):
+            assert status == 200, (status, body[:300])
+            receipt = json.loads(body)
+            assert isinstance(receipt, dict) and "success" in receipt, receipt
+            return receipt
+
         def check_table(voter, command, description):
             target = command["mutation"]
-            row = tables(voter)[target["storage_name"]]
+            visible = tables(voter)
+            row = visible.get(target["storage_name"])
+            assert row is not None, (voter, target["storage_name"], sorted(visible))
             assert row["table_id"] == target["table_id"]
             assert row["description"] == description, "catalog description differs"
 
@@ -10362,9 +10399,7 @@ def exercise_catalog_disk_full(
             await_ready(cluster, (full,))
         seed = prepare(writer, "before_pressure", "acknowledged before disk pressure")
         status, body, _ = submit(writer, seed)
-        assert status == 200, (status, body)
-        seed_receipt = json.loads(body)
-        assert seed_receipt is not None
+        seed_receipt = success_receipt(status, body)
         if compacted:
             for voter in (full, writer, stopped):
                 assert observe(voter, seed) == seed_receipt
@@ -10393,8 +10428,7 @@ def exercise_catalog_disk_full(
                 outcome,
                 body[:300],
             )
-            receipt = json.loads(body)
-            assert receipt is not None
+            receipt = success_receipt(status, body)
             check_table(writer, pending, description)
             status, body = request(cluster, full, "POST", snapshot_path, {})
             assert status == 503, (status, body[:300])
@@ -10446,9 +10480,7 @@ def exercise_catalog_disk_full(
         if not projection_only:
             recovered = observe(writer, pending)
             status, body, _ = submit(writer, pending)
-            assert status == 200, (status, body)
-            receipt = json.loads(body)
-            assert receipt is not None
+            receipt = success_receipt(status, body)
             assert recovered is None or recovered == receipt
         assert observe(stopped, pending) == receipt
         for voter in (writer, stopped):
@@ -10457,7 +10489,7 @@ def exercise_catalog_disk_full(
         cluster.stop(writer)
         full_process = cluster.processes[full]
         space_restored_at = time.monotonic()
-        filler.unlink()
+        restore_scratch_volume_space(filler)
 
         # The restored majority must include the same voter process. The
         # other healthy voter is offline throughout live recovery.
@@ -10485,9 +10517,8 @@ def exercise_catalog_disk_full(
         assert wal_reopened == (not projection_only)
         live = prepare(full, "after_live_recovery", "committed by the live majority")
         status, body, _ = submit(full, live)
-        assert status == 200, (status, body)
-        live_receipt = json.loads(body)
-        assert live_receipt is not None and full_process.poll() is None
+        live_receipt = success_receipt(status, body)
+        assert full_process.poll() is None
         live_recovery_ms = round((time.monotonic() - space_restored_at) * 1000, 3)
         check_table(stopped, live, "committed by the live majority")
 
@@ -10509,7 +10540,7 @@ def exercise_catalog_disk_full(
             check_table(voter, live, "committed by the live majority")
         fresh = prepare(full, "after_pressure", "committed by the restored majority")
         status, body, _ = submit(full, fresh)
-        assert status == 200 and json.loads(body) is not None, (status, body)
+        success_receipt(status, body)
         check_table(stopped, fresh, "committed by the restored majority")
         print(
             json.dumps(
@@ -11653,12 +11684,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--quepaxa-catalog-disk-full",
         action="store_true",
-        help="Exhaust isolated macOS filesystems for a QuePaxa metadata voter and its application store.",
+        help="Exhaust isolated filesystems for a QuePaxa metadata voter and its application store.",
     )
     parser.add_argument(
         "--quepaxa-wal-disk-full",
         action="store_true",
-        help="Exhaust an isolated macOS disk image mounted for one QuePaxa data voter.",
+        help="Exhaust an isolated filesystem mounted for one QuePaxa data voter.",
     )
     parser.add_argument(
         "--quepaxa-wal-disk-full-scope",
@@ -11843,7 +11874,7 @@ if __name__ == "__main__":
             "--metadata-catalog-lost-reply is a dedicated three-voter metadata workload"
         )
     if args.quepaxa_catalog_disk_full and (
-        sys.platform != "darwin"
+        sys.platform not in ("darwin", "linux")
         or args.root is None
         or args.metadata_backend != "quepaxa"
         or args.data_binary is not None
@@ -11854,13 +11885,13 @@ if __name__ == "__main__":
         or args.sql_sequence
     ):
         parser.error(
-            "--quepaxa-catalog-disk-full requires macOS, an empty --root, and a "
+            "--quepaxa-catalog-disk-full requires macOS or Linux, an empty --root, and a "
             "dedicated QuePaxa metadata workload."
         )
     if args.quepaxa_wal_disk_full_scope and not args.quepaxa_wal_disk_full:
         parser.error("--quepaxa-wal-disk-full-scope requires --quepaxa-wal-disk-full")
     if args.quepaxa_wal_disk_full and (
-        sys.platform != "darwin"
+        sys.platform not in ("darwin", "linux")
         or args.root is None
         or args.data_binary is None
         or args.metadata_backend != "quepaxa"
@@ -11874,7 +11905,7 @@ if __name__ == "__main__":
         or args.sql_sequence
     ):
         parser.error(
-            "--quepaxa-wal-disk-full requires macOS, an empty --root, and a dedicated "
+            "--quepaxa-wal-disk-full requires macOS or Linux, an empty --root, and a dedicated "
             "three-voter workload with QuePaxa metadata and data."
         )
     if args.five_voter_data and (
