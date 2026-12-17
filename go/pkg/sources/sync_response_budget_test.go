@@ -163,3 +163,59 @@ func TestSyncIDPagesRejectCrossPageResponseAndCancel(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 2, calls)
 }
+
+type limitedSyncClient struct {
+	SyncClient
+	writes    int
+	oversized int
+}
+
+func (c *limitedSyncClient) Query(ctx context.Context, table string, body []byte) ([]byte, error) {
+	var request struct{ Limit int }
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, err
+	}
+	if request.Limit > 1 {
+		c.oversized++
+		return nil, fmt.Errorf("query: %w", &candidateBudgetError{&PublishHTTPError{Status: 422}})
+	}
+	return c.SyncClient.Query(ctx, table, body)
+}
+func (c *limitedSyncClient) Merge(ctx context.Context, table string, body []byte) ([]byte, error) {
+	c.writes++
+	return c.SyncClient.Merge(ctx, table, body)
+}
+
+func TestSourceMergeAdaptsIdentityReadsWithoutReplayingWrite(t *testing.T) {
+	runner, connector, _ := runnerFixture(t)
+	client := &limitedSyncClient{SyncClient: runner.Publisher}
+	var items []Item
+	var keys []string
+	docs := map[string]Document{}
+	for i := 0; i < 3; i++ {
+		item := connector.inventory.Objects[0]
+		item.ID = fmt.Sprintf("s3://job/%s/docs/item%d.txt", testSourceID, i)
+		item.Path = fmt.Sprintf("item%d.txt", i)
+		items = append(items, item)
+		doc, err := Normalize(testSourceID, item, []byte("retry budget\n"), Permissions{Public: true}, time.Now())
+		require.NoError(t, err)
+		key, err := RecordKey(testSourceID, item.ID)
+		require.NoError(t, err)
+		docs[key] = doc
+		keys = append(keys, key)
+	}
+	writer, err := NewSyncWriterWithIdentity(client, "sources", testSourceID, "", items, true)
+	require.NoError(t, err)
+	writer.TrackPublicationProofs()
+	_, err = writer.Upsert(t.Context(), docs)
+	require.NoError(t, err)
+	require.Equal(t, 2, client.oversized)
+	require.NoError(t, writer.verifyRetainedIDs(t.Context(), keys))
+	resumed, err := NewSyncWriterWithIdentity(client, "sources", testSourceID, "", items, true)
+	require.NoError(t, err)
+	restored, err := resumed.RestorePublicationProofs(t.Context(), writer.PublicationProofs())
+	require.NoError(t, err)
+	require.True(t, restored)
+	require.Equal(t, 4, client.oversized)
+	require.Equal(t, 1, client.writes)
+}
