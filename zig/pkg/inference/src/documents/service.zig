@@ -66,6 +66,22 @@ pub fn wantsDocuments(root: V) bool {
     return cf.field(root, "documents") != null;
 }
 
+// Only the synthetic direct-reader definition inherits the durable worker
+// allowance. Keep the stored definition stable for checkpoint replay.
+fn readDeadline(start: u64, caller: ?u64, budget_ms: u64, durable_direct_image: bool) u64 {
+    const ms = if (durable_direct_image) 1_800_000 else budget_ms;
+    const end = start +| ms * std.time.ns_per_ms;
+    return @min(caller orelse end, end);
+}
+
+test "durable direct image deadline preserves shorter caller and definition limits" {
+    const second = std.time.ns_per_s;
+    try std.testing.expectEqual(1800 * second, readDeadline(0, null, 60_000, true));
+    try std.testing.expectEqual(90 * second, readDeadline(0, 90 * second, 60_000, true));
+    try std.testing.expectEqual(60 * second, readDeadline(0, null, 60_000, false));
+    try std.testing.expectEqual(7 * second, readDeadline(second, 90 * second, 6_000, false));
+}
+
 pub fn Service(comptime Node: type) type {
     return struct {
         const Self = @This();
@@ -375,8 +391,9 @@ pub fn Service(comptime Node: type) type {
             if (request.cache_dtype) |dtype| control.reader_cache_dtype =
                 try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype);
             if (audio_request and control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
-            const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
-            control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
+            const durable_direct_image = supplied.document_session != null and shared == null and
+                known_definition == null and definition_bytes == null and request.images != null;
+            control.deadline_ns = readDeadline(@import("antfly_platform").time.monotonicNs(), control.deadline_ns, def.budget.deadline_ms, durable_direct_image);
             var local_graph = Graph{};
             const graph = snapshot orelse &local_graph;
             if (snapshot == null) {

@@ -3113,6 +3113,7 @@ fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
         error.DocumentExtractionChunkRangeMissing,
         error.DocumentExtractionWorkingSetTooLarge,
         error.InvalidDocumentExtractionManifest,
+        error.OcrResumeRequiresFullReprocess,
         error.InvalidDocumentExtractionState,
         error.InvalidGraphAssetState,
         error.ResourceLimitExceeded,
@@ -22665,6 +22666,9 @@ fn processDocumentExtractionAsset(
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
     const force_reprocess = reprocess.pending;
+    // Incomplete-only repair must never replace a partial publication with a
+    // failure manifest, or implicitly turn a recipe change into a full rerun.
+    const protect_ocr = reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0;
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
     const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
@@ -22775,6 +22779,7 @@ fn processDocumentExtractionAsset(
         if (!isEnrichmentControlError(err) and isRetryableEnrichmentError(err))
             noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, err, null);
         if (pending_repair or try scope.shouldYield(runtime, err)) return err;
+        if (protect_ocr) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -22812,6 +22817,7 @@ fn processDocumentExtractionAsset(
             if (pending_repair) return error.RemoteDocumentFetchFailed;
             const message = try std.fmt.allocPrint(runtime.alloc, "{s}: HTTP {d}", .{ http_error.message, http_error.status });
             defer runtime.alloc.free(message);
+            if (protect_ocr) return error.RemoteDocumentFetchFailed;
             try writeDocumentExtractionFailureManifest(
                 runtime,
                 request.doc_key,
@@ -22850,6 +22856,7 @@ fn processDocumentExtractionAsset(
     // matches what is actually at the source.
     document_extraction_mod.verifyChecksumDigest(config, &prepared_source.content_sha256) catch |raw_err| {
         if (pending_repair) return raw_err;
+        if (protect_ocr) return raw_err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -22903,6 +22910,11 @@ fn processDocumentExtractionAsset(
     defer if (collection_budgeted) |*allocator| allocator.deinit();
     const collection_alloc = if (collection_budgeted) |*allocator| allocator.allocator() else runtime.alloc;
 
+    // The legacy fingerprint may bind only a URL and version. Verify actual
+    // bytes before reusing a generation, even when metadata was unchanged.
+    const pdf_sha256 = std.fmt.bytesToHex(prepared_source.content_sha256, .lower);
+    const same_pdf = published.matchesPdf(&pdf_sha256);
+    if (protect_ocr and !same_pdf) return error.OcrResumeRequiresFullReprocess;
     const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded.content_type, downloaded.data);
     const repair_record = if (repair_bound) try storeGetOptionalWithAllocator(runtime, collection_alloc, repair_key, false) else null;
     defer if (repair_record) |bytes| collection_alloc.free(bytes);
@@ -22911,7 +22923,8 @@ fn processDocumentExtractionAsset(
     const repair_parsed = if (repair_json) |raw| try std.json.parseFromSlice(std.json.Value, collection_alloc, raw, .{ .parse_numbers = false }) else null;
     defer if (repair_parsed) |parsed| parsed.deinit();
     const repair = if (repair_parsed) |parsed| try @import("../artifact_seeds.zig").extractionRepair(parsed.value) else null;
-    const repair_matches = if (repair) |guard| std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) else false;
+    const repair_matches = if (repair) |guard| same_pdf and std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) else false;
+    if (pending_repair and !same_pdf) return error.ArtifactSeedNotAccepted;
     if (pending_repair and !repair_matches and request.sequence <= reprocess.sequence)
         return error.ArtifactSeedNotAccepted;
     const repair_retained = pending_repair and repair_matches;
@@ -22920,7 +22933,7 @@ fn processDocumentExtractionAsset(
         if (!try extraction_completion.repairStateMatches(collection_alloc, existing_state, source_fingerprint, pages)) return error.InvalidDocumentExtractionState;
     }
     const repair_publication: ?RepairPublication = if (repair_retained) .{ .generation = from_generation, .source_fingerprint = source_fingerprint } else null;
-    const retained_route: ?[]const u8 = if (repair_retained) "pdf" else if (request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
+    const retained_route: ?[]const u8 = if (repair_retained) "pdf" else if (same_pdf and request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
     // future document transform) can exceed the ordinary lease TTL. Keep the
     // current tenure alive through materialization and publication;
@@ -22962,6 +22975,7 @@ fn processDocumentExtractionAsset(
         ) catch |raw_err| {
             const err = providerInvocationFailure(runtime, raw_err);
             if (try scope.shouldYield(runtime, err)) return err;
+            if (protect_ocr) return err;
             try writeDocumentExtractionFailureManifest(
                 runtime,
                 request.doc_key,
@@ -23064,16 +23078,19 @@ fn processDocumentExtractionAsset(
     defer unit_seeds.deinit(collection_alloc);
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
-    const resume_pdf = reprocess.only_incomplete and source_is_pdf and !repair_retained and existing_state != null and existing_manifest != null and
+    const resume_pdf = reprocess.only_incomplete and source_is_pdf and same_pdf and !repair_retained and existing_state != null and existing_manifest != null and
         documentExtractionStateFingerprintMatches(runtime.alloc, existing_state.?, source_fingerprint) and
         documentExtractionStateHasChunkUnitFingerprints(runtime.alloc, existing_state.?) and
         try @import("document_extraction_completion.zig").canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint);
     if (resume_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
+    if (protect_ocr and (!resume_pdf or previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
+        return error.OcrResumeRequiresFullReprocess;
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
+        .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .resume_units = if (previous_state.recovered_from_store_scan) &.{} else previous_state.unit_descriptors,
         .unit_seeds = &unit_seeds,
         .retain_published_units = repair_retained,
-        .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) std.fmt.bytesToHex(prepared_source.content_sha256, .lower) else null,
+        .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) pdf_sha256 else null,
         .runtime = runtime,
         .alloc = collection_alloc,
         .config = config,
@@ -23098,7 +23115,6 @@ fn processDocumentExtractionAsset(
     const page_seeds = @import("../artifact_seeds.zig");
     const repair_pages: []page_seeds.ExtractionUnit = if (repair_matches) try page_seeds.decodeStoredRepairUnitsAlloc(collection_alloc, repair_parsed.?.value) else &.{};
     defer page_seeds.freeExtractionUnits(collection_alloc, repair_pages);
-    const pdf_sha256 = std.fmt.bytesToHex(prepared_source.content_sha256, .lower);
     var repaired_pages = @import("seeded_extraction_units.zig").RepairPagesSink{ .alloc = collection_alloc, .inner = collect_ctx.sink() };
     defer repaired_pages.pages.deinit(collection_alloc);
     for (repair_pages) |*page| {
@@ -23170,6 +23186,7 @@ fn processDocumentExtractionAsset(
             }) catch unreachable
         else
             "document extraction failed";
+        if (protect_ocr) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -23352,6 +23369,7 @@ fn processDocumentExtractionAsset(
         .route_type = collect_ctx.info.route_type,
         .unsupported_reason = collect_ctx.info.unsupported_reason,
         .units = @constCast(empty_units[0..]),
+        .pdf_sha256 = if (retained_route != null) published.pdf_sha256 else if (source_is_pdf) pdf_sha256 else null,
         .ocr_attempted_count = collect_ctx.ocr_attempted_count,
         .ocr_selected_count = collect_ctx.ocr_selected_count,
         .ocr_retained_embedded_count = collect_ctx.ocr_retained_embedded_count,
@@ -23409,6 +23427,7 @@ fn processDocumentExtractionAsset(
         else
             raw_err;
         if (repair_retained or try scope.shouldYield(runtime, err)) return err;
+        if (protect_ocr) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -25601,7 +25620,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
     if (pdf_coordinator) |coordinator| if (config.max_ocr_recovery_regions) |limit| {
         for (units) |*unit| {
             if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
-                !std.mem.eql(u8, extraction_completion.unitFailureCode(unit.extraction_warning orelse ""), "ReadOutputTruncated")) continue;
+                !extraction_completion.permitsRegionRecovery(unit.extraction_warning orelse "")) continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
             var calls: u8 = 0;
             const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (unit.page_bbox == null or (unit.page_rotation orelse 0) != 0) .unsupported_geometry else if (!document_extraction_mod.hasMeaningfulOcrContent(unit.text)) .missing_reference else outcome: {
@@ -29479,6 +29498,8 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
     };
     const hint = if (kind == .ocr and std.mem.eql(u8, error_name, "ReadOutputTruncated"))
         "; OCR reached max_tokens before completing the page; increase artifact execution.max_output_tokens_per_item within reader, model and deployment limits, or inspect the output for repetition if already at the limit"
+    else if (kind == .ocr and std.mem.eql(u8, error_name, "DocumentUnresolved"))
+        "; inspect for an empty transcript or invalid table markup and review the page orientation and crops"
     else if (kind == .ocr and std.mem.eql(u8, error_name, "RenderedPageOutputTooLarge"))
         "; rendered page exceeds the encoded attachment allowance; inspect execution.max_encoded_bytes_per_attachment, reader limits, and ocr.render resolution"
     else if (std.mem.eql(u8, error_name, "EncodedAttachmentTooLarge"))
@@ -30409,6 +30430,8 @@ test "OCR resume retains successful blank and embedded pages but rejects inconsi
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {
+    expected_resumed: u64 = 0,
+    resumed: u64 = 0,
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
     retain_published_units: bool = false,
     fresh_pdf_sha256: ?[64]u8 = null,
@@ -30493,31 +30516,57 @@ const RuntimeDocumentExtractionCollectContext = struct {
     fn onUnit(ptr: *anyopaque, unit: *document_extraction_mod.Unit) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const generated_kind = if (self.retain_published_units) null else runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
-        if (generated_kind == .ocr and self.resume_units.len != 0 and try self.resumePage(unit)) return;
+        // A new native layout classifier can omit OCR for a previously
+        // transcribed page. Check the published page before accepting that change.
+        if (self.resume_units.len != 0 and (generated_kind == .ocr or (self.expected_resumed != 0 and unit.extraction_status == null)) and
+            try self.resumePage(unit)) return;
         return self.acceptUnit(unit, generated_kind);
     }
 
     // Load one page at a time. Never trust ordinal alone or carry forward
     // missing, damaged, incomplete, or ambiguous output.
     fn resumePage(self: *@This(), unit: *document_extraction_mod.Unit) !bool {
-        const number = unit.page_number orelse return false;
-        if (number == 0 or number > self.resume_units.len) return false;
+        const number = unit.page_number orelse return self.unverifiedPage();
+        if (number == 0 or number > self.resume_units.len) return self.unverifiedPage();
         const descriptor = self.resume_units[number - 1];
         const a = self.alloc;
-        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return false;
+        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return self.unverifiedPage();
         defer ref.deinit(a);
         if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, self.doc_key) or !std.mem.eql(u8, ref.name, self.artifact_name) or
-            !std.mem.eql(u8, ref.unit_id orelse return false, unit.unit_id)) return false;
-        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return false;
+            !std.mem.eql(u8, ref.unit_id orelse return self.unverifiedPage(), unit.unit_id)) return self.unverifiedPage();
+        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return self.unverifiedPage();
         defer a.free(bytes);
         var saved = @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = self.doc_key, .producer = self.artifact_name, .unit = unit.unit_id, .fingerprint = descriptor.fingerprint }) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => return false,
+            else => return self.unverifiedPage(),
         };
         defer saved.deinit();
-        if (saved.unit.page_number != number or !try resumableOcrPage(a, saved.unit)) return false;
+        if (saved.unit.page_number != number) return self.unverifiedPage();
+        if (self.fresh_pdf_sha256) |*digest| {
+            if (saved.unit.source_sha256) |previous| {
+                if (!std.mem.eql(u8, previous, digest)) return self.unverifiedPage();
+            }
+        }
+        if (!saved.unit.ocr_attempted or std.mem.eql(u8, saved.unit.extraction_status orelse "", "failed_ocr")) return false;
+        if (!try resumableOcrPage(a, saved.unit)) return self.unverifiedPage();
+        self.resumed += 1;
         try self.acceptUnit(&saved.unit, null);
         return true;
+    }
+
+    test "OCR resume refuses implicit full retries and missing retained pages" {
+        var ctx: @This() = undefined;
+        ctx.expected_resumed = 0;
+        try std.testing.expect(!try ctx.unverifiedPage());
+        ctx.expected_resumed = 2;
+        ctx.resumed = 1;
+        try std.testing.expectError(error.OcrResumeRequiresFullReprocess, ctx.unverifiedPage());
+        try std.testing.expectError(error.OcrResumeRequiresFullReprocess, onEnd(&ctx));
+    }
+
+    fn unverifiedPage(self: *const @This()) !bool {
+        if (self.expected_resumed != 0) return error.OcrResumeRequiresFullReprocess;
+        return false;
     }
 
     fn acceptUnit(self: *@This(), unit: *document_extraction_mod.Unit, generated_kind: ?RuntimeGeneratedUnitTextKind) !void {
@@ -30608,6 +30657,8 @@ const RuntimeDocumentExtractionCollectContext = struct {
 
     fn onEnd(ptr: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (self.expected_resumed != 0 and self.resumed != self.expected_resumed)
+            return error.OcrResumeRequiresFullReprocess;
         try self.flushPendingGeneratedText();
         // The coordinator borrows the prepared document's immutable metadata.
         self.releasePdfCoordinator();
@@ -43346,6 +43397,7 @@ fn documentExtractionManifestPayloadAlloc(
         unit_keys.len;
     try appendJsonFieldUsize(alloc, &out, &first, "unit_count", unit_count);
     try appendJsonFieldUsize(alloc, &out, &first, "chunk_count", chunk_keys.len);
+    if (extraction.pdf_sha256) |*digest| try appendJsonFieldString(alloc, &out, &first, "pdf_sha256", digest);
     try appendJsonFieldUsize(alloc, &out, &first, "ocr_attempted_count", extraction.ocr_attempted_count);
     try appendJsonFieldUsize(alloc, &out, &first, "ocr_selected_count", extraction.ocr_selected_count);
     try appendJsonFieldUsize(alloc, &out, &first, "ocr_retained_embedded_count", extraction.ocr_retained_embedded_count);
@@ -53622,6 +53674,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
         .content_type = @constCast("text/plain"),
         .route_type = @constCast("text"),
         .units = @constCast(units[0..]),
+        .pdf_sha256 = @splat('a'),
         .ocr_attempted_count = 1,
         .ocr_failed_count = 2,
         .ocr_retryable_failed_count = 1,
@@ -53738,6 +53791,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"op\":\"delete\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"fingerprint_match\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"fingerprint_match\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"pdf_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_failure_details\":[{\"page_number\":5") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_retryable_failed_count\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"retryable_unit_error\":\"ReadTransientFailure\"") != null);

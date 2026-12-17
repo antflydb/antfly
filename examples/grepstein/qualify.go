@@ -36,6 +36,63 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// A converged predecessor remains readable while a refresh is pending.
+// A publication receipt proves the refresh ran. Its coverage is checked separately.
+type extractionRefresh struct {
+	Status    string `json:"status"`
+	Requested uint64 `json:"requested_generation"`
+}
+
+func (r *extractionRefresh) check(id string, generation uint64) error {
+	if r == nil {
+		return nil
+	}
+	if r.Status != "published" || r.Requested == 0 || generation < r.Requested {
+		return fmt.Errorf("%s: cannot verify extraction refresh (status=%q, requested generation=%d, current generation=%d)", id, r.Status, r.Requested, generation)
+	}
+	return nil
+}
+
+type ocrFailure struct {
+	Page    int    `json:"page_number"`
+	Code    string `json:"error_code"`
+	Message string `json:"error_message"`
+}
+
+// Older manifests only recorded the warning. Match the exact code and never
+// copy arbitrary provider text into diagnostics.
+func (f ocrFailure) guidance() string {
+	code := f.Code
+	if code == "" {
+		for _, prefix := range []string{"ocr_text failed: ", "pdf_ocr failed: "} {
+			if text, ok := strings.CutPrefix(f.Message, prefix); ok {
+				code, _, _ = strings.Cut(text, ";")
+				break
+			}
+		}
+	}
+	var advice string
+	switch code {
+	case "DocumentUnresolved":
+		advice = "Inspect the source page and reader result before retrying. A larger token budget alone may leave this page unresolved"
+	case "ReadOutputTruncated":
+		advice = "Check execution.max_output_tokens_per_item against the reader limit. At the ceiling, inspect the page for repetition or try reviewed crops"
+	case "RenderWorkerMemoryLimitExceeded", "RenderBatchAdmissionExceeded":
+		advice = "Check render memory and batch size. Test a smaller pixel bound on a sample"
+	case "RenderedPageOutputTooLarge":
+		advice = "Check the encoded attachment limit and test model_input rendering"
+	case "PdfRenderTimeout":
+		advice = "Check the PDF render deadline and isolate the slow page"
+	default:
+		return ""
+	}
+	where := ""
+	if f.Page > 0 {
+		where = fmt.Sprintf(" on page %d", f.Page)
+	}
+	return fmt.Sprintf(" (%s%s). %s", code, where, advice)
+}
+
 type extractionQualification struct {
 	PublicationSHA256  string  `json:"publication_sha256"`
 	Profile            string  `json:"profile"`
@@ -244,16 +301,27 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
 	var artifact struct {
-		Source     string `json:"source_url"`
-		Generation uint64 `json:"generation"`
-		Units      *int   `json:"unit_count"`
-		Route      string `json:"route_type"`
-		Merge      string `json:"merge_status"`
-		LastError  string `json:"last_error_code"`
-		Manifest   string `json:"manifest_json"`
+		Refresh    *extractionRefresh `json:"reprocess"`
+		Source     string             `json:"source_url"`
+		Generation uint64             `json:"generation"`
+		Units      *int               `json:"unit_count"`
+		Route      string             `json:"route_type"`
+		Merge      string             `json:"merge_status"`
+		LastError  string             `json:"last_error_code"`
+		Manifest   string             `json:"manifest_json"`
 	}
 	if err = json.Unmarshal(raw, &artifact); err != nil {
 		return q, err
+	}
+	if err := artifact.Refresh.check(record.ID, artifact.Generation); err != nil {
+		return q, err
+	}
+	if artifact.Merge == "failed" {
+		hint := (ocrFailure{Code: artifact.LastError}).guidance()
+		if hint == "" && artifact.LastError != "" {
+			hint = fmt.Sprintf(" (error=%q)", artifact.LastError)
+		}
+		return q, fmt.Errorf("%s: extraction generation %d failed%s", record.ID, artifact.Generation, hint)
 	}
 	if artifact.Source != source || artifact.Generation == 0 || artifact.Units == nil || *artifact.Units < 1 || (profile.Evidence == pdfPageEvidence && *artifact.Units != int(last-first+1)) {
 		return q, fmt.Errorf("%s: artifact source/generation/unit inventory is incomplete or changed", record.ID)
@@ -261,10 +329,11 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	// The summary API defaults absent OCR counters to zero. Only the raw
 	// manifest can distinguish known zero coverage from missing evidence.
 	var coverage struct {
-		Attempted           *int `json:"ocr_attempted_count"`
-		Failed              *int `json:"ocr_failed_count"`
-		Incomplete          *int `json:"incomplete_unit_count"`
-		RetryableIncomplete *int `json:"retryable_incomplete_unit_count"`
+		Failures            []ocrFailure `json:"ocr_failure_details"`
+		Attempted           *int         `json:"ocr_attempted_count"`
+		Failed              *int         `json:"ocr_failed_count"`
+		Incomplete          *int         `json:"incomplete_unit_count"`
+		RetryableIncomplete *int         `json:"retryable_incomplete_unit_count"`
 	}
 	if err = json.Unmarshal([]byte(artifact.Manifest), &coverage); err != nil {
 		return q, fmt.Errorf("%s: missing or invalid extraction manifest: %w", record.ID, err)
@@ -278,14 +347,20 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 		return q, fmt.Errorf("%s: extraction completion coverage is unknown or invalid", record.ID)
 	}
 	q.IncompleteUnits += *coverage.Incomplete
+	if *coverage.Failed != 0 {
+		var hint string
+		for _, failure := range coverage.Failures {
+			if hint = failure.guidance(); hint != "" {
+				break
+			}
+		}
+		return q, fmt.Errorf("%s: generation %d has %d OCR failures%s", record.ID, artifact.Generation, *coverage.Failed, hint)
+	}
 	if *coverage.Incomplete != 0 {
 		return q, fmt.Errorf("%s: %d extraction units remain incomplete", record.ID, *coverage.Incomplete)
 	}
 	if artifact.Route != profile.Route || artifact.Merge != "converged" || artifact.LastError != "" {
 		return q, fmt.Errorf("%s: extraction is failed, incomplete or unsupported (route=%q, merge=%q, error=%q)", record.ID, artifact.Route, artifact.Merge, artifact.LastError)
-	}
-	if *coverage.Failed != 0 {
-		return q, fmt.Errorf("%s: %d OCR pages failed; index readiness does not establish extraction coverage", record.ID, *coverage.Failed)
 	}
 	if profile.Evidence != pdfPageEvidence {
 		if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
@@ -302,12 +377,16 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 			return q, err
 		}
 		var after struct {
-			Generation uint64 `json:"generation"`
-			Source     string `json:"source_url"`
-			Merge      string `json:"merge_status"`
-			LastError  string `json:"last_error_code"`
+			Refresh    *extractionRefresh `json:"reprocess"`
+			Generation uint64             `json:"generation"`
+			Source     string             `json:"source_url"`
+			Merge      string             `json:"merge_status"`
+			LastError  string             `json:"last_error_code"`
 		}
 		if err := json.Unmarshal(latest, &after); err != nil {
+			return q, err
+		}
+		if err := after.Refresh.check(record.ID, after.Generation); err != nil {
 			return q, err
 		}
 		if after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
