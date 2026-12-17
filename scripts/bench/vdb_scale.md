@@ -4281,3 +4281,44 @@ errors, ordering, restart and recall independently. A missing or failed
 lifecycle cannot establish a win. An interrupted ingestion produces only
 a matched prefix diagnostic. The comparison does not prove that the
 declared commit produced the binary. Retain build provenance separately.
+
+### Fast HBC regression loop
+
+Run from the repository root. Use the same checkout of the benchmark
+driver for every revision. This builds the isolated HBC module, caches
+the executable under `zig/zig-out/quick` and creates a fresh temporary
+index for each invocation. The wrapper exposes the native checkpoint
+worker only in a temporary archive of the specified commit. Commit
+storage changes before testing them. The cache key includes the resolved
+revision, driver, Zig version, platform and optimization mode.
+
+```sh
+scripts/bench/run_hbc_quick.sh origin/main 4096 search
+scripts/bench/run_hbc_quick.sh origin/main 4096 ingest
+scripts/bench/run_hbc_quick.sh origin/main 4096 mixed
+scripts/bench/run_hbc_quick.sh origin/v0.3.x 4096 mixed
+scripts/bench/run_hbc_quick.sh HEAD 4096 mixed
+scripts/bench/run_hbc_quick.sh HEAD 16384 mixed
+```
+
+The fixture starts with 4,096 deterministic 128-dimensional cosine
+vectors and a four-bit index. Search alone measures the initial state.
+Ingest applies 128-row captures without a concurrent reader. Mixed also
+runs one closed-loop reader pinned at the starting sequence. Each write
+run measures search after the last capture, during a forced delta build
+in mixed mode, after publication and after reopening at the final
+sequence. Only requests that finish before worker completion count in
+the build sample. A missing sample provides no overlap evidence.
+Check the ordered top ten for eight fixed queries, the durable sequence,
+and the recovered row count. Compare ordered hashes across runs.
+The WAL and segment counts report logical bytes. Physical I/O requires separate measurement.
+Timing includes the HBC write and persistence path. Reopening includes
+a 64-query verification pass.
+
+Use Debug for fast correctness checks. For performance comparisons use
+`OPTIMIZE=ReleaseFast`, run the arms sequentially in both orders and
+record interference from other host activity. This fixture isolates
+HBC with an in-memory external vector source. It cannot reproduce
+HTTP shutdown, text replay, cold exact-vector I/O, or the matched VM
+disk limit. Use the seeded trial for those checks and the exhaustive
+oracle for recall.
