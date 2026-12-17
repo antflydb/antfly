@@ -114,6 +114,18 @@ class ScaleTests(unittest.TestCase):
             }
             for arm in ("shipping", "rotation", "timed_rotation")
         ]
+        for ref, arm in ((trials[0], "refill"), (trials[-1], "timed_refill")):
+            target = deepcopy(ref)
+            target.update(arm=arm, flags=arm_args(arm))
+            self.assertEqual(
+                target["flags"],
+                ref["flags"] + ["-e", "ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1"],
+            )
+            report = scan_comparison([ref, target], "8:0")
+            self.assertFalse(report["arms"][arm]["after"]["observed_reuse"])
+            target["flags"] = ref["flags"]
+            with self.assertRaisesRegex(ValueError, "wrong scan policy"):
+                scan_comparison([ref, target], "8:0")
         for ref, arm in ((trials[0], "protected"), (trials[-1], "timed_protected")):
             target = deepcopy(ref)
             target.update(arm=arm, flags=arm_args(arm))

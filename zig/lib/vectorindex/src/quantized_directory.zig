@@ -1266,6 +1266,7 @@ pub const VerifiedReader = struct {
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
+    refill_evicted: bool = false,
     hot: HotLeaves = .{},
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
     pending: []std.atomic.Mutex = &.{},
@@ -1501,7 +1502,7 @@ pub const VerifiedReader = struct {
                 const first = pos;
                 pos += 1;
                 if (!selected.isSet(first)) continue;
-                if (!self.canGroupColdEntry(first)) {
+                if (!self.wantsOrderedRead(first)) {
                     selected.unset(first);
                     progress = true;
                     continue;
@@ -1517,7 +1518,7 @@ pub const VerifiedReader = struct {
                     // steal its tail one slot at a time. Leave these bits set
                     // for retry if its selection ends earlier or it cancels.
                     var skipped = loc.len;
-                    while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
+                    while (pos < self.pending.len and selected.isSet(pos) and self.wantsOrderedRead(pos)) {
                         const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
                         if (next.offset != loc.offset + skipped or next.len > span_limit - skipped) break;
                         skipped += next.len;
@@ -1526,14 +1527,18 @@ pub const VerifiedReader = struct {
                     continue;
                 }
                 defer for (self.pending[first..pos]) |*claim| claim.unlock();
-                if (!self.needsVerificationAt(first)) continue;
+                if (!self.wantsOrderedRead(first)) {
+                    selected.unset(first);
+                    progress = true;
+                    continue;
+                }
                 var length = loc.len;
-                while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
+                while (pos < self.pending.len and selected.isSet(pos) and self.wantsOrderedRead(pos)) {
                     const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
                     if (next.offset != loc.offset + length or next.len > span_limit - length or !self.pending[pos].tryLock()) break;
                     // A previous owner may have finished between the
                     // eligibility check and the successful claim.
-                    if (!self.needsVerificationAt(pos)) {
+                    if (!self.wantsOrderedRead(pos)) {
                         self.pending[pos].unlock();
                         break;
                     }
@@ -1692,6 +1697,37 @@ pub const VerifiedReader = struct {
 
     pub fn canGroupColdEntry(self: *const VerifiedReader, index: usize) bool {
         return self.mapped_checksum_reads and self.needsVerificationAt(index) and self.reader.projectionRange(index).len == 0;
+    }
+
+    // Verification survives file-cache eviction. Refill only a selected,
+    // mapped scoring plane, under the same claims as first verification.
+    // A residency miss never changes integrity or visibility state.
+    pub fn wantsOrderedRead(self: *const VerifiedReader, index: usize) bool {
+        if (self.canGroupColdEntry(index)) return true;
+        if (comptime @import("builtin").os.tag != .linux) return false;
+        if (!self.refill_evicted or !self.mapped_checksum_reads or index >= self.verification.len or
+            self.verification[index].load(.acquire) != valid or self.hotSearchReady(index) or
+            self.reader.projectionRange(index).len != 0) return false;
+        const loc = self.locationAt(index) orelse return false;
+        const limit = 1024 * 1024;
+        if (loc.len == 0 or loc.len > limit) return false;
+        const size = std.heap.pageSize();
+        const start = @intFromPtr(self.reader.data.ptr) + @as(usize, @intCast(loc.offset));
+        const aligned = std.mem.alignBackward(usize, start, size);
+        const length = (start - aligned) + loc.len;
+        var pages: [limit / std.heap.page_size_min + 1]u8 = undefined;
+        const count = std.math.divCeil(usize, length, size) catch return false;
+        if (count > pages.len or std.os.linux.mincore(@ptrFromInt(aligned), length, &pages) != 0) return false;
+        for (pages[0..count]) |bits| if (bits & 1 == 0) return true;
+        return false;
+    }
+
+    /// Tree traversal and adaptive follow-up probes have no complete
+    /// frontier to group. Charge advice through scoring of this leaf only.
+    pub fn adviseEvicted(self: *const VerifiedReader, index: usize) ReadHint {
+        if (!self.refill_evicted or self.needsVerificationAt(index) or !self.wantsOrderedRead(index)) return .{};
+        const entry = self.reader.entryBytes(index) catch return .{};
+        return @import("mapped_checksum_read.zig").advise(entry);
     }
 
     const Span = @import("mapped_checksum_read.zig").AdjacentSpan;
@@ -3145,6 +3181,12 @@ test "ordered posting reads coordinate eight callers and release claims on failu
     try std.testing.expectEqual(@as(u32, 2), source.calls.load(.acquire));
     for (bits) |b| try std.testing.expectEqual(@as(usize, 0), b.count());
     try std.testing.expect(reader.needsVerificationAt(2));
+    // The resident, verified entries must leave this selection without
+    // another read. An unverified hole remains eligible for verification.
+    reader.refill_evicted = true;
+    try std.testing.expect(!reader.wantsOrderedRead(0));
+    try std.testing.expect(reader.wantsOrderedRead(2));
+    try std.testing.expect(!reader.wantsOrderedRead(reader.verification.len));
     try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
     selected.set(2);
     try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
@@ -3162,7 +3204,10 @@ test "ordered posting reads coordinate eight callers and release claims on failu
     selected.set(0);
     selected.set(1);
     source.dir = &successor;
+    successor.refill_evicted = true;
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.readOrdered(alloc, io, &selected, &source));
+    try std.testing.expect(!successor.wantsOrderedRead(1));
+    try std.testing.expectEqual(0, successor.adviseEvicted(1).bytes);
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getAt(1, 2));
 }
 

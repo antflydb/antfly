@@ -2869,6 +2869,34 @@ physical reads after eviction. The protected run requires actual reuse.
 Device counts include directory metadata. Exact vectors are in memory.
 This isolates a cold serving set without replay or competing scan traffic.
 
+#### Refill verified leaves after eviction
+
+Repeat the eviction fixture with 17,408 rows and a 16,384-row prefix.
+Compare the control with `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1`.
+Repeat the pair with `ANTFLY_BENCH_EVICT_FLAT=1` on both arms. Compare
+order within each pair. Changing traversal can change neighbors.
+
+On Linux a verified checksum can outlive the cached file pages. The
+experiment checks residency on demand. Flat traversal can batch adjacent
+selected entries through the ordered reader. Tree traversal and follow-up
+probes advise a bounded extent until scoring releases the leaf. Both
+paths retain the normal integrity checks. The feature defaults off.
+
+| Traversal | Branch | Device reads, control → refill | Eight serial queries after eviction, ms | Warm pass, ms |
+|---|---|---:|---:|---:|
+| Tree | main | 2,264 → 270 | 7,425 → 814 | 38.2 → 38.9 |
+| Tree | v0.3.x | 2,264 → 270 | 7,505 → 822 | 39.0 → 38.4 |
+| Flat | main | 2,401 → 144 | 7,788 → 426 | 37.4 → 38.2 |
+| Flat | v0.3.x | 2,401 → 145 | 7,906 → 276 | 37.9 → 39.2 |
+
+The 300-IOPS fixture preserved every ordered top 100. Tree traversal
+read 9,273,344 bytes either way. Flat traversal increased from 9,834,496
+to 9,945,088 bytes. With a 4 MiB hot cache on main, flat refill increased
+bytes from 8,003,584 to 9,097,216 while reducing reads from 1,954 to 339.
+Partial residency breaks up adjacent spans. These single passes isolate
+eviction. They cannot establish the steady p95 gate or identify the
+cause of eviction in an ingestion trial.
+
 #### Partial residency under eviction
 
 With 17,408 synthetic vectors and a 16,384-row prefix, the main fixture
@@ -2992,6 +3020,12 @@ arrival counts and includes only completed requests in latency summaries.
 Inspect skips and errors even when latency improves. A wave with zero
 overlapping completions or no timed probe yield cannot demonstrate that
 handoff improved serving. These diagnostics never qualify a configuration.
+
+For a separate Linux refill diagnostic, compare `shipping refill` or
+`timed_rotation timed_refill` in that order. Only the second arm enables
+`ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1`. Neither enables hot copies.
+Compare physical reads and bytes at the same scheduled slots, including
+requests that finish after the competing probe.
 
 To isolate posting residency, use the same commands with just
 `shipping protected` or `timed_rotation timed_protected` as the two arms.

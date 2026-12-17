@@ -859,7 +859,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         item.* = .{ .vector_id = i + 1, .vector = data.train[i * data.dims ..][0..data.dims] };
         item.metadata = std.mem.asBytes(&item.vector_id);
     }
-    const config: hbc.HBCConfig = .{ .dims = @intCast(data.dims), .metric = .cosine, .leaf_size = 128, .branching_factor = 128, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
+    var config: hbc.HBCConfig = .{ .dims = @intCast(data.dims), .metric = .cosine, .leaf_size = 128, .branching_factor = 128, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
+    if (platform.env.getenvBool("ANTFLY_BENCH_EVICT_SERVING_POSTINGS") and platform.env.getenvBool("ANTFLY_BENCH_EVICT_FLAT")) config.centroid_directory_mode = .flat_exact;
     var runtime = std.Io.Threaded.init(alloc, .{});
     defer runtime.deinit();
     const count: usize = @min(8, data.truth.len);

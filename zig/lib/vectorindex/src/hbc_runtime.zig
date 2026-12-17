@@ -176,11 +176,14 @@ test "posting row selection preserves scoring origin and is allocation safe" {
 /// membership, posting state, or quantized payload is shadowed by a delta.
 /// One scoring scope owns the lease. Helpers borrow the scan view.
 pub const NativeLeafLease = struct {
+    refill: @import("mapped_checksum_read.zig").Hint = .{},
     ctx: ?*anyopaque = null,
     release_fn: *const fn (*anyopaque) void = undefined,
 
     pub fn release(self: @This()) void {
         if (self.ctx) |ctx| self.release_fn(ctx);
+        var hint = self.refill;
+        hint.release();
     }
 };
 
