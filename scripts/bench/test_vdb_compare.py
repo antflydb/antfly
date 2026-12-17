@@ -234,6 +234,35 @@ class CompareTests(unittest.TestCase):
                     not observed,
                 )
 
+    def test_replay_slices_need_multiple_applied_windows(self):
+        self.assertEqual(
+            arm_args("slices"), ["-e", "ANTFLY_EXPERIMENT_DENSE_REPLAY_SLICES=1"]
+        )
+        inputs = {name: fixture(name) for name in ("shipping", "slices")}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for windows, items, accepted in [
+                (1, 512, False),
+                (2, 0, False),
+                (17, 3, False),
+                (6, 9216, True),
+            ]:
+                log.write_text(
+                    f"dense replay sliced apply windows={windows} items={items} apply_ns=501 collect_ns=19\n"
+                )
+                counters = checkpoint_work(log)
+                inputs["slices"][1]["checkpoint_work"] = counters
+                result = compare(inputs, policy="slices")
+                self.assertEqual(
+                    "checkpoint_policy_not_exercised"
+                    in result["arms"]["slices"]["review"],
+                    not accepted,
+                )
+                if accepted:
+                    self.assertEqual(counters["events"]["sliced_items"], items)
+                    self.assertEqual(counters["events"]["sliced_windows"], windows)
+                    self.assertEqual(counters["events"]["sliced_apply_ns"], 501)
+
     def test_checkpoint_policy_isolation(self):
         from vdb_scale import parse_args
 

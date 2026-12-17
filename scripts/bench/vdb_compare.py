@@ -435,6 +435,17 @@ def checkpoint_work(path):
                 counts["broad_rewrite_started"] = (
                     counts.get("broad_rewrite_started", 0) + 1
                 )
+            if "dense replay sliced apply " in line:
+                fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
+                if (
+                    2 <= int(fields.get("windows", 0)) <= 16
+                    and int(fields.get("items", 0)) > 0
+                ):
+                    counts["sliced_calls"] = counts.get("sliced_calls", 0) + 1
+                    for field in ("windows", "items", "collect_ns", "apply_ns"):
+                        if field in fields:
+                            key = "sliced_" + field
+                            counts[key] = counts.get(key, 0) + int(fields[field])
             if "dense replay apply yield " in line:
                 counts["apply_yields"] = counts.get("apply_yields", 0) + 1
             if "dense checkpoint replay headroom " in line:
@@ -847,6 +858,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             else:
                 effect = {
                     "apply": "apply_yields",
+                    "slices": "sliced_calls",
                     "headroom": "headroom_blocked_builds",
                 }[arm]
                 triggered = counters.get("events", {}).get(effect, 0)
