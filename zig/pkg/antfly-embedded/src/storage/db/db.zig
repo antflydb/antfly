@@ -61672,6 +61672,10 @@ pub const DB = struct {
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
             const req = reader.request;
+            if (shards == null and try doc_identity.hasOutsideRangeFromTxn(a, reader.db.core.store, &reader.txn, statement.owner_range, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) {
+                try statement.validateCurrent();
+                return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined, .{});
+            }
             const result = try projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
             errdefer a.free(result);
             try statement.validateCurrent();

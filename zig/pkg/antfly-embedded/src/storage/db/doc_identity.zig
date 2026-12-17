@@ -1754,6 +1754,51 @@ pub fn visiblePrimaryDocSetIfCompleteFromStoreAllocControlled(
 
 pub const default_max_nonvisible_doc_set_entries: usize = 65536;
 
+fn scanOutsideMapping(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    ctx: *anyopaque,
+    comptime visit: anytype,
+) !void {
+    const kind = internal_keys.identity_doc_to_ordinal_kind;
+    if (bounds.start.len != 0) {
+        const start = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.start);
+        defer alloc.free(start);
+        try store.scanReadTxnWithContext(txn, &.{ internal_keys.identity_namespace, kind }, start, .{}, ctx, visit);
+    }
+    if (bounds.end.len != 0) {
+        const end = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.end);
+        defer alloc.free(end);
+        try store.scanReadTxnWithContext(txn, end, &.{ internal_keys.identity_namespace, kind + 1 }, .{}, ctx, visit);
+    }
+}
+
+/// Whole-store materializations cannot subtract contributions from rows
+/// awaiting split cleanup. Probe each exterior mapping interval once, on
+/// the same root used for both the cells and any exact fallback.
+pub fn hasOutsideRangeFromTxn(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    control: ExecutionControl,
+) !bool {
+    const Probe = struct {
+        fn visit(raw: ?*anyopaque, _: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
+            const found: *bool = @ptrCast(@alignCast(raw.?));
+            found.* = true;
+            return .stop;
+        }
+    };
+    try control.check();
+    var found = false;
+    try scanOutsideMapping(alloc, store, txn, bounds, &found, Probe.visit);
+    try control.check();
+    return found;
+}
+
 /// A split can leave live copies on the old owner until cleanup. Seek only
 /// the two parts of the ordered identity mapping outside the pinned range.
 /// The ordinal domain applies before statistics, score selection and paging.
@@ -1780,17 +1825,7 @@ pub fn outsideRangeFromTxnAlloc(
     };
     var scan = Scan{ .control = control, .ordinals = roaring.RoaringBitmap.init(alloc) };
     errdefer scan.ordinals.deinit();
-    const kind = internal_keys.identity_doc_to_ordinal_kind;
-    if (bounds.start.len != 0) {
-        const start = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.start);
-        defer alloc.free(start);
-        try store.scanReadTxnWithContext(txn, &.{ internal_keys.identity_namespace, kind }, start, .{}, &scan, Scan.visit);
-    }
-    if (bounds.end.len != 0) {
-        const end = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.end);
-        defer alloc.free(end);
-        try store.scanReadTxnWithContext(txn, end, &.{ internal_keys.identity_namespace, kind + 1 }, .{}, &scan, Scan.visit);
-    }
+    try scanOutsideMapping(alloc, store, txn, bounds, &scan, Scan.visit);
     try control.check();
     if (scan.ordinals.cardinality() == 0) {
         scan.ordinals.deinit();
