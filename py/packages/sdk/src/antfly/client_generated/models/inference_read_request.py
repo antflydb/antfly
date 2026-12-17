@@ -26,6 +26,7 @@ class InferenceReadRequest:
         Attributes:
             model (str): Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR
                 storage remains models_dir/transcribers/. Example: lightonai/LightOnOCR-3-0.8B.
+            metadata_only (bool | Unset): Return document source fingerprints and page counts without processing pages.
             audio_options (InferenceAudioReadOptions | Unset): Recognition options, checked against every selected backend
                 and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma
                 supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a
@@ -63,6 +64,7 @@ class InferenceReadRequest:
     """
 
     model: str
+    metadata_only: bool | Unset = UNSET
     audio_options: InferenceAudioReadOptions | Unset = UNSET
     audio: str | Unset = UNSET
     retain_artifact: bool | Unset = False
@@ -75,6 +77,8 @@ class InferenceReadRequest:
 
     def to_dict(self) -> dict[str, Any]:
         model = self.model
+
+        metadata_only = self.metadata_only
 
         audio_options: dict[str, Any] | Unset = UNSET
         if not isinstance(self.audio_options, Unset):
@@ -113,6 +117,8 @@ class InferenceReadRequest:
                 "model": model,
             }
         )
+        if metadata_only is not UNSET:
+            field_dict["metadata_only"] = metadata_only
         if audio_options is not UNSET:
             field_dict["audio_options"] = audio_options
         if audio is not UNSET:
@@ -140,6 +146,8 @@ class InferenceReadRequest:
 
         d = dict(src_dict)
         model = d.pop("model")
+
+        metadata_only = d.pop("metadata_only", UNSET)
 
         _audio_options = d.pop("audio_options", UNSET)
         audio_options: InferenceAudioReadOptions | Unset
@@ -183,6 +191,7 @@ class InferenceReadRequest:
 
         inference_read_request = cls(
             model=model,
+            metadata_only=metadata_only,
             audio_options=audio_options,
             audio=audio,
             retain_artifact=retain_artifact,
