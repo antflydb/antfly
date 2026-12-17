@@ -344,6 +344,100 @@ def checkpoint_records(log):
     return records
 
 
+def row_transition(log):
+    """Account for migration and subsequent reopen on the same cold chain."""
+    require(
+        log.count("1 passed; 0 skipped; 0 failed; 0 leaked.") == 1,
+        "incomplete transition",
+    )
+    records = checkpoint_records(log)
+
+    def select(name, **fields):
+        return [
+            r
+            for kind, r in records
+            if kind == name and all(r.get(k) == v for k, v in fields.items())
+        ]
+
+    (fixture,) = select("fixture")
+    (order,) = select("order")
+    (transition,) = select("transition")
+    (cold,) = select("cold")
+    (reader,) = select("reader")
+    (suffix,) = select("suffix", arm="rows")
+    evicted = select("evicted")
+    layouts = select("layout", layout="rows")
+    require(
+        [int(r["segment"]) for r in evicted] == list(range(4))
+        and all(int(r["pages"]) > 0 for r in evicted),
+        "missing classic prefix eviction",
+    )
+    require(
+        len(layouts) == 4
+        and all(
+            r["through"] == fixture["rows"]
+            for r in [*evicted, transition, cold, reader, layouts[-1]]
+        )
+        and all(
+            transition[k] == layouts[-1][k] for k in ("wal", "written", "manifests")
+        )
+        and reader["debt_ns"] == transition["debt_ns"]
+        and int(transition["manifests"]) > 0
+        and all(int(x["manifests"]) == 0 for x in layouts[:-1]),
+        "invalid row transition",
+    )
+    require(
+        order["boundaries"] == "5"
+        and int(order["queries"]) > 0
+        and len(bytes.fromhex(order["sha256"])) == 32
+        and 0 <= int(suffix["recall_hits"]) <= int(suffix["recall_total"])
+        and int(suffix["recall_total"]) > 0,
+        "incomplete transition oracle",
+    )
+    after = log.split("checkpoint_transition ", 1)[1].split(
+        "checkpoint_suffix arm=rows ", 1
+    )[0]
+    (restart,) = [
+        dict(kv.split("=", 1) for kv in line.split()[1:])
+        for line in after.splitlines()
+        if line.startswith("passage_restart_stage phase=dense_row_debt ")
+    ]
+    return {
+        "fixture": fixture,
+        "order": order,
+        "prefix": int(transition["prefix"]),
+        "manifests": int(transition["manifests"]),
+        "segments": [(int(r["wal"]), int(r["written"])) for r in layouts],
+        "recall": (int(suffix["recall_hits"]), int(suffix["recall_total"])),
+        "checkpoint": {
+            k: int(cold[k])
+            for k in ("wall_ns", "reads", "read_bytes", "writes", "write_bytes")
+        },
+        "debt_ns": int(reader["debt_ns"]),
+        "reopen_ns": int(suffix["reopen_ns"]),
+        "reopen_debt": {k: int(restart[k]) for k in ("elapsed_ns", "reads", "bytes")},
+    }
+
+
+def compare_transition(control, candidate):
+    require(
+        (control["prefix"], candidate["prefix"]) == (0, 4),
+        "missing forced rescan or skipped prefix",
+    )
+    for field in ("fixture", "order", "manifests", "segments", "recall"):
+        require(control[field] == candidate[field], "unmatched transition " + field)
+    return {
+        "lower_" + key: candidate["checkpoint"][key] < control["checkpoint"][key]
+        for key in ("reads", "read_bytes", "wall_ns")
+    } | {
+        "reopen_within_5pct": candidate["reopen_ns"] * 100 < control["reopen_ns"] * 105,
+        "no_deferred_reads": all(
+            candidate["reopen_debt"][key] <= control["reopen_debt"][key]
+            for key in ("reads", "bytes")
+        ),
+    }
+
+
 def cold_chain(log):
     """Validate four classic deltas on a cold, growing immutable chain."""
     require(
@@ -1475,7 +1569,28 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare bounded direct writes to grouped cold patch reads",
     )
+    parser.add_argument(
+        "--row-transition",
+        type=Path,
+        metavar="CANDIDATE",
+        help="Compare the first native delta and subsequent reopen with a forced classic rescan",
+    )
     args = parser.parse_args()
+    if args.row_transition:
+        if (
+            args.opposite_order
+            or args.require_full
+            or args.other_load
+            or args.payload_only
+            or args.require_foreground
+            or args.direct_nodes
+            or args.cold_chain
+        ):
+            parser.error("transition diagnostics cannot qualify a layout")
+        a, b = (row_transition(p.read_text()) for p in (args.log, args.row_transition))
+        checks = compare_transition(a, b)
+        print(json.dumps({"control": a, "candidate": b, "checks": checks}, indent=2))
+        raise SystemExit(0 if all(checks.values()) else 1)
     if args.direct_nodes and not args.cold_chain:
         parser.error("--direct-nodes requires --cold-chain")
     if args.cold_chain:

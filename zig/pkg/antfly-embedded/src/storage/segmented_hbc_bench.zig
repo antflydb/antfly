@@ -925,7 +925,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     var live_ok = true;
     var ingest_ns: [2]u64 = .{ 0, 0 };
     const cold_rows = platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN");
+    const transition = platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION");
     const cold_chain = platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
+    if (transition and (lifecycle or cold_chain or cold_rows or native_base or measure_idle or rounds != 4 or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidTransitionProfile;
     if (cold_chain and (lifecycle or cold_rows or native_base or measure_idle or windows != 1 or
         platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES"))) return error.InvalidColdChainProfile;
     if (cold_rows and (lifecycle or !native_base or measure_idle or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidColdRowProfile;
@@ -1020,7 +1022,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 defer idx.lifecycle_test.periods = null;
                 var probe = ServingProbe{ .data = &data, .expected = reference[last][0..count], .pin_request = pin_request };
                 for ((if (window == 0) @as(usize, 0) else window * 4 + 1)..last + 1) |round| {
-                    if (row_arm and round == @as(usize, if (native_base) 0 else 1)) {
+                    if (row_arm and round == @as(usize, if (transition) rounds else if (native_base) 0 else 1)) {
                         if (platform.env.getenv("ANTFLY_BENCH_ROW_PROMOTIONS")) |value|
                             idx.test_row_promotion_limit = try std.fmt.parseInt(usize, value, 10);
                         std.debug.print("checkpoint_rows native_base={} promotion_limit={?}\n", .{ native_base, idx.test_row_promotion_limit });
@@ -1196,7 +1198,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             });
         }
     }
-    if (lifecycle or cold_chain) {
+    if (lifecycle or cold_chain or transition) {
         // All layouts already compare every ordered hit against this trace.
         // Hash only initialized query slots, outside the measured loops, so
         // independently executed load profiles can also verify their order.

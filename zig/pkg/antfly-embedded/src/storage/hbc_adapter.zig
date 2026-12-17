@@ -3492,8 +3492,21 @@ const ExperimentalPostingReadState = struct {
             }
         }
         const reuse = skip == 0 and summary != null and summary.?.complete;
+        // A native manifest requires a row allocation cursor. Its first
+        // publication includes key zero and this record has neither patch
+        // nor tombstone encoding. Earlier immutable segments can supply
+        // patch bases, but cannot contribute any native rows on their own.
+        // Use the same proof on restart as on first publication. WAL
+        // overrides are still visited below, even for a WAL-only cursor.
+        if (skip == 0 and !(builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_RESCAN_CLASSIC_PREFIX"))) {
+            while (skip < self.segments.len) : (skip += 1) {
+                try self.checkStage();
+                if (try self.segments[skip].getValue(0, .row_chunk) != null) break;
+            }
+            if (self.staging_build) |build| build.reader_classic_prefix = skip;
+        }
         const end = if (!reuse) self.segments.len else if (summary.?.includes_base) 0 else @min(self.segments.len, 1);
-        for (self.segments[skip..end]) |*segment| {
+        for (self.segments[@min(skip, end)..end]) |*segment| {
             var keys = segment.keys();
             while (try keys.next()) |key| {
                 try self.checkStage();
@@ -3507,6 +3520,7 @@ const ExperimentalPostingReadState = struct {
                 try self.checkStage();
                 remaining -= 1;
                 const pos = summary.?.entries.items[remaining];
+                if (pos.segment < skip) continue;
                 const segment = &self.segments[pos.segment];
                 var keys = segment.keys();
                 keys.index = pos.index;
@@ -6751,6 +6765,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     reader_hint_bytes: usize = 0,
     reader_scan_ns: ?u64 = null,
     reader_debt_ns: ?u64 = null,
+    reader_classic_prefix: usize = 0,
     reader_pause_ns: ?u64 = null,
     reader_captured_costs: usize = 0,
     reader_resolved_costs: usize = 0,
@@ -6793,17 +6808,17 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
                 self.staged_readers != null,  self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
                 self.delta_append_ns,         self.delta_finish_ns,                        self.queued_ns,
                 self.attempt,                 self.reader_open_ns,                         self.reader_blocks_ns,
-                self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_pause_ns,
-                self.reader_captured_costs,   self.reader_resolved_costs,                  self.reader_inherited_scans,
-                self.reader_latest_ns,        self.reader_prior_ns,                        self.reader_latest_rows,
-                self.reader_prior_rows,       self.reader_hint_bytes,
+                self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_classic_prefix,
+                self.reader_pause_ns,         self.reader_captured_costs,                  self.reader_resolved_costs,
+                self.reader_inherited_scans,  self.reader_latest_ns,                       self.reader_prior_ns,
+                self.reader_latest_rows,      self.reader_prior_rows,                      self.reader_hint_bytes,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -43673,7 +43688,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !fixture.CheckpointCost {
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
-            const initial = if (cold_chain)
+            const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
+            const initial = if (cold_chain or transition)
                 try coldBase(idx, through, true)
             else if (layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
                 try coldBase(idx, through, false)
@@ -43696,6 +43712,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const reader_blocks = build.reader_blocks_ns;
             const reader_scan = build.reader_scan_ns;
             const reader_debt = build.reader_debt_ns;
+            const classic_prefix = build.reader_classic_prefix;
             const append = build.delta_append_ns;
             const broad = broadPostingOverlay(build.source_generation);
             if (build.covered_source_sequence != through or wal == 0) return error.WrongCheckpointBoundary;
@@ -43726,6 +43743,14 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             // Account for the actual published file, outside the timed path.
             // The key directory exposes lengths without loading cold payloads.
             const segments = gen.root.?.segments;
+            if (transition) {
+                const control = platform.env.getenvBool("ANTFLY_BENCH_RESCAN_CLASSIC_PREFIX");
+                if (segments.len != 5 or gen.root.?.row_manifests.count() == 0 or reader_debt == null or
+                    classic_prefix != @as(usize, if (control) 0 else 4)) return error.MissingTransitionCoverage;
+                std.debug.print("checkpoint_transition through={} prefix={} manifests={} debt_ns={} wal={} written={}\n", .{
+                    through, classic_prefix, gen.root.?.row_manifests.count(), reader_debt.?, wal, result.segment_len,
+                });
+            }
             const last = &segments[segments.len - 1];
             var keys = last.keys();
             var bytes: [256]u64 = @splat(0);

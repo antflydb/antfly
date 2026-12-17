@@ -73,6 +73,51 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_transition_checks_reopen_and_order(self):
+        from hbc_lifecycle import compare_transition, row_transition
+
+        lines = [
+            "checkpoint_fixture rows=100",
+            "checkpoint_order boundaries=5 queries=8 sha256=" + "ab" * 32,
+        ]
+        lines.extend(
+            f"checkpoint_evicted through=100 pages=2 segment={i}" for i in range(4)
+        )
+        lines.extend(
+            f"checkpoint_layout layout=rows through={70 + 10 * i} wal=1 written=2 manifests={int(i == 3)}"
+            for i in range(4)
+        )
+        lines.extend(
+            [
+                "checkpoint_reader through=100 debt_ns=2",
+                "checkpoint_cold through=100 reads=3 read_bytes=12288 writes=2 write_bytes=8192 wall_ns=40",
+                "checkpoint_transition through=100 prefix=0 manifests=1 wal=1 written=2 debt_ns=2",
+                "passage_restart_stage phase=dense_row_debt elapsed_ns=5 reads=1 bytes=4096",
+                "checkpoint_suffix arm=rows reopen_ns=100 recall_hits=8 recall_total=10",
+                "1 passed; 0 skipped; 0 failed; 0 leaked.",
+            ]
+        )
+        log = "\n".join(lines)
+        a = row_transition(log)
+        b = row_transition(
+            log.replace("prefix=0", "prefix=4").replace(
+                "reopen_ns=100", "reopen_ns=105"
+            )
+        )
+        self.assertFalse(compare_transition(a, b)["reopen_within_5pct"])
+        self.assertTrue(compare_transition(a, b)["no_deferred_reads"])
+        for key in ("reads", "bytes"):
+            b["reopen_debt"][key] += 1
+            self.assertFalse(compare_transition(a, b)["no_deferred_reads"])
+            b["reopen_debt"][key] -= 1
+        with self.assertRaisesRegex(ValueError, "missing forced rescan"):
+            compare_transition(a, a)
+        b["order"]["queries"] = "7"
+        with self.assertRaisesRegex(ValueError, "unmatched transition order"):
+            compare_transition(a, b)
+        with self.assertRaisesRegex(ValueError, "missing classic prefix"):
+            row_transition(log.replace("segment=0", "segment=1"))
+
     def test_cold_chain_accounting(self):
         lines = [
             "checkpoint_fixture rows=20",
