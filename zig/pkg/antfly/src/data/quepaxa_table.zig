@@ -2361,8 +2361,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try validateOwnedControl(a, req);
             } else if (req.relational_index_owner_control) |command| {
                 if (work_token == null) return error.ShardWorkChanged;
-                if (self.binding.native_first or self.binding.fk_reservation != null or self.binding.restore_binding != null or
-                    identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
+                if (self.binding.native_first or self.binding.restore_binding != null or identity != null or
+                    fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
+                // A published FK voter retains its bootstrap binding.
+                // Require a rooted index owner session in addition to the public
+                // route and verify its physical root again before proposal.
+                if (self.binding.fk_reservation != null and index_root_generation == null)
+                    return error.PrivateIndexRootRecoveryRequired;
                 try local.storage_db_relational_index_raft_contract.validateBatchRequest(req);
                 const owner = command.fence();
                 if (owner.owner_group_id != group or !owner.namespace.eql(.{

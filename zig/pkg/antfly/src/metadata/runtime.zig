@@ -75,6 +75,7 @@ const KernelReplicaRootReconciler = if (linked_storage) struct {
 } else struct {};
 
 const setup_io_thread_stack_size = 1 * 1024 * 1024;
+const catalog_io_thread_stack_size = 16 * 1024 * 1024;
 const metadata_raft_retained_entries = 1024;
 const metadata_raft_compaction_min_interval_entries = 512;
 const metadata_raft_election_max_ticks = 60;
@@ -1400,10 +1401,11 @@ pub fn runFromIterator(
         defer freeMetadataClusterPeers(alloc, peers);
         const peer = resolveRaftListener(cli, cfg);
         const admin = resolveAdminListener(cli, cfg, node, peer.bind_host);
-        // HTTP operations can apply arbitrary retained catalog commands on
-        // this pool while waiting for a receipt or catching up a read.
+        // Catalog requests and reconciliation both apply retained commands
+        // inline. Index publication can verify an installation witness while
+        // the worker still holds the coordinator and proposal frames.
         var catalog_io = std.Io.Threaded.init(alloc, .{
-            .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
+            .stack_size = catalog_io_thread_stack_size,
         });
         defer catalog_io.deinit();
         const catalog_options: CatalogOptions = .{

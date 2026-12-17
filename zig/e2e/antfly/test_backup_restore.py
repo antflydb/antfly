@@ -479,6 +479,56 @@ def _check_response(response: requests.Response) -> dict:
     return payload
 
 
+def _wait_for_relational_index_publication(
+    session: requests.Session,
+    base: str,
+    table: str,
+    index: str,
+    columns: tuple[str, ...],
+    receipt: dict,
+) -> bool:
+    token = receipt["index_publication_token"]
+    status_url = f"{base}/databases/default/namespaces/public/tables/{table}/indexes/{index}/publication"
+    last_status = None
+
+    def published():
+        nonlocal last_status
+        try:
+            response = session.get(
+                status_url,
+                headers={"X-Antfly-Index-Publication-Token": token},
+                timeout=5,
+            )
+        except requests.Timeout:
+            return False
+        if response.status_code in (503, 504):
+            return False
+        last_status = _check_response(response)
+        assert last_status["index_name"] == index
+        assert last_status["table_id"] == receipt["table_id"]
+        assert last_status["state"] not in ("failed", "canceled"), last_status
+        return (
+            last_status["state"] == "published"
+            and not last_status["replication_pending"]
+        )
+
+    assert wait_until(published, timeout_s=90), json.dumps(
+        {
+            key: value
+            for key, value in (last_status or {}).items()
+            if key != "publication_token"
+        }
+    )
+    schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))["schema"]
+    (definition,) = (
+        entry
+        for entry in (schema.get("relational_indexes") or [])
+        if entry["name"] == index
+    )
+    assert tuple(key["column"] for key in definition["keys"]) == columns
+    return True
+
+
 def _create_cluster_table_when_admitted(
     cluster,
     session: requests.Session,

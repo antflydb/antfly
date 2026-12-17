@@ -1154,6 +1154,21 @@ def test_initial_fk_publishes_sql_identity_counter(
         assert sql(insert)["rows"] == [["1", "7"]]
         assert sql(insert)["rows"] == [["2", "7"]]
 
+        if creation == "identity":
+            index = "fk_identity_child_combined_idx"
+            ddl = sql(
+                f"CREATE UNIQUE INDEX {index} ON {child} (parent_id, generated_id)"
+            )
+
+            assert backups._wait_for_relational_index_publication(
+                session,
+                base,
+                child,
+                index,
+                ("parent_id", "generated_id"),
+                ddl["ddl_receipt"],
+            ), cluster.debug_logs()
+
 
 def _submit_partition_ddl(session, base, statement):
     def submit():
