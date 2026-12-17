@@ -6083,6 +6083,7 @@ const StagedExperimentalPostingCheckpoint = struct {
 };
 
 const StreamingPostingDeltaWriter = struct {
+    retain_edges: bool,
     alloc: Allocator,
     sink: *lsm_backend.storage_io.AtomicWriteSink,
     writer: vectorindex_posting_segment.StreamingWriter,
@@ -6092,6 +6093,11 @@ const StreamingPostingDeltaWriter = struct {
     }
 
     fn appendValueBorrowedAt(self: *@This(), id: u64, kind: vectorindex_posting_segment.EntryKind, sequence: u64, value: []const u8) !void {
+        if (self.retain_edges and kind == .quantized_directory) {
+            // The next reader validates the header and single-leaf directory.
+            try self.writer.alignForValue(self.sink, kind);
+            self.sink.retainNextEdges(value.len, 64);
+        }
         try self.writer.appendValueAt(self.sink, id, kind, sequence, value);
     }
 
@@ -6404,6 +6410,7 @@ const ExperimentalPostingCheckpointBuild = struct {
         self.delta_open_ns = elapsedSince(open_start);
         defer staged_writer.deinit();
         var writer: StreamingPostingDeltaWriter = .{
+            .retain_edges = builtin.os.tag == .linux and (if (self.resource_manager) |rm| rm.dense_scan_edges else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SCAN_EDGES")),
             .alloc = build_alloc,
             .sink = staged_writer.output(),
             .writer = vectorindex_posting_segment.StreamingWriter.init(build_alloc),
@@ -6827,6 +6834,7 @@ pub const HBCIndex = struct {
         segments: u64 = 0,
         folded: usize = 0,
         disk: @import("segmented_hbc_bench.zig").IoStart = .{},
+        periods: ?*@import("segmented_hbc_bench.zig").BuildPeriods = null,
     } else void = if (builtin.is_test) .{} else {},
     manual_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     test_row_promotion_limit: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
@@ -11571,6 +11579,7 @@ pub const HBCIndex = struct {
         if (builtin.is_test) {
             self.lifecycle_test.wal += build.flattened_wal_bytes;
             self.lifecycle_test.segments += result.segment_len;
+            if (self.lifecycle_test.periods) |periods| periods.record(build.admitted_test_ns, build.completed_ns);
         }
         // The staged root is retained until build teardown. Report the
         // installed prefix independently of any rebased WAL tail. An
@@ -14106,7 +14115,7 @@ pub const HBCIndex = struct {
         defer alloc.free(keys);
         var window: ?PatchReadWindow = null;
         if (!compact_deltas and !resident_only and pacing != null and root.quantized_directory != null and
-            root.retained_segments.len != 0 and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PATCH_WINDOW"))
+            root.retained_segments.len != 0 and (if (foreground_manager) |rm| rm.dense_patch_window else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PATCH_WINDOW")))
         {
             if (root.retained_segments[0].borrowMapping()) |mapping| {
                 if (mapping.try_read_into != null) window = .{ .alloc = alloc, .mapping = mapping, .latest = &latest, .repacked = &repacked };
@@ -40871,6 +40880,17 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             idx.lifecycle_test = .{ .disk = try fixture.IoStart.capture() };
         }
 
+        pub fn collect(idx: *HBCIndex, samples: []const fixture.ServingProbe.Sample, pooled: *fixture.ServingProbe.Summary) !void {
+            const periods = idx.lifecycle_test.periods orelse return error.IncompletePhaseSampling;
+            // All sampled requests have finished. If the worker is still
+            // running its interval covers those samples through their end.
+            if (idx.experimental_posting_checkpoint_build) |build| {
+                periods.record(build.admitted_test_ns, if (build.completed.load(.acquire)) build.completed_ns else std.math.maxInt(u64));
+            }
+            try periods.collect(samples, pooled);
+            periods.* = .{};
+        }
+
         fn fragmentation(idx: *HBCIndex, arm: []const u8, phase: []const u8) !void {
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();
@@ -41018,8 +41038,37 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             std.debug.print("checkpoint_idle turns={} written={} work_ns={} remaining_due=0 worker_ns={} handoff_wait_ns={} publish_ns={} submitted={} arm={s} wait_ns={}\n", .{ turns, written, wall_ns, worker_ns, handoff_wait_ns, publish_ns, submitted, arm, age_wait_ns });
         }
 
+        const device_io = @import("benchmark_device_io.zig");
+
+        // The suite owns this temporary index exclusively. Keep the new
+        // replacement values and delta chain warm. Evict only the original
+        // immutable segment, after the prefix ranking checks.
+        fn coldBase(idx: *HBCIndex, through: usize) !device_io.Device {
+            if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
+            const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
+            defer gen.release();
+            const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
+            const store = &idx.experimental_posting_write_store.?;
+            const base = store.checkpoint.?.segment_generation;
+            if (gen.wal_generation.load(.acquire) != store.wal_generation) return error.WrongCheckpointBoundary;
+            const path = try posting_segment_store_mod.checkpointSegmentPathAlloc(idx.alloc, store.root_dir, base);
+            defer idx.alloc.free(path);
+            const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
+            defer file.close(std.testing.io);
+            const mapping = root.retained_segments[0].mappedBytes() orelse return error.MissingMappedBase;
+            if ((try file.stat(std.testing.io)).size != mapping.len) return error.WrongCheckpointBoundary;
+            try file.sync(std.testing.io);
+            const pages = try device_io.evictSyncedFixture(idx.alloc, file, mapping);
+            std.debug.print("checkpoint_evicted through={} pages={} bytes={}\n", .{ through, pages, mapping.len });
+            return try device_io.Device.baseline() orelse error.MissingBenchmarkDevice;
+        }
+
         pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !fixture.CheckpointCost {
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
+            const initial = if (layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
+                try coldBase(idx, through)
+            else
+                null;
             const started = nowNs();
             const trigger: HBCIndex.CheckpointTrigger = if (layout == .rows) .wal else .explicit;
             if (!try idx.startPostingCheckpointFor(&idx.experimental_posting_write_store.?, kind, trigger)) return error.BuildNotStarted;
@@ -41035,6 +41084,14 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             if (build.covered_source_sequence != through or wal == 0) return error.WrongCheckpointBoundary;
             if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.CheckpointNotPublished;
             const installed = nowNs();
+            if (initial) |first| {
+                const last_io = try device_io.Device.sample() orelse return error.MissingBenchmarkDevice;
+                const delta = try last_io.difference(first);
+                if (delta.reads == 0 or delta.bytes == 0) return error.MissingColdBaseReads;
+                std.debug.print("checkpoint_cold through={} reads={} read_bytes={} writes={} write_bytes={} wall_ns={}\n", .{
+                    through, delta.reads, delta.bytes, delta.writes orelse return error.MissingBenchmarkDevice, delta.written orelse return error.MissingBenchmarkDevice, installed - started,
+                });
+            }
             const frontier = idx.postingFrontier() orelse return error.NoFrontier;
             if (frontier.applied != through or frontier.durable < through or frontier.consolidated != through) return error.IncompleteCheckpoint;
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;

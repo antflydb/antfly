@@ -107,6 +107,38 @@ uses the same queries against the final fixture oracle after clean reopen.
 Use these as fast diagnostics. The sustained driver measures concurrent
 latency, process restart, device traffic and the complete query set.
 
+### Isolate cold checkpoint reads
+
+Build just the checkpoint test with `zig build install-checkpoint-layout-bench`
+from `zig/` for the Linux guest architecture. On an isolated, throttled Linux
+volume with cgroup v2 I/O accounting, run the following from a disposable
+working directory. Supply the installed executable and the backing block
+device's major and minor numbers.
+
+```sh
+ANTFLY_BENCH_SYNTHETIC_ROWS=16384 ANTFLY_CHECKPOINT_PREFIX=13108 \
+ANTFLY_BENCH_DB_POLICY=1 ANTFLY_BENCH_COLD_PATCH_BASE=1 \
+ANTFLY_BENCH_DENSE_IO_DEVICE="$device" \
+ANTFLY_EXPERIMENT_PATCH_WINDOW="$window" ANTFLY_EXPERIMENT_SCAN_EDGES="$edges" \
+"$fixture" --suite-filter "segmented HBC compares checkpoint layouts"
+```
+
+Compare (window, edges) settings (0,0), (1,0), (0,1) and (1,1).
+The test syncs and verifies eviction of the original mapped base before
+each delta. Newer deltas retain normal cache state. Sum the four
+`checkpoint_cold` records for reads, writes, bytes and elapsed time
+through publication. Use `ANTFLY_BENCH_RESTART_PATH=fixture` for additional
+reader timings. Check the ordered probes and reopened recall. This
+isolates storage costs and cannot qualify concurrent serving.
+
+On Linux, `ANTFLY_EXPERIMENT_SCAN_EDGES=1` excludes pages containing
+the first and last 64 bytes of each streamed quantized directory from
+the writer's clean-page discard, up to 32 MiB per native sink.
+These pages remain evictable. All file syncs and validation still run.
+The policy can add discard calls and compete with other working sets.
+Check serving latency under pressure and include compaction costs.
+The paired lifecycle test below clears both options on its defaults arm.
+
 Use `ANTFLY_EXPERIMENT_PATCH_WINDOW=1` for a separate paired delta
 checkpoint trial. The worker reads contiguous quantized patch bases from
 its pinned base file into at most 1 MiB of scratch. Newer full values,
@@ -311,7 +343,12 @@ For short builds that naturally finish in fewer than 20 searches, use
 requirement. Set `ANTFLY_BENCH_WINDOWS=5`, `ANTFLY_BENCH_SYNTHETIC_ROWS=16384`,
 `ANTFLY_CHECKPOINT_PREFIX=6144` and `ANTFLY_BENCH_DB_POLICY=1`. Report
 `building_all` as a request-weighted distribution across the five growth
-windows. Each window still requires active overlap, ordered rankings and
+windows. It includes searches overlapping a checkpoint during ingestion,
+published probes and drain. A request spanning several builds contributes
+one latency and the sum of its overlapping intervals. Report `building`
+separately for drain-only overlap. Older receipts counted only drain
+probes in `building_all`. Keep those populations separate.
+Each window still requires active overlap, ordered rankings and
 a passing steady-state comparison. A pooled p95 does not establish p95
 for any individual window. Each arm allows at most 65,536 active samples
 across all windows and fails on overflow.
@@ -411,6 +448,67 @@ Compare bytes per inserted row too, since the WAL representation changes.
 Linux and macOS. Async writeback can cross phase boundaries. These are
 byte counts across all threads, not device operations. Missing counters
 require a separate storage measurement before qualification.
+
+### Throttled checkpoint and lifecycle diagnostics
+
+Local Linux ARM64 Debug, four CPUs, 8 GiB, 300 device reads/s.
+Synthetic 64-dimensional vectors, four-bit cosine, database search policy
+and effort 0.50. These are focused HBC tests with an external vector
+loader. They omit the HTTP server, tenant policy and text indexing.
+
+For the cold checkpoint recipe above, four publications on main totaled
+1,782 device reads in 5.90–5.91 s with both flags off, 927 in 3.11–3.12 s
+with patch windows, 1,118 in 3.90 s with directory edges and 263 in
+1.13 s with both. The first two configurations ran twice in ABBA order.
+Edge runs included stage profiling. The combined run on v0.3.x took
+1.14 s and 263 reads. All wrote 6,332,416 device bytes and passed the
+ordered comparisons with their own full checkpoint references.
+
+For concurrent search, use the batched lifecycle recipe above with
+`ANTFLY_BENCH_SYNTHETIC_ROWS=8192` instead of the external fixture,
+prefix 4096, two windows, DB policy and both checkpoint options.
+Compare with and without private append packing. Reverse arm order on
+v0.3.x. Use device counters as in the cold recipe, without forced eviction.
+The table compares packed rows with each branch's PR defaults. Times
+are p95 ms from the last window except for pooled worker overlap and
+the paired searches after both windows.
+
+| Metric | Main defaults | Main packed | v0.3.x defaults | v0.3.x packed |
+|---|---:|---:|---:|---:|
+| Ingestion | 23.41 | 7.33 | 10.63 | 6.87 |
+| Published warm, before drain | 19.59 | 17.87 | 18.43 | 19.52 |
+| During worker execution (requests) | 19.48 (36) | 18.72 (40) | 18.56 (35) | 18.47 (40) |
+| Drained warm | 19.12 | 17.58 | 18.58 | 17.52 |
+| Paired live | 19.02 | 18.00 | 18.78 | 17.74 |
+| Paired reopened | 18.96 | 17.66 | 17.93 | 16.89 |
+| Active apply rows/s across windows | 3199 | 4948 | 3362 | 4924 |
+| Active drain ms across windows | 953 | 806 | 920 | 816 |
+| Additional scheduler wait ms | 0 | 3037 | 0 | 3042 |
+| Reopen ms | 8.98 | 12.15 | 9.32 | 12.06 |
+
+Both branches preserved ordered results, including recovery (632/800
+exhaustive hits), with less than 5% steady-state regression in each
+window and paired check. Pre-drain v0.3.x p95 rose 5.9% on 32 probes.
+A defaults-first v0.3.x repeat measured 18.40 vs 18.08 ms before
+drain, 18.28 vs 18.47 ms during worker overlap and 18.59 vs 17.63 ms
+after drain. Ordered comparisons and all steady gates passed again.
+The pre-drain slowdown did not repeat. Recheck under sustained ingestion.
+The faster active
+drain does not offset the added scheduler wait. Searchability preceded
+that wait. Apply throughput excludes wait, drain and verification.
+
+Across both windows on each branch, defaults issued 443 device reads
+(2,392,064 bytes) and wrote 4,177,920 bytes. Packed issued 373 reads
+(2,068,480 bytes) and wrote 3,960,832 bytes. This covers ingestion,
+published probes, drain and immediate steady searches. Logical WAL plus
+segments per inserted row fell from 1,009 to 955 bytes. Dividing that
+output by the corresponding posting WAL gives 2.33x and 1.94x. The
+denominator grows with native rows. Without packing
+the same experimental configuration wrote 5,193,728 device bytes and
+1,256 logical bytes per row. It had 1,716 and 1,805 chunks before the
+two drains. Packing reduced these counts to 225 and 310, with at most
+five chunks per indebted leaf. Debt cleared in every arm. Keep these
+options experimental pending larger paired runs.
 
 ### Focused consolidation measurement, December 17
 
