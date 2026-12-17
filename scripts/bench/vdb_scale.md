@@ -657,6 +657,13 @@ quantized checkpoints separately, `_bases` counts resolved bases,
 corresponding lookup time. These are build attempts. Use publication
 receipts for committed bytes and guest device counters for physical I/O.
 
+Use `longest_builds_ns` to inspect the longest worker per kind and
+success status. The reader, CPU, pause and wall times come from one
+worker. Additional patch, delta scan and handoff measurements require a
+unique match on generation, sequence, kind and attempt. Older logs may
+lack the attempt on these stages. Missing timings remain unknown. A
+pause can occur inside another stage, so the durations are not additive.
+
 ### Compare searches at worker startup
 
 `worker_cycle` pairs the first cycle of probes by growth window and
@@ -1084,6 +1091,61 @@ with 1.24 and 1.29 ms enabled. Final drained p95 was 1.22 and 1.32 ms,
 compared with 1.15 and 1.21 ms enabled. Each order ran once per setting.
 This comparison supports further focused testing. Keep the optimization
 off by default and block scale promotion on the intermittent failures.
+
+#### Sorting compact rerank keys
+
+Set `ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT=1` in addition to the stable
+overflow settings above. The candidate uses the existing ID and position
+buffers to sort distance keys with original positions. Equal distances
+retain the vector-ID tie break, including signed zeros. Each permutation
+moves the full candidate at most once per destination. Small sets, NaNs
+and unsupported scratch layouts retain the ordinary comparison sort.
+The HTTP comparison uses `--policy row_sort` against `shipping` and
+`row_overflow` with the same server binary.
+
+The Linux ARM64 ReleaseFast fixture SHA-256 was
+`611167b1fba6af6c2be314caf1b88822b83c0014cec852a4ef456416cfd3bd5c`.
+Both arm orders under both loads passed the nine-window gate. In every
+run 72/72 first-cycle positions matched. Both layouts returned identical
+ordered results, recovered 549/800 exhaustive neighbors and performed a
+full rewrite in window nine. The smallest post-drain p95 improvement
+across the 36 windows was 20.2%. These ranges compare the combined
+candidate against PR defaults. They do not isolate the sort.
+
+| Search p95, ms | PR defaults | Incremental rows with compact sort |
+|---|---:|---:|
+| Final window during ingestion | 3.04–3.34 | 1.39–1.69 |
+| Final window before consolidation | 1.69–1.75 | 1.13–1.28 |
+| Continuous during background work | 1.56–1.60 | 1.11–1.27 |
+| Intermittent during background work | 1.55–1.56 | 1.73–2.18 |
+| Final window after consolidation | 1.32–1.51 | 0.97–1.20 |
+| Interleaved after restart | 1.28–1.31 | 1.01–1.04 |
+
+| Across nine windows | PR defaults | Incremental rows with compact sort |
+|---|---:|---:|
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Active consolidation seconds | 3.58–3.81 | 0.22–0.27 |
+| Apply rows/s | 6,514–6,636 | 27,163–27,904 |
+| Rows/s charging forced idle waits | 2,800–2,894 | 961–975 |
+| Guest reads | 3,289–3,290 | 270 |
+| Guest write bytes per insert | 1,460 | 1,470 |
+| Guest write bytes per WAL byte | 2.67 | 2.30 |
+| Index reopen, ms | 1.12–1.21 | 1.41–1.68 |
+
+The device counts exclude the in-memory exact payloads. The two-second
+eligibility wait is charged at every forced drain in the second throughput
+measure. The sustained snapshot test must measure searchable convergence
+directly. Intermittent worker p95 and reopen times still favor defaults.
+Keep the candidate opt-in.
+
+Both equal-idle diagnostics passed the post-drain gate and paired all 72
+positions per run. With a worker, first-cycle p95 was 2.44 and 2.76 ms
+for rows versus 2.97 and 3.01 ms for defaults. Without a worker, p95 was
+3.74 and 3.63 ms versus 4.50 and 4.16 ms. The paired mean difference in
+worker overhead changed sign (−0.054 and +0.132 ms). A brief cross-compile
+ran on the host during the first diagnostic. Treat these as diagnostics
+only. The four-run gate above ran separately. The intermittent pooled
+percentile weights early queries more heavily in the shorter worker run.
 
 ### Checkpoint isolation from the search cache
 

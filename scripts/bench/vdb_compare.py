@@ -379,6 +379,35 @@ def checkpoint_layouts(attempts, *, broad_only=False, by_trigger=False):
     return totals
 
 
+def longest_builds(attempts, stages):
+    """Keep related wall-clock measurements together, including failed attempts."""
+    result = {}
+    for (_, _, kind, attempt), events in attempts.items():
+        workers = events.get("worker", ())
+        if len(workers) != 1:
+            continue
+        worker = workers[0]
+        elapsed = worker.get("build_wall_ns", "")
+        group = kind + "." + worker.get("success", "unknown")
+        if not elapsed.isdecimal() or int(elapsed) <= result.get(group, {}).get(
+            "build_wall_ns", -1
+        ):
+            continue
+        sample = {}
+        # Pauses are nested within stage times. Never sum independent maxima.
+        for label in ("worker", "patch costs", "delta scan", "handoff"):
+            records = events.get(label, ())
+            if len(records) != 1 or (label != "worker" and attempt is None):
+                continue
+            for stage in stages[label]:
+                field = stage + "_ns"
+                value = records[0].get(field, "")
+                if value.isdecimal():
+                    sample[field] = int(value)
+        result[group] = sample
+    return result
+
+
 def checkpoint_work(path):
     """Summarize worker attempts independently of published byte totals."""
     events = {
@@ -515,7 +544,7 @@ def checkpoint_work(path):
             if not name:
                 continue
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
-            if name in ("start", "worker", "handoff"):
+            if name in ("start", "worker", "handoff", "delta scan", "patch costs"):
                 key = checkpoint_key(fields)
                 if key is not None:
                     attempts.setdefault(key, {}).setdefault(name, []).append(fields)
@@ -576,6 +605,7 @@ def checkpoint_work(path):
                         stages.setdefault(handoff + "." + stage, []).append(ms)
     return {
         "events": counts,
+        "longest_builds_ns": longest_builds(attempts, events),
         "matched_layouts": checkpoint_layouts(attempts),
         "layouts_by_trigger_depth": checkpoint_layouts(attempts, by_trigger=True),
         "broad_eligible_layouts": checkpoint_layouts(attempts, broad_only=True),
@@ -1201,10 +1231,11 @@ POLICY_PARENT = {
     "row_directory": "row_cache",
     "row_bounds": "row_directory",
     "row_overflow": "row_bounds",
+    "row_sort": "row_overflow",
 }
 
 
-CPU_POLICIES = ("row_bounds", "row_overflow")
+CPU_POLICIES = ("row_bounds", "row_overflow", "row_sort")
 
 
 def comparison_arms(checkpoint_policies, policy):
@@ -1345,7 +1376,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                     "row_edges",
                                     "row_cache",
                                     "row_directory",
-                                    "row_bounds",
+                                    *CPU_POLICIES,
                                 )
                                 and actual == baseline > 0
                             )
@@ -1387,9 +1418,6 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         report["review"].append("no_published_compact_hints")
                     if arm == "row_io" and not grouped_reads(work):
                         report["review"].append("no_published_grouped_reads")
-                    for phase in ("replacement_warm", "reopened_warm"):
-                        if not m.get(phase):
-                            report["review"].append("missing_" + phase)
                     for k in ("shipping", parent):
                         if k is None:
                             continue
@@ -1569,8 +1597,6 @@ def review(r, m, control):
         track("warm_qps_" + width, warm["qps"], ref["qps"], True)
         track("warm_p95_" + width, warm["ms"]["p95"], ref["ms"]["p95"])
     for phase in ("replacement_warm", "reopened_warm"):
-        if phase not in m and phase not in control:
-            continue
         observed = m.get(phase)
         baseline = control.get(phase)
         if not observed or not baseline:
@@ -1652,7 +1678,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory. row_overflow uses row_bounds.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory. row_overflow uses row_bounds. row_sort uses row_overflow.",
     )
     mode.add_argument(
         "--checkpoint-policies",

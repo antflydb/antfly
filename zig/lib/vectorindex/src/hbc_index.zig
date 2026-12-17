@@ -5365,6 +5365,10 @@ fn rerankResultsWithCachePolicy(
     defer profile.rerank_ns += elapsed_fn_u64(start);
     const coverage_policy = search_types.coveragePolicy(req);
     const ranked_items = approx_results.items.items;
+    const compact_sort = if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCompactRerankSort"))
+        self.nativeCompactRerankSort()
+    else
+        false;
     const has_extra_filters = search_runtime.requestHasExtraFilters(req, filter_state);
     try scratch.ensureRerankCapacity(self.alloc, ranked_items.len);
 
@@ -5376,7 +5380,7 @@ fn rerankResultsWithCachePolicy(
     const projection_start = now_fn_u64();
     try completeDeferredProjectionScores(self.config, query, query_measure, ranked_items, req.cancellation);
     profile.projection_completion_ns += elapsed_fn_u64(projection_start);
-    search_mod.sortApproxResultsByDistance(ranked_items);
+    search_mod.sortRerankCandidates(ranked_items, scratch.vector_ids, scratch.positions, compact_sort);
 
     var rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
 
@@ -5570,7 +5574,7 @@ fn rerankResultsWithCachePolicy(
                 offset = batch_end;
             }
             external_scored = true;
-            search_mod.sortApproxResultsByDistance(ranked_items);
+            search_mod.sortRerankCandidates(ranked_items, scratch.vector_ids, scratch.positions, compact_sort);
             const completion_count = markAuthoritativeCompletionCandidates(
                 rerank_selection.flags,
                 ranked_items,
@@ -5771,7 +5775,7 @@ fn rerankResultsWithCachePolicy(
         }
 
         const resort_start = now_fn_u64();
-        search_mod.sortApproxResultsByDistance(ranked_items);
+        search_mod.sortRerankCandidates(ranked_items, scratch.vector_ids, scratch.positions, compact_sort);
         profile.rerank_resort_ns += elapsed_fn_u64(resort_start);
         if (!complete_scores) break;
         // Exact scores can promote previously unselected estimates into the
