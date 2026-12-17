@@ -3171,7 +3171,50 @@ const ExperimentalPostingReadState = struct {
         }
     }
 
+    // Activation already walks the authenticated delta keys newest first.
+    // Remember only row-relevant positions for the subsequent oldest-first
+    // debt rebuild. A partial summary must never be used.
+    const RowKeySummary = struct {
+        const Position = struct { segment: u32, index: u32 };
+        entries: std.ArrayListUnmanaged(Position) = .empty,
+        stored: u64 = 0,
+        complete: bool = true,
+
+        fn abandon(self: *@This(), alloc: Allocator) void {
+            self.entries.deinit(alloc);
+            self.* = .{ .complete = false };
+        }
+
+        fn observe(self: *@This(), alloc: Allocator, index: usize, key: vectorindex_posting_segment.EntryKeyView) void {
+            if (!self.complete) return;
+            switch (key.kind) {
+                .row_chunk => if (key.id != 0) {
+                    self.stored +|= key.payload_len;
+                },
+                .quantized_checkpoint, .quantized_checkpoint_patch, .quantized_checkpoint_tombstone => {
+                    const max_entries = (1024 * 1024) / @sizeOf(Position);
+                    if (key.index > std.math.maxInt(u32) or index > std.math.maxInt(u32) or self.entries.items.len >= max_entries) {
+                        self.abandon(alloc);
+                        return;
+                    }
+                    if (self.entries.items.len == self.entries.capacity) {
+                        self.entries.ensureTotalCapacityPrecise(alloc, @min(max_entries, @max(64, self.entries.capacity * 2))) catch {
+                            self.abandon(alloc);
+                            return;
+                        };
+                    }
+                    self.entries.appendAssumeCapacity(.{ .segment = @intCast(index), .index = @intCast(key.index) });
+                },
+                else => {},
+            }
+        }
+    };
+
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
+        return self.loadDeltaScanBlocksTracked(dims, metric, null);
+    }
+
+    fn loadDeltaScanBlocksTracked(self: *ExperimentalPostingReadState, dims: usize, metric: u8, summary: ?*RowKeySummary) !void {
         if (self.delta_metadata_membership) |*m| m.deinit(self.alloc);
         self.delta_metadata_membership = null;
         var filters: ?DeltaMembership = null;
@@ -3201,6 +3244,9 @@ const ExperimentalPostingReadState = struct {
         const inherit = filters == null and self.patch_cache_manager != null and self.patch_cache_manager.?.dense_inherit_delta_scans;
         const prefix = if (inherit) self.retainedPrefix() else null;
         const lower = if (prefix) |previous| previous.segments.len else 1;
+        if (summary) |s| if (lower != 1) {
+            s.complete = false;
+        };
         self.delta_metadata_ranges = null;
         var ranges: ?DeltaRanges = null;
         if (self.segments.len <= managedPostingMaxDeltaSegments + 1 and
@@ -3222,7 +3268,8 @@ const ExperimentalPostingReadState = struct {
                 var mutation: ?u64 = null;
                 while (next) |key| {
                     if (key.id != first.id) break;
-                    if (ranges) |*summary| summary.observe(index - 1, key.kind, key.id);
+                    if (summary) |s| s.observe(self.alloc, index, key);
+                    if (ranges) |*range| range.observe(index - 1, key.kind, key.id);
                     if (filters) |m| switch (key.kind) {
                         .vector_metadata, .vector_metadata_tombstone => m.add(index - 1, DeltaMembership.hashMemberId(key.id)),
                         else => {},
@@ -3337,7 +3384,20 @@ const ExperimentalPostingReadState = struct {
         if (self.stage_visits == 1) try yieldExperimentalCheckpointForForeground(build.resource_manager, &build.pacing);
     }
 
-    fn rebuildRowDebt(self: *ExperimentalPostingReadState) !void {
+    fn observeRowKey(self: *ExperimentalPostingReadState, ids: *std.AutoHashMapUnmanaged(u64, void), segment: *vectorindex_posting_segment.VerifiedReader, key: vectorindex_posting_segment.EntryKeyView) !void {
+        if (key.kind == .row_chunk and key.id != 0)
+            self.row_space.stored +|= key.payload_len;
+        if (key.kind == .quantized_checkpoint_patch or key.kind == .quantized_checkpoint_tombstone)
+            try ids.put(self.alloc, key.id, {});
+        if (key.kind == .quantized_checkpoint) {
+            try ids.put(self.alloc, key.id, {});
+            const bytes = (try segment.getValue(key.id, .quantized_checkpoint)) orelse return error.Corrupted;
+            if (posting_rows.isManifest(bytes)) if (try posting_rows.ManifestStats.compactLayout(bytes)) |layout|
+                try self.row_layouts.put(self.alloc, key.id, layout);
+        }
+    }
+
+    fn rebuildRowDebt(self: *ExperimentalPostingReadState, summary: ?*const RowKeySummary) !void {
         self.row_manifests_ready = false;
         self.row_space = .{};
         self.row_observed_ns = nowNs();
@@ -3354,20 +3414,26 @@ const ExperimentalPostingReadState = struct {
                 self.row_space = previous.row_space;
             }
         }
-        for (self.segments[skip..]) |*segment| {
+        const reuse = skip == 0 and summary != null and summary.?.complete;
+        const end = if (reuse) @min(self.segments.len, 1) else self.segments.len;
+        for (self.segments[skip..end]) |*segment| {
             var keys = segment.keys();
             while (try keys.next()) |key| {
                 try self.checkStage();
-                if (key.kind == .row_chunk and key.id != 0)
-                    self.row_space.stored +|= key.payload_len;
-                if (key.kind == .quantized_checkpoint_patch or key.kind == .quantized_checkpoint_tombstone)
-                    try ids.put(self.alloc, key.id, {});
-                if (key.kind == .quantized_checkpoint) {
-                    try ids.put(self.alloc, key.id, {});
-                    const bytes = (try segment.getValue(key.id, .quantized_checkpoint)) orelse return error.Corrupted;
-                    if (posting_rows.isManifest(bytes)) if (try posting_rows.ManifestStats.compactLayout(bytes)) |layout|
-                        try self.row_layouts.put(self.alloc, key.id, layout);
-                }
+                try self.observeRowKey(&ids, segment, key);
+            }
+        }
+        if (reuse) {
+            self.row_space.stored +|= summary.?.stored;
+            var remaining = summary.?.entries.items.len;
+            while (remaining != 0) {
+                try self.checkStage();
+                remaining -= 1;
+                const pos = summary.?.entries.items[remaining];
+                const segment = &self.segments[pos.segment];
+                var keys = segment.keys();
+                keys.index = pos.index;
+                try self.observeRowKey(&ids, segment, (try keys.next()) orelse return error.Corrupted);
             }
         }
         var values = self.materialized.keyIterator();
@@ -15034,13 +15100,17 @@ pub const HBCIndex = struct {
         if (restart_trace) |*trace| trace.mark("dense_wal");
         state.staging_build = build;
         defer state.staging_build = null;
-        try state.loadDeltaScanBlocks(metadata_config.dims, metadata_config.metric);
+        var row_summary: ExperimentalPostingReadState.RowKeySummary = .{};
+        defer row_summary.entries.deinit(alloc);
+        const track_rows = state.segments.len > 1 and state.retainedPrefix() == null and try state.hasValue(0, .row_chunk);
+        const summary = if (track_rows) &row_summary else null;
+        try state.loadDeltaScanBlocksTracked(metadata_config.dims, metadata_config.metric, summary);
         const blocks_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_deltas");
         try state.rebuildScanAdmission(metadata_config.dims, scanQuantizationBits(metadata_config));
         const admission_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_admission");
-        try state.rebuildRowDebt();
+        try state.rebuildRowDebt(summary);
         if (resource_manager) |manager| {
             if (manager.dense_idle_row_gc and segments.len > 1 and state.row_space.stored > 0) {
                 var total: u64 = 0;
@@ -36476,12 +36546,26 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 const saved_build = staged.staging_build;
                 staged.staging_build = null;
                 defer staged.staging_build = saved_build;
-                try staged.rebuildRowDebt();
+                var summary: ExperimentalPostingReadState.RowKeySummary = .{};
+                defer summary.entries.deinit(staged.alloc);
+                try staged.loadDeltaScanBlocksTracked(idx.metadata.dims, idx.metadata.metric, &summary);
+                try std.testing.expect(summary.complete);
+                try std.testing.expect(summary.entries.items.len > 0);
+                // The second pass forces an incomplete census. Its partial
+                // counters must not leak into the fallback full scan.
+                if (idx.resource_manager.?.dense_trim_row_wal) {
+                    summary.complete = false;
+                    summary.stored = std.math.maxInt(u64);
+                }
+                try staged.rebuildRowDebt(&summary);
                 try std.testing.expect(space.stored > 0);
                 try std.testing.expectEqualDeep(space, staged.row_space);
                 try std.testing.expectEqual(manifests.count(), staged.row_manifests.count());
                 var keys = manifests.keyIterator();
-                while (keys.next()) |key| try std.testing.expect(staged.row_manifests.contains(key.*));
+                while (keys.next()) |key| try std.testing.expectEqual(manifests.get(key.*), staged.row_manifests.get(key.*));
+                try std.testing.expectEqual(layouts.count(), staged.row_layouts.count());
+                var layout_keys = layouts.keyIterator();
+                while (layout_keys.next()) |key| try std.testing.expectEqualDeep(layouts.get(key.*), staged.row_layouts.get(key.*));
                 try std.testing.expectEqual(debts.count(), staged.row_debts.count());
                 var iter = debts.iterator();
                 while (iter.next()) |debt| {

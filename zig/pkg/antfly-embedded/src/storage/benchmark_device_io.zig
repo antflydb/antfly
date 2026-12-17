@@ -22,9 +22,13 @@ pub const RestartTrace = struct {
     const platform = @import("antfly_platform");
     start_ns: u64,
     previous: ?Device,
+    timing_only: bool = false,
 
     pub fn begin() ?RestartTrace {
-        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return null;
+        if (!@import("builtin").is_test) return null;
+        if (platform.env.getenvBool("ANTFLY_BENCH_OPEN_TIMING") and platform.env.getenv("ANTFLY_BENCH_RESTART_PATH") == null)
+            return .{ .start_ns = platform.time.monotonicNs(), .previous = null, .timing_only = true };
+        if (@import("builtin").os.tag != .linux) return null;
         if (platform.env.getenv("ANTFLY_BENCH_RESTART_PATH") == null) return null;
         const initial = Device.baseline() catch |err| {
             std.debug.print("passage_restart_io_error phase=baseline err={s}\n", .{@errorName(err)});
@@ -34,7 +38,14 @@ pub const RestartTrace = struct {
     }
 
     pub fn mark(self: *RestartTrace, comptime phase: []const u8) void {
-        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return;
+        if (!@import("builtin").is_test) return;
+        if (self.timing_only) {
+            const elapsed = platform.time.monotonicNs() -| self.start_ns;
+            std.debug.print("checkpoint_stage phase={s} elapsed_ns={}\n", .{ phase, elapsed });
+            self.start_ns = platform.time.monotonicNs();
+            return;
+        }
+        if (@import("builtin").os.tag != .linux) return;
         const elapsed = platform.time.monotonicNs() -| self.start_ns;
         const current = Device.sample() catch |err| blk: {
             std.debug.print("passage_restart_io_error phase={s} err={s}\n", .{ phase, @errorName(err) });
