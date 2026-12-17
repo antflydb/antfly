@@ -39,12 +39,21 @@ for edges in 0 1 1 0 1 0 0 1; do
       echo quota="$quota" period="$period"
       echo memory_limit=$(cat memory.max) edges=$ANTFLY_EXPERIMENT_SCAN_EDGES
       cd /tmp
-      /bench /tmp/index 24576 mixed bypass cold 2048
+      status=0
+      /bench /tmp/index 24576 mixed bypass cold 2048 || status=$?
+      echo benchmark_exit=$status
       cd /sys/fs/cgroup
       echo peak_bytes=$(cat memory.peak)
       cat memory.events
-      grep -E "^(pgmajfault|pgscan|pgsteal|workingset_refault_file) " memory.stat
-    ' >"$f" 2>&1 || { tail -12 "$f"; exit 1; }
+      grep -E "^(anon|file|pgmajfault|pgscan|pgsteal|workingset_refault_file) " memory.stat
+      exit "$status"
+    ' >"$f" 2>&1 || {
+      status=$?
+      echo "container_exit=$status" >>"$f"
+      (cd "$out" && shasum -a 256 *.log binary.sha256 >FAILED.SHA256SUMS)
+      tail -18 "$f"
+      exit "$status"
+    }
   grep -q 'phase=published queries=2048 ' "$f"
   grep -q 'phase=consolidating queries=' "$f"
   grep -q '^oom_kill 0$' "$f"

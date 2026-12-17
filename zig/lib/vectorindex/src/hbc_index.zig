@@ -8983,6 +8983,18 @@ fn insertWithMetadataTxnOptionsRouted(
     const leaf_overflows = leaf.members.len > self.config.leaf_size;
     const defer_leaf_split = shouldDeferOversizedLeafSplit(self, &leaf, batch_insert_options);
     var save_options = batch_insert_options;
+    // Change the intermediate save only. The split sees the original
+    // options, verifies the pinned membership and revisions and falls back
+    // to exact vectors on any mismatch.
+    if (comptime @hasDecl(childType(@TypeOf(self)), "deferImmediateSplitPayload")) {
+        if (leaf_overflows and !defer_leaf_split and !batch_insert_options.bulk_ingest and
+            !batch_insert_options.defer_quantized_rebuild and batch_insert_options.batch_vectors != null and
+            splitReuseEligible(self, &leaf, batch_insert_options) and self.deferImmediateSplitPayload(&leaf))
+        {
+            save_options.defer_quantized_rebuild = true;
+            save_options.suppress_quantized_payload_persist = true;
+        }
+    }
     save_options.suppress_quantized_payload_persist = save_options.suppress_quantized_payload_persist or defer_leaf_split;
 
     if (metadata_value.len > 0) {
@@ -9678,17 +9690,23 @@ fn copyExactSplitSet(dims: usize, count: usize, value: *const hbc_runtime.Quanti
     }
 }
 
+fn splitReuseEligible(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions) bool {
+    // A delete/reinsert transaction can promote assume_absent_ids after
+    // applying deletes. It is never an append-only source batch.
+    return leaf.is_leaf and leaf.parent != 0 and self.config.dims >= 2 and
+        options.assume_absent_ids and !options.recompute_coalesced_centroids and
+        options.skip_vector_store and !options.suppress_quantized_payload_persist and
+        self.config.use_quantization and self.config.quantization_bits == 4 and
+        self.config.metric == .cosine and self.config.split_algo == .kmeans and
+        !self.config.experimental_emeans_leaf_splits and !self.config.prefer_key_local_leaf_splits and
+        self.quantizer.ex_bits == 4 and
+        !(options.defer_quantized_rebuild and shouldDeferQuantizedRebuildToBulkFinish(self, options));
+}
+
 // Decode only for k-means routing. Keep the original scoring origin and all
 // code planes. Never put approximate coordinates in the exact vector store.
 fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions, matrix: []f32) !?hbc_runtime.QuantizedSet {
-    // A delete/reinsert transaction can promote assume_absent_ids after
-    // applying deletes. It is never an append-only source batch.
-    if (!leaf.is_leaf or self.config.dims < 2 or !options.assume_absent_ids or options.recompute_coalesced_centroids or
-        !options.skip_vector_store or options.suppress_quantized_payload_persist or
-        !self.config.use_quantization or self.config.quantization_bits != 4 or self.config.metric != .cosine or
-        self.config.split_algo != .kmeans or self.config.experimental_emeans_leaf_splits or self.config.prefer_key_local_leaf_splits or
-        leaf.parent == 0 or self.quantizer.ex_bits != 4 or
-        (options.defer_quantized_rebuild and shouldDeferQuantizedRebuildToBulkFinish(self, options))) return null;
+    if (!splitReuseEligible(self, leaf, options)) return null;
     var arena = std.heap.ArenaAllocator.init(self.alloc);
     defer arena.deinit();
     const tmp = arena.allocator();
