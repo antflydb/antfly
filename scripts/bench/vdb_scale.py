@@ -696,6 +696,63 @@ def effort_summary(samples, count):
     return results
 
 
+def restart_profiles(lines, started):
+    """Keep only numeric DB-open stages from the last container invocation."""
+    from datetime import datetime
+
+    origin = datetime.fromisoformat(started)
+    if origin.tzinfo is None:
+        raise ValueError("missing container timezone")
+    stages = {
+        "primary_store_ns",
+        "core_resources_ns",
+        "init_async_infrastructure_ns",
+        "table_storage_ns",
+        "init_optional_runtimes_ns",
+        "load_indexes_ns",
+        "replay_pending_derived_ns",
+        "start_index_workers_ns",
+        "start_optional_runtimes_ns",
+        "total_ns",
+    }
+    profiles = []
+    for line in lines:
+        if "db_open_profile " not in line:
+            continue
+        stamp, _, message = line.partition(" ")
+        elapsed = (datetime.fromisoformat(stamp) - origin).total_seconds()
+        if elapsed < 0:
+            continue
+        fields = {
+            k: int(v)
+            for k, v in re.findall(r"\b(\w+)=(\d+)(?=\s|$)", message)
+            if k in stages
+        }
+        if "total_ns" in fields:
+            profiles.append({"logged_s": elapsed, "stages_ns": fields})
+    return profiles
+
+
+def collect_restart_profiles(name):
+    # Read only after the measured shutdown. Do not buffer the entire log
+    # in Python or persist a second copy of the server's paths.
+    import tempfile
+
+    started = run_cmd("inspect", "-f", "{{.State.StartedAt}}", name)
+    with tempfile.TemporaryFile(
+        mode="w+t", encoding="utf-8", errors="replace"
+    ) as stream:
+        subprocess.run(
+            ["docker", "logs", "--timestamps", "--since", started, name],
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=180,
+        )
+        stream.seek(0)
+        return restart_profiles(stream, started)
+
+
 def run(a):
     import httpx
 
@@ -1079,6 +1136,8 @@ def run(a):
         "--memory=8g",
         "--memory-swap=8g",
         *cap_args,
+        "-e",
+        "ANTFLY_DB_OPEN_PROFILE=1",
         "--publish",
         f"127.0.0.1:{port}:8080",
         "-v",
@@ -1343,6 +1402,7 @@ def run(a):
         if disk:
             receipt["read_cap"]["reopened"] = read_cap(name, disk)
         stop()
+        restart["database_opens"] = collect_restart_profiles(name)
         receipt["verified"] = (
             not receipt["errors"]
             and not receipt["skips"]

@@ -231,7 +231,66 @@ def matched_idle(records, windows):
     return result
 
 
-def summarize(log):
+def payload_diagnostics(records, windows, enabled):
+    """Keep induced faults out of ordinary steady-state qualification."""
+    rows = [row for kind, row in records if kind == "payload"]
+    require(enabled in ("true", "false"), "unknown payload mode")
+    if enabled == "false":
+        require(not rows, "undeclared payload diagnostics")
+        return None
+    require(len(rows) == 8 * windows, "incomplete payload diagnostics")
+    result = {}
+    shape = None
+    for arm in ("defaults", "rows"):
+        events = [row for row in rows if row["arm"] == arm]
+        require(len(events) == 4 * windows, "missing payload arm")
+        result[arm] = []
+        for i, row in enumerate(events):
+            phase = "published" if i % 4 < 2 else "drained"
+            cold = i % 2 == 0
+            require(
+                int(row["window"]) == 1 + i // 4
+                and row["phase"] == phase
+                and row["cold"] == str(cold).lower(),
+                "wrong payload sample",
+            )
+            data = {
+                k: int(row[k])
+                for k in (
+                    "probes",
+                    "pages",
+                    "ns",
+                    "max_ns",
+                    "load_ns",
+                    "major",
+                    "reads",
+                    "bytes",
+                )
+            }
+            if shape is None:
+                shape = (data["pages"], data["probes"])
+            require(
+                shape == (data["pages"], data["probes"])
+                and data["pages"] > 0
+                and 0 < data["probes"] <= 8,
+                "unmatched payload fixture",
+            )
+            require(
+                min(data.values()) >= 0
+                and 0 < data["max_ns"] <= data["ns"]
+                and 0 < data["load_ns"] <= data["ns"],
+                "invalid payload timing",
+            )
+            if cold:
+                require(
+                    min(data["reads"], data["bytes"], data["major"]) > 0,
+                    "no verified cold reads",
+                )
+            result[arm].append(dict(data, window=1 + i // 4, phase=phase, cold=cold))
+    return result
+
+
+def summarize(log, *, payload_only=False):
     require(
         "1 passed; 0 skipped; 0 failed; 0 leaked." in log
         or "SteadySearchRegression" in log
@@ -345,6 +404,23 @@ def summarize(log):
         result["configuration"] = config
         if any(k == "fixture" for k, _ in records):
             result["fixture"] = get("fixture")[0]
+    result["payload"] = payload_diagnostics(
+        records, n, result.get("configuration", {}).get("disk_payload", "false")
+    )
+    if payload_only:
+        require(result["payload"] is not None, "no payload diagnostic")
+        require(result["loader"] == "distance", "wrong payload loader")
+        require(result.get("fixture"), "missing payload fixture")
+        for arm in ("defaults", "rows"):
+            require(
+                get("recovery", arm)[0]["ordered"] == "true",
+                "payload recovery mismatch",
+            )
+        # A short drain may finish in fewer than 20 queries. Keep these
+        # diagnostics separate from the timed lifecycle acceptance path.
+        result["diagnostic_only"] = True
+        result["ordered"] = True
+        return result
     sustained = [
         r["arm"] for k, r in records if k == "wait_load" and r.get("sustained") == "1"
     ]
@@ -796,6 +872,7 @@ def check_orders(a, b):
         and a["sustained_drain"] == b["sustained_drain"],
         "unmatched load",
     )
+    require(all(r.get("payload") is None for r in (a, b)), "induced payload faults")
     require(all(r["matched_idle"] is None for r in (a, b)), "diagnostic burst")
     require(
         a["configuration"].get("paired_windows") != "true", "diagnostic paired windows"
@@ -877,7 +954,17 @@ if __name__ == "__main__":
         metavar=("FORWARD", "REVERSE"),
         help="Require both loads in both orders with full rewrites",
     )
+    parser.add_argument(
+        "--payload-only",
+        action="store_true",
+        help="Inspect induced cold and warm waves without issuing a lifecycle verdict",
+    )
     args = parser.parse_args()
+    if args.payload_only:
+        if args.opposite_order or args.require_full or args.other_load:
+            parser.error("payload diagnostics cannot qualify a layout")
+        print(json.dumps(summarize(args.log.read_text(), payload_only=True), indent=2))
+        raise SystemExit(0)
     if args.other_load and not args.opposite_order:
         parser.error("--other-load requires --opposite-order")
     report = summarize(args.log.read_text())
@@ -904,6 +991,7 @@ if __name__ == "__main__":
     if args.require_full and (
         report.get("configuration", {}).get("calibration") != "false"
         or report.get("configuration", {}).get("paired_windows") == "true"
+        or report.get("payload") is not None
     ):
         parser.error("full qualification requires independent, non-calibration arms")
     print(json.dumps(report, indent=2))

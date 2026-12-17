@@ -4368,9 +4368,8 @@ pub const Opened = struct {
 
     fn adviseMappedFloat32Reads(self: *const Opened, requests: anytype) void {
         if (comptime builtin.os.tag != .linux) return;
-        const page_size = std.heap.pageSize();
-        var pending: ?ExactAdviceExtent = null;
-        defer if (pending) |extent| extent.submit();
+        var advice: ExactPayloadAdvice = .init();
+        defer advice.flush();
         for (requests) |*request| {
             if (request.located != .block or request.located.block.location.encoding != .float32) continue;
             const block = request.located.block;
@@ -4379,13 +4378,7 @@ pub const Opened = struct {
             const retained = owner.blocks[block.reader_index];
             if (retained.shared.payload != .mapped) continue;
             const mapping = retained.shared.payload.mapped.bytes;
-            const range = exactReadAdviceRange(mapping.len, block.location.vector_offset, block.location.vector_len, page_size) orelse continue;
-            const next: ExactAdviceExtent = .{ .base = mapping.ptr, .start = range.start, .end = @min(mapping.len, std.mem.alignForward(usize, range.end, page_size)) };
-            if (pending) |*extent| {
-                if (extent.merge(next)) continue;
-                extent.submit();
-            }
-            pending = next;
+            advice.add(mapping, block.location.vector_offset, block.location.vector_len);
         }
     }
 
@@ -4589,7 +4582,7 @@ pub const MappedPayloadWindow = struct {
         return start + next.count;
     }
 
-    fn plan(self: *@This(), remaining: usize, now: u64) struct { count: usize, advise: bool } {
+    pub fn plan(self: *@This(), remaining: usize, now: u64) struct { count: usize, advise: bool } {
         const cold = self.advised_windows > 0 or (self.last_count != 0 and
             adaptiveReadWorkers(remaining, (now -| self.last_start_ns) / self.last_count) > 1);
         const count = @min(remaining, if (self.last_count == 0) @as(usize, 2) else 16);
@@ -4667,6 +4660,36 @@ test "retained split matrix native lookup benchmark activates advice after a war
     try std.testing.expectEqual(@as(usize, 14), state.plan(14, 164_100).count);
     try std.testing.expectEqual(@as(usize, 3), state.advised_windows);
 }
+
+/// Shared by the native loader and the cold-payload diagnostic. All
+/// mappings must stay pinned through flush. Hints never bridge a page gap.
+pub const ExactPayloadAdvice = struct {
+    pending: ?ExactAdviceExtent = null,
+    page_size: usize,
+
+    pub fn init() @This() {
+        return .{ .page_size = std.heap.pageSize() };
+    }
+
+    pub fn add(self: *@This(), mapping: []const u8, offset: usize, len: usize) void {
+        const range = exactReadAdviceRange(mapping.len, offset, len, self.page_size) orelse return;
+        const next: ExactAdviceExtent = .{
+            .base = mapping.ptr,
+            .start = range.start,
+            .end = @min(mapping.len, std.mem.alignForward(usize, range.end, self.page_size)),
+        };
+        if (self.pending) |*extent| {
+            if (extent.merge(next)) return;
+            extent.submit();
+        }
+        self.pending = next;
+    }
+
+    pub fn flush(self: *@This()) void {
+        if (self.pending) |extent| extent.submit();
+        self.pending = null;
+    }
+};
 
 const ExactAdviceExtent = struct {
     base: [*]const u8,
