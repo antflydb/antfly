@@ -375,6 +375,10 @@ pub const RaftApplyStore = struct {
     const StatementBase = @import("../metadata/storage/statement_frontier.zig").Base;
     const ProjectionBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
+    pub fn statementProtocol(self: *RaftApplyStore, group: u64, budget: ProjectionBudget) !contract.StatementProtocolObservation {
+        return self.controlledProjection(contract.StatementProtocolObservation, self.alloc, group, .statement_protocol, budget);
+    }
+
     pub fn statementBase(self: *RaftApplyStore, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []StatementBase.Range, budget: ProjectionBudget) !?StatementBase {
         if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
         var arena = std.heap.ArenaAllocator.init(self.alloc);

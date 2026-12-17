@@ -4929,6 +4929,8 @@ test "selected owner readiness compiled projections retain independent query con
     var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
     defer store.deinit();
     const group = 7303;
+    try std.testing.expectEqual(.empty, (try store.statementProtocol(group, .{})).state);
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.statementProtocol(group, .{ .deadline_ns = 0 }));
     // Cold reads must cross the compiled boundary even for an absent head.
     var ranges: [1]@import("../metadata/storage/statement_frontier.zig").Base.Range = undefined;
     try std.testing.expect(try store.statementBase(group, @splat(1), 7, &.{9}, &ranges, .{}) == null);
@@ -4940,11 +4942,12 @@ test "selected owner readiness compiled projections retain independent query con
     const checks = try store.ownerReadinessTransitions(a, group, input, .{});
     defer a.free(checks);
     try std.testing.expectEqual(@as(usize, 0), checks.len);
+    try std.testing.expectEqual(.unidentified, (try store.statementProtocol(group, .{})).state);
     // A storage header cannot substitute for the independently versioned
     // shared query control, even when the outer projection header is valid.
     const invalid_control_version = if (abi.abi_version != abi.query_abi_version) abi.abi_version else abi.query_abi_version + 1;
     const contract = @import("../metadata/storage/raft_apply_contract.zig");
-    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input }, .{ .statement_base = .{ .incarnation = @splat(1), .table = 7, .ids = &.{9} } }, .{ .statement_frontier = 7 } }) |projection| {
+    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input }, .{ .statement_base = .{ .incarnation = @splat(1), .table = 7, .ids = &.{9} } }, .{ .statement_frontier = 7 }, .statement_protocol }) |projection| {
         const bytes = try std.json.Stringify.valueAlloc(a, projection, .{});
         defer a.free(bytes);
         var rejected: abi.OwnedBytes = .{};

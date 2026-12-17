@@ -271,7 +271,17 @@ const store_report_update = @import("../store_report_update.zig");
 /// independently compiled owner boundary without transporting Zig errors.
 pub const TableIndexMutationValidation = @import("index_mutation_validation.zig").Result;
 
+/// One native metadata transaction. Missing identity alone proves nothing
+/// about whether a prospective learner has prior application history.
+pub const StatementProtocolObservation = struct {
+    state: enum { empty, unidentified, initialized },
+    checkpoint: ?u64,
+    incarnation: ?[32]u8,
+    activated: bool,
+};
+
 pub const CatalogProjectionRequest = union(enum) {
+    statement_protocol: void,
     job_state_get: []const u8,
     job_state_scan: ?[]const u8,
     job_owner_count: []const u8,
