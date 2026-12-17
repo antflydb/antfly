@@ -2050,6 +2050,23 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(result["building"]["skips"], 1)
             self.assertEqual(result["building"]["io"]["rios"], 2)
             self.assertEqual(result["building"]["guest_ns"], 20)
+            self.assertNotIn("pressure", result["building"])
+            for i, rec in enumerate(records):
+                rec["system"]["io_pressure_us"] = {"full": 3 * i}
+                if i < 3:
+                    rec["system"]["memory_stat"] = {"pgmajfault": i}
+            save()
+            pressure = worker_windows(root, "x", samples)["building"]["pressure"]
+            self.assertEqual(pressure["full"], {"delta": 6, "covered_ns": 20})
+            self.assertEqual(pressure["pgmajfault"], {"delta": 1, "covered_ns": 10})
+            records[2]["system"]["io_pressure_us"]["full"] = 0
+            save()
+            with self.assertRaisesRegex(ValueError, "invalid worker pressure counter"):
+                worker_windows(root, "x", samples)
+            for rec in records:
+                del rec["system"]["io_pressure_us"]
+                rec["system"].pop("memory_stat", None)
+            save()
             self.assertEqual(result["building"]["io_per_s"]["rios"], 1e8)
             self.assertNotIn("io_per_s", result["unbracketed"])
             self.assertEqual(result["transition"]["arrivals"], 1)

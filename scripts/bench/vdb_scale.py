@@ -547,6 +547,23 @@ def serving_counts(samples, duration=0):
     return counts
 
 
+def pressure_totals(raw):
+    # Kernel averages straddle worker boundaries. Use cumulative microseconds
+    # so the comparator can difference the same intervals as device counters.
+    totals = {}
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        kind, *parts = line.split()
+        if kind not in ("some", "full"):
+            continue
+        values = [part[6:] for part in parts if part.startswith("total=")]
+        if len(values) != 1 or not values[0].isdigit() or kind in totals:
+            raise ValueError("invalid I/O pressure sample")
+        totals[kind] = int(values[0])
+    return totals
+
+
 def device_counters(lines):
     # Keep devices separate. Summing a logical volume and its underlying
     # disks can double-count the same operations.
@@ -1187,19 +1204,18 @@ def run(a):
             "sh",
             "-ec",
             "python3 -S -c 'import time;print(time.monotonic_ns())'; cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /proc/1/io; df -k /data|tail -1; echo DEVICES; if test -r /sys/fs/cgroup/io.stat; then cat /sys/fs/cgroup/io.stat; fi"
-            + (
-                "; echo MEMSTAT; cat /sys/fs/cgroup/memory.stat"
-                if a.scan_interference
-                else ""
-            ),
+            "; echo MEMSTAT; if test -r /sys/fs/cgroup/memory.stat; then cat /sys/fs/cgroup/memory.stat; fi"
+            "; echo IOPRESSURE; if test -r /sys/fs/cgroup/io.pressure; then cat /sys/fs/cgroup/io.pressure; fi",
             timeout=timeout,
         )
+        raw, _, pressure = raw.partition("IOPRESSURE")
         raw, _, memstat = raw.partition("MEMSTAT")
         process, _, devices = raw.partition("DEVICES")
         guest_ns, *lines = process.splitlines()
         return {
             "monotonic_ns": int(guest_ns),
             "devices": device_counters(devices.splitlines()),
+            "io_pressure_us": pressure_totals(pressure),
             "memory_stat": {
                 k: int(v)
                 for k, v in (

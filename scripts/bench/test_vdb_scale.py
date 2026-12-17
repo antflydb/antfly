@@ -22,6 +22,18 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_pressure_totals(self):
+        from vdb_scale import pressure_totals
+
+        self.assertEqual(pressure_totals(""), {})
+        self.assertEqual(
+            pressure_totals("some avg10=45.11 total=701\nfull avg10=40.25 total=635"),
+            {"some": 701, "full": 635},
+        )
+        for line in ("some total=-1", "some total=2\nsome total=3", "full avg10=5"):
+            with self.assertRaises(ValueError):
+                pressure_totals(line)
+
     def test_independent_witness_cannot_serialize_or_queue_batches(self):
         from threading import Event
 
