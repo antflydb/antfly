@@ -2923,6 +2923,9 @@ fn searchProfiledRequestAttempt(
     else
         try search_results.ApproxSearchResults.initCapacity(self.alloc, req.k, candidate_limit, candidate_limit);
     errdefer approx_results.deinit();
+    if (comptime @hasDecl(childType(@TypeOf(self)), "nativeSkipStableOverflow")) {
+        approx_results.skip_stable_overflow = !exhaustive_coverage and self.nativeSkipStableOverflow();
+    }
     profile.setup_ns += elapsed_fn_u64(setup_start) -| ordered_lookup_ns;
 
     if (use_flat_routing) {

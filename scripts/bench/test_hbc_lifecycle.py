@@ -135,6 +135,14 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing load profile"):
             check_lifecycle(a, b, a, b)
         c, d = (dict(x, sustained_drain=True) for x in (a, b))
+        with self.assertRaisesRegex(ValueError, "missing paired worker coverage"):
+            check_lifecycle(a, b, c, d)
+        for run in (a, b, c, d):
+            run["worker_cycle"] = {
+                "matched": 20,
+                "same_position": 20,
+                "matched_windows": 1,
+            }
         self.assertFalse(check_lifecycle(a, b, c, d))
         for r in (a, b):
             for name in ("defaults", "rows"):
@@ -405,7 +413,17 @@ class Lifecycle(unittest.TestCase):
                 "error: SteadySearchRegression",
             )
         )
-        self.assertFalse(summarize(failed)["steady_ok"])
+        report = summarize(failed)
+        self.assertFalse(report["steady_ok"])
+        self.assertIn(
+            {
+                "phase": "drained_warm",
+                "window": 1,
+                "defaults_ns": 100,
+                "candidate_ns": 105,
+            },
+            report["failed_steady_checks"],
+        )
 
     def test_incomplete_or_inconsistent(self):
         for old, new in (

@@ -21946,6 +21946,10 @@ pub const HBCIndex = struct {
         lease.rerank = try manager.dense_rerank_admission.acquire(self.runtimeIo(), cancellation);
     }
 
+    pub fn nativeSkipStableOverflow(self: *const HBCIndex) bool {
+        return if (self.resource_manager) |manager| manager.dense_skip_stable_overflow else false;
+    }
+
     pub fn nativeCountRerankBounds(self: *const HBCIndex) bool {
         return if (self.resource_manager) |manager| manager.dense_count_rerank_bounds else false;
     }
