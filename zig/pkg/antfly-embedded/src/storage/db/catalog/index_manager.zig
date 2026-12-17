@@ -19395,15 +19395,17 @@ pub const IndexManager = struct {
         if (options.replay_window) switch (entry.index.postingReplayAdmission()) {
             .capture => {},
             .retry => return error.PostingRowBackpressure,
-            .publish => {
+            .publish, .publish_if_ready => |action| {
                 // Completion normally takes backup then apply. We already
                 // own apply, so never block acquiring the backup fence here.
                 // Capture must choose its mutation base *after* the swap.
-                if (!self.native_backup_pin_mu.tryLock()) return error.PostingRowBackpressure;
-                defer self.native_backup_pin_mu.unlock();
-                if (!try entry.index.publishReadyExperimentalPostingCheckpointForRecovery() and
-                    entry.index.experimentalPostingCheckpointBuildPresent())
-                    return error.PostingRowBackpressure;
+                const required = action == .publish;
+                if (self.native_backup_pin_mu.tryLock()) {
+                    defer self.native_backup_pin_mu.unlock();
+                    const published = try entry.index.publishReadyExperimentalPostingCheckpointForRecovery();
+                    if (!published and required and entry.index.experimentalPostingCheckpointBuildPresent())
+                        return error.PostingRowBackpressure;
+                } else if (required) return error.PostingRowBackpressure;
             },
         };
         var capture_exact_vectors = false;
@@ -53302,12 +53304,54 @@ test "completed native publication defers to capture ownership without starting 
         try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
         try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
     }
-    const fresh = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
-    defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", fresh) catch unreachable;
-    try std.testing.expect(fresh.ownsLifecycle());
+    {
+        const fresh = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
+        defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", fresh) catch unreachable;
+        try std.testing.expect(fresh.ownsLifecycle());
+    }
     try std.testing.expect(entry.index.experimental_posting_checkpoint_build == null);
     try std.testing.expectEqual(@as(u64, 0), entry.index.experimental_posting_write_store.?.wal_committed_bytes);
     try std.testing.expectEqual(@as(?u64, 2), entry.index.experimentalPostingDurableAppliedSequence());
+
+    // The worker finishes before the next replay samples the notification
+    // epoch. No second notification, maintenance tick or WAL pressure follows.
+    resources.dense_replay_headroom = false;
+    resources.dense_checkpoint_during_capture = true;
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 3, .vector = &.{ 1, 0 }, .metadata = "doc:3" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(3, .{});
+    const before = resources.dense_checkpoint_ready.snapshot();
+    try std.testing.expect(try entry.index.requestExperimentalPostingFullCheckpointForReadiness());
+    const ready = entry.index.experimental_posting_checkpoint_build.?;
+    const until = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!ready.completed.load(.acquire) or resources.dense_checkpoint_ready.snapshot() == before) {
+        if (platform_time.monotonicNs() >= until) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(ready.staged_readers != null);
+    try std.testing.expect(!entry.index.experimental_posting_write_store.?.replayNeedsHeadroom());
+    resources.dense_checkpoint_yield = false;
+    try std.testing.expect(entry.index.postingReplayAdmission() == .capture);
+    resources.dense_checkpoint_yield = true;
+    {
+        try std.testing.expect(entry.index.experimental_posting_read_generation_mu.tryLock());
+        defer entry.index.experimental_posting_read_generation_mu.unlock();
+        try std.testing.expect(entry.index.postingReplayAdmission() == .capture);
+    }
+    {
+        // No mandatory pressure, so a busy backup cannot stop this replay.
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        const lease = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
+        defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", lease) catch unreachable;
+        try std.testing.expectEqual(ready, entry.index.experimental_posting_checkpoint_build.?);
+    }
+    const next = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
+    defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", next) catch unreachable;
+    if (entry.index.experimental_posting_checkpoint_build != null) return error.MissedReadyCheckpointBeforeReplay;
+    try std.testing.expectEqual(@as(u64, 0), entry.index.experimental_posting_write_store.?.wal_committed_bytes);
+    try std.testing.expectEqual(@as(u64, 3), next.capture.base_coverage);
+    try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
 }
 
 test "read-only vector generation load preserves unpublished writer files" {

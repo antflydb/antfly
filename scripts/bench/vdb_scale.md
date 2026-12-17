@@ -28,7 +28,12 @@ serving residency, scan scheduling, source filter and exact cache settings
 listed in summary.json. The incremental arm adds native row deltas, trimming,
 batched and deferred repacking, checkpoint yielding and publication during
 capture, and small posting writeback to the candidate. It measures that
-bundle as a whole. All arms use direct data volumes and loopback HTTP.
+bundle as a whole. Checkpoint yielding checks for completions during
+replay and at the start of a window. The latter can install a prepared
+checkpoint only if the live generation still matches the builder, no
+WAL tail needs rebasing, and the backup fence is free. A busy fence
+allows replay to continue unless the separate headroom policy requires
+a handoff. All arms use direct data volumes and loopback HTTP.
 There is no simulated device limit. Disk counters from /proc/1/io include
 all server work and cannot identify individual search reads.
 
@@ -125,6 +130,14 @@ on the worker with reader opening at installation. Queue time, CPU time,
 worker wall time and overlap with active mutation capture are separate
 observations. Their intervals can overlap, so summing them would overstate
 elapsed time. Missing CPU samples are excluded.
+
+`checkpoint_work.matched_layouts` compares segment bytes per WAL byte and
+worker seconds per GiB of WAL separately for each layout. It requires one
+start, one successful worker and one handoff sharing generation, sequence
+and kind, with a positive prefix. It excludes ambiguous and incomplete
+attempts. These ratios use sums across builds. Even at equal prefix sizes,
+different leaves and different mutation histories can have different
+costs. Use matched trials to assess a change in policy.
 
 Use the total and sample count for `completion blockers.during_source_capture`
 to identify publications that finished inside an open source window.

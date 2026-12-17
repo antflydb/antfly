@@ -122,6 +122,46 @@ def source_progress(path, preload, expected_rows=None):
     return out
 
 
+def checkpoint_layouts(attempts):
+    """Account only for unambiguous, successful positive-prefix publications."""
+    totals = {}
+    for (_, _, kind), events in attempts.items():
+        if any(
+            len(events.get(name, ())) != 1 for name in ("start", "worker", "handoff")
+        ):
+            continue
+        start, worker, handoff = (
+            events[name][0] for name in ("start", "worker", "handoff")
+        )
+        if worker.get("success") != "true":
+            continue
+        values = (
+            start.get("wal_prefix_bytes"),
+            worker.get("build_wall_ns"),
+            handoff.get("completed_wait_ns"),
+            handoff.get("written_bytes"),
+        )
+        if not all(v and v.isdecimal() for v in values):
+            continue
+        prefix, build, wait, written = map(int, values)
+        if not prefix:
+            continue
+        row = totals.setdefault(
+            kind, dict(count=0, prefix_bytes=0, build_ns=0, wait_ns=0, written_bytes=0)
+        )
+        row["count"] += 1
+        row["prefix_bytes"] += prefix
+        row["build_ns"] += build
+        row["wait_ns"] += wait
+        row["written_bytes"] += written
+    for row in totals.values():
+        row["written_per_prefix_byte"] = row["written_bytes"] / row["prefix_bytes"]
+        row["build_s_per_prefix_gib"] = (
+            row["build_ns"] / 1e9 * 2**30 / row["prefix_bytes"]
+        )
+    return totals
+
+
 def checkpoint_work(path):
     """Summarize worker attempts independently of published byte totals."""
     events = {
@@ -147,6 +187,7 @@ def checkpoint_work(path):
         "handoff": ("completed_wait", "prepare", "install"),
         "install": ("readers", "rebase", "durable", "swap", "cleanup"),
     }
+    attempts = {}
     counts = {}
     stages = {}
     work = {}
@@ -195,9 +236,17 @@ def checkpoint_work(path):
             name = next(
                 (k for k in (*events, "published") if body.startswith(k + " ")), None
             )
+            if body.startswith("build started "):
+                name = "start"
             if not name:
                 continue
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
+            if name in ("start", "worker", "handoff"):
+                key = tuple(fields.get(k) for k in ("generation", "sequence", "kind"))
+                if None not in key:
+                    attempts.setdefault(key, {}).setdefault(name, []).append(fields)
+            if name == "start":
+                continue
             if name == "worker":
                 name_key = ".".join(
                     (
@@ -241,6 +290,7 @@ def checkpoint_work(path):
                         stages.setdefault(handoff + "." + stage, []).append(ms)
     return {
         "events": counts,
+        "matched_layouts": checkpoint_layouts(attempts),
         "work": {
             k: dict(samples=len(v), total=sum(v), **summary(v)) for k, v in work.items()
         },
