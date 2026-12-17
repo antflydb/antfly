@@ -73,6 +73,66 @@ def fixture(arm):
 
 
 class CompareTests(unittest.TestCase):
+    def test_driver_observations_exclude_post_ack_and_keep_legacy_unknown(self):
+        from vdb_compare import driver_timing
+
+        rec = {
+            "elapsed": 1,
+            "observation_s": {
+                "dense": [1, 2],
+                "text": [2, 3],
+                "serving": [3, 4],
+                "system": [4, 5],
+                "vector_probe": [5, 10],
+                "text_probe": [10, 11],
+                "verify": [11, 12],
+            },
+            "probe": {"rank": 1},
+        }
+        final = {
+            "elapsed": 15,
+            "observation_s": {
+                "dense": [15, 50],
+                "text": [51, 52],
+                "serving": [52, 53],
+                "system": [53, 54],
+            },
+        }
+        result = driver_timing([rec, final], 15, [1000, 2000])
+        self.assertEqual(result["diagnostics_s"], 11)
+        self.assertEqual(result["other_driver_s"], 1)
+        self.assertEqual(result["by_operation_s"]["vector_probe"], 5)
+        self.assertIsNone(driver_timing([rec, {}], 15, [1000])["diagnostics_s"])
+        for bad in ([1, 3], [3, 2], [2, float("nan")], [2, float("inf")]):
+            rec["observation_s"]["text"] = bad
+            with self.assertRaises(ValueError):
+                driver_timing([rec], 15, [1000])
+
+    def test_flat_count_may_hide_progress_and_slow_sampling(self):
+        from vdb_compare import indexing_intervals
+
+        def sample(start, end, seq):
+            return {
+                "elapsed": start,
+                "rows": 100,
+                "serving_completed": {"skips": 0},
+                "dense": {
+                    "total_indexed": 10,
+                    "dense_posting_frontier": {"searchable": seq},
+                },
+                "observation_s": {"dense": [start, end]},
+            }
+
+        records = [sample(1, 29, 1), sample(31, 32, 2), sample(61, 62, 2)]
+        result = indexing_intervals(records, "dense")
+        self.assertEqual(result["longest_flat_with_backlog_s"], 60)
+        self.assertEqual(result["longest_flat_lower_bound_s"], 32)
+        self.assertEqual(result["flat_intervals_with_frontier_progress"], 1)
+        del records[1]["observation_s"]
+        self.assertIsNone(
+            indexing_intervals(records, "dense")["longest_flat_lower_bound_s"]
+        )
+
     def setUp(self):
         self.inputs = {arm: fixture(arm) for arm in ARMS}
 

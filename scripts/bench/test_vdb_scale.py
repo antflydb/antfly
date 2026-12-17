@@ -22,6 +22,18 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_observe_brackets_failure_without_swallowing_it(self):
+        from vdb_scale import observe
+
+        times = iter([12, 15, 16, 26]).__next__
+        rec = {}
+        self.assertEqual(observe(rec, 10, "dense", lambda: 7, times), 7)
+        with self.assertRaises(ValueError):
+            observe(rec, 10, "vector_probe", lambda: int("invalid"), times)
+        self.assertEqual(
+            rec["observation_s"], {"dense": [2, 5], "vector_probe": [6, 16]}
+        )
+
     def test_effort_balances_query_order_and_pairs_by_query(self):
         from vdb_scale import effort_sweep
 

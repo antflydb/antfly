@@ -58,6 +58,15 @@ TABLES = ("serve", "replacement")
 clock = time.monotonic
 
 
+def observe(rec, origin, name, operation, timer=clock):
+    """Bracket a synchronous driver request, including failed witness probes."""
+    begin = timer() - origin
+    try:
+        return operation()
+    finally:
+        rec.setdefault("observation_s", {})[name] = [begin, timer() - origin]
+
+
 def training(root, count):
     import numpy as np
     import pyarrow.parquet as pq
@@ -742,7 +751,7 @@ def run(a):
 
     sample_cursor = 0
 
-    def record(rec):
+    def record(rec, origin):
         nonlocal sample_cursor, target_before_batch
         if rec["table"] == "replacement":
             # The scheduler only appends finished results. Outstanding slots
@@ -769,14 +778,29 @@ def run(a):
                 for kind in ("vector", "text"):
                     try:
                         if kind == "vector":
-                            hits = search("replacement", vec, 10)
+                            hits = observe(
+                                rec,
+                                origin,
+                                "vector_probe",
+                                lambda: search("replacement", vec, 10),
+                            )
                             probe["rank"] = hits.index(key) + 1 if key in hits else None
                         else:
-                            probe["term"] = lexical("replacement", key)
+                            probe["term"] = observe(
+                                rec,
+                                origin,
+                                "text_probe",
+                                lambda: lexical("replacement", key),
+                            )
                     except (ValueError, IndexError, KeyError, httpx.HTTPError) as e:
                         probe[kind + "_error"] = str(e)[:180]
                 if probe.get("rank") == 1:
-                    post = status("replacement").get("dense_posting_frontier") or {}
+                    post = (
+                        observe(
+                            rec, origin, "verify", lambda: status("replacement")
+                        ).get("dense_posting_frontier")
+                        or {}
+                    )
                     probe["consolidated_after_read"] = post.get("consolidated")
                 rec["probe"] = probe
         with (root / "progress.jsonl").open("a") as f:
@@ -829,13 +853,20 @@ def run(a):
                     "table": table,
                     "rows": rows,
                     "elapsed": mark - started,
-                    "dense": status(table),
-                    "text": call(table + "/indexes/full_text_index_v0")["status"],
-                    "serving": status("serve"),
-                    "system": sample(),
-                    "host_free": shutil.disk_usage(root).free,
                 }
-                record(rec)
+                rec["dense"] = observe(rec, started, "dense", lambda: status(table))
+                rec["text"] = observe(
+                    rec,
+                    started,
+                    "text",
+                    lambda: call(table + "/indexes/full_text_index_v0")["status"],
+                )
+                rec["serving"] = observe(
+                    rec, started, "serving", lambda: status("serve")
+                )
+                rec["system"] = observe(rec, started, "system", sample)
+                rec["host_free"] = shutil.disk_usage(root).free
+                record(rec, started)
                 print(
                     table,
                     rows,
@@ -949,14 +980,21 @@ def run(a):
                         "phase": "drain",
                         "rows": a.rows,
                         "elapsed": clock() - t,
-                        "dense": status("replacement"),
-                        "serving": status("serve"),
-                        "text": call("replacement/indexes/full_text_index_v0")[
+                    }
+                    rec["dense"] = observe(
+                        rec, t, "dense", lambda: status("replacement")
+                    )
+                    rec["serving"] = observe(rec, t, "serving", lambda: status("serve"))
+                    rec["text"] = observe(
+                        rec,
+                        t,
+                        "text",
+                        lambda: call("replacement/indexes/full_text_index_v0")[
                             "status"
                         ],
-                        "system": sample(),
-                    }
-                    record(rec)
+                    )
+                    rec["system"] = observe(rec, t, "system", sample)
+                    record(rec, t)
                     print(
                         "drain",
                         rec["dense"].get("total_indexed"),
