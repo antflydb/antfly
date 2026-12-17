@@ -843,6 +843,7 @@ pub const ApiHttpClient = struct {
     }
 
     pub fn fetchGroupLookupWithOptions(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, key: []const u8, fields: ?[]const u8, read_consistency: []const u8, timeout_ms: ?u32, cancellation: ?*const http_common.RequestCancellation, options: GroupLookupOptions) !LookupResponse {
+        if (options.credential_filter_json.len != 0 and !db_mod.types.supportsCredentialFilter(options)) return error.InvalidArgument;
         const privacy_original = options.privacy_original;
         const privacy_policy_version = options.privacy_policy_version;
         const relational_integrity_catalog = options.relational_integrity_catalog;
@@ -899,7 +900,6 @@ pub const ApiHttpClient = struct {
         // Routing uses the actual logical key, including empty first-range
         // boundaries. Only the already-routed HTTP path needs a placeholder.
         // A seed plan addresses its documents in the body; the key only routed it.
-        if (options.seed_plan_json.len != 0 and options.credential_filter_json.len != 0) return error.InvalidArgument;
         const key_in_body = options.seed_plan_json.len == 0 and (options.credential_filter_json.len != 0 or documentKeyNeedsBody(key) or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(relational_topology_json));
         const encoded_key = try percentEncodePathComponent(self.alloc, if (key_in_body) "" else if (special and (key.len == 0 or options.seed_plan_json.len != 0)) "\x00relational_control" else key);
         defer self.alloc.free(encoded_key);
@@ -7041,6 +7041,11 @@ fn consumerTests() type {
             var fixture: Fixture = .{};
             const a = std.testing.allocator;
             var client = ApiHttpClient.init(a, .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } });
+            inline for (.{ "seed_plan_json", "relational_integrity_jobs_json", "relational_activation_json", "relational_index_status_json", "relational_topology_json", "group_source_query_json", "sql_lock_query_json" }) |field| {
+                var mixed: ApiHttpClient.GroupLookupOptions = .{ .credential_filter_json = filter };
+                @field(mixed, field) = "{}";
+                try std.testing.expectError(error.InvalidArgument, client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, mixed));
+            }
             try std.testing.expectError(error.InvalidResponse, client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter }));
             fixture.acknowledge = true;
             var result = try client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter });

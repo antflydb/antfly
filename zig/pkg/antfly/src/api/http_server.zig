@@ -19102,7 +19102,25 @@ pub const ApiHttpServer = struct {
         defer if (filter) |value| alloc.free(value);
         var options = opts;
         options.credential_filter_json = filter orelse "";
-        return self.lookupWithReadinessRetry(alloc, source, table, key, options, consistency, context);
+        // HTTP and MCP share the same release boundary. The owner evaluates
+        // credentials on the full row, then derived fields require evidence
+        // from each producing table before the projected bytes may escape.
+        var request = context;
+        if (identity) |caller| {
+            request.principal = .{ .kind = .user, .subject = caller.username };
+            request.destination_authorization_principal = storedDestinationPrincipal(identity);
+            request.row_policy_credential = &identity;
+            if (request.table_read_authorization == null)
+                request.table_read_authorization = .{ .ptr = &identity, .allows = ProducerRead.allowsRead };
+        }
+        var result = (try self.lookupWithReadinessRetry(alloc, source, table, key, options, consistency, request)) orelse return null;
+        errdefer result.deinit(alloc);
+        if (try self.filterPublicLookupArtifactProjection(alloc, request, table, key, options, result.json)) |visible| {
+            alloc.free(result.json);
+            result.json = visible;
+            result.expected_content_digest = null;
+        }
+        return result;
     }
 
     /// Point reads use the same bounded cold-runtime readiness policy as
@@ -40531,7 +40549,7 @@ test "artifact operations apply source document row filter visibility" {
             const json = if (std.mem.eql(u8, key, "doc:public")) "{\"tenant\":\"acme\",\"title\":\"example\"}" else if (std.mem.eql(u8, key, "doc:private")) "{\"tenant\":\"other\"}" else return null;
             if (opts.credential_filter_json.len != 0 and !try search_pattern_filter.storedDocMatchesPatternFilter(inner_alloc, key, json, opts.credential_filter_json)) return null;
             const selected = if (opts.fields.len != 0 and std.mem.eql(u8, opts.fields[0], "_chunks"))
-                try inner_alloc.dupe(u8, "{\"_chunks\":[]}")
+                try inner_alloc.dupe(u8, "{\"_chunks\":{}}")
             else
                 (try @import("antfly_local_sources").storage_db_document_query.lookupJsonWithOutput(inner_alloc, inner_alloc, json, opts)).json;
             return .{ .json = selected, .version = 1 };
@@ -40577,7 +40595,7 @@ test "artifact operations apply source document row filter visibility" {
     const before_lookup = reads.reads;
     var selected = (try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", chunks, .read_index, .{}, identity)).?;
     defer selected.deinit(alloc);
-    try std.testing.expectEqualStrings("{\"_chunks\":[]}", selected.json);
+    try std.testing.expectEqualStrings("{\"_chunks\":{}}", selected.json);
     try std.testing.expectEqual(before_lookup + 1, reads.reads);
     try std.testing.expect((try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:private", chunks, .read_index, .{}, identity)) == null);
 }

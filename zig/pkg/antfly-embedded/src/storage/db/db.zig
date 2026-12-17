@@ -26515,6 +26515,7 @@ pub const DB = struct {
     }
 
     pub fn lookup(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
+        if (opts.credential_filter_json.len != 0 and !types.supportsCredentialFilter(opts)) return error.UnsupportedCredentialFilter;
         if (comptime storage_engine.enabled) return storage_engine.call("lookup", .{ self, alloc, key, opts });
         try checkLookupOptionsActive(opts);
         if (std.mem.eql(u8, opts.relational_topology_json, @import("native_empty_origin.zig").identity_selector) and !@import("native_empty_origin.zig").identityLookupMatches(key, opts)) return error.RestoreStagingScopeChanged;

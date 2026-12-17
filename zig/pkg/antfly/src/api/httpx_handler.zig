@@ -4256,6 +4256,8 @@ pub const AntflyApiHandler = struct {
             else
                 lookup_options.opts.relational_integrity_jobs_json = body;
         }
+        if (credential_filter.len != 0 and (lookup_options.seed_plan_body or !db_mod.types.supportsCredentialFilter(lookup_options.opts)))
+            return textResponse(ctx, 400, "credential filters require a document lookup");
         const policy_authority = @import("../usermgr/mod.zig").row_policy_authority;
         const policy_token = ctx.header(policy_authority.principal_header);
         const policy_database = ctx.header(policy_authority.database_header);
@@ -14416,10 +14418,7 @@ pub const AntflyApiHandler = struct {
         };
         defer result.deinit(alloc);
 
-        const filtered = try self.api_server.filterPublicLookupArtifactProjection(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, lookup_opts.opts, result.json);
-        defer if (filtered) |json| alloc.free(json);
-        const visible_json = filtered orelse result.json;
-        return formatDocumentLookup(ctx, visible_json, result.version);
+        return formatDocumentLookup(ctx, result.json, result.version);
     }
 
     fn lookupManagedDocument(

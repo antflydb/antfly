@@ -1729,6 +1729,20 @@ pub fn supportsIntegrityReadProof(include_primary_digest: bool, jobs_json: []con
     return include_primary_digest or jobs_json.len != 0;
 }
 
+/// Credential filters authorize document reads only. Control lookups can
+/// return before a document exists, so they cannot acknowledge filtering.
+pub fn supportsCredentialFilter(opts: anytype) bool {
+    if (@hasField(@TypeOf(opts), "row_policy_receipt")) {
+        if (opts.row_policy_receipt != null or opts.cypher_prepare or opts.fk_generation_source_control) return false;
+    }
+    return !opts.privacy_original and opts.seed_plan_json.len == 0 and
+        opts.restore_staging_scope == null and opts.restore_staging_plan_id == null and
+        !opts.relational_integrity_catalog and !opts.relational_integrity_action and
+        opts.relational_integrity_jobs_json.len == 0 and opts.relational_activation_json.len == 0 and
+        opts.relational_index_status_json.len == 0 and opts.relational_topology_json.len == 0 and
+        opts.group_source_query_json.len == 0 and opts.sql_lock_query_json.len == 0;
+}
+
 /// Rendering of reserved artifact fields on reads. `seed` emits exactly the
 /// `_artifacts`/`_chunks` write shapes (`artifact_seed_view.zig`).
 pub const ArtifactView = enum {
