@@ -51073,6 +51073,8 @@ pub const DB = struct {
     const ListStats = []const @FieldType(types.SearchRequest, "distributed_text_stats");
     const HybridStatement = struct {
         retain_lists: bool = false,
+        full_text_domain: bool = false,
+        empty_vector_window: bool = false,
         text_list_stats: ListStats = &.{},
         window: ?*VectorAggregationWindow = null,
         text_execution: ?db_query_search.SearchTextQueryExecutor = null,
@@ -51083,13 +51085,26 @@ pub const DB = struct {
             return @ptrCast(@alignCast(ctx.?));
         }
         fn textQuery(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, term: types.TextQuery) anyerror!types.SearchResult {
-            return db_query_search.searchTextQuery(a, req, term, from(ctx).text_execution orelse return error.UnsupportedQueryRequest);
+            const owner = from(ctx);
+            const plan = @import("../../api/aggregation_plan.zig");
+            var component = req;
+            // Only text is exhaustive. Vector retrieval and final ranking
+            // must keep their original windows even for a reduction.
+            if (owner.full_text_domain) {
+                component.offset = 0;
+                component.limit = plan.aggregationFullResultBudget();
+            }
+            var result = try db_query_search.searchTextQuery(a, component, term, owner.text_execution orelse return error.UnsupportedQueryRequest);
+            errdefer result.deinit();
+            if (owner.full_text_domain) try plan.requireCompleteAggregationFullResult(component, result, "hybrid text shard");
+            return result;
         }
         fn text(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest) anyerror!types.SearchResult {
             return textQuery(ctx, a, req, db_query_search.simpleTextQuery(req.query) orelse return error.UnsupportedQueryRequest);
         }
         fn vector(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, knn: types.DenseKnnQuery) anyerror!types.SearchResult {
             const statement = from(ctx);
+            if (statement.empty_vector_window) return .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
             const name = req.index_name orelse return error.IndexNotFound;
             const pin = for (statement.vectors) |*value| {
                 if (std.mem.eql(u8, value.entry.config.name, name)) break value;
@@ -51590,7 +51605,7 @@ pub const DB = struct {
                 return statement.primaryRows(a);
             }
             if (!reader.request.hierarchy_grouped_matches and reader.request.hierarchy_group_level != .unit) {
-                statement.retain_lists = statement.aggregates.len == 0;
+                statement.retain_lists = statement.aggregates.len == 0 or statement.vectors.len != 0;
                 defer statement.retain_lists = false;
                 return statement.searchComponents(a, per_list);
             }
@@ -51712,13 +51727,18 @@ pub const DB = struct {
         try db_query_search.checkSearchRequestDeadline(req);
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         if ((req.read_mode != null and req.read_mode != .published) or req.minimum_revision != null or req.distributed_text_stats.len != 0 or
-            (req.dense_queries.len != 0 and (req.aggregations_json.len != 0 or req.count_only or req.limit == 0))) return error.UnsupportedQueryRequest;
+            (req.dense_queries.len != 0 and (req.count_only or (req.limit == 0 and req.aggregations_json.len == 0)))) return error.UnsupportedQueryRequest;
         _ = try self.statementFenceSequence(fence);
         // A pending policy publication invalidates delayed statistics and
         // pages. A raw write lease would only drain and never report it.
         var lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         errdefer lease.release();
-        var statement = try self.captureRankedStatement(a, req, fence);
+        var statement = self.captureRankedStatement(a, req, fence) catch |err| {
+            if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked phase=capture error={s} text_lists={d} dense_lists={d} explicit_index={} aggregate={}", .{
+                @errorName(err), req.full_text_queries.len, req.dense_queries.len, req.index_name != null, req.aggregations_json.len != 0,
+            });
+            return err;
+        };
         statement.policy = lease;
         return statement;
     }
@@ -51932,7 +51952,7 @@ pub const DB = struct {
     fn captureRankedStatement(self: *DB, a: Allocator, req: types.SearchRequest, fence: ?*const StatementReadFence) !RankedStatement {
         const direct = db_query_search.simpleTextQuery(req.query);
         const multi_text = req.full_text_queries.len > 1;
-        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0) or (req.primary_text_index_name != null and !RankedStatement.hasBackgroundAnchor(req)) or req.distributed_text_stats.len != 0 or
+        if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0 and req.aggregations_json.len == 0) or (req.primary_text_index_name != null and !RankedStatement.hasBackgroundAnchor(req)) or req.distributed_text_stats.len != 0 or
             (req.return_mode != .parent and req.return_mode != .member) or req.profile)) return error.UnsupportedQueryRequest;
         if ((req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
@@ -52002,7 +52022,10 @@ pub const DB = struct {
             shape.filter_text = null;
             shape.exclusion_text = null;
         }
-        if (snapshotDenseRequestBlocker(shape) != null) return error.UnsupportedQueryRequest;
+        if (snapshotDenseRequestBlocker(shape)) |field| {
+            if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked blocking_field={s}", .{field});
+            return error.UnsupportedQueryRequest;
+        }
         const named = if (req.full_text_queries.len > 0) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
         if (req.index_name) |explicit| if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) return error.UnsupportedQueryRequest;
@@ -52130,7 +52153,7 @@ pub const DB = struct {
         var request = reader.request;
         request.distributed_text_stats = term_stats;
         const collect_parents = defer_matches and statement.aggregates.len != 0;
-        const aggregates: []const aggregations_mod.SearchAggregationRequest = if (defer_matches) &.{} else statement.aggregates;
+        const aggregates: []const aggregations_mod.SearchAggregationRequest = if (defer_matches or statement.retain_lists) &.{} else statement.aggregates;
         const background = !aggregations_mod.supportsStatementRows(aggregates);
         if (background) {
             if (term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)) return error.UnsupportedQueryRequest;
@@ -52210,7 +52233,7 @@ pub const DB = struct {
         } else if (hybrid) blk: {
             if (metrics_only) break :blk try db_query_search.searchTextQuery(a, selection, term, execution);
             for (statement.vectors) |*pin| try pin.prepareReader();
-            var composition: HybridStatement = .{ .retain_lists = statement.retain_lists, .text_list_stats = list_stats, .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .control = .{ .cancellation = request.cancellation, .deadline_ns = request.execution_deadline_ns }, .snapshot = &statement.vectors[0] } };
+            var composition: HybridStatement = .{ .retain_lists = statement.retain_lists, .full_text_domain = statement.retain_lists and statement.aggregates.len != 0, .empty_vector_window = statement.retain_lists and zero_vector_window, .text_list_stats = list_stats, .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .control = .{ .cancellation = request.cancellation, .deadline_ns = request.execution_deadline_ns }, .snapshot = &statement.vectors[0] } };
             break :blk try composition.run(a, combined);
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();

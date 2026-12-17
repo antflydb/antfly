@@ -189,6 +189,17 @@ each of the two alternating write sizes on both branches.
   Verify the original body, two raw scores and both revision observations.
   Retain the vectors until the statement closes. Charge list fusion and
   reductions to the bounded coordinator workspace.
+- [x] On mixed local and RPC owners with the dedicated vector store,
+  reduce all matching text rows plus the global vector prefixes, once per
+  identity. Keep the original windows for ranking. An off-page text row
+  must count, a vector-only local loser must not, and stored projections
+  must omit unrequested metric fields. After a delete and replacement,
+  repeat on the original pins. Require sum 10, zero-window sum 7 with
+  three matches and no hits, and atomic rejection above the row budget.
+  Both branches passed all 15 cases in `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
+- [ ] Prove the same behavior over the public API using default LSM
+  placement, including ranges with no writes. Require exact bucket keys
+  and one published read proof per owner on both the page and reduction.
 - [ ] Qualify hosted and provisioned parity, hybrid aggregation and
   hierarchy, scoped exclusions, deferred projections and highlighting,
   and replacement during incompatible Lake recipe changes.
