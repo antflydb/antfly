@@ -20,6 +20,7 @@ import itertools
 import json
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from pathlib import Path
 
@@ -1050,9 +1051,46 @@ def worker_windows(root, device, samples, *, terminal=None):
                 bucket.setdefault("frontier", {}).setdefault(label, []).append(item)
             pos += 1
     group("unbracketed")["samples"].extend(ordered[pos:])
-    for name, bucket in groups.items():
+    # Bracket dispatch and completion separately. Slow requests may cross
+    # several progress samples, or wait in the client across a worker start.
+    # Device intervals and arrival counts above remain schedule-based.
+    lower = [r["observation_s"]["system"][0] for r in records]
+    upper = [r["observation_s"]["system"][1] for r in records]
+    guest = [r["system"]["monotonic_ns"] for r in records]
+    starts_ns = [span[0] for span in merged]
+    durations = {"building": [], "outside": [], "transition": [], "unbracketed": []}
+    for item in ordered:
+        if "ms" not in item:
+            continue
+        dispatch = item.get("dispatch_ms")
+        if dispatch is None:
+            continue
+        state = "unbracketed"
+        check(0 <= dispatch <= item["ms"] < math.inf, "invalid search interval")
+        due = item["i"] * 0.5
+        first = bisect_right(upper, due + dispatch / 1000) - 1
+        last = bisect_left(lower, due + item["ms"] / 1000)
+        if 0 <= first < last < len(guest):
+            a, b = guest[first], guest[last]
+            pos = bisect_right(starts_ns, a)
+            if pos and b <= merged[pos - 1][1]:
+                state = "building"
+            elif (not pos or merged[pos - 1][1] <= a) and (
+                pos == len(merged) or b <= starts_ns[pos]
+            ):
+                state = "outside"
+            else:
+                state = "transition"
+        durations[state].append(item["ms"] - dispatch)
+    for state, values in durations.items():
+        if state in groups or values:
+            group(state)["request_interval"] = {
+                "completed": len(values),
+                "request_ms": summary(values),
+            }
+    for bucket in groups.values():
         items = bucket.pop("samples")
-        if name == "unbracketed" or bucket.pop("missing_io", False):
+        if not bucket["windows"] or bucket.pop("missing_io", False):
             bucket["io"] = None
         else:
             bucket["io_per_s"] = {
@@ -1853,6 +1891,13 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 # fragmented native rows still need physical consolidation.
                 for name in arms:
                     stats = receipts[name][1]
+                    windows = stats.get("worker_windows") or {}
+                    if (
+                        not windows.get("building", {})
+                        .get("request_interval", {})
+                        .get("completed")
+                    ):
+                        report["review"].append(f"missing_worker_search_{name}")
                     for phase in ("replacement_warm", "reopened_warm"):
                         wave = stats.get(phase)
                         if not wave:

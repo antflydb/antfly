@@ -2718,8 +2718,18 @@ Compare latency, errors and skipped slots alongside guest interval duration,
 device operations and bytes per second. Device counters cover the entire
 benchmark container. They cannot identify which worker issued an operation.
 This sampled comparison can miss short builds and groups by scheduled
-arrival, even when a request finishes in another phase. The focused Zig
-fixture measures actual search overlap and fragmentation directly.
+arrival, even when a request finishes in another phase.
+
+For a separate view, `request_interval` groups successful timed requests
+by the interval from dispatch to completion, excluding client queue delay.
+It uses the last guest sample observed before dispatch and the first
+sample observed after completion. Both bounds must fit inside the union
+of uninterrupted worker activity to count as `building`. A boundary
+inside those bounds means uncertain overlap (`transition`). Missing
+bounds count as `unbracketed`. Legacy requests without dispatch timings
+contribute only to scheduled arrivals. The lifecycle comparison flags
+either arm lacking a fully bracketed search during checkpoint work.
+The focused Zig fixture measures consolidation and fragmentation directly.
 
 Within each worker group, `frontier` subdivides scheduled searches on the
 serving table by the replacement's observed state. `searchable_ahead`
