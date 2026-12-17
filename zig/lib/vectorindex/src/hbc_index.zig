@@ -646,6 +646,8 @@ fn admitAndLoadTreeLeafScan(
         profile.scan_admission_wait_ns += elapsed_fn_u64(start);
         self.noteSearchAdmissionProfile(admission, profile);
     }
+    const lookup_start = now_fn_u64();
+    defer profile.native_leaf_lookup_ns += elapsed_fn_u64(lookup_start);
     return loadNativeLeafScanForProbe(self, txn, probe, profile);
 }
 
