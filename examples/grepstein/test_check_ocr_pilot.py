@@ -20,6 +20,12 @@ from check_ocr_pilot import ALIAS, ROLES, audit, check, compare, score_grid
 
 
 class PilotEvidence(unittest.TestCase):
+    def test_repetitive_tail_is_diagnostic_only_on_truncation(self):
+        item = {"status": "truncated", "text": "abc" * 200}
+        self.assertIn("repeating", next(iter(audit({"data": [item]})))["reason"])
+        item["status"] = "complete"
+        self.assertEqual(list(audit({"data": [item]})), [])
+
     def setUp(self):
         self.result = {
             "model": "antfly/grepstein-ocr",
@@ -98,6 +104,31 @@ class PilotEvidence(unittest.TestCase):
         check(b"image", self.result, ["footer"])
         del self.result["events"][2]
         with self.assertRaises(ValueError):
+            check(b"image", self.result, ["footer"])
+
+    def test_two_reader_page_completion(self):
+        doc = self.result["document"]
+        doc["models"] = doc["models"][:2]
+        doc["sources"][0]["id"] = "image-0"
+        self.result["data"][0]["text"] = "footer"
+        events = self.result["events"]
+        events[-1].update(source_id="image-0", page_number=1)
+        completion = dict(events[-1], status="complete")
+        events.extend([completion, {"phase": "complete", "status": "complete"}])
+        self.assertEqual(check(b"image", self.result, ["footer"])["calls"], 1)
+        for field, value in (
+            ("source_id", "image-1"),
+            ("page_number", 2),
+            ("status", None),
+            ("status", "unresolved"),
+            ("action", "accept"),
+        ):
+            with self.subTest(field=field, value=value):
+                events[-2] = {**completion, field: value}
+                with self.assertRaisesRegex(ValueError, "invalid page completion"):
+                    check(b"image", self.result, ["footer"])
+        events[-2:] = [completion]
+        with self.assertRaisesRegex(ValueError, "invalid full-page selection"):
             check(b"image", self.result, ["footer"])
 
     def test_fast(self):
