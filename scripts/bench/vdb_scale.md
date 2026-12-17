@@ -242,6 +242,15 @@ inconclusive. Compare committed bytes per row, worker time, scheduled
 reads, write p95, catch-up, restart, and ranking against shipping. A
 larger full checkpoint may save random reads at the cost of more writes.
 
+To isolate publication during a source mutation capture, run the same
+driver with `--arm capture` and compare with a matched shipping run using
+`python vdb_compare.py --policy capture --device "$DEVICE" "$OUT/shipping" "$OUT/capture"`.
+This enables only `ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE`. Time spent
+waiting for a capture to finish does not establish that the policy ran.
+Require at least one completed handoff with `during_source_capture=1`.
+Compare publication wait, installation time and replay progress separately.
+The two-arm comparator also accepts `--policy headroom` or `--policy broad`.
+
 For a small encoding control, run
 `ANTFLY_BENCH_BATCH_PROFILE=1 zig build antfly-cold-split-test -j2` from
 `zig/` and inspect `checkpoint_pair`. The fixture adds one or 128 vectors

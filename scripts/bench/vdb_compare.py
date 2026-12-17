@@ -37,7 +37,7 @@ from vdb_scale import (
 )
 
 ARMS = ("shipping", "candidate", "incremental")
-CHECKPOINT_ARMS = ("shipping", *POLICY_FLAGS)
+CHECKPOINT_ARMS = ("shipping", "headroom", "broad")
 MATCH = (
     "rows",
     "preload",
@@ -473,8 +473,18 @@ def read(root, device):
     return r, metrics
 
 
-def compare(receipts, *, checkpoint_policies=False):
-    arms = CHECKPOINT_ARMS if checkpoint_policies else ARMS
+def comparison_arms(checkpoint_policies, policy):
+    if policy is not None:
+        check(
+            not checkpoint_policies and policy in POLICY_FLAGS,
+            "invalid policy selection",
+        )
+        return ("shipping", policy)
+    return CHECKPOINT_ARMS if checkpoint_policies else ARMS
+
+
+def compare(receipts, *, checkpoint_policies=False, policy=None):
+    arms = comparison_arms(checkpoint_policies, policy)
     check(set(receipts) == set(arms), "unmatched comparison arms")
     base = receipts["shipping"][0]
     for field in MATCH:
@@ -496,12 +506,21 @@ def compare(receipts, *, checkpoint_policies=False):
             "unmatched effort sweep",
         )
         report = review(r, m, control)
-        if checkpoint_policies and arm != "shipping":
-            effect = {
-                "headroom": "headroom_blocked_builds",
-                "broad": "broad_rewrite_started",
-            }[arm]
-            if not m.get("checkpoint_work", {}).get("events", {}).get(effect):
+        if arm in POLICY_FLAGS:
+            counters = m.get("checkpoint_work", {})
+            if arm == "capture":
+                triggered = (
+                    counters.get("work", {})
+                    .get("completion blockers.during_source_capture", {})
+                    .get("total", 0)
+                )
+            else:
+                effect = {
+                    "headroom": "headroom_blocked_builds",
+                    "broad": "broad_rewrite_started",
+                }[arm]
+                triggered = counters.get("events", {}).get(effect, 0)
+            if triggered <= 0:
                 report["review"].append("checkpoint_policy_not_exercised")
         if "_ranking_proof" in base and "_ranking_proof" in r:
             report["replacement_changes_vs_shipping"] = {
@@ -609,24 +628,34 @@ def review(r, m, control):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", required=True, help="Guest data disk major:minor")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--policy",
+        choices=sorted(POLICY_FLAGS),
+        help="Compare shipping and one policy, in that order",
+    )
+    mode.add_argument(
         "--checkpoint-policies",
         action="store_true",
         help="Compare shipping, headroom and broad, in that order",
     )
-    parser.add_argument("trials", type=Path, nargs=3)
+    parser.add_argument("trials", type=Path, nargs="+")
     args = parser.parse_args()
+    arms = comparison_arms(args.checkpoint_policies, args.policy)
+    if len(args.trials) != len(arms):
+        parser.error("expected trials in order: " + ", ".join(arms))
     print(
         json.dumps(
             compare(
                 dict(
                     zip(
-                        CHECKPOINT_ARMS if args.checkpoint_policies else ARMS,
+                        arms,
                         [read(path, args.device) for path in args.trials],
                         strict=True,
                     )
                 ),
                 checkpoint_policies=args.checkpoint_policies,
+                policy=args.policy,
             ),
             indent=2,
             allow_nan=False,
