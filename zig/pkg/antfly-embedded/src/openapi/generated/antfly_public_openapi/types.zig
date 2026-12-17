@@ -6008,7 +6008,7 @@ pub const GlobalStatefulQueryRequest = struct {
     text: ?[]const u8 = null,
     /// Shorthand for one semantic retriever named `vector` over the table's only embeddings index of the vector's dimension (400 `semantic_index_required` when none fits, `ambiguous_semantic_index` when several do). May not be combined with `retrievers`; to name the index, use the `retrievers` form.
     vector: ?[]const f64 = null,
-    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
+    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over`, `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
     /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
@@ -6062,9 +6062,11 @@ pub const GlobalStatefulQueryRequest = struct {
     search_after: ?[]const std.json.Value = null,
     /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
     search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
+    /// Bounds keyed by selected dense index name for semantic_search or embeddings. Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded. Cannot be combined with distance_under or distance_over. With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+    index_distance_bounds: ?std.json.ArrayHashMap(IndexDistanceBounds) = null,
+    /// Maximum distance threshold for semantic similarity search. Results with distance greater than or equal to this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
     distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
+    /// Minimum distance threshold for semantic similarity search. Results with distance less than or equal to this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
     distance_over: ?f32 = null,
     /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
     merge_config: ?antfly_indexes_openapi.MergeConfig = null,
@@ -6132,6 +6134,7 @@ pub const GlobalStatefulQueryRequest = struct {
         .{ "order_by", "order_by", true },
         .{ "search_after", "search_after", true },
         .{ "search_before", "search_before", true },
+        .{ "index_distance_bounds", "index_distance_bounds", true },
         .{ "distance_under", "distance_under", true },
         .{ "distance_over", "distance_over", true },
         .{ "merge_config", "merge_config", false },
@@ -6312,6 +6315,10 @@ pub const GlobalStatefulQueryRequest = struct {
         }
         if (self.search_before) |value| {
             try jw.objectField("search_before");
+            try jw.write(value);
+        }
+        if (self.index_distance_bounds) |value| {
+            try jw.objectField("index_distance_bounds");
             try jw.write(value);
         }
         if (self.distance_under) |value| {
@@ -7769,6 +7776,41 @@ pub const HighlightSpan = struct {
 pub const IncompleteDetails = struct {
     /// Why the agent stopped: - max_internal_iterations: Hit the configured max_internal_iterations limit - max_tokens: LLM output was truncated - no_tools: No tools were available for agentic mode - clarification_required: The agent needs a user decision before it can continue
     reason: []const u8,
+};
+
+/// Exclusive distance bounds in the dense index's native metric. Supply at least one. When both are set, min_distance must be smaller than max_distance.
+pub const IndexDistanceBounds = struct {
+    /// Keep only distances strictly below this value. For cosine, 0.30 keeps similarity above 0.70.
+    max_distance: ?f32 = null,
+    /// Keep only distances strictly above this value.
+    min_distance: ?f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "max_distance", "max_distance", true },
+        .{ "min_distance", "min_distance", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.max_distance) |value| {
+            try jw.objectField("max_distance");
+            try jw.write(value);
+        }
+        if (self.min_distance) |value| {
+            try jw.objectField("min_distance");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const IndexEmbedderConfig = antfly_embeddings_openapi.IndexEmbedderConfig;
@@ -10565,6 +10607,8 @@ pub const QueryHitsTotal = struct {
 
 /// Detailed execution profiling for a query. Present in the response when the request sets `profile: true`.
 pub const QueryProfile = struct {
+    /// Per-index dense search settings and contributions to the returned page. A zero count can also result from fusion or paging.
+    dense_indexes: ?std.json.ArrayHashMap(std.json.Value) = null,
     /// Aggregation execution path, such as materialized_temporal or scan. Present when the executor reports it.
     aggregation_execution: ?[]const u8 = null,
     /// Actual logical value verification work, summed across participating shards; plans describe selected physical fields and scan fallback reasons. Budgets remain per shard.
@@ -10584,6 +10628,7 @@ pub const QueryProfile = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "dense_indexes", "dense_indexes", true },
         .{ "aggregation_execution", "aggregation_execution", true },
         .{ "value_verification", "value_verification", true },
         .{ "shards", "shards", true },
@@ -10604,6 +10649,10 @@ pub const QueryProfile = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.dense_indexes) |value| {
+            try jw.objectField("dense_indexes");
+            try jw.write(value);
+        }
         if (self.aggregation_execution) |value| {
             try jw.objectField("aggregation_execution");
             try jw.write(value);
@@ -10655,7 +10704,7 @@ pub const QueryRequest = struct {
     text: ?[]const u8 = null,
     /// Shorthand for one semantic retriever named `vector` over the table's only embeddings index of the vector's dimension (400 `semantic_index_required` when none fits, `ambiguous_semantic_index` when several do). May not be combined with `retrievers`; to name the index, use the `retrievers` form.
     vector: ?[]const f64 = null,
-    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
+    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over`, `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
     /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
@@ -10709,9 +10758,11 @@ pub const QueryRequest = struct {
     search_after: ?[]const std.json.Value = null,
     /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
     search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
+    /// Bounds keyed by selected dense index name for semantic_search or embeddings. Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded. Cannot be combined with distance_under or distance_over. With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+    index_distance_bounds: ?std.json.ArrayHashMap(IndexDistanceBounds) = null,
+    /// Maximum distance threshold for semantic similarity search. Results with distance greater than or equal to this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
     distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
+    /// Minimum distance threshold for semantic similarity search. Results with distance less than or equal to this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
     distance_over: ?f32 = null,
     /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
     merge_config: ?antfly_indexes_openapi.MergeConfig = null,
@@ -10774,6 +10825,7 @@ pub const QueryRequest = struct {
         .{ "order_by", "order_by", true },
         .{ "search_after", "search_after", true },
         .{ "search_before", "search_before", true },
+        .{ "index_distance_bounds", "index_distance_bounds", true },
         .{ "distance_under", "distance_under", true },
         .{ "distance_over", "distance_over", true },
         .{ "merge_config", "merge_config", false },
@@ -10951,6 +11003,10 @@ pub const QueryRequest = struct {
         }
         if (self.search_before) |value| {
             try jw.objectField("search_before");
+            try jw.write(value);
+        }
+        if (self.index_distance_bounds) |value| {
+            try jw.objectField("index_distance_bounds");
             try jw.write(value);
         }
         if (self.distance_under) |value| {
@@ -17650,7 +17706,7 @@ pub const SeedPlanResponse = struct {
     seeds: []const SeedOutcome,
 };
 
-/// Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
+/// Exactly one of `text` or `vector`. Semantic retrievers share one query text, template and effort. Each dense retriever has its own optional, exclusive distance bounds. Omitted bounds are open. Apply bounds before grouping, ranking and fusion.
 pub const SemanticRetriever = struct {
     /// Embedding index to search. When omitted, Antfly binds the table's only eligible embeddings index: for `text`, a non-external index with an `embedder`, dense before sparse; for `vector`, an index whose `dimension` matches the vector. No eligible index is 400 `semantic_index_required`; several are 400 `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
     index: ?[]const u8 = null,
@@ -17664,9 +17720,9 @@ pub const SemanticRetriever = struct {
     template: ?[]const u8 = null,
     /// Recall and latency tradeoff; replaces `search_effort`.
     effort: ?f32 = null,
-    /// Exclude results farther than this; replaces `distance_under`.
+    /// Keep only distances strictly below this value on this dense retriever. For cosine, 0.30 keeps similarity above 0.70.
     max_distance: ?f32 = null,
-    /// Exclude results closer than this; replaces `distance_over`.
+    /// Keep only distances strictly above this value on this dense retriever.
     min_distance: ?f32 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.

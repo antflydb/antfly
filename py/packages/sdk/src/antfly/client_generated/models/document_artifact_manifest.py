@@ -10,6 +10,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.document_artifact_child_range import DocumentArtifactChildRange
+    from ..models.document_artifact_manifest_resolution import DocumentArtifactManifestResolution
     from ..models.document_artifact_reprocess_status import DocumentArtifactReprocessStatus
 
 
@@ -57,6 +58,8 @@ class DocumentArtifactManifest:
             reprocess (DocumentArtifactReprocessStatus | Unset): Latest explicit native document-extraction reprocess intent
                 for this artifact. Present on single-artifact inspection when an intent exists. When the first publication is
                 pending, the summary has generation zero and no raw manifest.
+            resolution (DocumentArtifactManifestResolution | Unset): Document-scoped resolver output when fetched by the
+                configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
             manifest_json (str | Unset): Opaque JSON manifest for the artifact units and provenance. Present only for raw
                 detail responses. Newly produced document-extraction generations include the declared execution policy under
                 execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it.
@@ -92,6 +95,7 @@ class DocumentArtifactManifest:
     last_error_code: None | str | Unset = UNSET
     last_error_message: None | str | Unset = UNSET
     reprocess: DocumentArtifactReprocessStatus | Unset = UNSET
+    resolution: DocumentArtifactManifestResolution | Unset = UNSET
     manifest_json: str | Unset = UNSET
     state_json: None | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -172,6 +176,10 @@ class DocumentArtifactManifest:
         if not isinstance(self.reprocess, Unset):
             reprocess = self.reprocess.to_dict()
 
+        resolution: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.resolution, Unset):
+            resolution = self.resolution.to_dict()
+
         manifest_json = self.manifest_json
 
         state_json: None | str | Unset
@@ -224,6 +232,8 @@ class DocumentArtifactManifest:
             field_dict["last_error_message"] = last_error_message
         if reprocess is not UNSET:
             field_dict["reprocess"] = reprocess
+        if resolution is not UNSET:
+            field_dict["resolution"] = resolution
         if manifest_json is not UNSET:
             field_dict["manifest_json"] = manifest_json
         if state_json is not UNSET:
@@ -234,6 +244,7 @@ class DocumentArtifactManifest:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.document_artifact_child_range import DocumentArtifactChildRange
+        from ..models.document_artifact_manifest_resolution import DocumentArtifactManifestResolution
         from ..models.document_artifact_reprocess_status import DocumentArtifactReprocessStatus
 
         d = dict(src_dict)
@@ -324,6 +335,13 @@ class DocumentArtifactManifest:
         else:
             reprocess = DocumentArtifactReprocessStatus.from_dict(_reprocess)
 
+        _resolution = d.pop("resolution", UNSET)
+        resolution: DocumentArtifactManifestResolution | Unset
+        if isinstance(_resolution, Unset):
+            resolution = UNSET
+        else:
+            resolution = DocumentArtifactManifestResolution.from_dict(_resolution)
+
         manifest_json = d.pop("manifest_json", UNSET)
 
         def _parse_state_json(data: object) -> None | str | Unset:
@@ -364,6 +382,7 @@ class DocumentArtifactManifest:
             last_error_code=last_error_code,
             last_error_message=last_error_message,
             reprocess=reprocess,
+            resolution=resolution,
             manifest_json=manifest_json,
             state_json=state_json,
         )

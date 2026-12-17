@@ -1555,6 +1555,10 @@ pub const TextQuery = union(enum) {
 pub const DenseKnnQuery = struct {
     vector: []const f32,
     k: u32 = 10,
+    /// Exclusive native distances for this list. Null inherits the legacy
+    /// request-wide option, which public callers cannot mix with local bounds.
+    min_distance: ?f32 = null,
+    max_distance: ?f32 = null,
 };
 
 pub const SparseKnnQuery = struct {
@@ -3874,10 +3878,8 @@ pub fn cloneIndexScores(alloc: Allocator, scores: []const fusion_mod.IndexScore)
         alloc.free(cloned);
     }
     for (scores, 0..) |score, i| {
-        cloned[i] = .{
-            .index_name = try alloc.dupe(u8, score.index_name),
-            .score = score.score,
-        };
+        cloned[i] = score;
+        cloned[i].index_name = try alloc.dupe(u8, score.index_name);
         initialized += 1;
     }
     return cloned;

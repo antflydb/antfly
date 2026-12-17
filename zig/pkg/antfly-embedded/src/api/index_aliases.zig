@@ -659,6 +659,22 @@ pub fn parseBoundQuery(a: A, root: V, bytes: []const u8) !V {
     return query;
 }
 
+// Named text lists are application labels, even if a catalog alias has
+// the same spelling. Only vector-list keys name embedding indexes.
+fn textListKey(query: V, name: []const u8, single: []const u8) bool {
+    if (query.object.get("full_text_search")) |text| {
+        if (text != .null and std.mem.eql(u8, name, single)) return true;
+    }
+    const lists = query.object.get("_full_text_queries") orelse return false;
+    if (lists != .array or lists.array.items.len > 16) return false;
+    for (lists.array.items) |item| {
+        if (item != .object) continue;
+        const label = item.object.get("name") orelse continue;
+        if (label == .string and std.mem.eql(u8, label.string, name)) return true;
+    }
+    return false;
+}
+
 /// Rewrite only structural index names. Never descend into filters, documents,
 /// prompts, or embedding values, which may contain arbitrary user keys.
 pub fn bindQuery(a: A, root: V, query: *V) !void {
@@ -702,14 +718,17 @@ pub fn bindQuery(a: A, root: V, query: *V) !void {
             name.* = .{ .string = try a.dupe(u8, try bindName(a, root, name.string, &fences)) };
         }
     };
-    for ([_][]const u8{ "embeddings", "sparse_embeddings" }) |field| {
+    for ([_][]const u8{ "embeddings", "sparse_embeddings", "index_distance_bounds", "_embedding_limits", "_list_filters" }) |field| {
         if (query.object.getPtr(field)) |values| {
             if (values.* == .null) continue;
             if (values.* != .object) return error.InvalidQueryRequest;
             var replacement = std.json.ObjectMap{};
             var it = values.object.iterator();
             while (it.next()) |entry| {
-                const name = try bindName(a, root, entry.key_ptr.*, &fences);
+                const name = if (std.mem.eql(u8, field, "_list_filters") and textListKey(query.*, entry.key_ptr.*, "$full_text_results"))
+                    entry.key_ptr.*
+                else
+                    try bindName(a, root, entry.key_ptr.*, &fences);
                 if (replacement.contains(name)) return error.InvalidQueryRequest;
                 try replacement.put(a, try a.dupe(u8, name), entry.value_ptr.*);
             }
@@ -723,7 +742,10 @@ pub fn bindQuery(a: A, root: V, query: *V) !void {
             var replacement: std.json.ObjectMap = .{};
             var it = weights.object.iterator();
             while (it.next()) |entry| {
-                const name = try bindName(a, root, entry.key_ptr.*, &fences);
+                const name = if (textListKey(query.*, entry.key_ptr.*, "full_text"))
+                    entry.key_ptr.*
+                else
+                    try bindName(a, root, entry.key_ptr.*, &fences);
                 if (replacement.contains(name)) return error.InvalidQueryRequest;
                 try replacement.put(a, try a.dupe(u8, name), entry.value_ptr.*);
             }
@@ -889,10 +911,11 @@ test "alias cutover binds names to one immutable catalog and fences deletion" {
     const new = try std.json.parseFromSliceLeaky(V, s, second, .{});
     try std.testing.expectEqualStrings("a", try resolve(old, "live"));
     try std.testing.expectEqualStrings("b", try resolve(new, "live"));
-    var query = try std.json.parseFromSliceLeaky(V, s, "{\"indexes\":[\"live\"],\"embeddings\":{\"live\":[1,2]},\"filter_query\":{\"term\":{\"live\":\"live\"}}}", .{});
+    var query = try std.json.parseFromSliceLeaky(V, s, "{\"indexes\":[\"live\"],\"embeddings\":{\"live\":[1,2]},\"index_distance_bounds\":{\"live\":{\"max_distance\":0.3}},\"filter_query\":{\"term\":{\"live\":\"live\"}}}", .{});
     try bindQuery(s, old, &query);
     try std.testing.expectEqualStrings("a", query.object.get("indexes").?.array.items[0].string);
     try std.testing.expect(query.object.get("embeddings").?.object.contains("a"));
+    try std.testing.expect(query.object.get("index_distance_bounds").?.object.contains("a"));
     try std.testing.expect(query.object.get("filter_query").?.object.get("term").?.object.contains("live"));
     const rollback = try put(s, second, "live", .{ .index = "a", .expected_index = "b", .idempotency_key = "3" }, ready, 3);
     const replay_after_rollback = try put(s, rollback, "live", .{ .index = "b", .expected_index = "a", .idempotency_key = "2" }, .null, 4);
@@ -1232,4 +1255,33 @@ test "index alias physical configuration equality ignores only declaration execu
     const changed = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
     defer a.free(changed);
     try std.testing.expect(!try configurationEqual(a, stable, changed));
+}
+
+test "index alias binding preserves unrelated text filters and weights alongside bounded vectors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.json.parseFromSliceLeaky(V, a,
+        \\{"v":{"type":"embeddings"},"_index_aliases":{"live":{"index":"v"},"frames":{"index":"v"},"full_text":{"index":"v"}}}
+    , .{});
+    const bound = try parseBoundQuery(a, root,
+        \\{"indexes":["frames"],"_full_text_queries":[{"name":"live"},{"name":"body"}],
+        \\ "_list_filters":{"live":{"doc_id":["b"]},"frames":{"doc_id":["a"]}},
+        \\ "index_distance_bounds":{"frames":{"max_distance":0.3}},"_embedding_limits":{"frames":8},
+        \\ "merge_config":{"weights":{"live":1,"frames":0.5}}}
+    );
+    for ([_][]const u8{ "index_distance_bounds", "_embedding_limits", "_list_filters" }) |key_name| {
+        const map = bound.object.get(key_name).?.object;
+        try std.testing.expect(map.contains("v") and !map.contains("frames"));
+    }
+    try std.testing.expect(bound.object.get("_list_filters").?.object.contains("live"));
+    const weights = bound.object.get("merge_config").?.object.get("weights").?.object;
+    try std.testing.expect(weights.contains("v") and weights.contains("live"));
+
+    const single = try parseBoundQuery(a, root,
+        \\{"indexes":["full_text"],"full_text_search":{"query":"water"},
+        \\ "_list_filters":{"full_text":{"doc_id":["a"]}},"merge_config":{"weights":{"full_text":1}}}
+    );
+    try std.testing.expect(single.object.get("_list_filters").?.object.contains("v"));
+    try std.testing.expect(single.object.get("merge_config").?.object.get("weights").?.object.contains("full_text"));
 }

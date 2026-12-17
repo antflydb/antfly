@@ -25,8 +25,9 @@ class QueryRetriever:
 
         Attributes:
             text (TextRetriever | Unset):
-            semantic (SemanticRetriever | Unset): Exactly one of `text` or `vector`. Every semantic retriever in a request
-                shares one query text and the same template, effort and distance bounds.
+            semantic (SemanticRetriever | Unset): Exactly one of `text` or `vector`. Semantic retrievers share one query
+                text, template and effort. Each dense retriever has its own optional, exclusive distance bounds. Omitted bounds
+                are open. Apply bounds before grouping, ranking and fusion.
             graph_metric (GraphMetricQuery | Unset): Reads a published graph metric. Score-bearing graph metric queries on
                 multi-shard tables require a globally coordinated metric snapshot and otherwise return
                 graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores.

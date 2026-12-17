@@ -10912,7 +10912,7 @@ components:
     SemanticRetriever:
       type: object
       additionalProperties: false
-      description: Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
+      description: Exactly one of `text` or `vector`. Semantic retrievers share one query text, template and effort. Each dense retriever has its own optional, exclusive distance bounds. Omitted bounds are open. Apply bounds before grouping, ranking and fusion.
       properties:
         index:
           type: string
@@ -10948,11 +10948,13 @@ components:
         max_distance:
           type: number
           format: float
-          description: Exclude results farther than this; replaces `distance_under`.
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly below this value on this dense retriever. For cosine, 0.30 keeps similarity above 0.70.
         min_distance:
           type: number
           format: float
-          description: Exclude results closer than this; replaces `distance_over`.
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly above this value on this dense retriever.
     QueryFusion:
       type: object
       additionalProperties: false
@@ -11199,6 +11201,22 @@ components:
           description: Include per-phase execution profiling; replaces top-level `profile`.
         value_verification:
           $ref: '#/components/schemas/ValueVerification'
+    IndexDistanceBounds:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Exclusive distance bounds in the dense index's native metric. Supply at least one. When both are set, min_distance must be smaller than max_distance.
+      properties:
+        max_distance:
+          type: number
+          format: float
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly below this value. For cosine, 0.30 keeps similarity above 0.70.
+        min_distance:
+          type: number
+          format: float
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly above this value.
     QueryRequest: # Based on remoteindex.Query
       type: object
       not:
@@ -11314,6 +11332,7 @@ components:
                   - required: [offset]
                   - required: [search_before]
                   - required: [filter_prefix]
+                  - required: [index_distance_bounds]
                   - required: [distance_under]
                   - required: [distance_over]
                   - required: [search_effort]
@@ -11408,8 +11427,8 @@ components:
             `fusion` combines them. When retrievers are present, `query` decides
             membership only and never scores. Replaces `full_text_search`,
             `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
-            `embedding_template`, `search_effort`, `distance_under`, `distance_over`
-            and `graph_metric`, which remain accepted as aliases through v0.4 but may
+            `embedding_template`, `search_effort`, `distance_under`, `distance_over`,
+            `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may
             not be combined with `retrievers`. Graph operations reference a
             retriever's list as `$retrievers.<name>`.
           example:
@@ -11791,6 +11810,18 @@ components:
             order and the cursor tuple must contain exactly one `_id` string.
             Supported for exact text-backed, match_all, and filter-only requests;
             not supported for semantic_search or count-only requests.
+        index_distance_bounds:
+          type: object
+          minProperties: 1
+          additionalProperties:
+            $ref: "#/components/schemas/IndexDistanceBounds"
+          description: |
+            Bounds keyed by selected dense index name for semantic_search or embeddings.
+            Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded.
+            Cannot be combined with distance_under or distance_over.
+            With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+          example:
+            video_visual_vectors_v2: {max_distance: 0.30}
         distance_under:
           deprecated: true
           x-go-type-skip-optional-pointer: false
@@ -11798,7 +11829,7 @@ components:
           format: float
           description: |
             Maximum distance threshold for semantic similarity search. Results with distance
-            greater than this value are excluded. Lower distances indicate higher similarity.
+            greater than or equal to this value are excluded. Lower distances indicate higher similarity.
 
             Useful for filtering out low-confidence matches.
           example: 0.5
@@ -11809,7 +11840,7 @@ components:
           format: float
           description: |
             Minimum distance threshold for semantic similarity search. Results with distance
-            less than this value are excluded.
+            less than or equal to this value are excluded.
 
             Useful for excluding near-exact duplicates or finding dissimilar documents.
           example: 0.1
@@ -12383,6 +12414,27 @@ components:
         Detailed execution profiling for a query. Present in the response
         when the request sets `profile: true`.
       properties:
+        dense_indexes:
+          type: object
+          description: Per-index dense search settings and contributions to the returned page. A zero count can also result from fusion or paging.
+          additionalProperties:
+            type: object
+            properties:
+              k: {type: integer, format: int64}
+              max_distance: {type: number, format: float, x-go-type-skip-optional-pointer: false}
+              min_distance: {type: number, format: float, x-go-type-skip-optional-pointer: false}
+              page_hits: {type: integer, format: int64}
+              contributions:
+                type: array
+                description: Dense list contributions recorded at fusion for hits on this page. Omitted when fusion details are unavailable.
+                items:
+                  type: object
+                  required: [position, rank, score, contribution]
+                  properties:
+                    position: {type: integer, format: int64, description: One-based position on the returned page.}
+                    rank: {type: integer, format: int64, description: One-based rank within this list before fusion.}
+                    score: {type: number, format: double, description: Raw score in the list.}
+                    contribution: {type: number, format: double, description: Weighted score added by this list before reranking.}
         aggregation_execution:
           type: string
           description: Aggregation execution path, such as materialized_temporal or scan. Present when the executor reports it.
