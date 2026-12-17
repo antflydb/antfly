@@ -2911,6 +2911,16 @@ Inspect skips and errors even when latency improves. A wave with zero
 overlapping completions or no timed probe yield cannot demonstrate that
 handoff improved serving. These diagnostics never qualify a configuration.
 
+For a cross-policy comparison, use `common_slots.all` for the entire
+wave and `common_slots.shipping_exposure` for slots scheduled during
+the shipping probe. Each includes only query positions completed in
+all three waves of all three policies. Check `positions`, `matched`
+and `complete` before interpreting latency. A faster probe can finish
+before later control queries arrive. Keep those positions in the
+comparison. Each arm reports the excess over its own flanking controls.
+The per-arm `paired_scheduled` statistic describes that arm's actual
+exposure and can include different queries.
+
 #### Fragmented search and consolidation acceptance
 
 At main PR revision `3d965ffa91`, the reader finds the newest leaf owner

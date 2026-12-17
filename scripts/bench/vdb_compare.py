@@ -1447,6 +1447,9 @@ def scan_comparison(receipts, device):
     """Isolate a competing scan. No writes, consolidation or qualification verdict."""
     reports = {}
     reference = None
+    receipts = tuple(receipts)
+    common = set(range(32))
+    shipping_slots = []
     for arm, receipt in zip(
         ("shipping", "rotation", "timed_rotation"), receipts, strict=True
     ):
@@ -1497,6 +1500,7 @@ def scan_comparison(receipts, device):
                 "incorrect slot counts",
             )
             done = [r for r in rows if "ms" in r]
+            common.intersection_update(r["i"] for r in done)
             check(
                 wave["completed"] == len(done)
                 and all(
@@ -1543,6 +1547,8 @@ def scan_comparison(receipts, device):
             len(scheduled) == probe["scheduled_during_probe"],
             "invalid scheduled probe overlap",
         )
+        if arm == "shipping":
+            shipping_slots = scheduled
         cost = scan_costs([{"scan": probe["probe_scan"]}])
         report["overlap"].update(
             probe_ms=probe["probe_ms"],
@@ -1556,7 +1562,21 @@ def scan_comparison(receipts, device):
         report["all_slots_verified"] = all(
             r["completed"] == 32 for r in report.values()
         )
-    return {"diagnostic_only": True, "arms": reports}
+    # A faster competing request changes which queries arrive during it.
+    # Compare the same slots across all arms, including queries that finish
+    # after a faster probe. Report lost coverage even for a flanking miss.
+    paired = {}
+    for name, slots in (("all", range(32)), ("shipping_exposure", shipping_slots)):
+        shared = sorted(common.intersection(slots))
+        paired[name] = {
+            "positions": len(slots),
+            "matched": len(shared),
+            "complete": bool(slots) and len(shared) == len(slots),
+            "arms": {
+                r["arm"]: paired_scan_costs(r["scan_waves"], shared) for r in receipts
+            },
+        }
+    return {"diagnostic_only": True, "arms": reports, "common_slots": paired}
 
 
 def read(root, device):
