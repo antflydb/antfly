@@ -75,12 +75,15 @@ Run `zig build antfly-checkpoint-layout-test -Doptimize=ReleaseFast`
 from `zig/`. With no environment overrides this uses a deterministic
 1,024-vector fixture. Set `ANTFLY_SEGMENT_FIXTURE` to the absolute path
 of the public prefix generated in the next section for a larger test.
-The row count must be divisible by eight. Use a prefix small enough to
-stay below the mandatory WAL limit.
+By default use a row count divisible by eight. Alternatively set
+`ANTFLY_CHECKPOINT_PREFIX` to a base of at least 100 rows, leaving a
+positive multiple of four for measured inserts. For a 16,384-row fixture
+use 13,108 base rows and four increments of 819 to approximate the 1M
+plus 250K workload. Stay below the mandatory WAL limit.
 
-Each layout builds a common full base on half the input. Four more
-publications each add one eighth of the input with up to 768 supplied
-vectors per apply. The test drives optional publication explicitly.
+Each layout builds a common full base on the selected prefix (half by
+default). Four publications divide the remaining rows equally, with up
+to 768 supplied vectors per apply. The test drives optional publication explicitly.
 It keeps the hard WAL limit and uses an external loader with HBC cache
 bypass. It compares ordered top-100 IDs for the first eight queries
 before and after every publication and after a clean reopen. It also
@@ -90,6 +93,16 @@ Exclude the common base from totals. Use `checkpoint_apply` for the
 mutation and WAL interval, then add `build_ns` and `publish_ns` from
 `checkpoint_layout` for the whole path. Other timers overlap these stages.
 Compare WAL bytes plus written segment bytes separately from elapsed time.
+Keep the first update visible separately. It includes the transition from
+the common base to native rows in the rows arm. Report the all-round total
+as well. Before each checkpoint the fixture requires the new suffix to be
+searchable while consolidation remains at the previous boundary.
+`external_fetches` counts calls during apply, excluding the ranking checks.
+
+With `ANTFLY_BENCH_RESIDENT_PATCH=1`, the test writer constructs optional
+patches only when the base already resides in the decoded patch cache.
+On misses it writes complete values. Compare `patch_savings`, `written`,
+and build time. The switch is test-only and does not change compaction.
 These are logical bytes. The fixture omits concurrent traffic and query
 checks can warm the page cache. Use the sustained trial for physical I/O,
 scheduler interactions and release decisions.
@@ -101,6 +114,31 @@ fragmented replacement with at least 4 KiB on both sides and a base
 of at most 512 KiB. A positive bit still requires a full key comparison.
 Compare `encode_ns` and total build time. Run `zig build lib-vectorindex-test`
 to verify identical encoded patches, including deliberate bit collisions.
+
+### Test WAL pruning independently
+
+Set `ANTFLY_EXPERIMENT_TRIM_ROW_WAL=1` for the checkpoint fixture's
+native rows arm. Run the same command with it unset as a control. To
+vary the number of 768-vector applies per capture, keep the 16,384-row
+input and compare controls separately at prefixes 13,108 and 4,096.
+The latter uses four applies per capture. Compare WAL bytes, apply time,
+segment output and publication time at the same prefix.
+
+In the server driver use `--arm row_wal` to add only that switch to the
+`rows` configuration. Run `vdb_compare.py --device "$DEVICE" --policy
+row_wal trial-shipping trial-rows trial-row_wal`. Compare the two native
+rows arms directly. The reported percentages use shipping as the common
+reference. The report flags a trial with no confirmed pruning. The event
+counter `omitted_row_payload_bytes` counts superseded frame payloads
+at successful publication. It excludes record framing and filesystem
+overhead. Check guest write counters separately.
+
+Only private chunks from the current capture are candidates. The
+reference bitmap covers at most the newest 8,388,608 serials (1 MiB).
+It protects final manifest run references and shared quantization origins.
+Earlier allocations, cursors and unknown frames are retained. A redirect,
+incarnation mismatch or bitmap allocation failure disables pruning for
+the capture. The same surviving keys feed the WAL and the new reader.
 
 ### Iterate from one million indexed vectors
 

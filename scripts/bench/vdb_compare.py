@@ -443,6 +443,12 @@ def checkpoint_work(path):
                 counts["broad_rewrite_started"] = (
                     counts.get("broad_rewrite_started", 0) + 1
                 )
+            if "dense posting WAL omitted superseded rows " in line:
+                match = re.search(r"\bpayload_bytes=([1-9]\d*)(?=\s|$)", line)
+                if match:
+                    counts["omitted_row_payload_bytes"] = counts.get(
+                        "omitted_row_payload_bytes", 0
+                    ) + int(match[1])
             if "dense replay sliced apply " in line:
                 fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
                 if (
@@ -893,6 +899,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "row_wal":
+            return ("shipping", "rows", "row_wal")
         if policy == "layouts":
             return ("shipping", "broad", "rows")
         return ("shipping", policy)
@@ -954,7 +962,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
-            elif arm == "rows":
+            elif arm in ("rows", "row_wal"):
                 # Clean appends can retain manifests with no discarded data.
                 # Require evidence in the installed prefix, not a build attempt.
                 triggered = (
@@ -962,6 +970,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("published.delta.row_manifests", {})
                     .get("max", 0)
                 )
+                if arm == "row_wal" and not counters.get("events", {}).get(
+                    "omitted_row_payload_bytes"
+                ):
+                    report["review"].append("no_wal_rows_pruned")
             elif arm == "capture":
                 triggered = (
                     counters.get("work", {})
@@ -1094,7 +1106,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy, or layouts in shipping, broad, rows order",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal.",
     )
     mode.add_argument(
         "--checkpoint-policies",

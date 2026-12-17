@@ -441,6 +441,7 @@ POLICY_FLAGS = {
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),
     "rows": ROW_STORAGE,
+    "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),
 }
 
 

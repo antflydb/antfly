@@ -506,6 +506,23 @@ class CompareTests(unittest.TestCase):
                     report["percent_vs_shipping"]["guest_write_bytes_per_row"], -10
                 )
 
+    def test_row_wal_policy_requires_a_real_saving(self):
+        self.assertEqual(
+            arm_args("row_wal"),
+            arm_args("rows") + ["-e", "ANTFLY_EXPERIMENT_TRIM_ROW_WAL=1"],
+        )
+        trials = {arm: fixture(arm) for arm in ("shipping", "rows", "row_wal")}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            for text in ("0", "11", "12bad"):
+                path.write_text(
+                    "dense posting checkpoint published kind=delta row_manifests=1\n"
+                    f"dense posting WAL omitted superseded rows sequence=2 payload_bytes={text}\n"
+                )
+                trials["row_wal"][1]["checkpoint_work"] = checkpoint_work(path)
+                review = compare(trials, policy="row_wal")["arms"]["row_wal"]["review"]
+                self.assertEqual("no_wal_rows_pruned" in review, text != "11")
+
     def test_broad_policy_requires_eligible_publications_in_both_arms(self):
         inputs = {arm: fixture(arm) for arm in ("shipping", "broad")}
 
