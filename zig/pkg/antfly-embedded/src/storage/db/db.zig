@@ -8697,6 +8697,19 @@ pub const DB = struct {
     /// allocation-light no-op before transforms or derived work execute.
     /// Execute a committed ordered mutation. The receipt and primary effects
     /// share a store transaction; server replay policy is supplied by the caller.
+    // The internal owner passes only row mutations. Separate controls,
+    // transaction decisions and topology commands have their own admission.
+    pub fn applyTimelineRows(self: *DB, writes: []const types.BatchWrite, deletes: []const []const u8, at: apply_receipts.visibility.AssignmentAt, bypass_write_gate: bool) anyerror!void {
+        if (writes.len == 0 and deletes.len == 0) return error.InvalidBatchRequest;
+        try self.batchInternal(.{ .writes = writes, .deletes = deletes }, null, .{
+            .validate_range_ownership = false,
+            .wait_for_sync_level = false,
+            .bypass_replication_write_gate = bypass_write_gate,
+            .ordered_apply_receipt = .{ .term = at.entry.term, .index = at.entry.index },
+            .timeline_assignment = at,
+        });
+    }
+
     pub fn applyOrderedCommittedMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, bypass_write_gate: bool) anyerror!void {
         if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedCommittedMutation", .{ self, request, identity, bypass_write_gate });
         if (request.graph_endpoint_cleanup and !request.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
@@ -9015,16 +9028,9 @@ pub const DB = struct {
     pub fn recordOrderedApplyReceipt(self: *DB, identity: OrderedApplyReceipt) !void {
         lockApply(self);
         defer self.core.unlockApply();
-        switch (try orderedApplyDisposition(
-            try readOrderedApplyReceipt(self.alloc, self.core.store),
-            identity,
-        )) {
-            .already_applied => return,
-            .apply => {},
-        }
-        var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(identity, &value_buf);
-        try self.core.store.putBatch(&.{marker}, &.{});
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = (try metadata.prepare(self.core.store, identity)) orelse return;
+        try self.core.store.putBatch(markers, &.{});
     }
 
     /// Apply an exact metadata-read-index policy publication through the data
@@ -167642,6 +167648,64 @@ test "privacy local completed source replay rearms missing consumer receipts wit
     try std.testing.expect(try db.privacyLocalIndexSourcesComplete(a, &read, left.name, left.kind, final_plan.plan()));
     try std.testing.expect(try db.privacyLocalIndexSourcesComplete(a, &read, right.name, right.kind, final_plan.plan()));
     try std.testing.expectEqual(generation, db.core.index_manager.coverageGenerationForIndex(left.name).?);
+}
+
+test "storage.db snapshot admission orders row changes with closes without moving existing readers" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("timeline-rows");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const vis = apply_receipts.visibility;
+    const tl = @import("../statement_timeline.zig");
+    const owner = vis.Owner{ .lineage = @splat(1), .incarnation = @splat(2) };
+    const Harness = struct {
+        fn entry(index: u64) vis.Entry {
+            return .{ .owner = owner, .term = 3, .index = index, .predecessor = index - 1 };
+        }
+        fn assignment(index: u64, instant: u64) vis.AssignmentAt {
+            return .{ .entry = entry(index), .assignment = .{ .dependency = tl.Time.tick(1), .proposed = tl.Time.tick(instant), .physical = 1 } };
+        }
+        fn advance(target: *DB, index: u64, command: vis.Command) !void {
+            lockApply(target);
+            defer target.core.unlockApply();
+            var w = try target.core.store.beginWriteTxn();
+            errdefer w.abort();
+            _ = try apply_receipts.stageVisibility(&w, entry(index), command);
+            try w.commit();
+        }
+    };
+    const rows = [_]types.BatchWrite{.{ .key = "visible", .value = "1" }};
+    try Harness.advance(&db, 1, .{ .baseline = tl.Time.tick(1) });
+    try db.applyTimelineRows(&rows, &.{}, Harness.assignment(2, 2), false);
+    try Harness.advance(&db, 3, .{ .close = tl.Time.tick(3) });
+    const k = try internal_keys.documentKeyAlloc(a, "visible");
+    defer a.free(k);
+    var old = try db.core.store.beginReadTxn();
+    defer old.abort();
+    var old_span: [1]tl.Interval = undefined;
+    const view = try vis.primary(&old, owner, &old_span);
+    try std.testing.expectEqual(tl.Time.tick(2), view.history[0].since);
+    try std.testing.expectEqualStrings("1", try old.get(k));
+    try std.testing.expectError(error.StaleTimelineAssignment, db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(4, 3), false));
+    try std.testing.expect(!try db.orderedMutationAlreadyApplied(.{ .term = 3, .index = 4 }));
+    try db.applyTimelineRows(&.{.{ .key = "visible", .value = "2" }}, &.{}, Harness.assignment(4, 4), false);
+    {
+        var pending = try db.core.store.beginReadTxn();
+        defer pending.abort();
+        var span: [1]tl.Interval = undefined;
+        try std.testing.expectEqual(0, (try vis.primary(&pending, owner, &span)).history.len);
+        try std.testing.expectEqualStrings("2", try pending.get(k));
+    }
+    try db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(5, 5), false);
+    try db.recordOrderedApplyReceipt(.{ .term = 3, .index = 6 });
+    try Harness.advance(&db, 7, .{ .close = tl.Time.tick(9) });
+    try std.testing.expectEqualStrings("1", try old.get(k));
+    var current = try db.core.store.beginReadTxn();
+    defer current.abort();
+    var span: [1]tl.Interval = undefined;
+    try std.testing.expectEqual(tl.Time.tick(5), (try vis.primary(&current, owner, &span)).history[0].since);
+    try std.testing.expectError(error.NotFound, current.get(k));
 }
 
 test "privacy ordered apply preflight defers contended readers and preserves replay receipts" {

@@ -188,19 +188,31 @@ pub fn requireUnreserved(txn: anytype, id: Id) !void {
 // Prepared while the storage owner holds ordered apply admission. Only
 // metadata transitions may advance the position without assigning time.
 // Both returned writes must join the same commit as the ACK or cleanup.
+pub const AssignmentAt = struct {
+    entry: Entry,
+    assignment: Assignment,
+};
+
 pub const MetadataReceipt = struct {
     state: [State.size]u8 = undefined,
     receipt: [16]u8 = undefined,
     writes: [2]@import("docstore.zig").KVPair = undefined,
 
     pub fn prepare(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt) !?[]const @import("docstore.zig").KVPair {
+        return self.prepareAt(store, incoming, null);
+    }
+
+    pub fn prepareAt(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt, assigned: ?AssignmentAt) !?[]const @import("docstore.zig").KVPair {
         const receipts = @import("db/apply_receipts.zig");
         var read = try store.beginProbeTxn();
         defer read.abort();
         const prior = try receipts.readOrderedApplyReceiptTxn(&read);
         if (try receipts.orderedApplyDisposition(prior, incoming) == .already_applied) return null;
         self.writes[0] = receipts.orderedApplyReceiptWrite(incoming, &self.receipt);
-        const bytes = (try raw(&read, &state_key)) orelse return self.writes[0..1];
+        const bytes = (try raw(&read, &state_key)) orelse {
+            if (assigned != null) return error.MissingTimelineBaseline;
+            return self.writes[0..1];
+        };
         if (bytes.len != State.size) return error.InvalidTimelineRecord;
         const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = bytes[20..36].* };
         try owner.validate();
@@ -209,6 +221,10 @@ pub const MetadataReceipt = struct {
         if (head.entry.term != last.term or head.entry.index != last.index or incoming.term < last.term)
             return error.InvalidTimelinePosition;
         head.entry = .{ .owner = owner, .term = incoming.term, .index = incoming.index, .predecessor = last.index };
+        if (assigned) |at| {
+            if (!std.meta.eql(at.entry, head.entry)) return error.InvalidTimelinePosition;
+            try head.assign(at.assignment);
+        }
         self.state = head.encode();
         self.writes[1] = .{ .key = &state_key, .value = &self.state };
         return self.writes[0..];
