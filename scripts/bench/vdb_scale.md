@@ -4354,3 +4354,28 @@ A null counter means unavailable. Loader calls can hit the page cache.
 Compare ordered hashes across modes and keep mapped and cold timing
 series separate. The synthetic file uses contiguous 128-dimensional
 rows and does not model production block placement.
+
+### Small checkpoint readback control
+
+On Linux, compare the default against
+`ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=1` using the same binary.
+For example, in a dedicated Linux cgroup after setting the device
+and TMPDIR as above, run
+
+```bash
+for keep in 0 1 1 0; do
+  ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=$keep \
+    scripts/bench/run_hbc_quick.sh HEAD 16384 mixed bypass cold
+done
+```
+
+The experiment skips the final discard of clean pages for newly
+staged posting segments of at most 8 MiB. Linux remains free to
+reclaim them. The size bound applies per output and provides no
+aggregate residency guarantee. Larger streams keep the existing
+writeback and discard policy. Compare the delta segment size in
+`quick_build` with the bound. Include an above-bound negative control.
+Check that the ordered hash is identical, then compare checkpoint
+device reads, reader preparation time, publication time, the first
+post-publication wave and reopen plus verification. Measure serving
+interference with many active shards before changing the default.
