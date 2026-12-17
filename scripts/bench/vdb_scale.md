@@ -180,6 +180,14 @@ debt keeps priority. This avoids writing the young chunks and rewriting
 them again when they age. The optimization does not apply during ingestion,
 delta-chain folding, or when the builder lacks its optional workspace.
 
+After folding, the planner can reapply the ordinary one-eighth budget to
+the remaining young leaves. The first scan can end at 256 changed entries
+because several generations can name the same leaf. The residual check
+allows up to 1,024 debt entries, including repeated keys, and never reads
+scoring data to choose candidates. If the census is incomplete or more
+than 16 different young leaves remain, it leaves that tail for a later
+checkpoint. It cannot initiate a new checkpoint or displace due leaves.
+
 Measure migration from a classic base and a native base separately. Compare
 the initial checkpoint WAL and segment cost as well as the incremental
 window. A native base can shift conversion work into initial construction.
@@ -259,6 +267,28 @@ entire duration of each overlapping query and exclude requests that only
 overlap the idle timer. Record the wait for that timer separately from
 active build and publication time. Compare total written bytes per
 inserted row across arms because their WAL sizes can differ.
+
+To measure whether initial conversion pays back, set
+`ANTFLY_BENCH_WINDOWS=3`, `ANTFLY_BENCH_SYNTHETIC_ROWS=12288` and
+`ANTFLY_CHECKPOINT_PREFIX=6144` with lifecycle mode enabled. This runs
+three successive groups of four 512-row inserts on the same open index.
+Each group drains before the next begins. The suffix must divide evenly
+into four commits per window, with one to 32 windows. The default is one.
+Use the same total size for each comparison so the query stream is fixed.
+
+The `checkpoint_window` line identifies the following phase samples.
+`checkpoint_cumulative` sums suffix WAL and installed segments and the
+time spent applying inserts. It excludes initial construction and idle
+waits. Include the base separately when comparing native initialization.
+Every window must pass the steady p95 limit. Ingestion throughput uses the
+entire suffix. The final paired live and reopen checks use all rows.
+
+For the three-window synthetic case above with private packing active,
+check the number of `checkpoint_idle` turns per window. The prior planner
+needed two passes in the second and third windows, including a 30-second
+age wait. The bounded residual check should finish in one pass per window
+without increasing written bytes. Do not apply this expectation to
+arbitrary workloads that can exceed the planner's limits.
 
 The leak-checked test allocator is the default. For a separate diagnostic,
 `ANTFLY_BENCH_SMP_ALLOCATOR=1` runs the checkpoint fixture with the SMP

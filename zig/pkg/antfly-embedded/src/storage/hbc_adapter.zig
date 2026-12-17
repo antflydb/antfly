@@ -4253,14 +4253,16 @@ const NativePostingRowDebtPlan = struct {
     fn foldCaptured(self: *@This(), generation: *ExperimentalPostingReadGeneration, latest: *const ExperimentalPostingLatestValues, refs: *const DeltaRowReferences, at: u64, scan: *PostingCheckpointScan) !void {
         const buffer = self.workspace orelse return;
         if (self.ingest or self.len == 0 or self.len == buffer.len) return;
+        const before_fold = self.len;
         var remaining: u64 = posting_rows.Policy.hard_bytes;
         for (self.selected()) |item| remaining -|= item.stats.physical_bytes;
         var cursor: ?*ExperimentalPostingReadGeneration = generation;
         var checked: usize = 0;
-        while (cursor) |gen| : (cursor = gen.parent) {
+        candidates: while (cursor) |gen| : (cursor = gen.parent) {
             var changed = gen.row_debts.keyIterator();
             while (changed.next()) |id| {
-                if (checked == buffer.len or self.len == buffer.len or remaining == 0) return;
+                if (self.len == buffer.len or remaining == 0) return;
+                if (checked == buffer.len) break :candidates;
                 checked += 1;
                 try scan.visit();
                 const debt = generation.rowDebt(id.*) orelse continue;
@@ -4276,6 +4278,40 @@ const NativePostingRowDebtPlan = struct {
                 if (self.len > before) remaining -= debt.stats.physical_bytes;
             }
         }
+        if (self.len > before_fold) try self.finishResidual(generation, at, scan);
+    }
+
+    // Before folding, a large batch of WAL-owned rows may have overflowed
+    // IdleTail. Re-evaluate only the remaining debt against the same 1/8
+    // bounds. Never spend the tiny WAL exception twice or add a partial
+    // tail when we cannot enumerate all dependencies within budget.
+    fn finishResidual(self: *@This(), generation: *ExperimentalPostingReadGeneration, at: u64, scan: *PostingCheckpointScan) !void {
+        var tail = IdleTail{};
+        var cursor: ?*ExperimentalPostingReadGeneration = generation;
+        var checked: usize = 0;
+        while (cursor) |gen| : (cursor = gen.parent) {
+            if (!try self.collectResidual(generation, at, scan, &tail, &checked, &gen.row_debts)) return;
+            if (gen.root) |root| {
+                if (!try self.collectResidual(generation, at, scan, &tail, &checked, &root.row_debts)) return;
+            }
+        }
+        tail.finish(self);
+    }
+
+    fn collectResidual(self: *@This(), generation: *ExperimentalPostingReadGeneration, at: u64, scan: *PostingCheckpointScan, tail: *IdleTail, checked: *usize, debts: anytype) !bool {
+        var ids = debts.keyIterator();
+        next_id: while (ids.next()) |id| {
+            if (checked.* >= 1024) return false;
+            checked.* += 1;
+            try scan.visit();
+            const debt = generation.rowDebt(id.*) orelse continue;
+            if (debt.deadline() <= at) continue;
+            for (self.selected()) |item|
+                if (item.stats.identity.leaf == id.*) continue :next_id;
+            tail.observe(self, debt, at);
+            if (tail.overflow) return false;
+        }
+        return true;
     }
 
     const CapturedReferences = struct {

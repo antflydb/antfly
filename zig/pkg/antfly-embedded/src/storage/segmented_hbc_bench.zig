@@ -562,7 +562,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     // prefix models a small suffix against a mature index.
     const base = if (platform.env.getenv("ANTFLY_CHECKPOINT_PREFIX")) |value| try std.fmt.parseInt(usize, value, 10) else rows / 2;
     if (base < k or base >= rows or (rows - base) % 4 != 0) return error.UnequalCheckpoints;
-    const step = (rows - base) / 4;
+    const windows = if (platform.env.getenv("ANTFLY_BENCH_WINDOWS")) |value| try std.fmt.parseInt(usize, value, 10) else 1;
+    if (windows == 0 or windows > 32 or (rows - base) % (4 * windows) != 0) return error.UnequalCheckpoints;
+    const rounds = 4 * windows;
+    const step = (rows - base) / rounds;
     const items = try alloc.alloc(hbc.BatchInsertItem, rows);
     defer alloc.free(items);
     for (items, 0..) |*item, i| {
@@ -589,7 +592,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     defer alloc.free(samples);
     const times = try alloc.alloc(u64, samples.len);
     defer alloc.free(times);
-    var reference: [5][8]Top = undefined;
+    if (!lifecycle and windows != 1) return error.LifecycleRequired;
+    const reference = try alloc.alloc([8]Top, rounds + 1);
+    defer alloc.free(reference);
+    var window_p95: [2][32]u64 = undefined;
     var steady: [2]u64 = .{ 0, 0 };
     // Loader and manager pointers must stay stable across both live arms.
     const slots = try alloc.alloc(CheckpointArm, if (lifecycle) 2 else 1);
@@ -631,117 +637,133 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             idx.setExperimentalPostingAuthorityTransitionPermitted(true);
             try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
             var offset: usize = 0;
-            var probe = ServingProbe{ .data = &data, .expected = reference[4][0..count], .pin_request = pin_request };
-            for (0..5) |round| {
-                if (row_arm and round == @as(usize, if (native_base) 0 else 1)) {
-                    if (platform.env.getenv("ANTFLY_BENCH_ROW_PROMOTIONS")) |value|
-                        idx.test_row_promotion_limit = try std.fmt.parseInt(usize, value, 10);
-                    std.debug.print("checkpoint_rows native_base={} promotion_limit={?}\n", .{ native_base, idx.test_row_promotion_limit });
-                    resources.dense_posting_row_deltas = true;
-                    resources.dense_trim_row_delta = true;
-                    resources.dense_trim_row_wal = platform.env.getenvBool("ANTFLY_EXPERIMENT_TRIM_ROW_WAL");
+            var total_bytes: u64 = 0;
+            var total_apply: u64 = 0;
+            for (0..windows) |window| {
+                const last = (window + 1) * 4;
+                const boundary = base + last * step;
+                if (lifecycle) std.debug.print("checkpoint_window arm={s} window={} through={}\n", .{ label, window + 1, boundary });
+                if (window != 0) {
+                    try Driver.beginSuffix(idx);
+                    ingest = .{ .extended = times };
+                    apply_ns = 0;
                 }
-                const concurrent = lifecycle and round > 0;
-                if (concurrent) idx.manual_checkpoint_test = false;
-                var reader: IngestReader = undefined;
-                var task: ?std.Io.Future(anyerror!void) = null;
-                if (concurrent) {
-                    reader = .{
-                        .samples = samples,
-                        .snapshot = idx.captureQuerySnapshot() orelse return error.NoGeneration,
-                        .probe = .{ .data = &data, .expected = reference[round - 1][0..count] },
-                    };
-                }
-                defer if (concurrent) reader.snapshot.deinit();
-                if (concurrent) {
-                    if (reader.snapshot.sourceSequence() != offset) return error.WrongReadBoundary;
-                    task = try runtime.io().concurrent(IngestReader.read, .{&reader});
-                    while (!reader.started.load(.acquire)) platform.time.yieldBriefly();
-                }
-                defer if (task) |*pending| {
-                    reader.stop.store(true, .release);
-                    pending.await(runtime.io()) catch {};
-                };
-                const prior = offset;
-                const through = base + round * step;
-                const before = source.lookups.load(.monotonic);
-                const start = now();
-                try idx.beginExperimentalPostingMutationCapture();
-                while (offset < through) {
-                    const end = @min(through, offset + 768);
-                    source.visible.store(end, .release);
-                    try idx.batchApplyOptions(items[offset..end], &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
-                    offset = end;
-                }
-                try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
-                const end_apply = now();
-                const elapsed = end_apply - start;
-                if (task) |*pending| {
-                    reader.stop.store(true, .release);
-                    const outcome = pending.await(runtime.io());
-                    task = null;
-                    try outcome;
-                    const previous = ingest.n;
-                    for (reader.samples[0..reader.n]) |sample| try ingest.recordOverlap(sample, start, end_apply);
-                    if (ingest.n == previous) return error.NoIngestionOverlap;
-                }
-                const lookups = source.lookups.load(.monotonic) - before;
-                const frontier = idx.postingFrontier() orelse return error.NoFrontier;
-                if (frontier.durable < through or frontier.applied != through or frontier.searchable != through) return error.UnsearchableSuffix;
-                if (!lifecycle and round > 0 and frontier.consolidated != prior) return error.UnexpectedConsolidation;
-                std.debug.print("checkpoint_apply arm={s} through={} ns={} inserted={} external_fetches={} searchable={?} consolidated={?} promotions={}\n", .{ label, through, elapsed, through - prior, lookups, frontier.searchable, frontier.consolidated, idx.test_row_promotions });
-                if (idx.stats().active_count != through) return error.IncompleteSegment;
-                for (0..count) |q| {
-                    const probe_start = now();
-                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
-                    if (round > 0) probe_ns[(round - 1) * count + q] = now() - probe_start;
-                    if (position == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
-                }
-                const cost = if (concurrent) CheckpointCost{} else try Driver.publish(idx, if (round == 0) .full else layout, through);
-                if (lifecycle and round == 0) try Driver.beginSuffix(idx);
-                if (round > 0) {
-                    apply_ns += elapsed;
-                    suffix.wal += cost.wal;
-                    suffix.segment += cost.segment;
-                    suffix.build_ns += cost.build_ns;
-                    suffix.publish_ns += cost.publish_ns;
-                }
-                if (concurrent and round < 4) continue;
-                if (measure_idle and round == 4) {
-                    if (lifecycle) {
-                        ingest.report(label, "ingest");
-                        try Driver.endSuffix(idx, label, rows - base, apply_ns);
+                var probe = ServingProbe{ .data = &data, .expected = reference[last][0..count], .pin_request = pin_request };
+                for ((if (window == 0) @as(usize, 0) else window * 4 + 1)..last + 1) |round| {
+                    if (row_arm and round == @as(usize, if (native_base) 0 else 1)) {
+                        if (platform.env.getenv("ANTFLY_BENCH_ROW_PROMOTIONS")) |value|
+                            idx.test_row_promotion_limit = try std.fmt.parseInt(usize, value, 10);
+                        std.debug.print("checkpoint_rows native_base={} promotion_limit={?}\n", .{ native_base, idx.test_row_promotion_limit });
+                        resources.dense_posting_row_deltas = true;
+                        resources.dense_trim_row_delta = true;
+                        resources.dense_trim_row_wal = platform.env.getenvBool("ANTFLY_EXPERIMENT_TRIM_ROW_WAL");
                     }
-                    const before_probes = platform.process_memory.processDiskBytes();
-                    try probe.wave(idx, label, "published_first", 1);
-                    try probe.wave(idx, label, "published_warm", 4);
-                    reportIo(label, "published", before_probes);
-                    continue;
+                    const concurrent = lifecycle and round > 0;
+                    if (concurrent) idx.manual_checkpoint_test = false;
+                    var reader: IngestReader = undefined;
+                    var task: ?std.Io.Future(anyerror!void) = null;
+                    if (concurrent) {
+                        reader = .{
+                            .samples = samples,
+                            .snapshot = idx.captureQuerySnapshot() orelse return error.NoGeneration,
+                            .probe = .{ .data = &data, .expected = reference[round - 1][0..count] },
+                        };
+                    }
+                    defer if (concurrent) reader.snapshot.deinit();
+                    if (concurrent) {
+                        if (reader.snapshot.sourceSequence() != offset) return error.WrongReadBoundary;
+                        task = try runtime.io().concurrent(IngestReader.read, .{&reader});
+                        while (!reader.started.load(.acquire)) platform.time.yieldBriefly();
+                    }
+                    defer if (task) |*pending| {
+                        reader.stop.store(true, .release);
+                        pending.await(runtime.io()) catch {};
+                    };
+                    const prior = offset;
+                    const through = base + round * step;
+                    const before = source.lookups.load(.monotonic);
+                    const start = now();
+                    try idx.beginExperimentalPostingMutationCapture();
+                    while (offset < through) {
+                        const end = @min(through, offset + 768);
+                        source.visible.store(end, .release);
+                        try idx.batchApplyOptions(items[offset..end], &.{}, .{ .skip_vector_store = true, .assume_absent_ids = true });
+                        offset = end;
+                    }
+                    try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
+                    const end_apply = now();
+                    const elapsed = end_apply - start;
+                    if (task) |*pending| {
+                        reader.stop.store(true, .release);
+                        const outcome = pending.await(runtime.io());
+                        task = null;
+                        try outcome;
+                        const previous = ingest.n;
+                        for (reader.samples[0..reader.n]) |sample| try ingest.recordOverlap(sample, start, end_apply);
+                        if (ingest.n == previous) return error.NoIngestionOverlap;
+                    }
+                    const lookups = source.lookups.load(.monotonic) - before;
+                    const frontier = idx.postingFrontier() orelse return error.NoFrontier;
+                    if (frontier.durable < through or frontier.applied != through or frontier.searchable != through) return error.UnsearchableSuffix;
+                    if (!lifecycle and round > 0 and frontier.consolidated != prior) return error.UnexpectedConsolidation;
+                    std.debug.print("checkpoint_apply arm={s} through={} ns={} inserted={} external_fetches={} searchable={?} consolidated={?} promotions={}\n", .{ label, through, elapsed, through - prior, lookups, frontier.searchable, frontier.consolidated, idx.test_row_promotions });
+                    if (idx.stats().active_count != through) return error.IncompleteSegment;
+                    for (0..count) |q| {
+                        const probe_start = now();
+                        const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
+                        if (!lifecycle and round > 0) probe_ns[(round - 1) * count + q] = now() - probe_start;
+                        if (position == 0) reference[round][q] = hits else try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
+                    }
+                    const cost = if (concurrent) CheckpointCost{} else try Driver.publish(idx, if (round == 0) .full else layout, through);
+                    if (lifecycle and round == 0) try Driver.beginSuffix(idx);
+                    if (round > 0) {
+                        apply_ns += elapsed;
+                        suffix.wal += cost.wal;
+                        suffix.segment += cost.segment;
+                        suffix.build_ns += cost.build_ns;
+                        suffix.publish_ns += cost.publish_ns;
+                    }
+                    if (concurrent and round < last) continue;
+                    if (measure_idle and round == last) {
+                        if (lifecycle) {
+                            ingest.report(label, "ingest");
+                            try Driver.endSuffix(idx, label, step * 4, apply_ns);
+                        }
+                        const before_probes = platform.process_memory.processDiskBytes();
+                        try probe.wave(idx, label, "published_first", 1);
+                        try probe.wave(idx, label, "published_warm", 4);
+                        reportIo(label, "published", before_probes);
+                        continue;
+                    }
+                    for (0..count) |q| {
+                        const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
+                        try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
+                    }
                 }
-                for (0..count) |q| {
-                    const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
-                    try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
-                }
-            }
-            if (measure_idle and (row_arm or lifecycle)) {
-                const before_drain = platform.process_memory.processDiskBytes();
-                try Driver.drain(idx, rows, &probe, label, lifecycle);
-                reportIo(label, "drain", before_drain);
-                const before_search = platform.process_memory.processDiskBytes();
-                try probe.wave(idx, label, "drained_first", 1);
-                try probe.wave(idx, label, "drained_warm", 8);
-                reportIo(label, "steady", before_search);
-                if (lifecycle) {
-                    steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
-                    ingest_ns[arm] = apply_ns;
-                    if (ingest.overlap_ns == 0) return error.NoIngestOverlap;
-                    if (apply_ns == 0) return error.NoApplyTime;
+                if (measure_idle and (row_arm or lifecycle)) {
+                    const before_drain = platform.process_memory.processDiskBytes();
+                    try Driver.drain(idx, boundary, &probe, label, lifecycle);
+                    reportIo(label, "drain", before_drain);
+                    const before_search = platform.process_memory.processDiskBytes();
+                    try probe.wave(idx, label, "drained_first", 1);
+                    try probe.wave(idx, label, "drained_warm", 8);
+                    reportIo(label, "steady", before_search);
+                    if (lifecycle) {
+                        steady[arm] = probe.last_p95_ns orelse return error.InsufficientSteadySamples;
+                        window_p95[arm][window] = steady[arm];
+                        total_apply += apply_ns;
+                        ingest_ns[arm] = total_apply;
+                        total_bytes += idx.lifecycle_test.wal + idx.lifecycle_test.segments;
+                        std.debug.print("checkpoint_cumulative arm={s} window={} inserts={} logical_bytes={} apply_ns={}\n", .{ label, window + 1, boundary - base, total_bytes, total_apply });
+                        if (ingest.overlap_ns == 0) return error.NoIngestOverlap;
+                        if (apply_ns == 0) return error.NoApplyTime;
+                    }
                 }
             }
         }
         if (lifecycle and position == 0) continue;
         if (lifecycle) {
-            live_ok = try pairedSearch(slots, &data, reference[4][0..count], "live_pair", calibration);
+            live_ok = try pairedSearch(slots, &data, reference[rounds][0..count], "live_pair", calibration);
         }
         for (slots, 0..) |*completed, which| {
             const close_start = now();
@@ -755,7 +777,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             var correct: usize = 0;
             for (0..count) |q| {
                 const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(reopened)), data.queries[q * data.dims ..][0..data.dims], rows, 0.5, k);
-                try std.testing.expectEqualSlices(u64, &reference[4][q], &hits);
+                try std.testing.expectEqualSlices(u64, &reference[rounds][q], &hits);
                 for (hits) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &data.truth[q], id) != null);
             }
             if (lifecycle) {
@@ -770,10 +792,15 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         }
     }
     if (lifecycle) {
-        const search_ok = steadyPass(steady[0], steady[1]);
+        var search_ok = true;
+        for (0..windows) |w| {
+            const pass = steadyPass(window_p95[0][w], window_p95[1][w]);
+            if (!pass) search_ok = false;
+            std.debug.print("checkpoint_window_gate window={} defaults_ns={} candidate_ns={} steady_ok={}\n", .{ w + 1, window_p95[0][w], window_p95[1][w], pass });
+        }
         const ingest_ok = ingest_ns[0] > 0 and ingest_ns[1] > 0 and @as(u128, ingest_ns[0]) * 100 > @as(u128, ingest_ns[1]) * 95;
         std.debug.print("checkpoint_{s} ordered=true defaults_ns={} candidate_ns={} steady_ok={} throughput_ok={}\n", .{ if (calibration) "calibration" else "gate", steady[0], steady[1], search_ok, ingest_ok });
-        const paired_ok = try pairedSearch(slots, &data, reference[4][0..count], "interleaved", calibration);
+        const paired_ok = try pairedSearch(slots, &data, reference[rounds][0..count], "interleaved", calibration);
         if (!search_ok or !live_ok or !paired_ok) return error.SteadySearchRegression;
         if (!ingest_ok) return error.IngestThroughputRegression;
     }
