@@ -443,6 +443,44 @@ overlapping queries. Use both the sample count and worker time when
 interpreting the pooled latency. A passing focused gate alone does
 not qualify these flags as defaults.
 
+#### Eight-window focused measurements
+
+The ReleaseFast Linux fixture at main PR revision `43962e5a74` used
+four CPUs, 8 GiB and 300 guest read IOPS. Two runs reversed arm order.
+Both checked the same eight queries at effort 0.50 after each commit,
+across publication and on reopen. All 16 windows met the strict steady
+p95 limit. Reopened recall was 473/800 for both arms. The seeded
+64-dimensional vectors and in-memory external loader make this an HBC
+storage experiment. The application would also pay for routing,
+authorization, filtering and external vector I/O.
+
+| Measurement | PR defaults | Packed rows and edge retention |
+|---|---:|---:|
+| Apply rows/s excluding idle drains | 6,069–6,349 | 31,902–32,340 |
+| Last window search p95 during inserts, ms | 2.83–3.44 | 1.23–1.28 |
+| Last window warm p95 before drain, ms | 5.58–5.65 | 5.21–5.47 |
+| Search p95 overlapping builds, ms | 5.40–5.46 | 11.33–12.97 |
+| Overlapping queries per run | 940–942 | 27–28 |
+| Last window warm p95 after drain, ms | 5.52–5.62 | 5.24 |
+| Paired warm p95 after reopen, ms | 4.36–4.38 | 3.99–4.18 |
+| Guest reads across four measured phases | 2,823–2,824 | 1,208 |
+| Guest bytes written per insert | 1,405 | 1,448 |
+| Active drain time across windows, s | 3.89–3.92 | 0.28 |
+| Additional drain waits across windows, s | 0 | 71.85–71.89 |
+
+An additional diagnostic used `ANTFLY_BENCH_SMP_ALLOCATOR=1`. The
+candidate still recorded 11.22 ms p95 across 33 overlapping searches,
+compared with 5.47 ms across 951 default searches. Changing the
+allocator alone did not resolve this difference.
+
+The last window reached 206 fragmented leaves and 885 chunks before
+draining to zero. Consolidation took ten turns across eight windows.
+The last two windows exceeded the funded remainder budget. Search
+continued while the young fragments aged, with a worst observed wait-phase
+request of 588 ms. These results leave worker interference, first access
+to cold scoring blocks and write cost open for qualification. Keep the
+candidate opt-in.
+
 For the three-window synthetic case above with private packing active,
 check the number of `checkpoint_idle` turns per window. The prior planner
 needed two passes in the second and third windows, including a 30-second
