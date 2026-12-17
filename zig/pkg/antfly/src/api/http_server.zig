@@ -23358,6 +23358,11 @@ pub const ApiHttpServer = struct {
                     &attempt_marker,
                 ) catch |cleanup_err| {
                     std.log.err("cluster backup cleanup failed phase=rollback class={s}", .{@errorName(cleanup_err)});
+                    // Rollback may have removed the marker before timing out
+                    // on the cohort. Resume by attempt ID even in that case.
+                    self.scheduleClusterBackupAttemptCleanup(req.location, connection, attempt_id) catch |schedule_err| {
+                        std.log.warn("cluster backup rollback retry deferred class={s}", .{@errorName(schedule_err)});
+                    };
                 };
             } else if (!cluster_cleanup_safe) {
                 std.log.err("cluster backup publication outcome ambiguous phase=commit; retaining fenced attempt", .{});
@@ -23487,8 +23492,8 @@ pub const ApiHttpServer = struct {
                 switch (preparation) {
                     .ready => break,
                     .advanced => freeze_retry_ms = 25,
-                    .waiting, .waiting_for_producers => {
-                        const delay_ms: u32 = if (preparation == .waiting_for_producers) freeze_retry_ms else 10;
+                    .waiting, .retry_freeze => {
+                        const delay_ms: u32 = if (preparation == .retry_freeze) freeze_retry_ms else 10;
                         const remaining_ms = operation_request.remainingTimeoutMs() catch |err| return trace.preparationError(err) catch |zig017_err| {
                             zig017_return_error = zig017_err;
                             return zig017_err;
@@ -23498,7 +23503,7 @@ pub const ApiHttpServer = struct {
                             zig017_return_error = zig017_err;
                             return zig017_err;
                         };
-                        if (preparation == .waiting_for_producers) freeze_retry_ms = @min(250, freeze_retry_ms * 2);
+                        if (preparation == .retry_freeze) freeze_retry_ms = @min(250, freeze_retry_ms * 2);
                     },
                 }
             }
