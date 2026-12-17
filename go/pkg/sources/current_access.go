@@ -68,7 +68,15 @@ func (c *CollaborationConnector) AuthorizeInventory(ctx context.Context, r Reque
 				delay = 0
 			}
 		}
-		if time.Since(started)+delay >= c.accessAuditWindow {
+		// Preserve the provider cooldown for the scheduler when this
+		// worker cannot finish the wait within its remaining budget.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
+			return err
+		}
+		if delay >= c.accessAuditWindow-time.Since(started) {
 			return err
 		}
 		if c.accessWait != nil {

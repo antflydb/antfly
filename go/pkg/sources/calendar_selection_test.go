@@ -64,6 +64,7 @@ func TestCalendarAuditResolvesEachSelectionOnce(t *testing.T) {
 func TestCalendarSelectionAliasAndRevocationAreFresh(t *testing.T) {
 	reads := map[string]int{}
 	role := "writer"
+	status, series := "confirmed", ""
 	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"calendar"}, APIBase: "https://fixture.test"}
 	c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
 		reads[r.URL.Path]++
@@ -73,7 +74,7 @@ func TestCalendarSelectionAliasAndRevocationAreFresh(t *testing.T) {
 		case "/users/me/calendarList/other":
 			return 200, map[string]any{"id": "other", "accessRole": "reader"}
 		case "/calendars/alice@example.com/events/event":
-			return 200, map[string]any{"id": "event", "visibility": "private"}
+			return 200, map[string]any{"id": "event", "visibility": "private", "status": status, "recurringEventId": series}
 		case "/calendars/other/events/event":
 			return 200, map[string]any{"id": "event", "visibility": "public"}
 		default:
@@ -94,6 +95,13 @@ func TestCalendarSelectionAliasAndRevocationAreFresh(t *testing.T) {
 	role = "writerWithoutPrivateAccess"
 	require.ErrorContains(t, c.AuthorizeInventory(t.Context(), r, inventory), "private Calendar event detail access revoked")
 	require.Equal(t, 2, reads["/users/me/calendarList/primary"])
+	role, status = "writer", "cancelled"
+	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), r, inventory), ErrInvalidInput)
+	series = "series"
+	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), r, inventory), ErrInvalidInput)
+	inventory.Objects[0].Metadata["status"] = "cancelled"
+	inventory.Objects[0].Metadata["recurring_event_id"] = series
+	require.NoError(t, c.AuthorizeInventory(t.Context(), r, inventory))
 }
 
 func TestCalendarSelectionProofExpiresAndDoesNotCacheFailures(t *testing.T) {
