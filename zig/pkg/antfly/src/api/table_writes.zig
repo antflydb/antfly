@@ -879,6 +879,10 @@ fn mergeDocumentArtifactTableReprocessResult(
     group_id: ?u64,
     src: db_mod.types.DocumentArtifactTableReprocessResult,
 ) !void {
+    if (src.review_preview) |preview| {
+        if (dst.review_preview == null) dst.review_preview = .{};
+        inline for (comptime std.meta.fieldNames(db_mod.types.ReviewPreview)) |f| @field(dst.review_preview.?, f) += @field(preview, f);
+    }
     dst.scanned += src.scanned;
     dst.reprocessed += src.reprocessed;
     dst.skipped += src.skipped;
@@ -937,6 +941,7 @@ fn documentArtifactReprocessRequestForCursor(
         .resume_from_key = true,
         .to_key = req.to_key,
         .selection = req.selection,
+        .reasons = req.reasons,
         .limit = if (cursor.limit != 0) cursor.limit else req.limit,
     };
 }
@@ -1230,6 +1235,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         limit: u32 = 0,
     };
     const RemoteResult = struct {
+        review_preview: ?db_mod.types.ReviewPreview = null,
         reprocess: ?[]const u8 = null,
         reprocess_status: ?[]const u8 = null,
         artifact_name: ?[]const u8 = null,
@@ -1254,8 +1260,10 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         if (failures.len > 0) alloc.free(failures);
     }
     for (parsed.value.failures, failures) |remote, *out| {
+        const key = try alloc.dupe(u8, remote.key);
+        errdefer alloc.free(key);
         out.* = .{
-            .key = try alloc.dupe(u8, remote.key),
+            .key = key,
             .error_code = try alloc.dupe(u8, remote.error_code),
         };
         initialized += 1;
@@ -1280,6 +1288,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
     }
 
     return .{
+        .review_preview = parsed.value.review_preview,
         .scanned = parsed.value.scanned,
         .reprocessed = parsed.value.reprocessed,
         .skipped = parsed.value.skipped,
@@ -24573,6 +24582,7 @@ pub const ProvisionedTableWriteSource = struct {
                 var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         } else {
@@ -24592,6 +24602,7 @@ pub const ProvisionedTableWriteSource = struct {
                 var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, req)) orelse continue;
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         }
@@ -27519,7 +27530,12 @@ pub const HostedProvisionedTableWriteSource = struct {
                     .remote => |remote| blk: {
                         var client = self.httpClient(alloc);
                         var response = client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body) catch |err| switch (err) {
-                            error.NotFound, error.UnexpectedHttpStatus => continue,
+                            error.NotFound, error.UnexpectedHttpStatus => {
+                                // A mixed-version owner may reject a selective request.
+                                // Never report partial coverage as a completed pass.
+                                if (req.selection != .all) return err;
+                                continue;
+                            },
                             else => return err,
                         };
                         defer response.deinit(alloc);
@@ -27528,12 +27544,14 @@ pub const HostedProvisionedTableWriteSource = struct {
                 };
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
                 continue;
             }
             var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
             defer group_result.deinit(alloc);
             handled_any = true;
+            if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
             try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
         }
         if (!handled_any) return null;

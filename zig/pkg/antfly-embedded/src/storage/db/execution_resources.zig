@@ -1132,7 +1132,7 @@ pub const BatchExecutionOptions = struct {
     /// retained by asynchronous publication or shared across retries.
     prepared_commit_disposition: ?*PreparedCommitDisposition = null,
     force_generated_artifact_names: []const []const u8 = &.{},
-    force_only_incomplete_assets: bool = false,
+    extraction_selection: ExtractionSelection = .all,
     /// Attempt-local result populated from the stamped intent in this write.
     reprocess_sequence_out: ?*u64 = null,
     document_child_range_dispatcher: ?DocumentArtifactChildRangeDispatcher = null,
@@ -1970,6 +1970,10 @@ pub const GeneratedEmbeddingMemo = struct {
         _ = try self.adoptSparse(key_value, .{ .indices = indices, .values = values });
     }
 };
+
+/// Range retries skip complete manifests. Index repair must republish even a
+/// complete manifest to establish a new consumer completion fence.
+pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8 };
 
 pub const GeneratedPrecomputeMode = enum {
     none,

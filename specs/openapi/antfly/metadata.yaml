@@ -3419,6 +3419,11 @@ components:
         chunk_count:
           type: integer
           description: Number of indexable chunks derived from the units.
+        quality_counts:
+          type: object
+          nullable: true
+          description: Versioned page quality counts for this generation. Missing legacy evidence is unknown.
+          additionalProperties: true
         ocr_attempted_count:
           type: integer
           description: Number of pages for which OCR was attempted.
@@ -4134,11 +4139,21 @@ components:
       type: object
       description: Bounded request for reprocessing a derived artifact across source rows in key order.
       properties:
+        dry_run:
+          type: boolean
+          default: false
+          description: With needs_review, inspect retained quality evidence without scheduling work or calling inference.
+        reasons:
+          type: array
+          description: Select pages matching any reason. Only valid for needs_review.
+          items:
+            type: string
+            enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
         selection:
           type: string
-          enum: [all, incomplete]
+          enum: [all, incomplete, needs_review]
           default: all
-          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         from_key:
           type: string
           description: Exclusive lower bound source document key. Use the prior response next_key to continue.
@@ -4222,7 +4237,21 @@ components:
           type: string
           enum:
             - triggered
-          description: Indicates that reprocessing was accepted.
+            - preview
+          description: Indicates acceptance or a read-only estimate.
+        review_preview:
+          type: object
+          nullable: true
+          properties:
+            documents:
+              type: integer
+            pages:
+              type: integer
+              description: Upper bound on page rereads for this pass, excluding transport retries.
+            reused_ocr_pages:
+              type: integer
+            unknown_documents:
+              type: integer
         reprocess_status:
           type: string
           enum:
@@ -4268,11 +4297,17 @@ components:
       type: object
       description: Request to create a durable table artifact reprocess job.
       properties:
+        reasons:
+          type: array
+          description: Select pages matching any reason. Only valid for needs_review.
+          items:
+            type: string
+            enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
         selection:
           type: string
-          enum: [all, incomplete]
+          enum: [all, incomplete, needs_review]
           default: all
-          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         from_key:
           type: string
           description: Exclusive lower bound source document key.
@@ -4314,11 +4349,17 @@ components:
         - last_updated_at_millis
         - expires_at_millis
       properties:
+        reasons:
+          type: array
+          description: Select pages matching any reason. Only valid for needs_review.
+          items:
+            type: string
+            enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
         selection:
           type: string
-          enum: [all, incomplete]
+          enum: [all, incomplete, needs_review]
           default: all
-          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         job_id:
           type: integer
           format: uint64

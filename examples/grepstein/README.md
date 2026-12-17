@@ -298,6 +298,12 @@ omissions and punctuation before accepting any text.
 Save the single-document `document_units_v1?detail=raw` responses privately
 before submitting a retry and after publication. Compare them locally with
 `grepstein compare-ocr before.json after.json`. This command makes no requests.
+An old `unverified` refresh or missing incomplete count is flagged in the
+baseline. Only the recorded failure list can be compared in that case. The
+new result still needs complete coverage evidence and a same-producer retry
+needs a fresh publication receipt. A legacy baseline without a PDF digest
+can be compared across producers only when both reference the exact same
+generation-pinned GCS object and the new PDF digest matches its SHA-256 name.
 It reports pages no longer marked failed, still failed and newly failed. It
 shows both attempt counts and exits nonzero for changed attempt counts,
 incomplete coverage, a changed extraction fingerprint or
@@ -305,7 +311,15 @@ insufficient evidence. A fingerprint change prevents page reuse even with the
 same source URL. A page disappearing from the failure list does not prove its
 text is accurate. Inspect changed pages before expanding a retry.
 
-Inspect the document artifact with `?detail=raw`. While a retry is pending,
+For incomplete-only PDF repairs, compare page numbers as well as totals.
+A fresh native parse can prove that a ruled grid has empty cells and preserve
+the surrounding text without a reader call. Check the page's native table
+and text against the source before accepting a lower attempt count. A change
+in text quality classification alone cannot clear a previous OCR failure.
+
+Inspect the document artifact with `?detail=raw`. Older failure messages
+without `region_recovery` leave the crop outcome unknown. Only an explicit
+`region_calls=0` confirms that recovery made no calls. While a retry is pending,
 the previous generation may still report `merge_status: converged`. When
 `reprocess` is present, Grepstein qualification requires `status: published`
 and a generation at least as high as `requested_generation`. It then checks
@@ -800,6 +814,10 @@ if enabled. Test broad expensive grep and concurrent requests, query/result
 budgets, named-table scope, and denial of writes, private tables, and inference.
 Budget exhaustion must reject/throttle or report incomplete results, never a
 false complete no-match. Explorer validation alone is not this qualification.
+For authenticated Cloud Run liveness checks, use `GET /api/health` (200, `ok`).
+The proxy can intercept the local `/healthz` route. Check `/api/status?collection=pdf`
+and `/api/status?collection=audio` separately for upstream availability.
+
 The explorer rejects excess search/status/PDF requests with HTTP 429 and
 `Retry-After` once four requests are active per process; its health route remains
 available. Browser cancellation and request deadlines propagate to upstream
@@ -1393,3 +1411,69 @@ migrate_pdf v1 restore --expected-index document_text_v2 --idempotency-key rollb
 
 Use fresh idempotency keys for distinct changes. Reuse a key only for the same
 request. No migration action deletes artifacts or indexes.
+
+### Inspect suspect transcriptions
+
+The PDF explorer labels each returned citation. Filter by quality, reason
+or verification to narrow the displayed records. Counts cover returned
+records and cited pages only. Open **Review transcription** to compare the
+matching passage with the original PDF. The separate coordinate map shows
+up to 128 source rectangles when available. Rotation changes the map only.
+Reviewing a page is read-only by default. To allow decisions, create a private
+Antfly table for the journal in the same database and set
+`GREPSTEIN_REVIEW_TABLE` to its physical name. Keep the journal out of
+the collection list. Give the Explorer service account read and write access
+only to the participating corpus and journal tables. Serve over HTTPS and
+set `GREPSTEIN_REVIEWERS` to a JSON object mapping each trusted reviewer's
+name to the lowercase SHA-256 hex digest of a distinct random bearer token
+(at least 32 characters). Reviewers have access to all configured PDF
+collections. Use separate deployments for different trust boundaries.
+
+Open **Review transcription**, enter your token and choose **Load review**.
+Check the page, then queue it or publish a list of text fragments with
+normalized display rectangles. **Earlier decision** walks the history.
+**Withdraw fragments** removes the published human lines. The journal
+retains the decision, including the authenticated reviewer, timestamp and
+prior event. Keep its retention and access policy consistent with the PDFs.
+No action marks a whole page verified.
+
+The same bearer-authenticated endpoint accepts GET and POST at
+`/api/reviews?collection=pdf&id=DOCUMENT&page=ORIGINAL_PAGE`. Read
+`version`, `row_version` and `decision.event` first. Pass the event as
+`previous` (empty for the first decision). Use `action` of `queue`,
+`publish` or `withdraw`, with `fragments` like
+`[{"text":"S/N 1234","bbox":[0.1,0.2,0.7,0.3]}]` for publication and
+`[]` otherwise. Use GET with `event` for history or `queue=1` with the
+returned `cursor` for up to 50 queued pages. Reload after a conflict.
+A pending commit requires observation before any retry.
+
+Publication uses the same revision-specific `ocr_reviews` field as the
+reviewed grep binding above. It does not replace machine text or add a
+native index. With the journal configured, replacement loads reconcile
+decisions after the load checkpoint. For out-of-band replacements run
+`grepstein replay-reviews -url URL -table TABLE` to inspect and repeat
+with `-apply` to restore projections. Replay walks batches of 16 current
+decisions, skips changed versions and unmanaged annotations, and guards
+both the source and decision versions. A journal is scoped to a physical
+table name. Keep the old journal when migrating to a new table name.
+
+See [selective repair](../../docs/design/derived-documents/reprocess-diagnostics.md#inspect-and-repair-suspect-ocr)
+for the read-only estimate, job controls and publication checks. For Grepstein
+keep 0.8B and 4B pinned, use model-input rendering and cap each item at 8192
+tokens. Qualify changed recipes beside the current producer before switching.
+
+Run `python3 check_ocr_pilot.py IMAGE RESPONSE --reference-content LABELS.json`
+for a private single-image read. Include the image SHA-256 in the response
+document source and in the reviewed labels. Example labels follow.
+
+```json
+{"image_sha256":"<64 lowercase hex characters>","source_generation":"123","reviewer":"<independent reviewer>","transcript":"S/N A100","identifiers":["A100"],"barcodes":["A100"]}
+```
+
+Supply independently decoded barcode values only when visible text must
+match them. Keep originals and labels private. The command emits counts and
+fails for any literal difference or barcode conflict. Also run the existing
+grid checks. Sample prior successes alongside failures. Block expansion on
+any lost text, identifier mismatch, missing redaction, grid regression,
+unexpected read on a blank control or budget overrun. Record model calls,
+peak memory and latency against the serving generation before promotion.

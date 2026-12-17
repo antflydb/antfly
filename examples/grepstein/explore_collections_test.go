@@ -32,6 +32,21 @@ import (
 
 const testExplorerCollections = `[{"id":"pdf","label":"PDF records","table":"pdf_table","profile":"pdf"},{"id":"audio","label":"Audio recordings","table":"audio_table","profile":"transcription"}]`
 
+func TestExplorerLiveness(t *testing.T) {
+	for _, handler := range []http.Handler{
+		explorerHandler("https://example.invalid", nil),
+		explorerCollectionsHandler(collectionFixture(t, "https://example.invalid"), nil, "", nil),
+	} {
+		for _, route := range []string{"/healthz", "/api/health"} {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, route, nil))
+			if w.Code != http.StatusOK || w.Body.String() != "ok" {
+				t.Fatalf("%s returned %d %q", route, w.Code, w.Body.String())
+			}
+		}
+	}
+}
+
 func collectionFixture(t *testing.T, endpoint string) []explorerCollection {
 	t.Helper()
 	c, err := parseExplorerCollections(endpoint, "ignored", testExplorerCollections)

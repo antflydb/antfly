@@ -275,3 +275,44 @@ class PilotEvidence(unittest.TestCase):
         ]
         with self.assertRaisesRegex(ValueError, "replacement"):
             self.verify()
+
+
+class ContentQualification(unittest.TestCase):
+    def test_photo_label_redactions_and_blank_grid_footer(self):
+        from check_ocr_pilot import score_content
+
+        image = b"synthetic"
+        digest = hashlib.sha256(image).hexdigest()
+        doc = {"status": "complete", "sources": [{"sha256": digest}]}
+        for expected, actual in [
+            ("Court document AB123456", "AB123456"),
+            ("Evidence tape AB123456", "AB123456"),
+            ("S/N A100", "S/N A1000"),
+            ("Faint label S/N A100", "S/N A100"),
+            ("[REDACTED] [REDACTED]", "[REDACTED]"),
+            ("Visible", "| Visible |"),
+            ("AB123456", "AB123456"),
+        ]:
+            response = {
+                "document": doc,
+                "data": [{"status": "complete", "text": actual}],
+            }
+            ref = {
+                "image_sha256": digest,
+                "transcript": expected,
+                "reviewer": "fixture",
+                "source_generation": "1",
+                "identifiers": ["A100"] if "S/N" in expected else [],
+            }
+            score = score_content(image, response, ref)
+            self.assertEqual(score["exact"], expected == actual)
+            if actual.endswith("A1000"):
+                self.assertEqual(score["identifier_matches"], 0)
+            if actual == "[REDACTED]":
+                self.assertEqual(score["missing_redactions"], 1)
+        ref["barcodes"] = ["AB999999"]
+        self.assertEqual(
+            score_content(image, response, ref)["identifier_disagreement"], 1
+        )
+        with self.assertRaises(ValueError):
+            score_content(b"other", response, ref)

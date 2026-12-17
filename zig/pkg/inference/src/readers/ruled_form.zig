@@ -175,3 +175,43 @@ test "dense ruled form bounds crop encoding to the reader media limit" {
     const fixture = @embedFile("../models/testdata/lightonocr3/dense-marked.png");
     try std.testing.expectError(error.ImageTooLarge, prepare(std.testing.allocator, fixture, 64, .{}));
 }
+
+test "dense ruled form keeps a single spanning note and footer and rejects unaccounted ink" {
+    const a = std.testing.allocator;
+    const w = 81;
+    const h = 411;
+    const rgba = try a.alloc(u8, w * h * 4);
+    defer a.free(rgba);
+    @memset(rgba, 255);
+    const ink = struct {
+        fn set(buf: []u8, x: usize, y: usize, shade: u8) void {
+            @memset(buf[(y * w + x) * 4 ..][0..3], shade);
+        }
+    }.set;
+    // 20 rows, four columns. The note in row seven crosses every divider.
+    for (0..401) |y| for (0..w) |x| {
+        if (y % 20 == 0 or (x % 20 == 0 and (x == 0 or x == 80 or y <= 140 or y >= 160))) ink(rgba, x, y, 160);
+    };
+    ink(rgba, 35, 405, 0);
+    const control = image.work_control.Control{};
+    const blank = (try rules.planRgba(a, rgba, w, h, control)).?;
+    try std.testing.expectEqual(1, blank.len);
+    try std.testing.expect(blank.regions[0].cell == null);
+    for (12..69) |x| ink(rgba, x, 150, 0);
+    const plan = (try rules.planRgba(a, rgba, w, h, control)).?;
+    try std.testing.expectEqual(2, plan.len);
+    try std.testing.expectEqual(rules.Cell{ .row = 7, .column = 0, .column_span = 4 }, plan.regions[0].cell.?);
+    try std.testing.expectEqual(rules.Box{ .left = 0, .right = w, .top = 141, .bottom = 160 }, plan.regions[0].box);
+    try std.testing.expect(plan.regions[1].cell == null);
+
+    // A faint mark elsewhere, a dark crossing and a second missing
+    // divider cannot silently disappear under the spanning-row path.
+    for ([_][4]usize{ .{ 11, 230, 254, 255 }, .{ 40, 240, 0, 160 }, .{ 20, 250, 255, 160 } }) |edit| {
+        ink(rgba, edit[0], edit[1], @intCast(edit[2]));
+        try std.testing.expect((try rules.planRgba(a, rgba, w, h, control)) == null);
+        ink(rgba, edit[0], edit[1], @intCast(edit[3]));
+    }
+    // One intact internal rule rules out a full-width span.
+    for (141..160) |y| ink(rgba, 40, y, 160);
+    try std.testing.expect((try rules.planRgba(a, rgba, w, h, control)) == null);
+}

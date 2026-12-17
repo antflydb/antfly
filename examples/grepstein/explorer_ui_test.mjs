@@ -137,3 +137,57 @@ test("image evidence links retain image semantics without PDF page controls", as
   assert.equal(nodes.find(x => x.tagName === "summary").textContent, "Source and image evidence");
   assert.equal(nodes.some(x => x.tagName === "audio"), false);
 });
+
+test("PDF quality is conservative, filters records and opens only the cited page on demand", async () => {
+  const f = fixture(async () => reply({ hits: [
+    hit("Photo", [{page_number: 2, page_bbox: [0,0,100,200], text_regions: [{bbox:[10,20,50,60]}], quality: {version: 1, status: "needs_review", reasons: ["footer_only"]}}], {page_start: 4}),
+    hit("Legacy", [{page_number: 1, quality: {version: 2, status: "accepted", human_verified: true}}]),
+  ] }));
+  await flush();
+  await f.submit();
+  const [photo, legacy, filter] = f.ids.get("#results").children;
+  assert.ok(descendants(legacy).some(x => x.textContent === "Quality unknown · Unverified"));
+  assert.ok(descendants(photo).some(x => x.textContent.includes("Needs review · footer_only")));
+  filter.value = "Reason · footer_only";
+  filter.onchange();
+  assert.equal(legacy.hidden, true);
+  assert.equal(photo.hidden, false);
+  assert.ok(!descendants(photo).some(x => x.tagName === "iframe"));
+  const panel = descendants(photo).find(x => x.ontoggle);
+  panel.open = true;
+  panel.ontoggle();
+  assert.match(descendants(panel).find(x => x.tagName === "iframe").src, /#page=5$/);
+  const region = descendants(panel).find(x => x.title?.startsWith("Region 1"));
+  assert.equal(region.style.left, "10%");
+  assert.equal(region.style.top, "70%");
+  region.onclick();
+  assert.ok(descendants(panel).some(x => x.textContent === region.title));
+});
+
+test("review controls bind a decision to its source and never send a reviewer identity", async () => {
+  const record = hit("Source", [{page_number:2}], {page_start:5});
+  record._source.version = "fixture:1";
+  const f = fixture(async (url, options) => {
+    if (url.startsWith("/api/search")) return reply({responses:[{
+      collection:{...collections[0],reviews:"enabled"}, hits:{hits:[record]}
+    }]});
+    assert.ok(!url.includes("secret"));
+    assert.ok(url.includes("page=6"));
+    assert.equal(options.headers.Authorization, "Bearer secret");
+    return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
+  });
+  await flush();
+  await f.submit();
+  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
+  panel.open = true;
+  panel.ontoggle();
+  const token = descendants(panel).find(x => x.type === "password");
+  token.value = "secret";
+  await descendants(panel).find(x => x.textContent === "Load review").onclick();
+  const fragments = [{text:"serial",bbox:[0,0,1,1]}];
+  descendants(panel).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);
+  await descendants(panel).find(x => x.textContent === "Publish fragments").onclick();
+  assert.deepEqual(JSON.parse(f.calls.at(-1).options.body),
+    {action:"publish",version:"fixture:1",row_version:"42",previous:"prior",fragments});
+  assert.equal(token.value, "");
+});
