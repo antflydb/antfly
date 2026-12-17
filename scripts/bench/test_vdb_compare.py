@@ -199,6 +199,28 @@ class DiagnosticTests(unittest.TestCase):
         ):
             (self.root / (name + ".json")).write_text(json.dumps(obj))
 
+    def test_write_receipts_match_acknowledged_schedule(self):
+        self.receipt["timed_write_intervals"] = True
+        self.receipt["dispatch_after_cutoff"] = 0
+        for sample in self.samples:
+            if "skip" not in sample:
+                sample["dispatch_ms"] = 1
+        self.receipt["serving_phases"] = serving_phases(self.samples, 1)
+        self.save()
+        path = self.root / "write_intervals_s.json"
+        path.write_text("[[0.9,1]]")
+        diagnose(self.root, "253:16")
+        self.receipt["dispatch_after_cutoff"] = 1
+        self.save()
+        with self.assertRaisesRegex(ValueError, "cutoff dispatch mismatch"):
+            diagnose(self.root, "253:16")
+        self.receipt["dispatch_after_cutoff"] = 0
+        self.save()
+        for broken in ("[]", "[[0.8,1]]", "[[0.7,0.8]]"):
+            path.write_text(broken)
+            with self.assertRaisesRegex(ValueError, "write interval|acknowledgement"):
+                diagnose(self.root, "253:16")
+
     def test_partial_load_keeps_uncertain_writes_out_of_success_metrics(self):
         from vdb_compare import partial_ingestion
 
@@ -2010,7 +2032,19 @@ class CompareTests(unittest.TestCase):
                 + f"dense checkpoint worker {key} queue_ns=2 admission_ns=3 build_wall_ns=16 success=false\n"
                 + "dense checkpoint worker generation=2 sequence=6 kind=full attempt=120_2 queue_ns=0 admission_ns=0 build_wall_ns=10 success=true\n"
             )
-            result = worker_windows(root, "x", list(reversed(samples)))
+            result = worker_windows(
+                root,
+                "x",
+                list(reversed(samples)),
+                write_intervals=[(0, 0.05), (0.2, 1.2), (1.5, 2.75), (3.5, 4.5)],
+            )
+            for state in ("building", "outside", "transition", "unbracketed"):
+                self.assertEqual(
+                    result[state]["write_interval"]["acknowledged_batches"], 1
+                )
+            self.assertEqual(
+                result["building"]["write_interval"]["request_ms"]["max"], 1250
+            )
             self.assertEqual(result["building"]["arrivals"], 2)
             self.assertEqual(result["building"]["errors"], 1)
             self.assertEqual(result["building"]["skips"], 1)

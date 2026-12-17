@@ -585,6 +585,20 @@ def sample_load(last_finished, final, now, observe, *args):
     return now()
 
 
+def serving_slots(start, stop, tick, cutoff, slots=None, wait_until=_wait_until):
+    """Stop adding arrivals at the cutoff. Dispatch every already-due slot."""
+    i = 0
+    while slots is None or i < slots:
+        due = start + i * 0.5
+        stopped = wait_until(stop, due, tick)
+        # A timer can wake just after the writer finishes. Apply the
+        # usual lag and pending limits to every in-window arrival.
+        if (stopped or stop.is_set()) and (slots is not None or due >= cutoff()):
+            return
+        yield i, due
+        i += 1
+
+
 def skip_reason(lag_s, pending):
     if lag_s >= 0.5:
         return "scheduler_late"
@@ -1202,6 +1216,7 @@ def run(a):
     stop_read = threading.Event()
     samples = []
     writes = []
+    write_intervals = []
 
     def serve(start_time, slots=None):
         def probe(i, due):
@@ -1236,10 +1251,8 @@ def run(a):
         timer = closing(select.kqueue()) if sys.platform == "darwin" else nullcontext()
         with timer as tick, ThreadPoolExecutor(max_workers=8) as pool:
             pending = []
-            due = start_time
-            i = 0
-            while (slots is None or i < slots) and not _wait_until(
-                stop_read, due, tick
+            for i, due in serving_slots(
+                start_time, stop_read, tick, lambda: ended, slots
             ):
                 for f in pending.copy():
                     if f.done():
@@ -1259,13 +1272,6 @@ def run(a):
                     )
                 else:
                     pending.append(pool.submit(probe, i, due))
-                i += 1
-                due += 0.5
-            # A late scheduler can miss the final slots before stop wakes it.
-            while slots is None and due < ended:
-                samples.append({"i": i, "skip": True, "reason": "scheduler_late"})
-                due += 0.5
-                i += 1
             samples.extend(f.result() for f in pending)
 
     witnesses = {}
@@ -1413,6 +1419,7 @@ def run(a):
             if table == "replacement" and not a.seed_only:
                 ack = clock()
                 writes.append((ack - t) * 1000)
+                write_intervals.append((t - started, ack - started))
                 if (
                     count - prefix > 250000
                     and rows - len(batch) <= count - 250000 < rows
@@ -1638,8 +1645,15 @@ def run(a):
                 measured_end - t
             )
             (root / "writes_ms.json").write_text(json.dumps(writes))
+            (root / "write_intervals_s.json").write_text(json.dumps(write_intervals))
+            receipt["timed_write_intervals"] = True
             (root / "reads.json").write_text(json.dumps(samples))
             receipt["scheduled_seconds"] = ended - t
+            receipt["dispatch_after_cutoff"] = sum(
+                s["i"] * 0.5 + s["dispatch_ms"] / 1000 >= ended - t
+                for s in samples
+                if "dispatch_ms" in s
+            )
             if witness_lane is not None:
                 joining = clock()
                 witness_lane.finish(root / "progress.jsonl")

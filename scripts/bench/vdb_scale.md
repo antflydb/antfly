@@ -2721,6 +2721,26 @@ publication, not durable commits. Check elapsed time through catch-up,
 checkpoint bytes per row, scheduled reads, and ranking changes. Smaller
 apply groups can change batching and the resulting ANN tree.
 
+### Write and search intervals during consolidation
+
+The driver retains the start and acknowledgement time of each successful
+replacement write in memory. It writes `write_intervals_s.json` after the
+scheduled window. The comparator checks the intervals against the write
+latencies and bounds each request by guest monotonic observations, just as
+it does for searches. Each worker group reports `write_interval` including
+the number of batches and the latency distribution. A transition can
+include both active and inactive time. Requests without two observations
+stay unbracketed. A timed-out write never counts as an acknowledgement.
+
+The 2 Hz schedule covers every arrival strictly before the cutoff. If
+the stop signal wins the race with a timer, apply the ordinary half-second
+lag limit and eight-request cap to the final due slots. The report counts
+actual dispatches after the cutoff separately. Existing receipts retain
+their original outcomes. One synthetic 4,096-write smoke run ended 54 µs
+after the final scheduled arrival and the old scheduler dropped that
+arrival despite an empty queue. The deterministic timer regression covers
+this boundary, a full queue and a genuinely late arrival.
+
 ### Interrupted replacement loads
 
 For a stopped trial with acknowledged batches and a complete scheduled-read
@@ -2747,6 +2767,15 @@ overlap only. During that request, 26 of 360 scheduled searches were
 skipped. The entire prefix skipped 1,327 of 8,026 with zero search errors.
 This run used synchronous diagnostic probes. It cannot qualify the
 asynchronous driver or establish comparable time through consolidation.
+
+The matching incremental trial at 1ccb16bd9a acknowledged 11,648 inserts
+and skipped 261/1,103 arrivals. The next write timed out at 180 s with
+62/360 arrivals skipped during that request. The first delta worker spent
+202.5 s preparing 7,470 scan entries. The second worker spent 94.0 s
+reconstructing row maintenance metadata within its 171 s build. The build
+succeeded but no second publication was recorded. The shutdown watchdog
+expired after 30 s in `http_join`. Neither arm reached the intended
+250,000 insert boundary. Their partial totals cannot rank throughput.
 
 The capped shipping trial at e5f8158aa4 acknowledged 9,344 inserts, then
 timed out in a batch request. It skipped 97/890 scheduled arrivals and
