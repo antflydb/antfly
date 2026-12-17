@@ -17564,7 +17564,10 @@ pub const DataServer = struct {
             fence.admission_deadline_io = budget.io;
             fence.admission_cancellation = budget.cancellation;
             session.releaseForApply();
-            try mounted.batchIndexOwner(alloc, fence, table_name, request, context.cancellation, work.token, work.mount_generation, permission.root_generation);
+            mounted.batchIndexOwner(alloc, fence, table_name, request, context.cancellation, work.token, work.mount_generation, permission.root_generation) catch |err| switch (err) {
+                error.ShardWorkChanged, error.TableNotMounted => return error.IndexOwnerReceiptChanged,
+                else => return err,
+            };
         } else {
             session.releaseForApply();
             try self.proposeRaftBatchGroup(alloc, group_id, table_name, request, route);
@@ -18267,9 +18270,15 @@ pub const DataServer = struct {
                 const reporter = self.reporter_incarnation;
                 self.reporter_incarnation_mutex.unlock();
                 if (reporter == 0) return error.IndexOwnerReceiptChanged;
-                const token = try mounted.acquireAvailableWork(group_id, context.cancellation);
+                const token = mounted.acquireAvailableWork(group_id, context.cancellation) catch |err| switch (err) {
+                    error.ShardWorkChanged, error.TableNotMounted => return error.IndexOwnerReceiptChanged,
+                    else => return err,
+                };
                 if (token.node != registration.node_id) return error.IndexOwnerReceiptChanged;
-                const view = try mounted.captureWorkPrefix(identity.namespace.table_id, token, context);
+                const view = mounted.captureWorkPrefix(identity.namespace.table_id, token, context) catch |err| switch (err) {
+                    error.ShardWorkChanged, error.TableNotMounted => return error.IndexOwnerReceiptChanged,
+                    else => return err,
+                };
                 const cut = view.completed.quepaxa.?;
                 return .{
                     .facts = .{

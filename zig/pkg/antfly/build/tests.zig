@@ -859,6 +859,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{ "runtime status", "store observer durable projection includes", "relational index publication authenticated owner ACKs", "store root attestation", "schema validation attestation" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    const index_worker_tests = b.addTest(.{
+        .root_module = metadata_unit_baseline_mods[8],
+        .filters = &.{"relational index publication scheduler"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-relational-index-worker-test", "Verify index owner retry isolation, fencing and recovery")
+        .dependOn(&addFilteredTestRunArtifact(b, index_worker_tests).step);
+
     const owner_authority_step = b.step("antfly-native-owner-authority-test", "Verify durable source observations, wire profiles and root receipt authority");
     const table_retirement_manifest_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],

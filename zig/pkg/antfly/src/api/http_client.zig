@@ -404,6 +404,8 @@ test "private index control client authenticates scope bounds budgets and never 
     fixture.body = "PrivateIndexOwnerJobChanged";
     try std.testing.expectError(error.PrivateIndexOwnerJobChanged, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     fixture.status = 503;
+    fixture.body = "IndexOwnerReceiptChanged";
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     fixture.body = "InvalidPrivateIndexNativeReceipt";
     try std.testing.expectError(error.InvalidPrivateIndexNativeReceipt, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     fixture.status = 200;
@@ -415,7 +417,7 @@ test "private index control client authenticates scope bounds budgets and never 
     try std.testing.expectError(error.UnsupportedNativeIndexOwner, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     try std.testing.expectError(error.GenerationPublicationChanged, client.fetchRelationalIndexControl("http://owner", 8, "docs", request, .{}));
     try std.testing.expectError(error.DeadlineExceeded, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{ .deadline_ns = 0 }));
-    try std.testing.expectEqual(@as(usize, 7), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 8), fixture.calls);
 }
 
 /// Borrowed immutable routing for one delivery attempt. Metadata/owner receivers
