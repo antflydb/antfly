@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Build a common HBC-only driver on a clean copy of the requested revision.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+rev=$(git rev-parse --verify "${1:?usage: run_hbc_quick.sh REV [INSERTS] [MODE]}^{commit}")
+size=${2:-4096}
+mode=${3:-mixed}
+case "$mode" in mixed|ingest|search) ;; *) exit 2;; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/hbc-quick.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+opt=${OPTIMIZE:-Debug}
+driver=$(cat "$0" zig/tools/bench_hbc_quick.zig | shasum -a 256 | cut -d" " -f1)
+cache="$PWD/zig/zig-out/quick/$rev-$driver-$(zig version)-$(uname -sm | tr " " _)-$opt"
+echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size"
+if test -x "$cache"; then
+  "$cache" "$work/index" "$size" "$mode"
+  exit
+fi
+mkdir -p "$(dirname "$cache")"
+git archive "$rev" zig | tar -x -C "$work"
+cp zig/tools/bench_hbc_quick.zig "$work/zig/tools/"
+cd "$work/zig"
+# Reuse the isolated module graph even on branches predating the benchmark.
+python3 - <<'PY'
+from pathlib import Path
+p=Path("pkg/antfly/build/benches.zig")
+s=p.read_text()
+assert s.count("tools/bench_hbc_publication.zig")==1
+p.write_text(s.replace("tools/bench_hbc_publication.zig","tools/bench_hbc_quick.zig"))
+PY
+cat >>pkg/antfly-embedded/src/storage/hbc_adapter.zig <<'ZIG'
+
+pub const QuickResources = resource_manager_mod.ResourceManager;
+pub fn quickStart(idx: *HBCIndex, full: bool) !void {
+    if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, if (full) .full else .delta)) return error.NotStarted;
+}
+pub fn quickWait(idx: *HBCIndex) !void {
+    const job = idx.experimental_posting_checkpoint_build.?;
+    job.awaitCompletion();
+    if (job.build_error) |err| return err;
+    const result = job.result orelse return error.NoOutput;
+    std.debug.print("quick_build wal={} bytes={} readers_ns={} append_ns={}\n", .{ job.flattened_wal_bytes, result.segment_len, job.readers_stage_ns, job.delta_append_ns });
+}
+ZIG
+zig build bench-hbc-publication -j3 -Doptimize="$opt"
+cp zig-out/bin/bench_hbc_publication "$cache.$$"
+mv "$cache.$$" "$cache"
+"$cache" "$work/index" "$size" "$mode"
