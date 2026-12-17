@@ -19,7 +19,12 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from summarize_hbc_edges import within_budget
+from summarize_hbc_edges import (
+    validate_trial,
+    paired_interval,
+    paired_order,
+    within_budget,
+)
 from check_hbc_split import compare_lifecycle, lifecycle
 
 
@@ -59,6 +64,37 @@ class LifecycleRecall(unittest.TestCase):
         self.assertTrue(within_budget(100, 104.5))
         self.assertFalse(within_budget(100, 105))
         self.assertFalse(within_budget(0, 0))
+
+    def test_paired_gate(self):
+        order = paired_order("0 1 1 0 " * 10)
+        values = [
+            (100 + 2 * (i // 2)) * (1.06 if arm else 1) for i, arm in enumerate(order)
+        ]
+        low, high = paired_interval(values, order)
+        self.assertAlmostEqual(low, 0.06)
+        self.assertAlmostEqual(high, 0.06)
+        for bad in ("0 1 " * 20, "1 0 0 1 " * 9, "1 1 0 0 " * 10):
+            with self.assertRaises(ValueError):
+                paired_order(bad)
+        with self.assertRaises(ValueError):
+            paired_interval(values[:-1], order)
+
+    def test_paired_timing_excludes_diagnostic_and_wrong_seed(self):
+        text = (
+            "info: dense posting checkpoint published generation=2 kind=full "
+            "wal_tail_bytes=0 edge_hint_bytes=4096 compact_hint_bytes=0\n"
+            "benchmark_exit=0\n"
+        )
+        validate_trial(text, 1)
+        with self.assertRaises(ValueError):
+            validate_trial(text, 0)
+        for bad in (
+            text.replace("exit=0", "exit=1"),
+            text + "quick_live phase=closed bytes=0",
+            text + "quick_edges seed=true delta=true",
+        ):
+            with self.assertRaises(ValueError):
+                validate_trial(bad, 1)
 
     def test_invalid_receipts(self):
         good = receipt()

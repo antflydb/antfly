@@ -24,7 +24,7 @@ mem=${5:-8g}
 profile=${6:-mixed}
 case "$profile" in
   mixed) args=(mixed bypass cold 2048); samples=2048; options=(-e ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=1) ;;
-  steady) args=(ingest bypass mapped 16384); samples=16384; options=(-e ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=0) ;;
+  steady|paired) args=(ingest bypass mapped 16384); samples=16384; options=(-e ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=0) ;;
   *) exit 2 ;;
 esac
 process=${ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR:-0}
@@ -33,7 +33,20 @@ process=${ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR:-0}
 mkdir "$out"
 shasum -a 256 "$bin" >"$out/binary.sha256"
 i=0
-for edges in 0 1 1 0 1 0 0 1; do
+if [[ "$profile" == paired ]]; then
+  [[ "$process" == 1 ]] || exit 2
+  # Freeze the schedule before timing. Exactly ten pairs in either direction.
+  python3 - <<'SCHEDULE' >"$out/order"
+from random import Random
+starts = [0, 1] * 10
+Random(20261217).shuffle(starts)
+for first in starts:
+    print(first, 1 - first, sep="\n")
+SCHEDULE
+else
+  printf '%s\n' 0 1 1 0 1 0 0 1 >"$out/order"
+fi
+for edges in $(cat "$out/order"); do
   i=$((i + 1))
   f="$out/$i-$edges.log"
   docker run --rm --network none --cpus 4 --memory "$mem" --memory-swap "$mem" \
@@ -72,4 +85,4 @@ for edges in 0 1 1 0 1 0 0 1; do
   echo "$mem run=$i edges=$edges"
   grep -E 'phase=published |stage=checkpoint |peak_bytes=|^max ' "$f"
 done
-(cd "$out" && shasum -a 256 *.log *.hash binary.sha256 >SHA256SUMS)
+(cd "$out" && shasum -a 256 *.log *.hash order binary.sha256 >SHA256SUMS)

@@ -4630,3 +4630,85 @@ The timing samples alone cannot attribute this difference to edge hints.
 Even before the delta checkpoint, fragmented p95 moved −7.6% on main
 and +16.4% on the backport. Keep scan edges experimental. The summary
 command exits unsuccessfully when any series fails the p95 gate.
+
+### Randomized checkpoint retention comparison
+
+Use a fresh results directory for each engine binary. Run one series at
+a time on a Linux Docker host. The paired profile uses the steady workload,
+the process allocator, four CPUs, 8 GiB and 300 read IOPS. Each container
+creates its own 4,096-row index and adds 24,576 synthetic 128D rows.
+
+```sh
+ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR=1 scripts/bench/run_hbc_edge_trials.sh "$bin" paired /dev/vda 254:0 8g paired
+python3 scripts/bench/summarize_hbc_edges.py paired
+```
+
+The runner fixes the order before dispatch. Ten pairs start with retention
+enabled and ten start with it disabled. Each arm of each pair has 16,384
+warm searches per phase. The statistic is the median trial p95 with
+retention divided by the median trial p95 without retention, minus one.
+The checker resamples whole pairs 10,000 times within each order, preserving
+the balance between orders. The reported percentile interval estimates
+variation across trials on this host. Query repetition within a trial adds
+no independent trials. Require both the measured regression and the upper
+endpoint of the 95% interval below 5% before considering promotion. A
+failed gate can indicate insufficient precision. Check recall, memory and
+sustained ingestion independently before changing defaults.
+
+The Linux writer can exclude up to 32 MiB of clean pages per output file
+from discard. In the tested configuration the flag affects the initial
+full checkpoint as well as the delta. It changes neither score calculation
+nor the ordering of candidates. Earlier phases can therefore reflect
+initial checkpoint effects. Concurrent host work can also affect timings.
+
+For attribution, use a binary built with the seed override and run
+`scripts/bench/run_hbc_edge_isolation.sh "$bin" isolate /dev/vda 254:0`.
+The driver applies `ANTFLY_BENCH_HBC_SEED_EDGES` before attaching the
+resource manager, waits for the initial checkpoint to publish, then restores
+the experiment setting. Compare live bytes with anonymous memory after
+insertion, repeated search and publication. These diagnostic runs are
+excluded from timing comparisons.
+
+The December 17 local Linux arm64 comparison used ReleaseFast at
+96fbeced33 and d2fb6fc910. All 80 trials verified the same ordered digest
+after reopening. An unrelated build shared the host and the isolated
+diagnostic compiled at low priority during part of the backport series.
+These are fixture measurements. The insertion rate excludes the later
+checkpoint and the workload has no concurrent ingestion reader.
+
+| Median per arm, off → on | Main PR | Backport PR |
+|---|---:|---:|
+| Checkpoint reads | 658 → 9 | 659 → 9 |
+| Checkpoint ms | 2,194 → 83 | 2,179 → 74 |
+| Reopen and 64 probes ms | 3,322 → 820 | 3,326 → 822 |
+| Published p95 µs | 212 → 214.5 | 197 → 199.5 |
+| Published p95 change, paired 95% | +1.2% [−3.48%, +8.25%] | +1.3% [−1.49%, +11.64%] |
+| CPU per published search, paired 95% | +0.6% [−1.22%, +3.76%] | +1.5% [−1.08%, +3.40%] |
+| Inserts/s | 20,143 → 18,938 | 22,888 → 19,965 |
+| Insert rate change, paired 95% | −6.0% [−12.77%, +5.58%] | −12.8% [−17.74%, +5.39%] |
+| Batch write p95 ms | 8.75 → 10.12 | 7.72 → 9.33 |
+| Anonymous MiB before delta | 99 → 153 | 101 → 119 |
+
+Neither branch cleared the warm latency gate. The data are consistent
+with no warm regression and also with a regression larger than 5%.
+Keep the flag off by default. The archived 178,816-insert shipping run
+at bd24056990 is an interrupted PR run. It cannot supply the base
+branches' complete throughput, convergence or restart baselines.
+
+The main-branch byte-counting diagnostic ran once per combination.
+
+| Initial retention | Delta retention | Anonymous KiB after inserts | Anonymous KiB after publication | Delta reads |
+|---|---|---:|---:|---:|
+| Off | Off | 102,948 | 101,576 | 658 |
+| Off | On | 102,940 | 101,624 | 9 |
+| On | Off | 107,868 | 105,648 | 658 |
+| On | On | 107,872 | 105,664 | 9 |
+
+All four reported 41,366,352 live bytes through the driver allocator
+after inserts, 45,606,856 after fragmented search, 27,539,110 after
+publication and zero after close. The extra anonymous memory tracked
+the initial checkpoint. Its magnitude differed from the timed build.
+Allocation layout may affect this result. Retaining only the delta
+edges preserved the reduction in reads in this fixture. A subsequent
+delta would itself precede more inserts in sustained operation, so this
+diagnostic alone cannot establish the cost over multiple checkpoints.
