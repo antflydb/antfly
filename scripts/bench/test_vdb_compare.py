@@ -325,6 +325,16 @@ class CompareTests(unittest.TestCase):
         for r, _ in trials.values():
             r["read_cap"] = checks
         self.assertEqual(compare(trials)["matched"]["read_cap"], cap)
+        self.assertFalse(compare(trials)["matched"]["resource_limits_verified"])
+        for limits in checks.values():
+            limits.update(cpus=4, memory_bytes=8 << 30, swap_bytes=0)
+        self.assertTrue(compare(trials)["matched"]["resource_limits_verified"])
+        for limits in checks.values():
+            limits["cpus"] = 8
+        with self.assertRaisesRegex(ValueError, "CPU"):
+            compare(trials)
+        for limits in checks.values():
+            limits["cpus"] = 4
         checks["reopened"]["riops"] = 301
         with self.assertRaisesRegex(ValueError, "inconsistent read limit"):
             compare(trials)

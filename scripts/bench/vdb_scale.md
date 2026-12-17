@@ -1947,6 +1947,12 @@ also pass `--read-iops-device /dev/vdb` to **every measured arm** if
 whole-disk device for other VMs. Use its major and minor numbers for
 `vdb_compare.py --device`, even if the data mount is a partition.
 
+For constrained lifecycle qualification pass `--require-matched` to
+`vdb_compare.py`. It rejects historical receipts without a verified
+four-CPU quota, 8 GiB memory limit, zero swap and 300 read IOPS. Omit
+the switch to inspect those runs as diagnostics. The recorded limits
+describe the container cgroup. The host can impose tighter constraints.
+
 The driver sets a cgroup v2 limit of 300 read IOPS at container creation.
 It resolves the mounted partition to its parent in sysfs and checks
 `io.max` after startup, before shutdown and after the restart measurements.

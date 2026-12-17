@@ -171,8 +171,9 @@ class ScaleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_cap_args("/dev/vdb:500")
         with patch("vdb_scale.run_cmd") as run:
+            prefix = "253:16\nvdb\n400000 100000\n8589934592\n0\n"
             run.return_value = (
-                "253:16\nvdb\n253:0 riops=max\n253:16 rbps=max riops=300 wiops=max"
+                prefix + "253:0 riops=max\n253:16 rbps=max riops=300 wiops=max"
             )
             self.assertEqual(read_cap("fixture", "/dev/vdb")["device"], "253:16")
             for output in (
@@ -183,10 +184,18 @@ class ScaleTests(unittest.TestCase):
                 "253:16 wiops=300",
                 "253:16 riops=300 riops=max",
             ):
-                run.return_value = "253:16\nvdb\n" + output
+                run.return_value = prefix + output
                 with self.assertRaises(ValueError):
                     read_cap("fixture", "/dev/vdb")
-            run.return_value = "253:16\nvdb\n253:16 riops=300"
+            for bad in (
+                prefix.replace("400000", "200000"),
+                prefix.replace("8589934592", "max"),
+                prefix[:-2] + "1\n",
+            ):
+                run.return_value = bad + "253:16 riops=300"
+                with self.assertRaises(ValueError):
+                    read_cap("fixture", "/dev/vdb")
+            run.return_value = prefix + "253:16 riops=300"
             with self.assertRaises(ValueError):
                 read_cap("fixture", "/dev/vda")
 
