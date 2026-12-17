@@ -6525,6 +6525,7 @@ test "checkpoint patch window bounds full node fallback and excludes compaction"
 
 const CheckpointPatchStats = struct {
     scan_edge_bytes: usize = 0,
+    scan_padding_bytes: usize = 0,
     delta_prime_calls: usize = 0,
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
@@ -6628,18 +6629,57 @@ const StagedExperimentalPostingCheckpoint = struct {
     staged: posting_segment_store_mod.StagedCheckpointSegment,
 };
 
+// The directory index is 52 bytes following a 64-byte aligned body.
+// Keep its final 64-byte hint and the next header in one cache page.
+// Never move this header off the page it shares with a previous trailer.
+fn directoryPadding(offset: usize, len: usize, page: usize) usize {
+    if (page < 256 or offset % 64 != 0 or len < page or len % 64 != 52) return 0;
+    const start = offset % page;
+    const next = (start + len % page + 12) % page;
+    const extra = 128 -| next;
+    return if (start + extra + 64 <= page) extra else 0;
+}
+
+fn pairDirectoryEdges(sink: *lsm_backend.storage_io.AtomicWriteSink, len: usize) !void {
+    const n = directoryPadding(sink.len(), len, std.heap.pageSize());
+    if (n == 0) return;
+    const zeros: [128]u8 = @splat(0);
+    try sink.appendSlice(zeros[0..n]);
+}
+
+test "checkpoint patch window pairs directory edges without splitting an existing pair" {
+    for ([_]usize{ 4096, 16384 }) |page| {
+        for (0..page / 64) |i| for (0..page / 64) |j| {
+            const start = i * 64;
+            const len = page + j * 64 + 52;
+            const pad = directoryPadding(start, len, page);
+            try std.testing.expect(pad <= 128 and pad % 64 == 0 and start + pad + 64 <= page);
+            if (pad != 0) {
+                const end = start + pad + len;
+                try std.testing.expectEqual((end - 64) / page, (end + 12 + 63) / page);
+            }
+        };
+        try std.testing.expectEqual(128, directoryPadding(0, 2 * page - 12, page));
+        try std.testing.expectEqual(0, directoryPadding(page - 64, page + 52, page));
+        try std.testing.expectEqual(0, directoryPadding(0, 52, page));
+    }
+}
+
 const StreamingPostingWriter = struct {
     // Charge only newly repacked serving chunks. Their source runs and
     // redirects can be much larger and are primarily recovery inputs.
     compact_budget: usize,
     compact_hints: usize = 0,
     retain_edges: bool,
+    pair_scan_edges: bool,
+    scan_padding_bytes: usize = 0,
     alloc: Allocator,
     sink: *lsm_backend.storage_io.AtomicWriteSink,
     writer: vectorindex_posting_segment.StreamingWriter,
 
     fn init(alloc: Allocator, sink: *lsm_backend.storage_io.AtomicWriteSink, manager: ?*resource_manager_mod.ResourceManager) @This() {
         return .{
+            .pair_scan_edges = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES"),
             .compact_budget = if (manager != null and manager.?.dense_repack_cache) 8 * 1024 * 1024 else 0,
             .retain_edges = builtin.os.tag == .linux and (if (manager) |rm| rm.dense_scan_edges else @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SCAN_EDGES")),
             .alloc = alloc,
@@ -6708,6 +6748,11 @@ const StreamingPostingWriter = struct {
             };
             if (edge != 0) {
                 try self.writer.alignForValue(self.sink, kind);
+                if (kind == .quantized_directory and self.pair_scan_edges) {
+                    const before = self.sink.len();
+                    try pairDirectoryEdges(self.sink, value.len);
+                    self.scan_padding_bytes += self.sink.len() - before;
+                }
                 self.sink.retainNextEdges(value.len, edge);
             }
         }
@@ -6771,6 +6816,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     readers_stage_ns: u64 = 0,
     // Nested wall times. A missing sample denotes a stage that did not finish.
     reader_open_ns: ?u64 = null,
+    reader_blocks_start_ns: ?u64 = null,
     reader_blocks_ns: ?u64 = null,
     reader_latest_ns: u64 = 0,
     reader_prior_ns: u64 = 0,
@@ -6822,7 +6868,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
@@ -6833,6 +6879,7 @@ const ExperimentalPostingCheckpointBuild = struct {
                 self.reader_pause_ns,         self.reader_captured_costs,                  self.reader_resolved_costs,
                 self.reader_inherited_scans,  self.reader_latest_ns,                       self.reader_prior_ns,
                 self.reader_latest_rows,      self.reader_prior_rows,                      self.reader_hint_bytes,
+                self.reader_blocks_start_ns,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -7076,6 +7123,7 @@ const ExperimentalPostingCheckpointBuild = struct {
         );
         self.delta_append_ns = elapsedSince(append_start);
         result.patch_stats.edge_hint_bytes = writer.sink.retainedEdgeBytes();
+        result.patch_stats.scan_padding_bytes = writer.scan_padding_bytes;
         result.patch_stats.compact_hint_bytes = writer.compact_hints;
         // Report completed scan work even when no rows can be published.
         // Keep logging outside the measured append and finish intervals.
@@ -12271,7 +12319,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} delta_prime_calls={} delta_prime_bytes={} delta_group_calls={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} scan_padding_bytes={} delta_prime_calls={} delta_prime_bytes={} delta_group_calls={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -12298,6 +12346,7 @@ pub const HBCIndex = struct {
             result.patch_stats.directory_hint_bytes,
             result.patch_stats.direct_node_bytes,
             result.patch_stats.scan_edge_bytes,
+            result.patch_stats.scan_padding_bytes,
             result.patch_stats.delta_prime_calls,
             result.patch_stats.delta_prime_bytes,
             result.patch_stats.delta_group_calls,
@@ -15870,6 +15919,7 @@ pub const HBCIndex = struct {
         try state.loadDeltaScanBlocksTracked(metadata_config.dims, metadata_config.metric, summary);
         const blocks_end = if (time_activation) nowNs() else 0;
         if (build) |worker| {
+            worker.reader_blocks_start_ns = wal_end;
             worker.reader_blocks_ns = blocks_end -| wal_end;
             worker.reader_inherited_scans = state.inherited_scans;
         }
@@ -42434,6 +42484,145 @@ test "independent maintenance metadata ranges cover tombstones and skip repack-o
 
 test "independent maintenance lifecycle gate requires real overlap and strict p95" {
     try @import("segmented_hbc_bench.zig").checkLifecycleGate();
+}
+
+test "checkpoint patch window reopens padded segment through unchanged verified reader" {
+    const alloc = std.testing.allocator;
+    const path = "/padded.seg";
+    var storage = lsm_backend.storage_io.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var sink = try storage.storage().beginAtomicWrite(alloc, path);
+    var active = true;
+    defer if (active) sink.abort();
+    var out = StreamingPostingWriter.init(alloc, &sink, null);
+    defer out.writer.deinit();
+    out.retain_edges = true;
+    out.pair_scan_edges = true;
+    const page = std.heap.pageSize();
+    const value = try alloc.alloc(u8, 2 * page - 12);
+    defer alloc.free(value);
+    @memset(value, 0x37);
+    try out.appendValueAt(8, .quantized_directory, 11, value);
+    try out.appendValueAt(9, .quantized_directory, 12, value);
+    try out.appendValueAt(10, .base, 13, "next");
+    try std.testing.expectEqual(128, out.scan_padding_bytes);
+    const result = try out.writer.finish(&sink);
+    active = false;
+    try sink.finish();
+    const data = try storage.storage().readFileAlloc(alloc, path, result.bytes);
+    defer alloc.free(data);
+    try std.testing.expectEqual(result.admission_checksum, try vectorindex_posting_segment.admissionChecksum(data));
+    var reader = try vectorindex_posting_segment.VerifiedReader.init(alloc, data);
+    defer reader.deinit();
+    for ([_]u64{ 8, 9 }) |id| {
+        try std.testing.expectEqualSlices(u8, value, (try reader.getValue(id, .quantized_directory)).?);
+        try std.testing.expectEqualSlices(u8, value, (try reader.getNestedContainer(id, .quantized_directory)).?);
+    }
+    try std.testing.expectEqualStrings("next", (try reader.getBase(10)).?);
+}
+
+test "checkpoint patch window stages a mapped singleton stream under node pressure" {
+    if (builtin.os.tag != .linux or !platform.env.getenvBool("ANTFLY_BENCH_DIRECTORY_STREAM")) return error.SkipZigTest;
+    const bench = @import("segmented_hbc_bench.zig");
+    const alloc = std.testing.allocator;
+    const small = platform.env.getenvBool("ANTFLY_BENCH_SMALL_STREAM");
+    const count: usize = if (small) 512 else 7470;
+    const reserve = platform.env.getenvBool("ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES");
+    const edges = platform.env.getenvBool("ANTFLY_EXPERIMENT_SCAN_EDGES");
+    if (reserve and !edges) return error.MissingScanEdges;
+    const pair = platform.env.getenvBool("ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES");
+    if (pair and !reserve) return error.MissingReservation;
+    const label = if (pair) "paired" else if (reserve) "reserved" else if (edges) "first" else "discard";
+    // Repeat one authentic 4-bit singleton. Each copy has a distinct file
+    // offset. Hold geometry fixed so this measures only metadata admission.
+    const dims = 1536;
+    const variants: usize = if (platform.env.getenvBool("ANTFLY_BENCH_MIXED_STREAM")) 64 else 1;
+    var rng = std.Random.DefaultPrng.init(7);
+    const vectors = try alloc.alloc(f32, 165 * dims);
+    defer alloc.free(vectors);
+    for (vectors) |*v| v.* = rng.random().floatNorm(f32);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var ids: [165]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i + 1;
+    var encoded: [64][]const u8 = undefined;
+    var built: usize = 0;
+    defer for (encoded[0..built]) |data| alloc.free(data);
+    while (built < variants) : (built += 1) {
+        const n = 102 + (built + 32) % 64;
+        var set = try q.quantize(&@as([dims]f32, @splat(0.1)), vectors[0 .. n * dims], n);
+        defer set.deinit(alloc);
+        var w = try vectorindex_quantized_directory.Writer.init(alloc, dims, 2);
+        defer w.deinit();
+        try w.appendWithMemberBytes(1, &set, std.mem.sliceAsBytes(ids[0..n]));
+        encoded[built] = try w.build();
+    }
+    var expected: u64 = 0;
+    var padding: usize = 0;
+    var order = std.Random.DefaultPrng.init(42);
+    const choices = try alloc.alloc(u8, count);
+    defer alloc.free(choices);
+    for (choices) |*choice| {
+        choice.* = order.random().uintLessThan(u8, @intCast(variants));
+        const reader = try vectorindex_quantized_directory.Reader.init(encoded[choice.*]);
+        expected += reader.scanBytes(1, false) orelse return error.InvalidQuantizedDirectory;
+    }
+    var tmp = try @import("../common/test_directory.zig").TestDirectory.init("singleton");
+    defer tmp.cleanup();
+    var native = try lsm_backend.storage_io.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    // Prime the cgroup device counter on a fresh disposable volume.
+    try native.storage().writeFileAbsolute(tmp.path(), "init");
+    const start = try bench.IoStart.capture();
+    const begin = nowNs();
+    var sink = try native.storage().beginAtomicWrite(alloc, tmp.path());
+    var active = true;
+    defer if (active) sink.abort();
+    sink.setCacheIntent(.cold_sequential);
+    if (small) sink.capEdgeBudgetForTest(2 * 1024 * 1024);
+    if (reserve) sink.reserveStreamEdges(count);
+    const node: [8192]u8 = @splat(0x5a);
+    for (0..count) |_| {
+        if (edges) sink.retainNextEdges(node.len, 4096);
+        try sink.appendSlice(&node);
+    }
+    const offsets = try alloc.alloc(usize, count);
+    defer alloc.free(offsets);
+    const prior = sink.retainedEdgeBytes();
+    sink.reserveStreamEdges(0);
+    for (offsets, choices) |*offset, choice| {
+        const bytes = encoded[choice];
+        const stride = std.mem.alignForward(usize, bytes.len, 64);
+        const aligned = sink.len();
+        if (pair) try pairDirectoryEdges(&sink, bytes.len);
+        padding += sink.len() - aligned;
+        offset.* = sink.len();
+        if (edges) sink.retainNextEdges(bytes.len, 64);
+        try sink.appendSlice(bytes);
+        try sink.appendSlice(node[0 .. stride - bytes.len]);
+    }
+    const advised = sink.retainedEdgeBytes();
+    active = false;
+    try sink.finish();
+    var mapped = try native.storage().mapImmutableArtifact(alloc, tmp.path());
+    defer mapped.deinit();
+    const write_ns = elapsedSince(begin);
+    try bench.reportIo(label, "output", start);
+    const before = try bench.IoStart.capture();
+    const stage = nowNs();
+    var admitted: u64 = 0;
+    for (0..count) |i| {
+        var reader = try vectorindex_quantized_directory.VerifiedReader.init(alloc, mapped.bytes[offsets[i]..][0..encoded[choices[i]].len]);
+        defer reader.deinit();
+        admitted += reader.scanBytes(1, false) orelse return error.InvalidQuantizedDirectory;
+    }
+    const stage_ns = elapsedSince(stage);
+    try bench.reportIo(label, "stage", before);
+    std.debug.print("checkpoint_stream arm={s} count={} variants={} padding={} bytes={} node_advice={} scan_advice={} output_ns={} stage_ns={} admitted={}\n", .{ label, count, variants, padding, mapped.bytes.len, prior, advised - prior, write_ns, stage_ns, admitted });
+    try std.testing.expectEqual(expected, admitted);
+    try std.testing.expect(admitted > 0);
+    try std.testing.expect(advised <= (if (small) @as(usize, 2) else 32) * 1024 * 1024);
 }
 
 test "segmented HBC compares checkpoint layouts at equal replay boundaries" {

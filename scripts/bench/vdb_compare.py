@@ -615,6 +615,7 @@ def checkpoint_work(path):
             "window_warm",
             "edge_hint_bytes",
             "scan_edge_bytes",
+            "scan_padding_bytes",
             "delta_prime_calls",
             "delta_prime_bytes",
             "delta_group_calls",
@@ -995,7 +996,7 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
-def checkpoint_intervals(root, *, repacks=None, attempts=None):
+def checkpoint_intervals(root, *, repacks=None, attempts=None, reader_blocks=None):
     # Queue, admission and worker times share the container's CLOCK_MONOTONIC.
     # Retain failed builds as real competing work. Never infer an end time
     # from the eventual publication or a sample of the searchable frontier.
@@ -1039,6 +1040,19 @@ def checkpoint_intervals(root, *, repacks=None, attempts=None):
             queued = int(key[-1].split("_")[0])
             admitted = queued + int(event["queue_ns"]) + int(event["admission_ns"])
             intervals.append((admitted, admitted + int(event["build_wall_ns"])))
+            if (
+                reader_blocks is not None
+                and event.get("reader_blocks_start_ns", "null") != "null"
+            ):
+                start_ns = event["reader_blocks_start_ns"]
+                span_ns = event.get("reader_blocks_ns", "")
+                if not start_ns.isdigit() or not span_ns.isdigit() or key not in starts:
+                    return {"unavailable": "incomplete reader block timing"}
+                begin = int(start_ns)
+                end = begin + int(span_ns)
+                if not admitted <= begin <= end <= intervals[-1][1]:
+                    return {"unavailable": "invalid reader block timing"}
+                reader_blocks.append((begin, end))
             if attempts is not None:
                 if key not in starts:
                     return {"unavailable": "unmatched worker"}
@@ -1075,7 +1089,16 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
         # The failure sample brackets activity without implying a new frontier.
         records.append(terminal)
     repacks = []
-    merged = checkpoint_intervals(root, repacks=repacks)
+    blocks = []
+    merged = checkpoint_intervals(root, repacks=repacks, reader_blocks=blocks)
+    # Require an interval entirely inside one recorded stage. Never infer
+    # a start time by subtracting duration from checkpoint completion.
+    block_starts = []
+    block_ends = []
+    for start, end in sorted(blocks):
+        block_starts.append(start)
+        block_ends.append(max(end, block_ends[-1] if block_ends else 0))
+    reader_group = {"samples": [], "guest_ns": 0, "windows": 0, "io": Counter()}
     if isinstance(merged, dict):
         return merged
     # A whole request must fit inside a single successful repacking
@@ -1199,6 +1222,15 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
                 repack_io = None
             elif repack_io is not None:
                 repack_io.update(delta)
+        j = bisect_right(block_starts, left) - 1
+        inside_blocks = j >= 0 and right <= block_ends[j]
+        if inside_blocks:
+            reader_group["guest_ns"] += right - left
+            reader_group["windows"] += 1
+            if delta is None:
+                reader_group["io"] = None
+            elif reader_group["io"] is not None:
+                reader_group["io"].update(delta)
         # Requests are grouped by scheduled arrival, including missed slots.
         # Never assign an arrival during a clock observation to either side.
         cut, cut_start, cut_stop = frontier_interval(a, b)
@@ -1211,6 +1243,8 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
             owner = group("unbracketed" if at < begin else state)
             owner["samples"].append(item)
             if at >= begin:
+                if inside_blocks:
+                    reader_group["samples"].append(item)
                 label = cut if cut_start <= at < cut_stop else "unknown"
                 bucket.setdefault("frontier", {}).setdefault(label, []).append(item)
             pos += 1
@@ -1302,6 +1336,9 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
             "completed": len(pre_repack_times),
             "request_ms": summary(pre_repack_times),
         }
+    if blocks and "building" in groups:
+        reader_group.update(arrivals(reader_group.pop("samples")))
+        groups["building"]["reader_blocks"] = reader_group
     if "building" in groups:
         # Include only attempts fully observed in the measurement period.
         observed = [
@@ -2140,6 +2177,8 @@ def grouped_reads(work):
 
 POLICY_PARENT = {
     "reserve_scan_edges": "scan_edges",
+    "row_reserved": "row_lifecycle",
+    "row_paired": "row_reserved",
     "delta_patch_reads": "patch_window",
     "group_delta_reads": "delta_patch_reads",
     "replay_handoff": "capture",
@@ -2200,6 +2239,121 @@ def comparison_arms(checkpoint_policies, policy):
             return ("shipping", "broad", "rows")
         return ("shipping", policy)
     return CHECKPOINT_ARMS if checkpoint_policies else ARMS
+
+
+def review_scan_edges(arm, parent, receipts, report):
+    base, control = receipts["shipping"]
+    r, m = receipts[arm]
+    prefix = "worker.delta.true."
+    rates = []
+    triggered = 0
+    reference = receipts[parent][1] if parent else control
+    for trial in (reference, m):
+        stats = trial.get("checkpoint_work", {})
+        count = stats.get("events", {}).get("worker.delta.true", 0)
+        values = [
+            stats.get("work", {}).get(prefix + field, {})
+            for field in (
+                "reader_latest_rows",
+                "reader_prior_rows",
+                "reader_hint_bytes",
+            )
+        ]
+        duration = stats.get("stages_ms", {}).get(prefix + "reader_blocks", {})
+        if not count or any(v.get("samples") != count for v in (*values, duration)):
+            break
+        latest, prior, hinted = (v["total"] for v in values)
+        if latest + prior <= 0 or duration["total"] <= 0:
+            break
+        if arm != "metadata_pages":
+            if hinted:
+                report["review"].append("unexpected_read_advice")
+            edges = stats.get("work", {}).get("published.delta.edge_hint_bytes", {})
+            latest_time = stats.get("stages_ms", {}).get(prefix + "reader_latest", {})
+            if (
+                not edges.get("samples")
+                or not latest
+                or latest_time.get("samples") != count
+                or latest_time["total"] <= 0
+            ):
+                break
+            hinted = edges["total"]
+            if parent:
+                selected = stats.get("work", {}).get(
+                    "published.delta.scan_edge_bytes", {}
+                )
+                if (
+                    selected.get("samples") != edges["samples"]
+                    or not 0 <= selected["total"] <= hinted
+                    or not hinted
+                ):
+                    report["review"].append("missing_scan_edge_counts")
+                    break
+                report.setdefault("scan_edge_share", []).append(
+                    selected["total"] / hinted
+                )
+                hinted = selected["total"]
+            report.setdefault("latest_ms_per_directory", []).append(
+                latest_time["total"] / latest
+            )
+        if trial is control and hinted:
+            report["review"].append("metadata_hints_in_control")
+        if trial is m:
+            triggered = hinted
+        rates.append(duration["total"] / (latest + prior))
+    if arm != "metadata_pages":
+        if parent:
+            shares = report.get("scan_edge_share", [])
+            if arm == "row_paired":
+                # More useful boundaries can fit in fewer advised pages.
+                # Verify actual padding, then rely on the I/O and time gates.
+                for side in (reference, m):
+                    counters = side.get("checkpoint_work", {}).get("work", {})
+                    padded = counters.get("published.delta.scan_padding_bytes", {})
+                    if (
+                        not padded.get("samples")
+                        or padded["samples"]
+                        != counters.get("published.delta.scan_edge_bytes", {}).get(
+                            "samples"
+                        )
+                        or (padded["total"] > 0) != (side is m)
+                    ):
+                        report["review"].append(
+                            "missing_or_unmatched_directory_padding"
+                        )
+                        break
+            elif len(shares) != 2 or shares[1] <= shares[0]:
+                report["review"].append("no_scan_edge_priority_gain")
+            if "_ranking_proof" not in receipts[parent][0] or receipts[parent][0].get(
+                "_ranking_proof"
+            ) != r.get("_ranking_proof"):
+                report["review"].append("missing_or_different_parent_order")
+            if arm == "reserve_scan_edges":
+                for key in ("guest_reads_per_row", "reads_per_row_through_validation"):
+                    if not 0 < m.get(key, 0) < control.get(key, 0):
+                        report["review"].append("no_saving_" + key + "_vs_shipping")
+        latest_rates = report.get("latest_ms_per_directory", [])
+        if len(latest_rates) != 2 or latest_rates[1] >= latest_rates[0]:
+            report["review"].append("no_latest_directory_saving")
+        if (
+            not 0
+            < m.get("reads_per_row_through_validation", 0)
+            < reference.get("reads_per_row_through_validation", 0)
+        ):
+            report["review"].append("no_validation_read_saving")
+    if len(rates) != 2 or rates[1] >= rates[0]:
+        report["review"].append("no_reader_blocks_saving_per_directory")
+    if (
+        not 0
+        < m.get("guest_reads_per_row", 0)
+        < reference.get("guest_reads_per_row", 0)
+    ):
+        report["review"].append("no_physical_read_saving")
+    if arm not in ("row_reserved", "row_paired") and (
+        "_ranking_proof" not in base or "_ranking_proof" not in r
+    ):
+        report["review"].append("missing_ordered_comparison")
+    return triggered
 
 
 def compare(receipts, *, checkpoint_policies=False, policy=None):
@@ -2302,7 +2456,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("count")
                 ):
                     report["review"].append("missing_broad_delta_control")
-            elif arm == "row_lifecycle":
+            elif arm in ("row_lifecycle", "row_reserved", "row_paired"):
                 evidence = lifecycle_publications(counters)
                 report["lifecycle_publications"] = evidence
                 if not m["progress"].get("peak_layout", {}).get("debt_leaves"):
@@ -2351,6 +2505,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 triggered = min(
                     evidence["folded_runs"], evidence["matched_publications"]
                 )
+                if arm in ("row_reserved", "row_paired"):
+                    triggered = min(
+                        triggered, review_scan_edges(arm, parent, receipts, report)
+                    )
                 if not all("_ranking_proof" in receipts[k][0] for k in arms):
                     report["review"].append("missing_ordered_comparison")
                 for field in (
@@ -2365,6 +2523,15 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 ):
                     if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
                         report["review"].append(f"write_amplification_{field}")
+                    if (
+                        parent
+                        and not 0
+                        < m.get(field, 0)
+                        < receipts[parent][1].get(field, 0) * 1.05
+                    ):
+                        report["review"].append(
+                            f"write_amplification_{field}_vs_{parent}"
+                        )
             elif arm in (
                 "row_pack",
                 "row_edges",
@@ -2655,107 +2822,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
             elif arm in ("metadata_pages", "scan_edges", "reserve_scan_edges"):
-                prefix = "worker.delta.true."
-                rates = []
-                triggered = 0
-                reference = receipts[parent][1] if parent else control
-                for trial in (reference, m):
-                    stats = trial.get("checkpoint_work", {})
-                    count = stats.get("events", {}).get("worker.delta.true", 0)
-                    values = [
-                        stats.get("work", {}).get(prefix + field, {})
-                        for field in (
-                            "reader_latest_rows",
-                            "reader_prior_rows",
-                            "reader_hint_bytes",
-                        )
-                    ]
-                    duration = stats.get("stages_ms", {}).get(
-                        prefix + "reader_blocks", {}
-                    )
-                    if not count or any(
-                        v.get("samples") != count for v in (*values, duration)
-                    ):
-                        break
-                    latest, prior, hinted = (v["total"] for v in values)
-                    if latest + prior <= 0 or duration["total"] <= 0:
-                        break
-                    if arm != "metadata_pages":
-                        if hinted:
-                            report["review"].append("unexpected_read_advice")
-                        edges = stats.get("work", {}).get(
-                            "published.delta.edge_hint_bytes", {}
-                        )
-                        latest_time = stats.get("stages_ms", {}).get(
-                            prefix + "reader_latest", {}
-                        )
-                        if (
-                            not edges.get("samples")
-                            or not latest
-                            or latest_time.get("samples") != count
-                            or latest_time["total"] <= 0
-                        ):
-                            break
-                        hinted = edges["total"]
-                        if parent:
-                            selected = stats.get("work", {}).get(
-                                "published.delta.scan_edge_bytes", {}
-                            )
-                            if (
-                                selected.get("samples") != edges["samples"]
-                                or not 0 <= selected["total"] <= hinted
-                                or not hinted
-                            ):
-                                report["review"].append("missing_scan_edge_counts")
-                                break
-                            report.setdefault("scan_edge_share", []).append(
-                                selected["total"] / hinted
-                            )
-                            hinted = selected["total"]
-                        report.setdefault("latest_ms_per_directory", []).append(
-                            latest_time["total"] / latest
-                        )
-                    if trial is control and hinted:
-                        report["review"].append("metadata_hints_in_control")
-                    if trial is m:
-                        triggered = hinted
-                    rates.append(duration["total"] / (latest + prior))
-                if arm != "metadata_pages":
-                    if parent:
-                        shares = report.get("scan_edge_share", [])
-                        if len(shares) != 2 or shares[1] <= shares[0]:
-                            report["review"].append("no_scan_edge_priority_gain")
-                        if "_ranking_proof" not in receipts[parent][0] or receipts[
-                            parent
-                        ][0].get("_ranking_proof") != r.get("_ranking_proof"):
-                            report["review"].append("missing_or_different_parent_order")
-                        for key in (
-                            "guest_reads_per_row",
-                            "reads_per_row_through_validation",
-                        ):
-                            if not 0 < m.get(key, 0) < control.get(key, 0):
-                                report["review"].append(
-                                    "no_saving_" + key + "_vs_shipping"
-                                )
-                    latest_rates = report.get("latest_ms_per_directory", [])
-                    if len(latest_rates) != 2 or latest_rates[1] >= latest_rates[0]:
-                        report["review"].append("no_latest_directory_saving")
-                    if (
-                        not 0
-                        < m.get("reads_per_row_through_validation", 0)
-                        < reference.get("reads_per_row_through_validation", 0)
-                    ):
-                        report["review"].append("no_validation_read_saving")
-                if len(rates) != 2 or rates[1] >= rates[0]:
-                    report["review"].append("no_reader_blocks_saving_per_directory")
-                if (
-                    not 0
-                    < m.get("guest_reads_per_row", 0)
-                    < reference.get("guest_reads_per_row", 0)
-                ):
-                    report["review"].append("no_physical_read_saving")
-                if "_ranking_proof" not in base or "_ranking_proof" not in r:
-                    report["review"].append("missing_ordered_comparison")
+                triggered = review_scan_edges(arm, parent, receipts, report)
             elif arm == "replay_handoff":
                 # Count only published builds. The completion worker can
                 # legitimately win installation after replay prepared the tail.

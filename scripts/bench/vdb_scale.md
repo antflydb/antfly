@@ -4155,3 +4155,69 @@ by the corresponding `covered_ns / 1000` for the stall fraction.
 only adjacent samples with both endpoints present. Older receipts can
 lack these counters. They describe the whole server cgroup and cannot
 attribute eviction to a specific file or worker.
+
+### Directory admission during a broad delta checkpoint
+
+The shipping 1M snapshot trial on Wolfspider (server `bd24056990`)
+began a checkpoint at sequence 8010 shortly before insert timing.
+It emitted 7,470 singleton directories. Of 307.56 s of build time,
+265.89 s went to opening those new directories. Installation took
+0.087 s. Between the 33 s and 159 s observations the guest issued
+35,223 reads and skipped 146 scheduled arrivals. The old log records
+duration alone. It cannot assign individual skips to directory opens.
+Later windows also contained skips outside that checkpoint.
+
+New workers record the start and duration of reader block preparation
+on the guest monotonic clock. `worker_windows.building.reader_blocks`
+includes device deltas only when both endpoints fall inside one
+recorded stage. Arrival counts use the interval between completion of
+the earlier observation and dispatch of the later one. This measures
+concurrent device activity across the cgroup, including other requests.
+
+Use the Linux checkpoint fixture to isolate page placement. Run on
+an otherwise idle guest with 4 KiB pages. Supply the block device and
+its matching cgroup device number. The driver runs each geometry in
+reserved, paired, paired, reserved order on fresh volumes.
+
+```sh
+ANTFLY_BENCH_DIRECTORY_STREAM=1 bash scripts/bench/run_hbc_lifecycle.sh \
+  "$PWD/zig/zig-out/bin/checkpoint-layout-bench" /dev/vda 254:0 stream-results
+```
+
+The fixture writes 7,470 synthetic node records and the same number of
+four-bit cosine directories with 1,536 dimensions. The uniform case
+uses 134 rows, giving a 139,264-byte aligned stride. The mixed case
+draws from 64 sizes spanning 102 to 165 rows using seed 42. Reader
+setup verifies directory metadata and compares aggregate scan cost
+with the in-memory reference. The fixture does not score queries.
+Advised bytes are a limit on clean pages excluded from discard.
+The kernel may reclaim those pages.
+
+For a database comparison, `--policy row_reserved` adds page reservations
+to `row_lifecycle`. Use `--policy row_paired` to compare against
+`row_reserved` and shipping. Pairing inserts up to 128 bytes before
+a singleton to keep the trailer and next header in one page without
+moving the current header to another page. The serialized records
+and their checksums are unchanged. Require positive measured padding
+only in the paired arm, lower reader preparation time per directory,
+fewer reads through validation, identical ordered results and all
+lifecycle gates. Both switches remain experimental.
+
+The local Linux ReleaseFast fixture with SHA-256
+`3084332a3f0a4d57b8d0ec8fba37c8c16b1a488815c799c37da2aa774f10ee7a`
+ran both orders with the normal 32 MiB allowance at 300 read IOPS.
+
+| Geometry | Strategy | Stage reads | Stage ms | Output ms | Added bytes |
+|---|---|---:|---:|---:|---:|
+| Uniform | Reserved | 6,748 | 22,415–22,427 | 661–858 | 0 |
+| Uniform | Paired | 0 | 7.4–13.2 | 604–606 | 128 |
+| Mixed | Reserved | 0 | 7.7–8.0 | 722–745 | 0 |
+| Mixed | Paired | 0 | 7.3–14.1 | 726–922 | 21,568 |
+
+In a separate mixed run with `ANTFLY_EXPERIMENT_SCAN_EDGES=1` and
+reservation and pairing disabled, nodes consumed the entire allowance.
+Metadata setup read 31,117,312 bytes in 7,597 requests over 25.31 s.
+Reserving space prevented those reads on the mixed fixture. Pairing
+helped the aligned stress case and showed no repeatable advantage on
+the mixed stream. No serving or sustained indexing claim follows from
+this isolated admission test.
