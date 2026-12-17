@@ -123,6 +123,16 @@ This exercises primary roots with synthetic log positions. Replicated
 negotiation, all-writer coverage, authenticated delivery and a live
 multi-owner restart remain activation blockers.
 
+Both full DocStore suites passed after ordered ACK and GC integration
+(202 main, 126 release, zero skips and leaks). The cold coordinator test
+rejects premature ACKs, preserves the decision through skipped cleanup
+and the exact retention cutoff, retires it after both ACKs, and advances
+the close again. Still require authenticated remote ACK evidence and
+fault injection during collection. A read-only Cloud recheck found two
+active Slack connections, searchable Engineering and three paused
+personal jobs. Gmail and Drive lack a publication. Calendar's permission
+lease expired. These production services have not run this candidate.
+
 Lake frontier tests passed 42 embedded and 142 API cases on each draft
 at main `eaf737f62c` and release `3da2bac652`. A fresh published receipt
 may follow a compatible publication before lease acquisition. A cursor

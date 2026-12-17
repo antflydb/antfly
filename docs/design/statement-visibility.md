@@ -144,6 +144,14 @@ requires the prior baseline, all writer paths, range transfer, full
 replay coverage and a durable coordinator decision carrying the exact
 same instant to every participant.
 
+An ordered acknowledgment or metadata cleanup advances the applied
+position without changing logical time, reservations or close. Compute
+the paired receipt and range head under the owner apply lock, then commit
+them with the metadata change, including skipped cleanup or a missing
+transaction. Reject a discontinuity. The protocol must authenticate
+remote completion before accepting an ACK and fence stale retries after
+metadata retirement.
+
 ### Cold recovery and coverage
 
 In the participant-coordinator protocol the durable BEGIN roster fixes

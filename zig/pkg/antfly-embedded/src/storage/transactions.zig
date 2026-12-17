@@ -827,6 +827,11 @@ pub const TxnManager = struct {
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
         if (!first_prepare and try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
         if (extra_batch.timeline_vote != null and (!first_prepare or intents.len == 0)) return error.InvalidTimelineVote;
+        if (extra_batch.timeline_vote != null and record.coordinator) {
+            const resolved = try self.getResolvedParticipants(self.alloc, txn_id);
+            defer freeParticipantList(self.alloc, resolved);
+            if (resolved.len != 0) return error.InvalidTimelineVote;
+        }
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_vote) |vote|
             .{ .entry = vote.entry, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment } } }
         else
@@ -1801,6 +1806,8 @@ pub const TxnManager = struct {
     ) !void {
         const index_key = makeSidecarKey(participant_index_prefix, txn_id);
         if (try self.keyExists(&index_key)) return self.markParticipantsResolvedExtraBatch(txn_id, &.{participant}, extra_batch);
+        // No participant can have installed this still-unresolved decision.
+        if (try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
         // A replicated acknowledgement can be retried after the coordinator
         // has already cleaned the transaction. Do not recreate an orphaned
         // resolved-participants sidecar in that case, and reject corrupt
@@ -1850,6 +1857,8 @@ pub const TxnManager = struct {
     }
 
     pub fn markParticipantsResolvedExtraBatch(self: *TxnManager, txn_id: TxnId, acknowledgements: []const []const u8, extra_batch: MutationExtraBatch) !void {
+        // No participant can have installed this still-unresolved decision.
+        if (try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
         if (acknowledgements.len == 0 or acknowledgements.len > 64) return error.InvalidParticipant;
         _ = try self.loadTransactionRecord(txn_id);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -4963,6 +4972,10 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
             .entry = Harness.entry(i, 2),
             .assignment = .{ .dependency = tl.Time.tick(1), .physical = 1, .proposed = votes[i].at },
         } });
+        if (i == 0) {
+            try std.testing.expectError(error.TimelineDecisionRequired, mgr.markParticipantResolved(id, "B"));
+            try std.testing.expectError(error.TimelineDecisionRequired, mgr.markParticipantsResolvedExtraBatch(id, &roster, .{}));
+        }
         {
             var w = try store.beginWriteTxn();
             errdefer w.abort();
@@ -4990,7 +5003,12 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
     try std.testing.expectEqual(@as(?tl.Time, null), try Harness.admitted(&first, &second));
     var coordinator = try TxnManager.init(a, &first);
     defer coordinator.deinit();
-    try std.testing.expect(!try coordinator.cleanupTransactionMetadataIfEligible(id, 500, 500));
+    var metadata: range_visibility.MetadataReceipt = .{};
+    try std.testing.expect(!try coordinator.cleanupTransactionMetadataIfEligibleExtraBatch(id, 500, 500, .{
+        .writes = (try metadata.prepare(&first, .{ .term = 7, .index = 5 })).?,
+    }));
+    try std.testing.expect(try metadata.prepare(&first, .{ .term = 7, .index = 5 }) == null);
+    try std.testing.expectError(error.InvalidTimelinePosition, metadata.prepare(&first, .{ .term = 6, .index = 6 }));
     const recovered = blk: {
         var read = try first.beginReadTxn();
         defer read.abort();
@@ -5006,9 +5024,21 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
         .timeline_decision = .{ .entry = Harness.entry(1, 4), .commit = recovered.logical },
     });
     try std.testing.expectEqual(@as(?tl.Time, tl.Time.tick(9)), try Harness.admitted(&first, &second));
-    try coordinator.markParticipantsResolvedExtraBatch(id, &roster, .{});
-    try std.testing.expect(try coordinator.cleanupTransactionMetadataIfEligible(id, 500, 500));
+    try coordinator.markParticipantsResolvedExtraBatch(id, &roster, .{
+        .writes = (try metadata.prepare(&first, .{ .term = 8, .index = 6 })).?,
+    });
+    try std.testing.expect(!try coordinator.cleanupTransactionMetadataIfEligible(id, 200, 200));
+    try std.testing.expect(try coordinator.cleanupTransactionMetadataIfEligibleExtraBatch(id, 500, 500, .{
+        .writes = (try metadata.prepare(&first, .{ .term = 8, .index = 7 })).?,
+    }));
     try std.testing.expect(!try coordinator.keyExists(&range_visibility.decisionKey(id)));
+    try std.testing.expectEqual(@as(?tl.Time, tl.Time.tick(9)), try Harness.admitted(&first, &second));
+    {
+        var w = try first.beginWriteTxn();
+        errdefer w.abort();
+        _ = try visibility_receipts.stageVisibility(&w, .{ .owner = Harness.owner(0), .term = 8, .index = 8, .predecessor = 7 }, .{ .close = tl.Time.tick(11) });
+        try w.commit();
+    }
 }
 
 test "docstore statement timeline reserves and resolves with real transaction intents" {
