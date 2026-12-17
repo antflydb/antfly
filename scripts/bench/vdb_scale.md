@@ -357,7 +357,11 @@ allocator. Keep leak checks enabled for correctness runs.
 
 On Linux, set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the data device's
 `major:minor` in the isolated benchmark cgroup. Start with a device that
-already has an accounting row. `checkpoint_device` reports cgroup v2
+already has an accounting row. Compile first and run the fixture in
+a fresh cgroup with the built binary, or flush completed build output
+on the isolated VM before timing. Check for delayed writes attributed
+to read-only phases. Invalidate write comparisons if unrelated traffic
+can dominate the counters. `checkpoint_device` reports cgroup v2
 read and write operations and bytes for ingestion, published searches,
 drain including age waits, steady searches and the two paired comparisons.
 Missing counters or a reset invalidate the run. Buffered writeback can
@@ -389,6 +393,40 @@ Compare bytes per inserted row too, since the WAL representation changes.
 Linux and macOS. Async writeback can cross phase boundaries. These are
 byte counts across all threads, not device operations. Missing counters
 require a separate storage measurement before qualification.
+
+### Focused consolidation measurement, December 17
+
+On main dfb1aa4d09, the five-window synthetic case used Debug, DB policy,
+pinned requests, batch rerank, native base, the batched consolidation
+settings above, `ANTFLY_EXPERIMENT_PACK_ROW_WAL=1`, open timing and the
+recall sweep. The local Linux arm64 container had four CPUs and 8 GiB
+without a device rate cap. Build output was flushed before measurement.
+The first trial had 88 MB of writeback during read-only probes. Exclude
+its write counters. The repeat had 8 KiB in that phase.
+
+| Metric | PR defaults | Incremental rows |
+|---|---:|---:|
+| Last window ingest search p95, ms | 25.28 | 9.95 |
+| Last window published warm p95, ms | 34.43 | 32.13 |
+| Active worker overlap p95, ms (requests) | 32.45 (25) | 29.15 (29) |
+| Last window drained warm p95, ms | 35.98 | 26.45 |
+| Paired live / reopened p95, ms | 37.59 / 34.45 | 26.39 / 23.55 |
+| Inserts per apply second | 3,013 | 3,893 |
+| WAL plus installed segment bytes per inserted row | 1,346 | 1,322 |
+| Same bytes divided by WAL bytes | 2.541 | 2.152 |
+| Active drain / idle wait, seconds | 1.50 / 0 | 1.17 / 32.85 |
+| Reopen time, ms | 21.73 | 37.76 |
+| Guest reads during ingestion / drain / steady | 491 / 705 / 494 | 78 / 903 / 442 |
+| Guest writes across all four phases | 65 | 66 |
+
+All five windows passed. Both layouts found 508/800 exhaustive neighbors
+at effort 0.50 and matched ordered results at all four efforts. Peak
+fragmentation reached 164 leaves and 707 chunks. The final drain needed
+two turns and 27.81 seconds of age waits, then cleared all debt. The
+candidate moved some reads into consolidation. It cut total reads from
+1,690 to 1,423 across the four single-arm phases. The larger WAL accounts
+for most of the improvement in the amplification ratio. Retain opt-in
+status pending isolated sustained testing of recovery and I/O costs.
 
 Test idle batching with `ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1` and
 `ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1`. Batching delays optional work
