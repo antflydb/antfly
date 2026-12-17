@@ -593,9 +593,24 @@ def paired_effort(raw):
     return out
 
 
+def inserted(r):
+    check(type(r["rows"]) is int and r["rows"] > 0, "invalid rows")
+    prefix = r.get("initial_rows", 0)
+    if prefix:
+        check(
+            prefix == 1_000_000
+            and r["rows"] == 1_250_000
+            and bool(r.get("seed_sha256")),
+            "invalid seed boundary",
+        )
+    else:
+        check(not r.get("seed_sha256"), "unexpected seed digest")
+    return r["rows"] - prefix
+
+
 def tail_window(r, samples, writes):
     """Use the driver's batch-aligned final 250K rows and scheduled slots."""
-    rows, batch = r["rows"], r["batch"]
+    rows, batch = inserted(r), r["batch"]
     if rows <= 250000:
         return None
     first = (rows - 250000) // batch
@@ -623,7 +638,7 @@ def tail_window(r, samples, writes):
     }
 
 
-def ingestion_windows(path, device, baseline, samples):
+def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     """Associate guest counters with scheduled arrivals, never completion order."""
     from collections import Counter
 
@@ -632,7 +647,8 @@ def ingestion_windows(path, device, baseline, samples):
     latencies = {}
     previous = baseline
     begin = 0.0
-    rows = cursor = 0
+    rows = initial_rows
+    cursor = 0
     with path.open() as stream:
         for rec in map(json.loads, stream):
             if rec["table"] != "replacement" or rec.get("phase") == "drain":
@@ -691,7 +707,7 @@ def _schedule(root, r):
     def load(name):
         return json.loads((root / name).read_text())
 
-    rows = r["rows"]
+    rows = inserted(r)
     check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
     samples = load("reads.json")
     writes = load("writes_ms.json")
@@ -759,7 +775,7 @@ def diagnose(root, device):
         "binary_sha256": r["binary_sha256"],
         "acknowledged": r["acknowledged"],
         "ingestion_s": r["ingestion_s"],
-        "rows_per_s": r["rows"] / r["ingestion_s"],
+        "rows_per_s": inserted(r) / r["ingestion_s"],
         "scheduled_seconds": r["scheduled_seconds"],
         "observed_drain_s": last["elapsed"] - r["ingestion_s"],
         "recorded_catchup_s": r.get("catchup_s"),
@@ -773,7 +789,9 @@ def diagnose(root, device):
         "last_dense_projection_pending": dense.get("dense_vector_projection_pending"),
         "source_progress": progress,
         "io_through_last_sample": io[device],
-        "ingestion_windows": ingestion_windows(path, device, r["baseline"], samples),
+        "ingestion_windows": ingestion_windows(
+            path, device, r["baseline"], samples, r.get("initial_rows", 0)
+        ),
         "checkpoints": checkpoints,
         "checkpoint_work": checkpoint_work(root / "server.log"),
     }
@@ -784,7 +802,7 @@ def read(root, device):
         return json.loads((root / name).read_text())
 
     r = load("summary.json")
-    rows = r["rows"]
+    rows = inserted(r)
     check(
         r["acknowledged"] == rows
         and r.get("drain_outcome", "ready") == "ready"
@@ -806,7 +824,7 @@ def read(root, device):
         "source_progress": source_progress(
             root / "progress.jsonl",
             r["preload"],
-            rows,
+            r["rows"],
             ingestion_s=r["ingestion_s"],
             writes=writes,
         ),
@@ -821,7 +839,11 @@ def read(root, device):
         "guest_read_bytes_per_row": io[device]["rbytes"] / rows,
         "guest_write_bytes_per_row": io[device]["wbytes"] / rows,
         "ingestion_windows": ingestion_windows(
-            root / "progress.jsonl", device, r["baseline"], samples
+            root / "progress.jsonl",
+            device,
+            r["baseline"],
+            samples,
+            r.get("initial_rows", 0),
         ),
         "peak_cgroup_bytes": r["before_restart"]["peak"],
         "disk_growth_bytes": r["baseline"]["disk_free"]
@@ -881,6 +903,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     arms = comparison_arms(checkpoint_policies, policy)
     check(set(receipts) == set(arms), "unmatched comparison arms")
     base = receipts["shipping"][0]
+    for receipt, _ in receipts.values():
+        check(
+            inserted(receipt) == inserted(base)
+            and receipt.get("seed_sha256") == base.get("seed_sha256"),
+            "unmatched seed",
+        )
     for field in MATCH:
         value = base[field]
         check(
@@ -966,7 +994,14 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
         elif arm != "shipping" and "_ranking_proof" in r:
             report["review"].append("missing_shipping_rankings")
         result[arm] = report
-    return {"matched": {k: base[k] for k in MATCH}, "arms": result}
+    matched = {k: base[k] for k in MATCH}
+    if base.get("seed_sha256"):
+        matched.update(
+            seed_sha256=base["seed_sha256"],
+            initial_rows=base["initial_rows"],
+            inserted=inserted(base),
+        )
+    return {"matched": matched, "arms": result}
 
 
 def review(r, m, control):
@@ -985,7 +1020,7 @@ def review(r, m, control):
     for k in ("rows_per_s", "tail_rows_per_s", "rows_per_s_through_catchup"):
         if k == "tail_rows_per_s":
             check(m["tail_rows"] == control["tail_rows"], "tail window mismatch")
-            if r["rows"] <= 250000:
+            if inserted(r) <= 250000:
                 continue
             check(
                 250000 <= m["tail_rows"] < 250000 + r["batch"],

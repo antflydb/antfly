@@ -133,6 +133,26 @@ class DiagnosticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unfinished lifecycle"):
             read(self.root, "253:16")
 
+    def test_seeded_denominators_and_absolute_frontier(self):
+        self.receipt.update(
+            initial_rows=1_000_000,
+            seed_sha256="seed",
+            rows=1_250_000,
+            batch=250_000,
+            acknowledged=250_000,
+        )
+        for rec in self.records:
+            rec["rows"] = 1_250_000
+            rec["dense"]["total_indexed"] = 1_100_000
+            rec["text"]["total_indexed"] = 1_250_000
+        self.save()
+        result = diagnose(self.root, "253:16")
+        self.assertEqual(result["rows_per_s"], 250_000)
+        self.assertEqual(result["last_backlog_rows"]["dense"], 150_000)
+        self.assertEqual(
+            result["ingestion_windows"]["interrupted"]["inserted"], 250_000
+        )
+
     def test_truncated_schedule(self):
         self.samples.pop()
         self.save()

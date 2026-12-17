@@ -117,23 +117,36 @@ const Data = struct {
     }
 };
 
-fn rank(indexes: []hbc.HBCIndex, query: []const f32, rows: usize, effort: f32) !Top {
+// The oracle may contain more than a local quota in one segment. Even
+// exhaustive search cannot recover those IDs after a fixed-width merge.
+fn reachable(truth: Top, rows: usize, count: usize, quota: usize) usize {
+    var per_tree: [4]usize = @splat(0);
+    for (truth) |id| {
+        const tree: usize = @intCast((id * count - 1) / rows);
+        per_tree[tree] += 1;
+    }
+    var total: usize = 0;
+    for (per_tree) |hits| total += @min(hits, quota);
+    return total;
+}
+
+fn rank(indexes: []hbc.HBCIndex, query: []const f32, rows: usize, effort: f32, quota: usize) !Top {
     var candidates: [4 * k]Hit = undefined;
     for (indexes, 0..) |*idx, i| {
-        var result = try idx.searchWithRequest(.{ .query = query, .k = k, .search_effort = effort });
+        var result = try idx.searchWithRequest(.{ .query = query, .k = quota, .search_effort = effort });
         defer result.deinit();
-        if (result.getHits().len != k) {
-            std.debug.print("segment short ranking tree={} count={} required={}\n", .{ i, result.getHits().len, k });
+        if (result.getHits().len != quota) {
+            std.debug.print("segment short ranking tree={} count={} required={}\n", .{ i, result.getHits().len, quota });
             return error.ShortRanking;
         }
         for (result.getHits(), 0..) |hit, j| {
             const id = hit.vector_id;
             if (id <= i * rows / indexes.len or id > (i + 1) * rows / indexes.len or !std.math.isFinite(hit.distance)) return error.InvalidSegmentHit;
-            for (candidates[i * k ..][0..j]) |prior| if (prior.id == id) return error.DuplicateHit;
-            candidates[i * k + j] = .{ .id = id, .distance = hit.distance };
+            for (candidates[i * quota ..][0..j]) |prior| if (prior.id == id) return error.DuplicateHit;
+            candidates[i * quota + j] = .{ .id = id, .distance = hit.distance };
         }
     }
-    std.mem.sort(Hit, candidates[0 .. indexes.len * k], {}, Hit.less);
+    std.mem.sort(Hit, candidates[0 .. indexes.len * quota], {}, Hit.less);
     var ids: Top = undefined;
     for (&ids, candidates[0..k]) |*id, hit| id.* = hit.id;
     return ids;
@@ -141,6 +154,12 @@ fn rank(indexes: []hbc.HBCIndex, query: []const f32, rows: usize, effort: f32) !
 
 fn measure(alloc: std.mem.Allocator, data: Data, mode: Mode) !void {
     const count: usize = if (mode == .segmented) 4 else 1;
+    const quota = if (mode == .segmented) blk: {
+        const raw = platform.env.getenv("ANTFLY_SEGMENT_QUOTA") orelse break :blk k;
+        const value = try std.fmt.parseInt(usize, raw, 10);
+        if (value < k / 4 or value > k) return error.InvalidSegmentQuota;
+        break :blk value;
+    } else k;
     const dirs = try alloc.alloc(Directory, count);
     defer alloc.free(dirs);
     var created: usize = 0;
@@ -214,11 +233,13 @@ fn measure(alloc: std.mem.Allocator, data: Data, mode: Mode) !void {
     const built = now() - start;
     var build_lookups: u64 = 0;
     for (sources) |*source| build_lookups += source.lookups.swap(0, .monotonic);
+    var ceiling: usize = 0;
     var correct: usize = 0;
     for (data.truth, 0..) |truth, q| {
         const begin = now();
-        expected[q] = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows, effort);
+        expected[q] = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows, effort, quota);
         times[q] = now() - begin;
+        ceiling += reachable(truth, data.rows, count, quota);
         for (expected[q]) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &truth, id) != null);
     }
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
@@ -239,14 +260,15 @@ fn measure(alloc: std.mem.Allocator, data: Data, mode: Mode) !void {
     }
     const reopened = now();
     for (expected, 0..) |ids, q| {
-        const actual = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows, effort);
+        const actual = try rank(indexes, data.queries[q * data.dims ..][0..data.dims], data.rows, effort, quota);
         try std.testing.expectEqualSlices(u64, &ids, &actual);
     }
     var after_reopen_lookups: u64 = 0;
     for (sources) |*source| after_reopen_lookups += source.lookups.load(.monotonic);
     if (correct == 0) return error.NoOracleMatches;
     if (bypass and (query_lookups == 0 or after_reopen_lookups == 0)) return error.ExternalLoaderNotExercised;
-    std.debug.print("segment_trial mode={s} rows={} dims={} queries={} segments={} first_batch_ns={} build_ns={} p50_ns={} p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={} restart_changes=0 external={} batch={} bootstrap={} build_lookups={} query_lookups={} reopen_lookups={} bypass={} effort={d}\n", .{ @tagName(mode), data.rows, data.dims, data.truth.len, count, first, built, times[(times.len - 1) / 2], times[(times.len * 95 - 1) / 100], opening - closing, reopened - opening, correct, data.truth.len * k, external, batch_size, bootstrap, build_lookups, query_lookups, after_reopen_lookups, bypass, effort });
+    if (correct > ceiling) return error.InvalidRecall;
+    std.debug.print("segment_trial mode={s} rows={} dims={} queries={} segments={} first_batch_ns={} build_ns={} p50_ns={} p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={} restart_changes=0 external={} batch={} bootstrap={} build_lookups={} query_lookups={} reopen_lookups={} bypass={} effort={d} merge_candidates={} reachable_hits={}\n", .{ @tagName(mode), data.rows, data.dims, data.truth.len, count, first, built, times[(times.len - 1) / 2], times[(times.len * 95 - 1) / 100], opening - closing, reopened - opening, correct, data.truth.len * k, external, batch_size, bootstrap, build_lookups, query_lookups, after_reopen_lookups, bypass, effort, count * quota, ceiling });
 }
 
 pub fn run() !void {
