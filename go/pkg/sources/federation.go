@@ -64,6 +64,14 @@ type RankedQuery struct {
 	Limit           int
 	RequireSnapshot bool
 }
+
+// Citation byte limits apply to the final identifier and URI supplied by
+// each provider. Providers can diagnose violations before fusion.
+const (
+	MaxRankedItemIDBytes = 1024
+	MaxRankedURIBytes    = 2048
+)
+
 type RankedPage struct {
 	// Request-local proofs for results whose provider ACLs can change
 	// independently of the catalog. Never serialize or cache them.
@@ -366,7 +374,7 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	p.Hits = slices.Clone(p.Hits)
 	for i := range p.Hits {
 		h := &p.Hits[i]
-		if h.ItemId == "" || len(h.ItemId) > 1024 || len(h.Uri) > 2048 || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
+		if h.ItemId == "" || len(h.ItemId) > MaxRankedItemIDBytes || len(h.Uri) > MaxRankedURIBytes || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
 			return RankedPage{}, o
 		}
 		h.SourceId = t.Source.Id
