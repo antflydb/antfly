@@ -220,3 +220,47 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
             )
             == []
         )
+
+    # A finalized result must hydrate from the same cut that supplied its
+    # candidates. Make both an old and a new version match the text query.
+    def rows(hits):
+        return [(hit["_id"], hit["_source"]["text"]) for hit in hits]
+
+    original = [
+        ("doc-alpha", "alpha Ada Lovelace"),
+        ("doc-beta", "beta Ada Lovelace"),
+    ]
+    updated = [
+        ("doc-alpha", "changed Ada Lovelace"),
+        ("doc-gamma", "new Ada Lovelace"),
+    ]
+    assert rows(initial["hits"]["hits"]) == original
+    response = requests.post(
+        f"{distributed_api_url}/tables/{table}/batch",
+        json={
+            "inserts": {key: {"text": value} for key, value in updated},
+            "deletes": ["doc-beta"],
+        },
+        timeout=30,
+    )
+    assert response.status_code == 201, response.text
+
+    # wait_until retries some 503s. After first publication only a whole
+    # older version is allowed while we wait for the new batch to appear.
+    deadline = time.monotonic() + 30
+    while True:
+        current = rows(_hits(distributed_api_url, table, body))
+        if current == updated:
+            break
+        assert current == original, current
+        assert time.monotonic() < deadline, "Committed batch never became visible"
+        time.sleep(0.05)
+
+    replay = {**body, "remote_snapshot": token, "reranker": reranker}
+    assert rows(_hits(distributed_api_url, table, replay)) == original[::-1]
+    assert (
+        rows(
+            _hits(distributed_api_url, table, {**replay, "search_after": ["doc-alpha"]})
+        )
+        == original[1:]
+    )
