@@ -216,7 +216,68 @@ pub const Recovery = struct {
     }
 };
 
+/// Supplied by the route owner from one metadata read before fencing.
+/// No revision, placement or identity may come from the route cache.
+pub const Issuance = struct {
+    pub const Range = struct {
+        group: u64,
+        shard: u64,
+        range: u64,
+        bounds: [32]u8,
+    };
+
+    generation: u64,
+    definition: [32]u8,
+    predecessor: ?[32]u8,
+    ranges: []const Range,
+
+    // This runs after releasing the fences, before any replay repin.
+    // A declined participant discards the entire candidate. Only return
+    // bytes to the owner after successful statement admission.
+    fn capture(self: Issuance, alloc: std.mem.Allocator, readers: anytype, opts: Options) !?[]u8 {
+        if (comptime !@hasDecl(@TypeOf(readers[0].value), "retainedPlacement")) return null;
+        const incarnation = opts.metadata_incarnation orelse return null;
+        const budget = opts.replay_budget orelse return null;
+        if (self.ranges.len != readers.len or readers.len > 4096) return null;
+        const vector = try alloc.alloc(durable.Participant, readers.len);
+        defer alloc.free(vector);
+        for (readers, self.ranges, vector) |*entry, route, *item| {
+            try opts.check();
+            try budget.checkpoint();
+            const proof = entry.proof;
+            const original = entry.fenced orelse return null;
+            if (proof.group_id != route.group or proof.publication == null or
+                !std.meta.eql(proof.range_digest, @as(?[32]u8, route.bounds))) return null;
+            item.* = .{
+                .group = route.group,
+                .shard = route.shard,
+                .range = route.range,
+                .bounds = route.bounds,
+                .domain = proof.sequence_domain orelse return null,
+                .revision = original.revision,
+                .identity = original.identity,
+                .placement = try entry.value.retainedPlacement() orelse return null,
+            };
+        }
+        try opts.check();
+        try budget.checkpoint();
+        const head = durable.Head{
+            .incarnation = incarnation,
+            .metadata_group = opts.metadata_group_id,
+            .table = opts.table_id,
+            .generation = self.generation,
+            .definition = self.definition,
+            .schema_version = readers[0].proof.schema_version,
+            .predecessor = self.predecessor,
+            .participants = vector,
+        };
+        try head.validate(alloc);
+        return try std.json.Stringify.valueAlloc(alloc, head, .{});
+    }
+};
+
 pub const Options = struct {
+    issuance: ?Issuance = null,
     /// Only the storage coordinator enables replay alignment. A null
     /// history is valid, including on the first query after failover.
     replay_budget: ?RoutingBudget = null,
@@ -320,6 +381,9 @@ pub fn Cohort(comptime Pin: type) type {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
         revision_domain: ?[16]u8 = null,
+        // Owned until release. Requires a route-validated metadata CAS
+        // before it can serve as evidence for any subsequent statement.
+        candidate: ?[]u8 = null,
 
         /// A partial accelerator cannot answer the statement. Wait only
         /// when every range has a candidate and some are still replaying.
@@ -350,6 +414,8 @@ pub fn Cohort(comptime Pin: type) type {
         /// The response owns its rows after reduction. Detach the readers
         /// before transport backpressure, leaving deferred cleanup harmless.
         pub fn releasePins(self: *@This()) void {
+            if (self.candidate) |bytes| self.alloc.free(bytes);
+            self.candidate = null;
             const readers = self.readers;
             self.readers = &.{};
             releaseReaders(Pin, readers);
@@ -507,6 +573,8 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         if (proof.target_revision < floor) return error.StatementFloorPending;
         if (proof.read_revision < floor) needs_target = true;
     }
+    const candidate = if (opts.issuance) |issuer| try issuer.capture(alloc, readers, opts) else null;
+    errdefer if (candidate) |bytes| alloc.free(bytes);
     const below_floor = needs_target;
     if (opts.frontier) |frontier| {
         // A complete one-owner partition has no cross-group decision
@@ -529,7 +597,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     if (needs_target) try alignAtFence(Pin, alloc, participants, readers, opts);
     try opts.check();
-    return .{ .alloc = alloc, .readers = readers, .revision_domain = domain };
+    return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .candidate = candidate };
 }
 
 /// The validated, overlapping fences establish one exact primary vector.
@@ -1046,7 +1114,13 @@ test "retained read client search cohort cold recovery checks the exact vector a
     opts.metadata_group_id = 1;
     opts.metadata_incarnation = lookup.head.incarnation;
     opts.replay_budget = .init(null);
+    var route = [_]Issuance.Range{
+        .{ .group = 10, .shard = 10, .range = 10, .bounds = @splat(10) },
+        .{ .group = 4, .shard = 4, .range = 4, .bounds = @splat(4) },
+    };
+    opts.issuance = .{ .generation = 3, .definition = @splat(1), .predecessor = @splat(17), .ranges = &route };
     for (0..8) |trial| {
+        route[1].bounds = @splat(if (trial == 6) 99 else 4);
         // The request policy controls recovery. A cacheless routing
         // session can still use storage evidence for a published read.
         opts.recovery = if (trial == 4) null else .{ .ptr = &lookup, .lookup = Lookup.load };
@@ -1067,6 +1141,18 @@ test "retained read client search cohort cold recovery checks the exact vector a
         try std.testing.expectEqual(@as(u64, 1232), cohort.readers[0].fenced.?.revision);
         try std.testing.expectEqual(@as(u64, 2232), cohort.readers[0].fenced.?.identity);
         try std.testing.expectEqual(@as(u64, 493), cohort.readers[1].fenced.?.revision);
+        if (trial == 6) {
+            try std.testing.expect(cohort.candidate == null);
+        } else {
+            var captured = try durable.decode(std.testing.allocator, cohort.candidate.?);
+            defer captured.deinit();
+            try std.testing.expectEqual(@as(u64, 1232), captured.value.participants[0].revision);
+            try std.testing.expectEqual(@as(u64, 2232), captured.value.participants[0].identity);
+            try std.testing.expectEqual(@as(u64, 493), captured.value.participants[1].revision);
+            try std.testing.expectEqual(@as(u64, 1493), captured.value.participants[1].identity);
+            try std.testing.expectEqual(placement, captured.value.participants[1].placement);
+            try std.testing.expectEqual(@as([32]u8, @splat(17)), captured.value.predecessor.?);
+        }
         const recovered = trial == 0 or trial == 7;
         if (!recovered) try std.testing.expectEqual(@as(u64, 1233), cohort.readers[0].proof.target_revision);
         try std.testing.expectEqual(@as(u64, if (recovered) 1230 else 1232), cohort.readers[0].proof.read_revision);
