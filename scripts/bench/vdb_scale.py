@@ -539,6 +539,8 @@ POLICY_FLAGS["row_directory"] = (*POLICY_FLAGS["row_cache"], "DIRECTORY_CACHE")
 POLICY_FLAGS["row_bounds"] = (*POLICY_FLAGS["row_directory"], "COUNT_RERANK_BOUNDS")
 POLICY_FLAGS["row_overflow"] = (*POLICY_FLAGS["row_bounds"], "SKIP_STABLE_OVERFLOW")
 POLICY_FLAGS["row_sort"] = (*POLICY_FLAGS["row_overflow"], "COMPACT_RERANK_SORT")
+POLICY_FLAGS["row_nodes"] = (*POLICY_FLAGS["row_sort"], "CACHE_WAL_NODES")
+POLICY_FLAGS["row_inherit"] = (*POLICY_FLAGS["row_nodes"], "INHERIT_DELTA_SCANS")
 POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 

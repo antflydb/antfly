@@ -338,12 +338,19 @@ const HbcPhysicalAccounting = struct {
     }
 
     fn reserve(self: *HbcPhysicalAccounting, bytes: u64) bool {
+        return self.reserveWithLimit(bytes, null);
+    }
+
+    fn reserveWithLimit(self: *HbcPhysicalAccounting, bytes: u64, optional_limit: ?u64) bool {
         if (bytes == 0) return true;
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const next = std.math.add(u64, self.current_bytes, bytes) catch return false;
+        if (optional_limit) |limit| if (next > limit) return false;
         if (self.resource_manager) |manager| {
-            manager.adjustUsage(.hbc_node_metadata_cache, &self.current_bytes, next) catch return false;
+            if (optional_limit != null) {
+                manager.adjustUsageOnce(.hbc_node_metadata_cache, &self.current_bytes, next) catch return false;
+            } else manager.adjustUsage(.hbc_node_metadata_cache, &self.current_bytes, next) catch return false;
         } else {
             self.current_bytes = next;
         }
@@ -2803,6 +2810,42 @@ const ExperimentalPostingReadState = struct {
         };
     }
 
+    // Only the immutable lookup can populate this cache. Even a byte-valid
+    // WAL overlay is the wrong patch base for the next delta segment.
+    fn resolveWalBase(self: *ExperimentalPostingReadState, alloc: Allocator, id: u64, kind: vectorindex_posting_wal.RecordKind) !?ExperimentalPostingResolvedValue {
+        const result = try self.resolveValueAlloc(alloc, id, kind) orelse return null;
+        if (kind == .base and self.patch_cache_manager != null and self.patch_cache_manager.?.dense_cache_wal_nodes) {
+            const key = experimentalPostingValueKey(id, kind);
+            if (!self.materialized.contains(key)) self.rememberWalNode(key, result.bytes);
+        }
+        return result;
+    }
+
+    // The WAL encoder is about to consume this value. Retain a small,
+    // reclaimable copy in the generation's existing patch cache instead
+    // of refaulting a cold chain during checkpoint preparation.
+    fn rememberWalNode(self: *@This(), key: u128, bytes: []const u8) void {
+        if (bytes.len == 0 or bytes.len > 16 * 1024) return;
+        if (self.acquireCachedPatch(key, false)) |existing| {
+            existing.release();
+            return;
+        }
+        const charge = bytes.len + @sizeOf(PostingPatchEntry);
+        if (!self.patch_cache_accounting.reserveWithLimit(charge, experimental_posting_patch_cache_max_bytes / 4)) return;
+        const entry = self.alloc.create(PostingPatchEntry) catch {
+            self.patch_cache_accounting.release(charge, false);
+            return;
+        };
+        const copy = self.alloc.dupe(u8, bytes) catch {
+            self.alloc.destroy(entry);
+            self.patch_cache_accounting.release(charge, false);
+            return;
+        };
+        entry.* = .{ .alloc = self.alloc, .bytes = copy, .accounting = &self.patch_cache_accounting };
+        defer entry.release();
+        if (self.cachePatch(key, entry, false, false) catch null) |winner| winner.release();
+    }
+
     fn hasValue(self: *ExperimentalPostingReadState, posting_id: u64, kind: vectorindex_posting_wal.RecordKind) !bool {
         if (self.materialized.get(experimentalPostingValueKey(posting_id, kind))) |value_bytes|
             return value_bytes.bytes != null;
@@ -2884,7 +2927,7 @@ const ExperimentalPostingReadState = struct {
             resolved.owned = null;
             // Cache admission returns its own retained reference. On a racing
             // fill it returns the winner, never a dangling duplicate allocation.
-            const cached = self.cachePatch(key, entry, values_lease == null) catch |err| {
+            const cached = self.cachePatch(key, entry, values_lease == null, true) catch |err| {
                 if (values_lease) |request| return try self.adoptPatch(request, key, entry);
                 entry.release();
                 return err;
@@ -3647,13 +3690,14 @@ const ExperimentalPostingReadState = struct {
         return entry;
     }
 
-    fn cachePatch(self: *ExperimentalPostingReadState, key: u128, entry: *PostingPatchEntry, pin: bool) !?*PostingPatchEntry {
+    fn cachePatch(self: *ExperimentalPostingReadState, key: u128, entry: *PostingPatchEntry, pin: bool, reclaim: bool) !?*PostingPatchEntry {
         if (self.acquireCachedPatch(key, pin)) |cached| return cached;
         const bytes = entry.size();
         if (bytes > experimental_posting_patch_cache_max_bytes) return null;
         var previous = self.patch_cache_bytes.load(.acquire);
         while (true) {
             if (previous > experimental_posting_patch_cache_max_bytes - bytes) {
+                if (!reclaim) return null;
                 _ = self.reclaimPatchCache(bytes);
                 previous = self.patch_cache_bytes.load(.acquire);
                 if (previous > experimental_posting_patch_cache_max_bytes - bytes) return null;
@@ -5313,11 +5357,16 @@ const ExperimentalPostingReadGeneration = struct {
     /// lifetime of the serving generation. Borrow immutable overlay bytes;
     /// otherwise reconstruct directly into the caller's budgeted allocator.
     fn resolveValueAlloc(self: *ExperimentalPostingReadGeneration, alloc: Allocator, posting_id: u64, kind: vectorindex_posting_wal.RecordKind) !?ExperimentalPostingResolvedValue {
+        return self.resolveForPurpose(alloc, posting_id, kind, false);
+    }
+
+    fn resolveForPurpose(self: *ExperimentalPostingReadGeneration, alloc: Allocator, posting_id: u64, kind: vectorindex_posting_wal.RecordKind, comptime wal: bool) !?ExperimentalPostingResolvedValue {
         const key = experimentalPostingValueKey(posting_id, kind);
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
             if (current.values.get(key)) |stored| return if (stored) |blob| .{ .bytes = blob.bytes() } else null;
             if (current.root) |root| {
+                if (wal) return root.resolveWalBase(alloc, posting_id, kind);
                 return root.resolveValueAlloc(alloc, posting_id, kind);
             }
         }
@@ -6154,6 +6203,7 @@ const CheckpointPatchStats = struct {
     hits: u64 = 0,
     hit_bytes: u64 = 0,
     node_lookup_ns: u64 = 0,
+    node_hits: u64 = 0,
     node_bases: u64 = 0,
     node_patches: u64 = 0,
     node_saved: u64 = 0,
@@ -6389,6 +6439,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     reader_pause_ns: ?u64 = null,
     reader_captured_costs: usize = 0,
     reader_resolved_costs: usize = 0,
+    reader_inherited_scans: usize = 0,
     delta_open_ns: u64 = 0,
     delta_append_ns: u64 = 0,
     delta_finish_ns: u64 = 0,
@@ -6425,7 +6476,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
@@ -6433,7 +6484,7 @@ const ExperimentalPostingCheckpointBuild = struct {
                 self.delta_append_ns,         self.delta_finish_ns,                        self.queued_ns,
                 self.attempt,                 self.reader_open_ns,                         self.reader_blocks_ns,
                 self.reader_scan_ns,          self.reader_debt_ns,                         self.reader_pause_ns,
-                self.reader_captured_costs,   self.reader_resolved_costs,
+                self.reader_captured_costs,   self.reader_resolved_costs,                  self.reader_inherited_scans,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -6674,10 +6725,10 @@ const ExperimentalPostingCheckpointBuild = struct {
         // Keep logging outside the measured append and finish intervals.
         const scan = result.scan_build;
         const patches = result.patch_stats;
-        std.log.info("dense checkpoint patch costs sequence={} attempts={} hits={} hit_bytes={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} node_bases={} node_patches={} node_saved={} quantized_bases={} quantized_patches={} quantized_saved={} generation={} kind={s} attempt={}_{}", .{
+        std.log.info("dense checkpoint patch costs sequence={} attempts={} hits={} hit_bytes={} node_lookup_ns={} quantized_lookup_ns={} encode_ns={} node_bases={} node_patches={} node_saved={} quantized_bases={} quantized_patches={} quantized_saved={} generation={} kind={s} attempt={}_{} node_hits={}", .{
             self.covered_source_sequence, patches.attempts,     patches.hits,       patches.hit_bytes,       patches.node_lookup_ns,    patches.quantized_lookup_ns, patches.encode_ns,
             patches.node_bases,           patches.node_patches, patches.node_saved, patches.quantized_bases, patches.quantized_patches, patches.quantized_saved,     self.segment_generation,
-            @tagName(self.kind),          self.queued_ns,       self.attempt,
+            @tagName(self.kind),          self.queued_ns,       self.attempt,       patches.node_hits,
         });
         std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={} retained_manifests={} kind={s} attempt={}_{}", .{
             self.segment_generation, self.covered_source_sequence, self.flattened_wal_bytes, result.source_value_count,
@@ -13369,9 +13420,9 @@ pub const HBCIndex = struct {
                 var emitted_patch = false;
                 if (experimentalPostingKindBenefitsFromPatch(kind) and !posting_rows.isManifest(value)) {
                     var previous = try if (delta_base_generation) |generation|
-                        generation.resolveValueAlloc(self.alloc, posting_id, kind)
+                        generation.resolveForPurpose(self.alloc, posting_id, kind, true)
                     else
-                        delta_base_state.?.resolveValueAlloc(self.alloc, posting_id, kind);
+                        delta_base_state.?.resolveWalBase(self.alloc, posting_id, kind);
                     defer if (previous) |*base| base.deinit(self.alloc);
                     if (previous) |base| {
                         // The base is already resolved for patch construction.
@@ -14734,6 +14785,7 @@ pub const HBCIndex = struct {
                         if (record_kind == .base) patch_stats.node_bases += 1 else patch_stats.quantized_bases += 1;
                         if (base.pin != null) {
                             patch_stats.hits += 1;
+                            if (record_kind == .base) patch_stats.node_hits += 1;
                             patch_stats.hit_bytes +|= base.value.bytes.len;
                         }
                         const encode_start = nowNs();
@@ -15539,7 +15591,10 @@ pub const HBCIndex = struct {
         const summary = if (track_rows) &row_summary else null;
         try state.loadDeltaScanBlocksTracked(metadata_config.dims, metadata_config.metric, summary);
         const blocks_end = if (time_activation) nowNs() else 0;
-        if (build) |worker| worker.reader_blocks_ns = blocks_end -| wal_end;
+        if (build) |worker| {
+            worker.reader_blocks_ns = blocks_end -| wal_end;
+            worker.reader_inherited_scans = state.inherited_scans;
+        }
         if (restart_trace) |*trace| trace.mark("dense_deltas");
         try state.rebuildScanAdmissionTracked(metadata_config.dims, scanQuantizationBits(metadata_config), summary);
         const admission_end = if (time_activation) nowNs() else 0;
@@ -29956,6 +30011,43 @@ test "checkpoint patch window coalesces adjacent bases and authenticates every p
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, window.read(state, dir, 1));
 }
 
+test "checkpoint patch window retains only immutable WAL input and respects lease reclamation" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    manager.dense_cache_wal_nodes = true;
+    const original = @as([4096]u8, @splat(7));
+    const base = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, &original);
+    defer alloc.free(base);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{base});
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    try state.attachPatchCacheManager(&manager);
+    var resolved = (try state.resolveWalBase(alloc, 41, .base)).?;
+    defer resolved.deinit(alloc);
+    var lease = state.cachedCheckpointBase(41, .base) orelse return error.MissingCachedNode;
+    defer lease.deinit(alloc);
+    const size = state.patch_cache_accounting.current();
+    try std.testing.expectEqual(original.len + @sizeOf(PostingPatchEntry), size);
+    try std.testing.expect(lease.value.bytes.ptr != resolved.bytes.ptr);
+    try std.testing.expectEqual(0, state.reclaimPatchCache(1));
+    try std.testing.expectEqual(size, state.patch_cache_accounting.current());
+    try std.testing.expectEqualSlices(u8, &original, lease.value.bytes);
+    try state.set(41, .base, "newer WAL override");
+    var newer = (try state.resolveWalBase(alloc, 41, .base)).?;
+    defer newer.deinit(alloc);
+    try std.testing.expectEqualStrings("newer WAL override", newer.bytes);
+    try std.testing.expect(state.cachedCheckpointBase(41, .base) == null);
+    try state.set(41, .base, null);
+    try std.testing.expect(try state.resolveWalBase(alloc, 41, .base) == null);
+    try std.testing.expect(!state.patch_cache_accounting.reserveWithLimit(1, size));
+    try std.testing.expectEqual(size, state.patch_cache_accounting.current());
+}
+
 test "checkpoint patch base pins only immutable values and bypasses newer deltas for compaction" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -42571,32 +42663,42 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
 
         const device_io = @import("benchmark_device_io.zig");
 
-        // The suite owns this temporary index exclusively. Keep the new
-        // replacement values and delta chain warm. Evict only the original
-        // immutable segment, after the prefix ranking checks.
-        fn coldBase(idx: *HBCIndex, through: usize) !device_io.Device {
+        // Only the standalone fixture owns these files exclusively. For a
+        // growing row chain, evict every retained immutable segment. Keep
+        // the captured WAL and application caches intact in both profiles.
+        fn coldBase(idx: *HBCIndex, through: usize, chain: bool) !device_io.Device {
             if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
             const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
             defer gen.release();
             const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
             const store = &idx.experimental_posting_write_store.?;
-            const base = store.checkpoint.?.segment_generation;
-            if ((root.peer_checkpoint orelse return error.WrongCheckpointBoundary).segment_generation != base) return error.WrongCheckpointBoundary;
-            const path = try posting_segment_store_mod.checkpointSegmentPathAlloc(idx.alloc, store.root_dir, base);
-            defer idx.alloc.free(path);
-            const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
-            defer file.close(std.testing.io);
-            const mapping = root.retained_segments[0].mappedBytes() orelse return error.MissingMappedBase;
-            try file.sync(std.testing.io);
-            const pages = try device_io.evictSyncedFixture(idx.alloc, file, mapping);
-            std.debug.print("checkpoint_evicted through={} pages={} bytes={}\n", .{ through, pages, mapping.len });
+            const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
+            const current = store.checkpoint orelse return error.WrongCheckpointBoundary;
+            if (checkpoint.segmentCount() != root.retained_segments.len or checkpoint.segmentCount() == 0 or
+                checkpoint.segmentCount() != current.segmentCount()) return error.WrongCheckpointBoundary;
+            for (0..checkpoint.segmentCount()) |i| {
+                if (!std.meta.eql(checkpoint.segment(i), current.segment(i))) return error.WrongCheckpointBoundary;
+            }
+            const count = if (chain) checkpoint.segmentCount() else 1;
+            for (root.retained_segments[0..count], 0..) |segment, i| {
+                const path = try posting_segment_store_mod.checkpointSegmentPathAlloc(idx.alloc, store.root_dir, checkpoint.segment(i).generation);
+                defer idx.alloc.free(path);
+                const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
+                defer file.close(std.testing.io);
+                const mapping = segment.mappedBytes() orelse return error.MissingMappedBase;
+                try file.sync(std.testing.io);
+                const pages = try device_io.evictSyncedFixture(idx.alloc, file, mapping);
+                std.debug.print("checkpoint_evicted through={} pages={} bytes={} segment={}\n", .{ through, pages, mapping.len, i });
+            }
             return try device_io.Device.baseline() orelse error.MissingBenchmarkDevice;
         }
 
         pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !fixture.CheckpointCost {
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const initial = if (layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
-                try coldBase(idx, through)
+                try coldBase(idx, through, false)
+            else if (layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN"))
+                try coldBase(idx, through, true)
             else
                 null;
             const started = nowNs();

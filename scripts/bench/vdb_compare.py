@@ -443,7 +443,11 @@ def checkpoint_work(path):
     stages = {}
     work = {}
     counted = {
-        "worker": ("reader_captured_costs", "reader_resolved_costs"),
+        "worker": (
+            "reader_captured_costs",
+            "reader_resolved_costs",
+            "reader_inherited_scans",
+        ),
         "staging": ("deferred_patches",),
         "completion blockers": (
             "lock_deferrals",
@@ -476,6 +480,7 @@ def checkpoint_work(path):
             "hits",
             "hit_bytes",
             "node_bases",
+            "node_hits",
             "node_patches",
             "node_saved",
             "quantized_bases",
@@ -836,6 +841,40 @@ def worker_windows(root, device, samples):
             name, {"windows": 0, "guest_ns": 0, "samples": [], "io": Counter()}
         )
 
+    def frontier_interval(a, b):
+        # Dense observations precede device samples. Only classify arrivals
+        # that are independently bracketed by both clocks. Require an
+        # outstanding searchable prefix even at the later consolidated cut.
+        start = a["observation_s"].get("dense")
+        stop = b["observation_s"].get("dense")
+        if not start or not stop:
+            return "unknown", 0, 0
+        left, right = [
+            (r.get("dense", {}).get("dense_posting_frontier") or {}) for r in (a, b)
+        ]
+        q, c, q2, c2 = [
+            cut.get(key)
+            for cut in (left, right)
+            for key in ("searchable", "consolidated")
+        ]
+        if None in (q, c, q2, c2) or q2 < q or c2 < c:
+            state = "unknown"
+        elif q > c2:
+            state = "searchable_ahead"
+        elif q == c == q2 == c2:
+            state = "stable_consolidated"
+        else:
+            state = "transition"
+        return state, start[1], stop[0]
+
+    def arrivals(items):
+        return {
+            "arrivals": len(items),
+            "skips": sum("skip" in s for s in items),
+            "errors": sum("error" in s for s in items),
+            "serving_ms": summary([s["ms"] for s in items if "ms" in s]),
+        }
+
     for a, b in itertools.pairwise(records):
         left, right = (r["system"].get("monotonic_ns") for r in (a, b))
         check(
@@ -864,11 +903,15 @@ def worker_windows(root, device, samples):
             bucket["io"].update(delta)
         # Requests are grouped by scheduled arrival, including missed slots.
         # Never assign an arrival during a clock observation to either side.
+        cut, cut_start, cut_stop = frontier_interval(a, b)
         while pos < len(ordered) and ordered[pos]["i"] * 0.5 < finish:
             item = ordered[pos]
-            group("unbracketed" if item["i"] * 0.5 < begin else state)[
-                "samples"
-            ].append(item)
+            at = item["i"] * 0.5
+            owner = group("unbracketed" if at < begin else state)
+            owner["samples"].append(item)
+            if at >= begin:
+                label = cut if cut_start <= at < cut_stop else "unknown"
+                bucket.setdefault("frontier", {}).setdefault(label, []).append(item)
             pos += 1
     group("unbracketed")["samples"].extend(ordered[pos:])
     for name, bucket in groups.items():
@@ -879,12 +922,11 @@ def worker_windows(root, device, samples):
             bucket["io_per_s"] = {
                 k: n * 1e9 / bucket["guest_ns"] for k, n in bucket["io"].items()
             }
-        bucket.update(
-            arrivals=len(items),
-            skips=sum("skip" in s for s in items),
-            errors=sum("error" in s for s in items),
-            serving_ms=summary([s["ms"] for s in items if "ms" in s]),
-        )
+        bucket.update(arrivals(items))
+        if "frontier" in bucket:
+            bucket["frontier"] = {
+                key: arrivals(rows) for key, rows in bucket["frontier"].items()
+            }
     return groups
 
 
@@ -1232,10 +1274,13 @@ POLICY_PARENT = {
     "row_bounds": "row_directory",
     "row_overflow": "row_bounds",
     "row_sort": "row_overflow",
+    "row_nodes": "row_sort",
+    "row_inherit": "row_nodes",
 }
 
 
 CPU_POLICIES = ("row_bounds", "row_overflow", "row_sort")
+DIRECTORY_POLICIES = ("row_directory", *CPU_POLICIES, "row_nodes", "row_inherit")
 
 
 def comparison_arms(checkpoint_policies, policy):
@@ -1346,8 +1391,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "row_edges",
                 "row_io",
                 "row_cache",
-                "row_directory",
-                *CPU_POLICIES,
+                *DIRECTORY_POLICIES,
             ):
                 # Packing may remove the need for a wide idle repack.
                 # Require evidence of committed folds and matching orders.
@@ -1375,8 +1419,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                     "row_pack",
                                     "row_edges",
                                     "row_cache",
-                                    "row_directory",
-                                    *CPU_POLICIES,
+                                    *DIRECTORY_POLICIES,
                                 )
                                 and actual == baseline > 0
                             )
@@ -1394,8 +1437,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     "row_edges",
                     "row_io",
                     "row_cache",
-                    "row_directory",
-                    *CPU_POLICIES,
+                    *DIRECTORY_POLICIES,
                 ):
                     work = counters.get("work", {})
                     if not any(
@@ -1405,17 +1447,53 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         for kind in ("delta", "compact_deltas")
                     ):
                         report["review"].append("no_published_edge_hints")
-                    if arm in ("row_directory", *CPU_POLICIES) and not work.get(
+                    if arm in DIRECTORY_POLICIES and not work.get(
                         "published.full.directory_hint_bytes", {}
                     ).get("total", 0):
                         report["review"].append("no_published_directory_hints")
-                    if arm in ("row_cache", "row_directory", *CPU_POLICIES) and not any(
+                    if arm in ("row_cache", *DIRECTORY_POLICIES) and not any(
                         work.get(f"published.{kind}.compact_hint_bytes", {}).get(
                             "total", 0
                         )
                         for kind in ("full", "delta", "compact_deltas")
                     ):
                         report["review"].append("no_published_compact_hints")
+                    if arm in ("row_nodes", "row_inherit") and parent is not None:
+                        previous = receipts[parent][1].get("checkpoint_work", {})
+                        if arm == "row_nodes":
+                            count_key = "patch costs.node_hits"
+                            stage = "patch costs.node_lookup"
+                            missing, slower = (
+                                "no_extra_node_hits",
+                                "no_node_lookup_saving",
+                            )
+                        else:
+                            count_key = "worker.delta.true.reader_inherited_scans"
+                            stage = "worker.delta.true.reader_blocks"
+                            missing, slower = (
+                                "no_inherited_scans",
+                                "no_reader_blocks_saving",
+                            )
+                        # Missing telemetry on the control cannot prove zero
+                        # reuse. Require one counter per timed event on both.
+                        observed = []
+                        for stats in (previous, counters):
+                            count = stats.get("work", {}).get(count_key, {})
+                            timing = stats.get("stages_ms", {}).get(stage, {})
+                            valid = count.get("samples", 0) > 0 and count.get(
+                                "samples"
+                            ) == timing.get("samples")
+                            observed.append(
+                                (
+                                    count.get("total") if valid else None,
+                                    timing.get("total"),
+                                )
+                            )
+                        (prior_count, prior_ms), (count, ms) = observed
+                        if prior_count is None or count is None or count <= prior_count:
+                            report["review"].append(missing)
+                        if not prior_ms or ms is None or ms >= prior_ms:
+                            report["review"].append(slower)
                     if arm == "row_io" and not grouped_reads(work):
                         report["review"].append("no_published_grouped_reads")
                     for k in ("shipping", parent):
@@ -1678,7 +1756,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--policy",
         choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory. row_overflow uses row_bounds. row_sort uses row_overflow.",
+        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory. row_overflow uses row_bounds. row_sort uses row_overflow. row_nodes uses row_sort. row_inherit uses row_nodes.",
     )
     mode.add_argument(
         "--checkpoint-policies",
