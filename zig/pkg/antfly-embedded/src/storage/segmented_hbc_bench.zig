@@ -150,10 +150,25 @@ fn reachable(truth: Top, rows: usize, count: usize, quota: usize) usize {
     return total;
 }
 
+// Low-level HBC only uses normalized effort to request complete coverage.
+// Exercise the DB resolver explicitly. Keep raw width available for historical
+// storage controls. stats() uses the bound read view during concurrent writes.
+fn request(idx: *hbc.HBCIndex, query: []const f32, effort: f32, quota: usize) hbc.SearchRequest {
+    var req = hbc.SearchRequest{ .query = query, .k = quota, .search_effort = effort };
+    if (platform.env.getenvBool("ANTFLY_BENCH_DB_POLICY")) {
+        const policy = @import("db/query/search_exec.zig");
+        req.search_width = policy.resolveSearchWidth(@intCast(quota), effort, idx.stats());
+        req.epsilon = policy.resolveSearchEpsilon(effort);
+        req.rerank_factor = policy.resolveRerankFactor(effort);
+        req.exact_result_scores = true;
+    }
+    return req;
+}
+
 fn rank(indexes: []hbc.HBCIndex, query: []const f32, rows: usize, effort: f32, quota: usize) !Top {
     var candidates: [4 * k]Hit = undefined;
     for (indexes, 0..) |*idx, i| {
-        var result = try idx.searchWithRequest(.{ .query = query, .k = quota, .search_effort = effort });
+        var result = try idx.searchWithRequest(request(idx, query, effort, quota));
         defer result.deinit();
         if (result.getHits().len != quota) {
             std.debug.print("segment short ranking tree={} count={} required={}\n", .{ i, result.getHits().len, quota });
@@ -340,11 +355,7 @@ pub const ServingProbe = struct {
                 pin.deactivate();
                 pin.deinit();
             };
-            break :blk try idx.searchProfiledRequest(.{
-                .query = self.data.queries[q * self.data.dims ..][0..self.data.dims],
-                .k = k,
-                .search_effort = 0.50,
-            });
+            break :blk try idx.searchProfiledRequest(request(idx, self.data.queries[q * self.data.dims ..][0..self.data.dims], 0.50, k));
         };
         defer answer.results.deinit();
         const end = now();
@@ -557,7 +568,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const data = if (platform.env.getenv("ANTFLY_SEGMENT_FIXTURE")) |path| try Data.load(alloc, path) else try Data.synthetic(alloc);
     defer data.deinit(alloc);
     const rows = data.rows;
-    std.debug.print("checkpoint_fixture rows={} dims={} smp_allocator={}\n", .{ rows, data.dims, smp });
+    std.debug.print("checkpoint_fixture rows={} dims={} smp_allocator={} db_policy={}\n", .{ rows, data.dims, smp, platform.env.getenvBool("ANTFLY_BENCH_DB_POLICY") });
     // The default keeps historical runs comparable. A larger common
     // prefix models a small suffix against a mature index.
     const base = if (platform.env.getenv("ANTFLY_CHECKPOINT_PREFIX")) |value| try std.fmt.parseInt(usize, value, 10) else rows / 2;
@@ -769,6 +780,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             const close_start = now();
             completed.index.close();
             completed.opened = false;
+            if (platform.env.getenvBool("ANTFLY_BENCH_OPEN_TIMING"))
+                std.debug.print("checkpoint_open arm={s}\n", .{if (lifecycle) @tagName(layouts[which]) else label});
             const open_start = now();
             const reopened = try completed.open(alloc, config, runtime.io(), batch);
             try reopened.activateExperimentalPostingReads(rows);
@@ -803,5 +816,28 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         const paired_ok = try pairedSearch(slots, &data, reference[rounds][0..count], "interleaved", calibration);
         if (!search_ok or !live_ok or !paired_ok) return error.SteadySearchRegression;
         if (!ingest_ok) return error.IngestThroughputRegression;
+        // Run only after all timing gates so exhaustive probes cannot warm
+        // either arm or affect consolidation. Compare IDs at equal effort.
+        if (platform.env.getenvBool("ANTFLY_BENCH_RECALL_SWEEP")) {
+            for ([_]f32{ 0.50, 0.55, 0.75, 1.0 }) |effort| {
+                const config_req = request(&slots[0].index, data.queries[0..data.dims], effort, k);
+                std.debug.print("checkpoint_policy db={} width={} epsilon={?} rerank={?}\n", .{ config_req.exact_result_scores, config_req.search_width orelse config.search_width, config_req.epsilon, config_req.rerank_factor });
+                var correct: usize = 0;
+                var calls: [2]u64 = @splat(0);
+                for (0..count) |q| {
+                    var expected: Top = undefined;
+                    for (slots, 0..) |*slot, which| {
+                        const start = now();
+                        const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(&slot.index)), data.queries[q * data.dims ..][0..data.dims], rows, effort, k);
+                        calls[which] += now() - start;
+                        if (which == 0) {
+                            expected = hits;
+                            for (hits) |id| correct += @intFromBool(std.mem.indexOfScalar(u64, &data.truth[q], id) != null);
+                        } else try std.testing.expectEqualSlices(u64, &expected, &hits);
+                    }
+                }
+                std.debug.print("checkpoint_effort effort={d} hits={} total={} defaults_ns={} candidate_ns={} ordered=true\n", .{ effort, correct, count * k, calls[0], calls[1] });
+            }
+        }
     }
 }

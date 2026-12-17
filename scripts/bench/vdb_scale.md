@@ -245,6 +245,26 @@ the sorted metadata path with an in-memory batch payload loader. Keep
 the loader identical across arms. This isolates posting storage within HBC.
 It excludes HTTP, text indexing, tenant policy and production disk limits.
 
+The historical low-level fixture passes normalized effort directly to HBC.
+At approximate efforts it retains the index's configured search width.
+Use `ANTFLY_BENCH_DB_POLICY=1` in a separate paired trial to resolve width,
+epsilon and rerank factor from the database policy and request exact result
+scores. The ingestion stream uses its pinned generation's topology. This
+does not exercise the database router or filtering. Keep policy settings
+identical across arms and label the selected mode in results.
+
+Set `ANTFLY_BENCH_RECALL_SWEEP=1` to compare the reopened arms after
+all timing gates. Each effort (0.50, 0.55, 0.75, 1.0) must yield the
+same ordered IDs in both layouts. The receipt prints request settings,
+aggregate search time and hits against the exhaustive fixture oracle.
+Compare recall across efforts. Effort 1 requests complete coverage.
+
+Use `ANTFLY_BENCH_OPEN_TIMING=1` to break down restart time in local
+test builds. Each stage prints a duration since the previous mark within
+that trace. These marks omit work outside the traced functions. They are
+diagnostics and can perturb short timings. The Linux device trace takes
+precedence when `ANTFLY_BENCH_RESTART_PATH` is set.
+
 Set `ANTFLY_BENCH_PIN_REQUEST=1` for a separate paired run with a fresh
 native HBC snapshot per search. Timing includes snapshot acquisition and
 release. The ingestion stream always holds its previous-prefix snapshot
