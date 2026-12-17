@@ -1091,6 +1091,17 @@ pub const RoaringBitmap = struct {
         return copied;
     }
 
+    /// Storage owned by a mutable bitmap before optional read accelerators.
+    /// Includes spare capacity left over from incremental construction.
+    pub fn containerCapacityBytes(self: *const RoaringBitmap) usize {
+        var bytes = self.keys.capacity * @sizeOf(u16) + self.containers.capacity * @sizeOf(Container);
+        for (self.containers.items) |container| bytes += switch (container) {
+            .array => |values| values.capacity * @sizeOf(u16),
+            .bitmap => |words| words.len * @sizeOf(u64),
+        };
+        return bytes;
+    }
+
     /// Allocation sizes requested by cloneExact, excluding optional rank
     /// accelerators and spare mutable capacity on the original bitmap.
     pub fn cloneExactBytes(self: *const RoaringBitmap) usize {

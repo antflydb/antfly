@@ -253,6 +253,12 @@ pub const SegmentShared = struct {
     /// Visibility cells and physical readers may have independent owners.
     allocator: Allocator,
     residency_mutex: std.atomic.Mutex = .unlocked,
+    // Shared by all statement masks over this column directory. Serialize
+    // only accounting publication with late manager attachment.
+    membership_lock: std.atomic.Mutex = .unlocked,
+    membership_manager: std.atomic.Value(?*resource_manager_mod.ResourceManager) = .init(null),
+    standalone_membership_bytes: u64 = 0,
+    standalone_membership_charge: ?resource_manager_mod.Reservation = null,
     stored_key_directory_lock: std.atomic.Mutex = .unlocked,
     stored_key_directories: [2]?*StoredKeyDirectory = @splat(null),
     stored_key_directory_flights: [2]?*StoredKeyDirectoryFlight = @splat(null),
@@ -340,6 +346,19 @@ pub const SegmentShared = struct {
         if (self.statement_visibility.swap(null, .acq_rel)) |cell| cell.releaseVisibility();
     }
 
+    fn admitMemberships(self: *SegmentShared, manager: *resource_manager_mod.ResourceManager, control: query_mod.ExecutionControl) !void {
+        if (self.membership_manager.load(.acquire) != null) return;
+        while (!self.membership_lock.tryLock()) {
+            try control.check();
+            spinOrYield();
+        }
+        defer self.membership_lock.unlock();
+        if (self.membership_manager.load(.acquire) != null) return;
+        if (self.standalone_membership_bytes != 0)
+            self.standalone_membership_charge = try manager.reserveWithoutReclaim(.full_text_statement_visibility, self.standalone_membership_bytes);
+        self.membership_manager.store(manager, .release);
+    }
+
     fn columnOwner(self: *SegmentShared) *SegmentShared {
         return if (self.visibility_source) |source| source.cell else self;
     }
@@ -350,6 +369,7 @@ pub const SegmentShared = struct {
     }
 
     fn retainVisibility(self: *SegmentShared, data: SegmentData, id: u64, control: query_mod.ExecutionControl, manager: ?*resource_manager_mod.ResourceManager) !*SegmentShared {
+        if (manager) |owner| try self.columnOwner().admitMemberships(owner, control);
         try self.lockDeletionSharedWithControl(control);
         defer self.unlockDeletionShared();
         const cell = blk: {
@@ -472,6 +492,7 @@ pub const TypedDocValuesFieldCoverage = struct {
     /// IDs and absence from the bitmap means the document is missing a value.
     membership_doc_ids: ?roaring.RoaringBitmap = null,
     membership_is_missing: bool = true,
+    membership_charge: ?resource_manager_mod.Reservation = null,
     missing_live_count: std.atomic.Value(u32) = .init(0),
     initialized: std.atomic.Value(bool) = .init(false),
     dense_numeric_navigation: std.atomic.Value(enum(u8) { unknown, sparse, dense }) = .init(.unknown),
@@ -503,6 +524,7 @@ pub const TypedDocValuesFieldCoverage = struct {
 
     pub fn deinit(self: *TypedDocValuesFieldCoverage) void {
         if (self.membership_doc_ids) |*membership| membership.deinit();
+        if (self.membership_charge) |*charge| charge.release();
         self.* = undefined;
     }
 };
@@ -649,6 +671,7 @@ fn initializeTypedDocValuesFieldCoverage(
         if ((doc_id & 1023) == 0) if (validation) |active| try active.checkActive();
         if (present.isSet(doc_id) != retain_missing) try membership.add(@intCast(doc_id));
     }
+    const membership_bytes = membership.containerCapacityBytes();
     // Decoding immutable segment bytes must not block deletes. Synchronize
     // only the small publication window: a deletion that completed during the
     // scan is included in the initial count, while one that starts afterward
@@ -659,13 +682,23 @@ fn initializeTypedDocValuesFieldCoverage(
     } else {
         shared.lockDeletionShared();
     }
+    defer shared.unlockDeletionShared();
+    while (!shared.membership_lock.tryLock()) {
+        if (validation) |active| try active.checkActive();
+        spinOrYield();
+    }
+    {
+        defer shared.membership_lock.unlock();
+        if (shared.membership_manager.load(.acquire)) |manager| {
+            coverage.membership_charge = try manager.reserveWithoutReclaim(.full_text_statement_visibility, membership_bytes);
+        } else shared.standalone_membership_bytes += membership_bytes;
+    }
     coverage.value_type = value_type;
     coverage.membership_doc_ids = membership;
     coverage.membership_is_missing = retain_missing;
     coverage.physical_status = .sparse_live_doc_values;
     coverage.missing_live_count.store(missingLiveCount(coverage, reader.doc_count, if (shared.deleted) |*deleted| deleted else null), .monotonic);
     coverage.initialized.store(true, .release);
-    shared.unlockDeletionShared();
 }
 
 fn missingLiveCount(
@@ -674,23 +707,11 @@ fn missingLiveCount(
     deleted: ?*const roaring.RoaringBitmap,
 ) u32 {
     const membership = &(coverage.membership_doc_ids orelse return 0);
-    if (coverage.membership_is_missing) {
-        if (deleted == null) return @intCast(membership.cardinality());
-        var live_missing: u32 = 0;
-        var iterator = membership.iterator();
-        while (iterator.next()) |doc_id| {
-            if (!deleted.?.contains(doc_id)) live_missing += 1;
-        }
-        return live_missing;
-    }
-
+    const removed = if (deleted) |mask| membership.intersectionCardinality(mask) else 0;
+    const live: u32 = @intCast(membership.cardinality() - removed);
+    if (coverage.membership_is_missing) return live;
     const deleted_count: u32 = if (deleted) |bitmap| @intCast(bitmap.cardinality()) else 0;
-    var live_present: u32 = 0;
-    var iterator = membership.iterator();
-    while (iterator.next()) |doc_id| {
-        if (deleted == null or !deleted.?.contains(doc_id)) live_present += 1;
-    }
-    return (doc_count -| deleted_count) -| live_present;
+    return (doc_count -| deleted_count) -| live;
 }
 
 fn coverageDocIsMissing(coverage: *const TypedDocValuesFieldCoverage, doc_id: u32) bool {
@@ -798,6 +819,7 @@ pub const SegmentEntry = struct {
         if (shared.deleted) |*deleted| deleted.deinit();
         alloc.free(shared.mask_coverage);
         freeTypedDocValuesCoverage(alloc, shared.typed_doc_values_coverage);
+        if (shared.standalone_membership_charge) |*membership| membership.release();
         alloc.destroy(shared);
     }
 
@@ -996,7 +1018,10 @@ pub const SegmentEntry = struct {
                         defer self.endAccess();
                         try initializeTypedDocValuesFieldCoverage(self.reader.encoded().alloc, owner, self.reader.encoded(), coverage, validation);
                     }
-                    return .{ .status = self.columnStatus(mid, coverage, true).?, .value_type = coverage.value_type };
+                    if (validation) |active| try active.checkActive();
+                    const status = self.columnStatus(mid, coverage, true).?;
+                    if (validation) |active| try active.checkActive();
+                    return .{ .status = status, .value_type = coverage.value_type };
                 },
             }
         }
@@ -5775,6 +5800,81 @@ test "published text query pins typed coverage across a deletion before first us
     try std.testing.expectEqual(.covered, new.cachedTypedDocValuesCoverage("rank").initialized.status);
     try std.testing.expectEqual(.sparse_live_doc_values, old.cachedTypedDocValuesCoverage("rank").initialized.status);
     try std.testing.expect(try new.typedDocValuesCoverage("absent") == null);
+}
+
+test "published text query pins sparse present membership once across mask revisions" {
+    const a = std.testing.allocator;
+    const bytes = try buildSparseTypedDocValuesTestSegment(a, 4);
+    defer a.free(bytes);
+    const slice = resource_manager_mod.Slice.full_text_statement_visibility;
+    for ([_]bool{ false, true }) |late| {
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(a);
+        {
+            var writer = try IndexWriter.init(a);
+            var live = true;
+            defer if (live) writer.deinit();
+            try writer.addSegment(bytes);
+            if (!late) writer.attachResourceManager(&manager);
+            const old = try writer.acquireStatementSnapshot();
+            defer old.release();
+            const early = &old.segments[0];
+            if (late) {
+                try std.testing.expectEqual(.sparse_live_doc_values, (try early.typedDocValuesCoverage("rank")).?.status);
+                writer.attachResourceManager(&manager);
+            }
+            for ([_][]const u8{ "doc:1", "doc:2", "doc:3" }) |id| try std.testing.expect(try writer.deleteById(id));
+            const dense = try writer.acquireStatementSnapshot();
+            defer dense.release();
+            try std.testing.expect(try writer.deleteById("doc:0"));
+            const empty = try writer.acquireStatementSnapshot();
+            defer empty.release();
+            writer.deinit();
+            live = false;
+            const prior = manager.sliceStats(slice).used_bytes;
+            try std.testing.expectEqual(.covered, (try dense.segments[0].typedDocValuesCoverage("rank")).?.status);
+            const field = &early.shared.columnOwner().typed_doc_values_coverage[0];
+            try std.testing.expect(!field.membership_is_missing);
+            const size = field.membership_doc_ids.?.containerCapacityBytes();
+            try std.testing.expect(size > 0);
+            if (late) try std.testing.expectEqual(size, early.shared.columnOwner().standalone_membership_bytes);
+            const expected = prior + if (late) @as(u64, 0) else size;
+            try std.testing.expectEqual(.sparse_live_doc_values, (try early.typedDocValuesCoverage("rank")).?.status);
+            try std.testing.expectEqual(.covered, (try empty.segments[0].typedDocValuesCoverage("rank")).?.status);
+            try std.testing.expectEqual(expected, manager.sliceStats(slice).used_bytes);
+        }
+        try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+    }
+}
+
+test "published text query pins recover from sparse membership admission failure" {
+    const a = std.testing.allocator;
+    const bytes = try buildSparseTypedDocValuesTestSegment(a, 4);
+    defer a.free(bytes);
+    const slice = resource_manager_mod.Slice.full_text_statement_visibility;
+    const inventory = @sizeOf(IndexSnapshot) + @sizeOf(SegmentEntry);
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(slice)] = .{ .hard_limit_bytes = inventory + @sizeOf(SegmentShared) + @sizeOf(SegmentShared.MaskCoverage) + 1024 };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(a);
+    {
+        var writer = try IndexWriter.init(a);
+        defer writer.deinit();
+        try writer.addSegment(bytes);
+        writer.attachResourceManager(&manager);
+        const held = try writer.acquireStatementSnapshot();
+        defer held.release();
+        const segment = &held.segments[0];
+        {
+            var pressure = try manager.reserveWithoutReclaim(slice, 1024);
+            defer pressure.release();
+            try std.testing.expectError(error.ResourceBudgetExceeded, segment.typedDocValuesCoverage("rank"));
+            try std.testing.expect(segment.cachedTypedDocValuesCoverage("rank") == .uninitialized);
+        }
+        try std.testing.expect(try writer.deleteById("doc:1"));
+        try std.testing.expectEqual(.sparse_live_doc_values, (try segment.typedDocValuesCoverage("rank")).?.status);
+    }
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
 }
 
 test "typed doc values coverage is lazy and retains compact sparse membership" {
