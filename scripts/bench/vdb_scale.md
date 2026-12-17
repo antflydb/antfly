@@ -235,3 +235,16 @@ A concurrent progress sample requires two adjacent known searchable
 positions, an advance, and a successful active read in that sampling
 interval. This is sampled evidence. The separate rank-one checks establish
 whether new rows were searchable before consolidation.
+
+The comparator checks final dense readiness and the full row count for
+both indexes. Text replay must cover its own target as well as the dense
+target. The final drain probe must identify the last inserted row at rank
+one and find its lexical witness. A lower rank calls for review of ties
+or routing even when the driver found the row in the top ten.
+
+The report compares each of the 1,000 replacement top-100 rankings with
+shipping before and after restart. Changes across separately built trees
+require investigation even if average recall agrees. The report includes
+only the number of changed queries. A change across restart within one
+arm is a separate failure. Check the absolute 50 ms warm p95 threshold
+at both one and eight callers alongside the relative regression checks.
