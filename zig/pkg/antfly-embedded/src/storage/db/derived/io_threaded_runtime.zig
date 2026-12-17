@@ -199,6 +199,10 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         _ = index_names;
     }
 
+    pub fn prioritizeBacklog(self: *@This(), sequence: u64) void {
+        self.forceSequence(sequence);
+    }
+
     pub fn forceSequence(self: *@This(), sequence: u64) void {
         _ = self;
         _ = sequence;
@@ -282,6 +286,9 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
     truncate_retry_not_before_ns: u64 = 0,
     truncate_retry_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
     force_catch_up_sequence: u64 = 0,
+    // Pressure skips coalescing, but cannot turn a bounded replay window
+    // into a visibility barrier for an unrelated later target.
+    backlog_pressure_sequence: u64 = 0,
     last_notified_sequence: u64 = 0,
     truncates_in_flight: usize = 0,
     backlog: backlog_tracker_mod.Tracker,
@@ -666,12 +673,23 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
     }
 
     pub fn forceSequence(self: *DerivedRuntime, sequence: u64) void {
+        self.signalUrgency(sequence, .visibility);
+    }
+
+    pub fn prioritizeBacklog(self: *DerivedRuntime, sequence: u64) void {
+        self.signalUrgency(sequence, .pressure);
+    }
+
+    fn signalUrgency(self: *DerivedRuntime, sequence: u64, reason: enum { visibility, pressure }) void {
         const io = self.ioContext();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
         self.last_notified_sequence = @max(self.last_notified_sequence, sequence);
-        self.force_catch_up_sequence = @max(self.force_catch_up_sequence, sequence);
+        switch (reason) {
+            .visibility => self.force_catch_up_sequence = @max(self.force_catch_up_sequence, sequence),
+            .pressure => self.backlog_pressure_sequence = @max(self.backlog_pressure_sequence, sequence),
+        }
         var changed = false;
         for (self.workers.items) |worker| {
             worker.notification_epoch +%= 1;
@@ -1333,7 +1351,7 @@ fn workerMain(worker: *Worker) void {
                 // remain able to expedite a newly requested forced barrier.
                 runtime.mutex.lockUncancelable(io);
                 defer runtime.mutex.unlock(io);
-                worker.next_delay_ms = @import("replay_quantum.zig").delayMs(platform_time.monotonicNs() -| start, true, runtime.force_catch_up_sequence > worker.applied_sequence, worker.target_sequence > worker.applied_sequence and worker.notification_epoch == worker.dispatch_notification_epoch);
+                worker.next_delay_ms = @import("replay_quantum.zig").delayMs(platform_time.monotonicNs() -| start, true, @max(runtime.force_catch_up_sequence, runtime.backlog_pressure_sequence) > worker.applied_sequence, worker.target_sequence > worker.applied_sequence and worker.notification_epoch == worker.dispatch_notification_epoch);
             }
         }
     }
@@ -1623,7 +1641,7 @@ fn waitForReplayWindow(runtime: *DerivedRuntime, worker: *Worker, from_sequence:
         const shutdown = runtime.shutdown or worker.stop or worker.paused or runtime.last_error_name != null or worker.last_error_name != null;
         const target = worker.target_sequence;
         const pending_records = target -| from_sequence;
-        const force_sequence = runtime.force_catch_up_sequence;
+        const force_sequence = @max(runtime.force_catch_up_sequence, runtime.backlog_pressure_sequence);
         runtime.mutex.unlock(io);
 
         const max_wait_ns = catch_up_policy.replayWindowMaxWaitNs(policy, pending_records);
@@ -1646,12 +1664,19 @@ const WorkerReplayWindow = struct {
     max_windows: usize,
     forced: bool,
     checkpoint_epoch: ?u64,
+    apply_budget_ns: ?u64,
 };
 
 fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerReplayWindow {
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
     // Capture may admit foreground writes. Freeze the dispatch fence before
     // opening either the source session or its matching cursor.
+    const test_limit: ?u64 = if (builtin.is_test) worker.test_dense_apply_ns else null;
+    const apply_budget_ns: ?u64 = if (worker.kind.kind == .dense_vector and
+        (test_limit != null or @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET")))
+        test_limit orelse @import("replay_quantum.zig").DenseApplyBudget.target
+    else
+        null;
     const window: WorkerReplayWindow = blk: {
         const io = runtime.ioContext();
         runtime.mutex.lockUncancelable(io);
@@ -1659,17 +1684,22 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
         // Shutdown can arrive during the coalescing wait.
         if (runtime.shutdown or worker.stop) return error.WorkerStopping;
         const manager = runtime.backlog.resource_manager;
+        // For legacy scheduling, pressure retains its old force semantics.
+        // A real visibility request always overrides cooperative slicing.
+        const yield_on_completion = worker.kind.kind == .dense_vector and manager != null and manager.?.dense_checkpoint_yield;
+        const forced_through = if (apply_budget_ns != null or yield_on_completion) runtime.force_catch_up_sequence else @max(runtime.force_catch_up_sequence, runtime.backlog_pressure_sequence);
         break :blk .{
             // Include completions during cursor opening and source capture.
-            .checkpoint_epoch = if (worker.kind.kind == .dense_vector and manager != null and manager.?.dense_checkpoint_yield and
+            .apply_budget_ns = apply_budget_ns,
+            .checkpoint_epoch = if (yield_on_completion and
                 manager.?.dense_checkpoint_builders.load(.acquire) != 0)
                 manager.?.dense_checkpoint_ready.snapshot()
             else
                 null,
-            .forced = runtime.force_catch_up_sequence > worker.applied_sequence,
+            .forced = forced_through > worker.applied_sequence,
             .applied = worker.applied_sequence,
             .target = worker.target_sequence,
-            .max_windows = if (runtime.force_catch_up_sequence >= worker.target_sequence) 0 else policy.max_windows_per_publish,
+            .max_windows = if (forced_through >= worker.target_sequence) 0 else policy.max_windows_per_publish,
         };
     };
     try ensureWorkerCatchUpState(runtime, worker, window.applied);
@@ -1688,9 +1718,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
     const interactive = interactiveReplay(runtime, worker, window);
     const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);
     const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
-    const test_limit: ?u64 = if (builtin.is_test) worker.test_dense_apply_ns else null;
-    const adaptive = worker.kind.kind == .dense_vector and !window.forced and quantum.windows == 1 and
-        (test_limit != null or @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET"));
+    const adaptive = window.apply_budget_ns != null and !window.forced and quantum.windows == 1;
     const item_limit = if (adaptive) worker.dense_apply_budget.limit(policy.max_items_per_window) else policy.max_items_per_window;
     // Checkpoint completion cannot invalidate the pinned mutation base
     // midway through an apply. Offer a fenced handoff between complete
@@ -1707,10 +1735,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
         @min(max_slices, 1 + (item_limit - 1) / items_per_slice)
     else
         1;
-    const apply_limit_ns: ?u64 = if (adaptive and slices > 1)
-        test_limit orelse @import("replay_quantum.zig").DenseApplyBudget.target
-    else
-        null;
+    const apply_limit_ns = if (adaptive and slices > 1) window.apply_budget_ns else null;
     const ApplySession = struct {
         runtime: *DerivedRuntime,
         worker: *Worker,
@@ -3532,6 +3557,11 @@ test "io threaded dense apply checks time before a full first capture with no ch
         capture.require_capture_worker = &worker;
         // Force expiry after one group even on a coarse monotonic clock.
         worker.test_dense_apply_ns = if (slow) 0 else std.math.maxInt(u64);
+        // Producer pressure requests an urgent prefix, not full visibility.
+        // The replay target can already be much further ahead.
+        runtime.prioritizeBacklog(16);
+        try std.testing.expectEqual(16, runtime.backlog_pressure_sequence);
+        try std.testing.expectEqual(0, runtime.force_catch_up_sequence);
         _ = workerStep(&worker);
         // 32 slices of 781 items each fit 96 complete 256-item records.
         if (slow and worker.persisted_sequence > 3) return error.UnboundedFirstCapture;
@@ -3539,7 +3569,8 @@ test "io threaded dense apply checks time before a full first capture with no ch
         try std.testing.expectEqual(worker.persisted_sequence, worker.applied_sequence);
         try std.testing.expectEqual(1, capture.begin_calls.load(.monotonic));
         try std.testing.expectEqual(1, capture.finish_calls.load(.monotonic));
-        runtime.force_catch_up_sequence = 97;
+        runtime.forceSequence(97);
+        runtime.prioritizeBacklog(32);
         _ = workerStep(&worker);
         try std.testing.expectEqual(97, worker.persisted_sequence);
         try std.testing.expectEqual(2, capture.finish_calls.load(.monotonic));

@@ -487,6 +487,60 @@ class CompareTests(unittest.TestCase):
         )
         self.assertEqual(arms["candidate"]["review"], ["ranking_changed"])
 
+    def test_drain_does_not_prove_concurrent_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "progress.jsonl"
+            records = []
+            for t, rows, seq in [
+                (10, 100000, 0),
+                (20, 200000, 0),
+                (40, 300000, 0),
+                (60, 300000, 300000),
+            ]:
+                records.append(
+                    {
+                        "table": "replacement",
+                        "rows": rows,
+                        "elapsed": t,
+                        "dense": {
+                            "total_indexed": seq,
+                            "dense_posting_frontier": {"searchable": seq},
+                        },
+                        "text": {"total_indexed": rows},
+                        "serving": {},
+                        "serving_completed": {"slots": 10, "errors": 0, "skips": 1},
+                    }
+                )
+            records[-1]["phase"] = "drain"
+
+            def result():
+                path.write_text("".join(json.dumps(r) + "\n" for r in records))
+                return source_progress(path, 4096, 300000)
+
+            progress = result()
+            self.assertEqual(
+                progress["samples_with_serving_and_searchable_progress"], 0
+            )
+            phases = progress["indexing"]
+            self.assertEqual(
+                phases["ingestion"]["dense"]["longest_flat_with_backlog_s"], 30
+            )
+            self.assertEqual(phases["tail"]["dense"]["final_backlog"], 300000)
+            self.assertEqual(
+                phases["ingestion"]["text"]["indexed_rows_per_s"], 200000 / 30
+            )
+            self.assertEqual(phases["drain"]["dense"]["indexed_rows_per_s"], 15000)
+            self.assertEqual(phases["drain"]["dense"]["skips"], 1)
+            records[1]["dense"]["dense_posting_frontier"]["searchable"] = 1
+            self.assertEqual(
+                result()["samples_with_serving_and_searchable_progress"], 1
+            )
+            for value in (None, 1):
+                records[1]["dense"]["total_indexed"] = value
+                info = result()["indexing"]["ingestion"]["dense"]
+                self.assertEqual(info["invalid_intervals"], 2 if value is None else 1)
+                self.assertFalse(info["longest_flat_with_backlog_s"])
+
     def test_primary_target_can_lead_synced_postings(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "progress.jsonl"
