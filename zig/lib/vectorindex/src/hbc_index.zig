@@ -10066,6 +10066,62 @@ fn splitRouteExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchI
     std.debug.print("split_route_budget members={} groups={} prefix={} requested={}\nsplit_diagnostic {s}\n", .{ ids.len, n, prefix, reads, @tagName(mode) });
 }
 
+// The tentative partition estimates which reconstructed vectors are
+// closest to its decision boundary. Fetch a bounded subset, then let the
+// ordinary splitter run with the original random stream and scoring codes.
+fn refineSplitBoundary(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, percentage: usize) !void {
+    const batch = options.batch_vectors orelse return;
+    const dims: usize = self.config.dims;
+    const Candidate = struct {
+        index: usize,
+        gap: f32,
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return if (a.gap == b.gap) a.index < b.index else a.gap < b.gap;
+        }
+    };
+    var eligible: usize = 0;
+    for (ids) |id| if (batch.get(id) == null) {
+        eligible += 1;
+    };
+    if (eligible == 0) return;
+    const limit = @min(eligible, (eligible * percentage + 99) / 100);
+    if (limit == eligible) return loadTransformedVectorIdsIntoMatrix(self, txn, ids, matrix, options);
+    const candidates = try self.alloc.alloc(Candidate, eligible);
+    defer self.alloc.free(candidates);
+    {
+        const prior = self.rng;
+        defer self.rng = prior;
+        const trial = try self.splitVectorSet(&.{ .dims = dims, .count = ids.len, .data = matrix }, ids);
+        defer {
+            self.alloc.free(trial.c1);
+            self.alloc.free(trial.c2);
+            self.alloc.free(trial.g1);
+            self.alloc.free(trial.g2);
+        }
+        var n: usize = 0;
+        for (ids, 0..) |id, i| {
+            if (batch.get(id) != null) continue;
+            const v = matrix[i * dims ..][0..dims];
+            const gap = @abs(vec.distance(v, trial.c1, .cosine) - vec.distance(v, trial.c2, .cosine));
+            candidates[n] = .{ .index = i, .gap = if (std.math.isFinite(gap)) gap else 0 };
+            n += 1;
+        }
+    }
+    std.mem.sortUnstable(Candidate, candidates, {}, Candidate.less);
+    // Bound simultaneous temporary exact rows even for oversized leaves.
+    var selected: [32]u64 = undefined;
+    const rows = try self.alloc.alloc(f32, @min(limit, selected.len) * dims);
+    defer self.alloc.free(rows);
+    var start: usize = 0;
+    while (start < limit) {
+        const end = @min(start + selected.len, limit);
+        for (candidates[start..end], 0..) |item, i| selected[i] = ids[item.index];
+        try loadTransformedVectorIdsIntoMatrix(self, txn, selected[0 .. end - start], rows, options);
+        for (candidates[start..end], 0..) |item, i| @memcpy(matrix[item.index * dims ..][0..dims], rows[i * dims ..][0..dims]);
+        start = end;
+    }
+}
+
 pub fn splitLeafWithOptions(
     self: anytype,
     txn: anytype,
@@ -10117,6 +10173,9 @@ pub fn splitLeafWithOptions(
         // through the same workspace and batch lookup as an exact split.
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
         if (builtin.is_test) std.debug.print("split_exact_routing members={}\n", .{count});
+    } else if (can_reuse and reused != null and diagnostic == .normal and @hasDecl(childType(@TypeOf(self)), "splitRefinementPercent")) {
+        const pct = self.splitRefinementPercent();
+        if (pct > 0) try refineSplitBoundary(self, txn, options, leaf.members, vec_data, pct);
     }
     if (builtin.is_test and can_reuse and reused != null) switch (diagnostic) {
         .matching_rows => try matchingRowsExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit),
