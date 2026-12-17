@@ -2702,6 +2702,17 @@ time, rerank time and `hbc_timed_scan_yields`. These timings may overlap.
 The last field counts voluntary early FIFO rejoins. It cannot establish
 which other request received the permit.
 
+For each arm, `paired_all` subtracts the mean of the same query's
+before and after times from its time in the middle wave. It reports
+scheduled latency, driver dispatch delay and individual server stage
+times in milliseconds. `paired_scheduled` restricts the same calculation
+to slots due while the competing request was outstanding. Its positions
+include skipped slots. Only positions with three completed searches
+contribute differences. Compare matched counts with positions and
+inspect every wave's errors and skips. Fewer than 20 complete triples
+give no p95. Stage times are nested, so do not add them. A slow
+middle wave may also leave the final control cold.
+
 The rotation control checks for waiters every 16 leaves. The candidate
 also sets `ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION=1`. A pinned scan with a
 waiter can rejoin the FIFO after one millisecond at a leaf boundary. A
@@ -2715,6 +2726,14 @@ only subsequent boundaries. In local Debug tests across both branches,
 the reader waited 43.7–46.5 ms with ordinary rotation versus 2.2–3.1 ms
 with timed handoff after one leaf. This tests the admission mechanism
 independently of physical disk behavior.
+
+The snapshot regression also exercises an HBC tree built entirely
+in the WAL before its first immutable checkpoint. Its scan reserves
+the whole estimated cost up front. A queued second reader must get
+a turn after the delayed first leaf. The first retains its pinned
+generation and reacquires the original charge. A change of storage
+authority between admission and transaction creation invalidates the
+attempt before it can traverse a different view.
 
 For a separate ingestion diagnostic, add `--profile-scans` to each
 1M plus 250K arm and use `vdb_compare.py --policy timed_rotation`.

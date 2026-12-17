@@ -526,7 +526,7 @@ def serving_phases(samples, ingestion_s):
 
 # Persist aggregate numeric counters only. Raw dense profiles may include
 # candidate identities and other unneeded diagnostics.
-SCAN_FIELDS = (
+BASE_SCAN_FIELDS = (
     "hbc_scan_bandwidth_queue_ns",
     "hbc_timed_scan_yields",
     "hbc_admission_reservations",
@@ -535,6 +535,19 @@ SCAN_FIELDS = (
     "hbc_rerank_ns",
     "hbc_rerank_admission_wait_ns",
     "hbc_admission_peak_reserved_bytes",
+)
+SCAN_FIELDS = BASE_SCAN_FIELDS + (
+    "total_ns",
+    "hbc_index_search_ns",
+    "hbc_setup_ns",
+    "hbc_admission_wait_ns",
+    "hbc_scan_admission_wait_ns",
+    "hbc_leaf_scan_bytes",
+    "hbc_admission_selected_scan_bytes",
+    "hbc_admission_fallback_leaves",
+    "hbc_rerank_vector_load_ns",
+    "hbc_rerank_metadata_lookup_ns",
+    "hbc_rerank_artifact_read_ns",
 )
 
 

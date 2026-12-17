@@ -112,10 +112,19 @@ class ScaleTests(unittest.TestCase):
         trial = trials[-1]
         probe = trial["scan_waves"]["overlap"]
         probe["probe_scan"]["hbc_timed_scan_yields"] = 2
+        probe["requests"][1]["ms"] += 8
+        probe["requests"][1]["scan"]["hbc_scan_bandwidth_queue_ns"] = 6_000_000
+        trial["scan_waves"]["before"]["requests"][1]["ms"] += 2
         report = scan_comparison(trials, "8:0")["arms"]["timed_rotation"]
         self.assertTrue(report["all_slots_verified"])
         self.assertTrue(report["overlap"]["timed_probe_yielded"])
         self.assertEqual(report["overlap"]["overlapping_scan"]["queries"], 2)
+        paired = report["overlap"]["paired_scheduled"]
+        self.assertEqual((paired["positions"], paired["matched"]), (2, 2))
+        self.assertEqual(paired["latency_ms"]["mean"], 3.5)
+        self.assertIsNone(paired["latency_ms"]["p95"])
+        self.assertEqual(paired["scan_ms"]["hbc_scan_bandwidth_queue_ns"]["mean"], 3)
+        self.assertEqual(report["overlap"]["paired_all"]["matched"], 32)
         for key, value in (
             ("ordered_sha256", "6" * 64),
             ("read_cap", {"initial": cap}),

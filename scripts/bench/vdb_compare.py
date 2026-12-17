@@ -24,6 +24,7 @@ from collections import Counter
 from pathlib import Path
 
 from vdb_scale import (
+    BASE_SCAN_FIELDS,
     MATCHED_LIMITS,
     POLICY_FLAGS,
     SCAN_FIELDS,
@@ -64,10 +65,17 @@ def scan_costs(rows):
     scans = [r["scan"] for r in rows if "scan" in r]
     if not scans:
         return None
+    # Older profiled receipts carried only scan admission and scoring.
+    # Require a complete schema per group. Never fill absent stages with zeros.
+    fields = (
+        BASE_SCAN_FIELDS
+        if isinstance(scans[0], dict) and set(scans[0]) == set(BASE_SCAN_FIELDS)
+        else SCAN_FIELDS
+    )
     check(
         all(
             isinstance(s, dict)
-            and set(s) == set(SCAN_FIELDS)
+            and set(s) == set(fields)
             and all(type(v) is int and v >= 0 for v in s.values())
             for s in scans
         ),
@@ -79,7 +87,7 @@ def scan_costs(rows):
         "queueing": sum(s["hbc_scan_bandwidth_queue_ns"] > 0 for s in scans),
         "counters": {
             k: {"total": sum(s[k] for s in scans), **summary([s[k] for s in scans])}
-            for k in SCAN_FIELDS
+            for k in fields
         },
     }
 
@@ -1227,6 +1235,42 @@ def verified_cap(receipt, device=None, *, restart=True):
     return initial
 
 
+def paired_scan_costs(waves, slots):
+    """Use the same query position in both flanking controls and the competing wave."""
+    indexed = [
+        {r["i"]: r for r in waves[wave]["requests"] if "ms" in r}
+        for wave in ("before", "overlap", "after")
+    ]
+    triples = [
+        tuple(group[i] for group in indexed)
+        for i in slots
+        if all(i in group for group in indexed)
+    ]
+    result = {"positions": len(slots), "matched": len(triples)}
+    if not triples:
+        return result
+
+    def excess(value):
+        diffs = [
+            value(mid) - (value(pre) + value(post)) / 2 for pre, mid, post in triples
+        ]
+        return {
+            "mean": math.fsum(diffs) / len(diffs),
+            "slower": sum(x > 0 for x in diffs),
+            "max": max(diffs),
+            "p95": summary(diffs)["p95"] if len(diffs) >= 20 else None,
+        }
+
+    result["latency_ms"] = excess(lambda r: r["ms"])
+    result["dispatch_ms"] = excess(lambda r: r["dispatch_ms"])
+    result["scan_ms"] = {
+        key: excess(lambda r, k=key: r["scan"][k] / 1e6)
+        for key in SCAN_FIELDS
+        if key.endswith("_ns") and all(key in r["scan"] for t in triples for r in t)
+    }
+    return result
+
+
 def scan_comparison(receipts, device):
     """Isolate a competing scan. No writes, consolidation or qualification verdict."""
     reports = {}
@@ -1322,12 +1366,19 @@ def scan_comparison(receipts, device):
         check(
             len(overlap) == probe["requests_overlapping_probe"], "invalid probe overlap"
         )
+        scheduled = [i for i in range(32) if begin <= i * 0.5 < end]
+        check(
+            len(scheduled) == probe["scheduled_during_probe"],
+            "invalid scheduled probe overlap",
+        )
         cost = scan_costs([{"scan": probe["probe_scan"]}])
         report["overlap"].update(
             probe_ms=probe["probe_ms"],
             probe_scan=cost,
             overlapping=len(overlap),
             overlapping_scan=scan_costs(overlap),
+            paired_all=paired_scan_costs(waves, range(32)),
+            paired_scheduled=paired_scan_costs(waves, scheduled),
             timed_probe_yielded=bool(cost["yielding"]),
         )
         report["all_slots_verified"] = all(

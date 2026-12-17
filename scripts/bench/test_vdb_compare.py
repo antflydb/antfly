@@ -255,7 +255,7 @@ def fixture(arm):
 class CompareTests(unittest.TestCase):
     def test_timed_scan_diagnostic_requires_matching_control_and_observed_handoff(self):
         from vdb_compare import scan_costs
-        from vdb_scale import SCAN_FIELDS, scan_profile
+        from vdb_scale import BASE_SCAN_FIELDS, SCAN_FIELDS, scan_profile
 
         fields = dict.fromkeys(SCAN_FIELDS, 0)
         fields.update(
@@ -271,6 +271,10 @@ class CompareTests(unittest.TestCase):
             scan_profile(response)
         with self.assertRaisesRegex(ValueError, "invalid scan"):
             scan_costs([{"scan": fields}])
+        old = {"scan": dict.fromkeys(BASE_SCAN_FIELDS, 0)}
+        self.assertNotIn("total_ns", scan_costs([old])["counters"])
+        with self.assertRaisesRegex(ValueError, "invalid scan"):
+            scan_costs([old, {"scan": observed}])
         costs = scan_costs([{"scan": observed}, {"skip": True}])
         self.assertEqual(costs["queries"], 1)
         self.assertEqual(costs["yielding"], 1)
