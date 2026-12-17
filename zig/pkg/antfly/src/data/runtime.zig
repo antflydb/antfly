@@ -6685,6 +6685,7 @@ pub const DataServer = struct {
     lsm_maintenance_mutex: std.atomic.Mutex = .unlocked,
     lsm_maintenance_future: ?std.Io.Future(void) = null,
     dense_publication_future: ?std.Io.Future(void) = null,
+    publication_exit_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void = if (@import("builtin").is_test) .init(false) else {},
     dense_publication_rounds: std.atomic.Value(u64) = .init(0),
     lsm_maintenance_stop: std.atomic.Value(bool) = .init(false),
     lsm_maintenance_wake: std.atomic.Value(bool) = .init(false),
@@ -12921,7 +12922,12 @@ pub const DataServer = struct {
     }
 
     pub fn stopPhysicalMaintenance(self: *DataServer) void {
-        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        const manager = &self.provisioned_storage.resource_manager;
+        manager.physical_maintenance_stopping.store(true, .release);
+        // Publication can be asleep indefinitely, even after every producer
+        // has stopped. Advance the epoch after the stop flag so a concurrent
+        // wait either observes the stop or wakes to recheck it.
+        manager.dense_checkpoint_ready.notify();
         if (comptime linked_storage) {
             if (self.storage_kernel_context) |context| {
                 context.stopPhysicalMaintenance();
@@ -13335,6 +13341,8 @@ pub const DataServer = struct {
     fn startLsmMaintenanceWorker(self: *DataServer) !void {
         lockAtomic(&self.lsm_maintenance_mutex);
         defer self.lsm_maintenance_mutex.unlock();
+        // A request admitted before teardown may outlive the join.
+        if (self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire)) return;
         if (self.lsm_maintenance_future == null) {
             const io = try self.ensureBackgroundWorkerIo(.maintenance);
             self.lsm_maintenance_stop.store(false, .release);
@@ -13515,10 +13523,11 @@ pub const DataServer = struct {
     }
 
     fn densePublicationWorkerMain(self: *DataServer) void {
+        defer if (@import("builtin").is_test) self.publication_exit_test.store(true, .release);
         const signal = &self.provisioned_storage.resource_manager.dense_checkpoint_ready;
         var completion_epoch: u64 = 0;
         var completion_pending = false;
-        while (!self.lsm_maintenance_stop.load(.acquire)) {
+        while (!self.lsmMaintenanceWorkerStopping()) {
             const observed = signal.snapshot();
             if (observed != completion_epoch) {
                 completion_epoch = observed;
@@ -13528,6 +13537,8 @@ pub const DataServer = struct {
             // Do not put its ownership-checked handoff behind optional LSM
             // pressure, maintenance backoff, or the one-second vector timer.
             if (completion_pending and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+                // The observed epoch can itself be the stop notification.
+                if (self.lsmMaintenanceWorkerStopping()) break;
                 const publication = self.liveRuntimeWriteSource().publishCompletedDensePostingCheckpointsBestEffort() catch |err| blk: {
                     std.log.warn("dense checkpoint completion publication failed: {}", .{err});
                     break :blk antfly.db.types.NativePublicationResult{ .deferred = true };
@@ -13539,7 +13550,7 @@ pub const DataServer = struct {
                     self.markStoreStatusDirtyImmediate();
                 }
             }
-            if (self.lsm_maintenance_stop.load(.acquire)) break;
+            if (self.lsmMaintenanceWorkerStopping()) break;
             const timeout: std.Io.Timeout = if (completion_pending)
                 .{ .duration = .{ .raw = .fromNanoseconds(lsm_maintenance_worker_retry_sleep_ns), .clock = .awake } }
             else
@@ -61286,7 +61297,21 @@ fn consumerTests() type {
                 if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
                 try std.testing.io.sleep(.fromMilliseconds(1), .awake);
             }
+            // Standalone stops physical maintenance before joining HTTP
+            // and background owners. No producer needs to finish another
+            // checkpoint to let an idle publication consumer exit.
+            server.stopPhysicalMaintenance();
+            const stop_deadline = platform_time.monotonicNs() +| 2 * std.time.ns_per_s;
+            while (!server.publication_exit_test.load(.acquire)) {
+                if (platform_time.monotonicNs() >= stop_deadline) return error.PublicationStillWaitingAfterPhysicalStop;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
             server.stopLsmMaintenanceBackground();
+            try std.testing.expect(server.lsm_maintenance_future == null);
+            try std.testing.expect(server.dense_publication_future == null);
+            // A requester can pass the outer stop check and reach the
+            // worker mutex only after the previous futures were joined.
+            try server.startLsmMaintenanceWorker();
             try std.testing.expect(server.lsm_maintenance_future == null);
             try std.testing.expect(server.dense_publication_future == null);
             try std.testing.expect(server.maintenance_worker_lease != null);

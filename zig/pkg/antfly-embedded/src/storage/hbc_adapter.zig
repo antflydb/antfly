@@ -3291,7 +3291,7 @@ const ExperimentalPostingReadState = struct {
 
     fn checkStage(self: *@This()) !void {
         const build = self.staging_build orelse return;
-        if (build.pacing.stop.load(.acquire)) return error.Canceled;
+        if (build.stopping()) return error.Canceled;
         self.stage_visits +%= 1;
         if (self.stage_visits == 1) try yieldExperimentalCheckpointForForeground(build.resource_manager, &build.pacing);
     }
@@ -4807,9 +4807,9 @@ const ExperimentalPostingReadGeneration = struct {
         wal_bytes: u64,
         dims: usize,
         bits: u8,
-        stop: ?*const std.atomic.Value(bool),
+        worker: ?*const ExperimentalPostingCheckpointBuild,
     ) !*ExperimentalPostingReadGeneration {
-        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+        if (worker) |build| if (build.stopping()) return error.Canceled;
         const old_root = experimentalPostingRootState(self) orelse return error.Corrupted;
         if (old_root != experimentalPostingRootState(captured)) return error.PostingCheckpointSourceBoundaryMismatch;
         if (sequence < base.covered_source_sequence.load(.acquire)) return error.PostingWalSequenceRegression;
@@ -4831,7 +4831,7 @@ const ExperimentalPostingReadGeneration = struct {
             if (generation == captured) break;
             var entries = generation.values.iterator();
             while (entries.next()) |entry| {
-                if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+                if (worker) |build| if (build.stopping()) return error.Canceled;
                 if ((try seen.getOrPut(alloc, entry.key_ptr.*)).found_existing) continue;
                 if (captured.overlayValue(entry.key_ptr.*)) |before|
                     if (before.* == entry.value_ptr.*) continue;
@@ -4843,7 +4843,7 @@ const ExperimentalPostingReadGeneration = struct {
         }
         var leaves = changed_leaves.keyIterator();
         while (leaves.next()) |id| {
-            if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+            if (worker) |build| if (build.stopping()) return error.Canceled;
             try rebased.observeChangedLeafAdmission(id.*, dims, bits);
         }
         if (rebased.values.count() == 0) {
@@ -5680,6 +5680,14 @@ const ExperimentalPostingCheckpointBuild = struct {
         return platform.allocator.processAllocator(platform.allocator.concurrentFallback());
     }
 
+    // Only applies to unpublished background work. Synchronous rebases
+    // during a durable handoff have no worker and must finish normally.
+    fn stopping(self: *const ExperimentalPostingCheckpointBuild) bool {
+        if (self.pacing.stop.load(.acquire)) return true;
+        const manager = self.resource_manager orelse return false;
+        return manager.physical_maintenance_stopping.load(.acquire);
+    }
+
     fn run(self: *ExperimentalPostingCheckpointBuild) void {
         const started_ns = nowNs();
         var admitted_ns = started_ns;
@@ -5736,7 +5744,7 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
-            if (self.pacing.stop.load(.acquire)) {
+            if (self.stopping()) {
                 self.build_error = error.Canceled;
                 return;
             }
@@ -5844,7 +5852,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.rebase_wal_bytes,
             self.metadata.dims,
             scanQuantizationBits(self.metadata),
-            &self.pacing.stop,
+            self,
         ) catch |err| {
             self.build_error = err;
             return;
@@ -30230,23 +30238,29 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 const saved_build = root.staging_build;
                 root.staging_build = build;
                 defer root.staging_build = saved_build;
-                build.pacing.stop.store(true, .release);
-                defer build.pacing.stop.store(false, .release);
-                var pending = [_]ExperimentalPostingReadState.PendingDeltaScan{.{ .id = 1, .bytes = &.{} }};
-                try std.testing.expectError(error.Canceled, root.admitDeltaScans(&pending, 0, 2, 0));
-                const current = idx.retainCurrentExperimentalPostingReadGeneration().?;
-                defer current.release();
-                try std.testing.expectError(error.Canceled, current.rebaseOntoAlloc(
-                    alloc,
-                    before,
-                    staged,
-                    5,
-                    build.wal_generation,
-                    0,
-                    2,
-                    4,
-                    &build.pacing.stop,
-                ));
+                for ([_]bool{ false, true }) |global| {
+                    const flag = if (global) &manager.physical_maintenance_stopping else &build.pacing.stop;
+                    flag.store(true, .release);
+                    defer flag.store(false, .release);
+                    // Deliberately between foreground pacing checks. A shutdown
+                    // must not wait for another 64 cold directory opens.
+                    root.stage_visits = 1;
+                    var pending = [_]ExperimentalPostingReadState.PendingDeltaScan{.{ .id = 1, .bytes = &.{} }};
+                    try std.testing.expectError(error.Canceled, root.admitDeltaScans(&pending, 0, 2, 0));
+                    const current = idx.retainCurrentExperimentalPostingReadGeneration().?;
+                    defer current.release();
+                    try std.testing.expectError(error.Canceled, current.rebaseOntoAlloc(
+                        alloc,
+                        before,
+                        staged,
+                        5,
+                        build.wal_generation,
+                        0,
+                        2,
+                        4,
+                        build,
+                    ));
+                }
                 try std.testing.expectEqual(4, staged.covered_source_sequence.load(.acquire));
                 try std.testing.expectEqual(5, idx.postingFrontier().?.searchable.?);
             }
