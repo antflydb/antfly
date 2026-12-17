@@ -821,6 +821,26 @@ class CompareTests(unittest.TestCase):
             trial("scan_edges", 8192, 10000, 3)
             self.assertEqual([], flags())
 
+            self.assertEqual(
+                arm_args("delta_scan_edges"),
+                ["-e", "ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES=1"],
+            )
+            isolated = {
+                "shipping": trials["shipping"],
+                "delta_scan_edges": fixture("delta_scan_edges"),
+            }
+            isolated["delta_scan_edges"][1].update(trials["scan_edges"][1])
+
+            def delta_review():
+                return compare(isolated, policy="delta_scan_edges")["arms"][
+                    "delta_scan_edges"
+                ]["review"]
+
+            self.assertEqual([], delta_review())
+            work = isolated["delta_scan_edges"][1]["checkpoint_work"]["work"]
+            work["published.full.edge_hint_bytes"] = {"total": 4096}
+            self.assertIn("retention_outside_delta", delta_review())
+            del work["published.full.edge_hint_bytes"]
             trials["reserve_scan_edges"] = fixture("reserve_scan_edges")
 
             def reserved():
