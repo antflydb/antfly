@@ -1433,7 +1433,12 @@ def test_pg_recvlogical_resume_after_restart(
                 )
                 if result.returncode == 0:
                     return result.stdout.strip() == expected
-                if "A consistent SQL statement read" in result.stderr:
+                # Each probe is a complete autocommit SELECT. Cold voters
+                # may invalidate the snapshot while read service converges.
+                if "A consistent SQL statement read" in result.stderr or (
+                    "The retained read snapshot is no longer available" in result.stderr
+                    and '"retryable":true' in result.stderr
+                ):
                     return False
                 raise AssertionError(result.stderr)
 
@@ -1546,19 +1551,35 @@ def test_pg_recvlogical_resume_after_restart(
                         return (int(high, 16) << 32) | int(low, 16)
 
                     def expect_markers(pairs, previous):
-                        assert wait_until(
-                            lambda: (
-                                reader.poll() is None
-                                and all(
-                                    marker in resumed.read_bytes() for marker in pairs
-                                )
-                            ),
-                            timeout_s=60,
-                            interval_s=0.2,
-                        ), resumed.with_suffix(".log").read_text()
-                        assert all(
-                            resumed.read_bytes().count(marker) == 1 for marker in pairs
-                        )
+                        def complete_batch():
+                            data = resumed.read_bytes()
+                            return reader.poll() is None and all(
+                                marker in data for marker in pairs
+                            )
+
+                        if not wait_until(complete_batch, timeout_s=60, interval_s=0.2):
+                            data = resumed.read_bytes()
+                            raise AssertionError(
+                                {
+                                    "reader_exit": reader.poll(),
+                                    "log": resumed.with_suffix(".log").read_text(),
+                                    "stream_bytes": len(data),
+                                    "received": sum(marker in data for marker in pairs),
+                                    "expected": len(pairs),
+                                    "groups": [
+                                        row["group_id"]
+                                        for row in topology_snapshot()[2]
+                                    ],
+                                    "split_phases": [
+                                        row.get("phase")
+                                        for row in server.metadata_snapshot(
+                                            0, request_timeout_s=5
+                                        ).get("split_transitions", [])
+                                    ],
+                                }
+                            )
+                        data = resumed.read_bytes()
+                        assert all(data.count(marker) == 1 for marker in pairs)
                         assert wait_until(
                             lambda: lsn_value(catalog_slot()[0][4]) > previous,
                             timeout_s=30,

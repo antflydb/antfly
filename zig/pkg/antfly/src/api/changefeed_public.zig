@@ -763,6 +763,63 @@ fn finishAcknowledgedBootstrap(client: *config.Client, a: A, confirmed: control.
     };
 }
 
+/// A split may commit between preparing a consumer ACK and recording its
+/// outcome. Staging the successor conflicts with that pending control, while
+/// its old routing fence can no longer be used for ordinary maintenance.
+/// Only a verified split on the same predecessor may enter this path.
+fn settleSplitProgress(client: *config.Client, a: A, source: source_api.Source, routes: *const source_api.Captured, state: control.State, item: control.Root, request: Context) !void {
+    const pending = item.pending_control orelse return error.ChangefeedConflict;
+    const validated = try @import("../metadata/root_control_outcome.zig").validateRequest(a, state, item.namespace, pending.payload);
+    switch (validated.input.command) {
+        .acknowledge, .renew => {},
+        else => return error.ChangefeedConflict,
+    }
+    const route = try routes.findInstalled(item);
+    if (!std.mem.eql(u8, pending.payload.table, route.table_name)) return error.ChangefeedResynchronizationRequired;
+    var previous = try std.json.parseFromSlice(@TypeOf(route.fence), a, pending.payload.fence, .{});
+    defer previous.deinit();
+    if (previous.value.metadata_group_id != route.fence.metadata_group_id or
+        !std.meta.eql(previous.value.metadata_incarnation, route.fence.metadata_incarnation) or
+        previous.value.route.group_id != route.fence.route.group_id or
+        previous.value.table_id != route.fence.table_id) return error.ChangefeedResynchronizationRequired;
+    try source.validate(a, state, item.namespace, route.fence, route.table_name, request);
+    std.log.debug("reconciling pre-split {s} stage={s}", .{ @tagName(validated.input.command), @tagName(pending.stage) });
+    const operation: control.RootControlMutation = if (pending.stage == .prepared)
+        // A prepared command has no dispatch permission. Cancel only the
+        // exact sequence, leaving the durable ACK target for maintenance.
+        .{ .cancel_prepared = pending.sequence }
+    else operation: {
+        const observation = @import("../metadata/root_control_observation.zig");
+        const query = try observation.request(a, state, item.namespace);
+        const observed = try source.grants.read(a, route.fence, route.table_name, query, request);
+        if (try observation.resolve(a, state, item.namespace, observed)) |proof|
+            break :operation .{ .reconciled = proof };
+
+        // A split can invalidate the old fence after begin but before the
+        // owner sees the command. Only retry the immutable progress CAS if
+        // the predecessor still reports the exact prior value on that grant.
+        // An accepted receipt must never be replaced by another submission.
+        if (pending.stage != .dispatching or observed != .active) return error.MetadataMutationOutcomeUnknown;
+        const current = observed.active.consumer;
+        const unchanged = switch (validated.input.command) {
+            .acknowledge => |ack| current.acknowledged == ack.previous,
+            .renew => |lease| current.expires_at_seconds == lease.previous,
+            else => unreachable,
+        };
+        if (!unchanged) return error.ChangefeedConflict;
+        const result = try source.controls.execute(a, route.fence, route.table_name, validated.input, request);
+        try result.validate(validated.input);
+        if (!result.confirmed()) return error.MetadataMutationOutcomeUnknown;
+        if (result.outcome.? == .rejected) return result.outcome.?.rejected.asError();
+        // Settle against an independent grant read, never an inferred effect
+        // or a replacement receipt for the interrupted dispatch.
+        const after = try source.grants.read(a, route.fence, route.table_name, query, request);
+        const proof = (try observation.resolve(a, state, item.namespace, after)) orelse return error.MetadataMutationOutcomeUnknown;
+        break :operation .{ .reconciled = proof };
+    };
+    try change(client, a, state, .{ .root_control = .{ .namespace = item.namespace, .operation = operation } }, request);
+}
+
 pub fn stageVisibleSplits(client: *config.Client, a: A, source: source_api.Source, routes: *const source_api.Captured, parsed: *control.Parsed, cursor: control.Digest, request: Context) !void {
     if (routes.validateInstalledRoutes(parsed.value)) |_| return else |err| {
         if (err != error.ChangefeedResynchronizationRequired or parsed.value.phase != .streaming or source.split_cut == null)
@@ -810,10 +867,18 @@ pub fn stageVisibleSplits(client: *config.Client, a: A, source: source_api.Sourc
             }
             return error.ChangefeedResynchronizationRequired;
         };
-        try change(client, a, state, mutation, request);
+        const expected = mutation.stage_split_handoff;
+        const predecessor = state.roots[try state.rootIndex(expected.namespace)];
+        if (predecessor.pending_control != null) {
+            try settleSplitProgress(client, a, source, routes, state, predecessor, request);
+            return error.TopologyChanged;
+        }
+        change(client, a, state, mutation, request) catch |err| {
+            std.log.debug("logical split admission failed err={s} reclaimed={} acknowledged={}", .{ @errorName(err), expected.handoff.cut.reclaimed, predecessor.acknowledged.sequence });
+            return err;
+        };
         var observed = try load(client, a, state.id, request);
         errdefer observed.deinit();
-        const expected = mutation.stage_split_handoff;
         const index = try observed.value.rootIndex(expected.namespace);
         if (observed.value.epoch != state.epoch or observed.value.revision <= state.revision or
             !std.meta.eql(observed.value.roots[index].split_handoff, @as(?control.SplitHandoff, expected.handoff)))

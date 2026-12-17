@@ -4252,6 +4252,18 @@ both sides exactly once. The test inspected both groups on all three
 stopped data replicas, scanned for selected raw and base64 row markers
 and counted 52 rows after cold restart.
 
+A repeat with encrypted API sessions caught a split during dispatch of
+a consumer acknowledgment. The old route could no longer finish the
+request, and the pending acknowledgment prevented installation of the
+successor. The handoff now validates the predecessor against the current
+route and reads its grant. An undispatched update can be cancelled by
+its exact sequence. An in-flight acknowledgment or lease renewal can
+repeat the original conditional update only when the grant still shows
+the expected prior value. Recovery requires an independent grant
+observation before recording the outcome. An accepted receipt cannot
+be resubmitted. The rerun exercised the interrupted acknowledgment and
+completed delivery, the offline scan and the cold read.
+
 This split used full replica identity without coordinated constraints.
 Automatic QuePaxa splitting skips tables that require coordinated
 integrity handoff because the source and destination cannot prepare it.
