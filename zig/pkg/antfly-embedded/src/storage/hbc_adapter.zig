@@ -6718,6 +6718,8 @@ const ExperimentalPostingCheckpointBuild = struct {
     maintenance_capture_overlap_ns: u64 = 0,
     counted_for_replay: bool = false,
     lock_deferrals_at_start: u64 = 0,
+    replay_prepared: bool = false,
+    replay_install: bool = false,
     skipped_observations_at_start: u64 = 0,
 
     fn allocator() Allocator {
@@ -12408,10 +12410,11 @@ pub const HBCIndex = struct {
             result.segment_len,                       posting_store.segment_bytes -| result.segment_len, build.queued_ns,
             build.attempt,
         });
-        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={} skipped_observations={} attempt={}_{}", .{
+        std.log.info("dense checkpoint completion blockers generation={} source_capture_overlap_ns={} maintenance_capture_overlap_ns={} rebase_stage_ns={} lock_deferrals={} during_source_capture={} skipped_observations={} replay_prepared={} replay_install={} attempt={}_{}", .{
             build.segment_generation,                                                                          build.source_capture_overlap_ns,                                                           build.maintenance_capture_overlap_ns,
             build.rebase_stage_ns,                                                                             self.posting_publication_lock_deferrals.load(.monotonic) -| build.lock_deferrals_at_start, @intFromBool(during_source_capture),
-            self.posting_capture_observations_skipped.load(.monotonic) -| build.skipped_observations_at_start, build.queued_ns,                                                                           build.attempt,
+            self.posting_capture_observations_skipped.load(.monotonic) -| build.skipped_observations_at_start, @intFromBool(build.replay_prepared),                                                       @intFromBool(build.replay_install),
+            build.queued_ns,                                                                                   build.attempt,
         });
         self.native_acceleration_retry = .{};
         self.row_repack_retry = .{};
@@ -13305,6 +13308,84 @@ pub const HBCIndex = struct {
         self.experimental_posting_capture_started_ns = nowNs();
     }
 
+    const ReplayCheckpointAction = union(enum) { skip, prepare: *ExperimentalPostingReadGeneration, publish };
+
+    // Called under apply and builder ownership. Sequence equality alone is
+    // insufficient: collapsing an overlay can change the live generation.
+    fn replayCheckpointAction(self: *HBCIndex, store: *posting_segment_store_mod.Store, build: *ExperimentalPostingCheckpointBuild, pin: bool) ReplayCheckpointAction {
+        if (build.staged_readers == null or self.generationRepairPending() or
+            !self.experimental_posting_read_generation_mu.tryLock()) return .skip;
+        defer self.experimental_posting_read_generation_mu.unlock();
+        if (!self.experimental_posting_reads_enabled.load(.acquire)) return .skip;
+        const live = self.experimental_posting_read_generation orelse return .skip;
+        if (live == build.source_generation and build.rebase_source == null and
+            build.flattened_wal_bytes == store.wal_committed_bytes and
+            build.covered_source_sequence == store.covered_source_sequence) return .publish;
+
+        // A completion predating replay's epoch will never look like a new
+        // wakeup. Give a covered but lagging build a chance to prepare its
+        // suffix without walking it on the replay thread.
+        const manager = self.resource_manager orelse return .skip;
+        if (!manager.dense_checkpoint_during_capture or build.pacing.forced.load(.acquire) or
+            postingCheckpointRunsInline(store.storage) or build.stopping() or
+            build.flattened_wal_bytes > store.wal_committed_bytes or
+            build.covered_source_sequence > store.covered_source_sequence or
+            live.covered_source_sequence.load(.acquire) != store.covered_source_sequence or
+            live.wal_generation.load(.acquire) != store.wal_generation or
+            live.wal_committed_bytes.load(.acquire) != store.wal_committed_bytes) return .skip;
+        if (build.rebase_source) |source| {
+            if (live == source and build.staged_rebase != null and
+                build.rebase_sequence == store.covered_source_sequence and
+                build.rebase_wal_bytes == store.wal_committed_bytes) return .publish;
+            return .skip;
+        }
+        if (live == build.source_generation or experimentalPostingRootState(live) != experimentalPostingRootState(build.source_generation)) return .skip;
+        if (pin) live.retain();
+        return .{ .prepare = live };
+    }
+
+    /// The caller holds the backup and apply fences. Recheck after the
+    /// nonblocking backup acquisition. Never synchronously reconstruct a
+    /// changed tail in this optional path, even if another worker finished.
+    pub fn tryAdvanceReplayCheckpoint(self: *HBCIndex) !void {
+        const resources = self.resource_manager orelse return;
+        if (!resources.dense_checkpoint_yield or !self.experimental_posting_checkpoint_build_mu.tryLock()) return;
+        var drain_legacy = false;
+        defer if (drain_legacy) self.drainLegacyLsmDetachAfterNativeActivationBestEffort();
+        defer self.experimental_posting_checkpoint_build_mu.unlock();
+        const build = self.experimental_posting_checkpoint_build orelse return;
+        const store = if (self.experimental_posting_write_store) |*s| s else return;
+        if (!build.completed.load(.acquire) or build.build_error != null or build.staged == null or
+            build.wal_generation != store.wal_generation or build.flattened_wal_bytes == 0 or
+            self.experimental_posting_capture_enabled or self.experimental_posting_maintenance_capture_active or
+            self.write_session_depth != 0 or store.poisoned or !self.experimental_posting_sidecar_managed or
+            !self.experimental_posting_wal_authoritative.load(.acquire)) return;
+        switch (self.replayCheckpointAction(store, build, true)) {
+            .skip => return,
+            .publish => {
+                build.replay_install = true;
+                drain_legacy = try self.publishCompletedPostingCheckpointLocked(store);
+            },
+            .prepare => |live| {
+                build.awaitCompletion();
+                // This only pins an immutable view. Failure to obtain a
+                // worker leaves the original staged checkpoint publishable.
+                build.rebase_source = live;
+                build.rebase_sequence = store.covered_source_sequence;
+                build.rebase_wal_bytes = store.wal_committed_bytes;
+                build.completed.store(false, .release);
+                build.future = build.io.concurrent(ExperimentalPostingCheckpointBuild.runRebase, .{build}) catch {
+                    build.rebase_source = null;
+                    live.release();
+                    build.completed.store(true, .release);
+                    if (build.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
+                    return;
+                };
+                build.replay_prepared = true;
+            },
+        }
+    }
+
     /// Called with index apply admission before a new replay window owns
     /// any mutations. Never wait here or gate the primary durability path.
     pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, retry, publish, publish_if_ready } {
@@ -13325,22 +13406,8 @@ pub const HBCIndex = struct {
         if (!manager.dense_replay_headroom or
             (!build.replay_deferred and !build.wal_rejected and !store.replayNeedsHeadroom()))
         {
-            // A completion before replay sampled its epoch will never look
-            // like a change. Offer the already prepared tip at this boundary,
-            // but leave reader construction and WAL suffix rebase off replay.
-            if (manager.dense_checkpoint_yield and completed and build.staged_readers != null and
-                build.flattened_wal_bytes == store.wal_committed_bytes and
-                build.covered_source_sequence == store.covered_source_sequence and
-                !self.generationRepairPending() and self.experimental_posting_read_generation_mu.tryLock())
-            {
-                defer self.experimental_posting_read_generation_mu.unlock();
-                // Overlay collapse can preserve the durable boundary while
-                // replacing the generation. Only identical ownership gives
-                // rebaseOnto its constant-time path.
-                if (self.experimental_posting_reads_enabled.load(.acquire) and
-                    self.experimental_posting_read_generation == build.source_generation and
-                    build.rebase_source == null) return .publish_if_ready;
-            }
+            if (manager.dense_checkpoint_yield and completed and
+                self.replayCheckpointAction(store, build, false) != .skip) return .publish_if_ready;
             return .capture;
         }
         if (!build.replay_deferred) {
@@ -32374,6 +32441,16 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try Fixture.checkpoint(&idx, .delta);
         try std.testing.expectEqual(@as(usize, if (expect_fold) 3 else 2), idx.experimental_posting_write_store.?.deltaSegmentCount());
 
+        // Give the fold real WAL debt. A scan-only build cannot free WAL
+        // capacity and must not enter the replay handoff lane.
+        {
+            try idx.beginExperimentalPostingMutationCapture();
+            var txn = try idx.beginWriteTxn();
+            defer txn.abort();
+            try idx.putMetadata(&txn, 3, "prefix-before-fold");
+            try idx.finishWriteTxn(&txn);
+            try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
+        }
         var pinned = try idx.beginReadTxn();
         defer pinned.abort();
         const before = idx.retainCurrentExperimentalPostingReadGeneration().?;
@@ -32439,14 +32516,22 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 try std.testing.expectEqual(4, staged.covered_source_sequence.load(.acquire));
                 try std.testing.expectEqual(5, idx.postingFrontier().?.searchable.?);
             }
-            if (build.rebase_source == null) {
-                build.rebase_source = idx.retainCurrentExperimentalPostingReadGeneration().?;
-                build.rebase_sequence = idx.experimental_posting_write_store.?.covered_source_sequence;
-                build.rebase_wal_bytes = idx.experimental_posting_write_store.?.wal_committed_bytes;
-                build.completed.store(false, .release);
-                build.future = try build.io.concurrent(ExperimentalPostingCheckpointBuild.runRebase, .{build});
-                build.awaitCompletion();
-            }
+            // Completion predates the next replay window. With a newer
+            // committed suffix we must only schedule work here, never
+            // publish the old prefix alone or rebase on the replay thread.
+            build.completed.store(true, .release);
+            try std.testing.expect(build.flattened_wal_bytes > 0);
+            try std.testing.expect(!postingCheckpointRunsInline(idx.experimental_posting_write_store.?.storage));
+            manager.dense_checkpoint_yield = true;
+            manager.dense_checkpoint_during_capture = false;
+            try std.testing.expect(idx.postingReplayAdmission() == .capture);
+            manager.dense_checkpoint_during_capture = true;
+            try std.testing.expect(idx.postingReplayAdmission() == .publish_if_ready);
+            try idx.tryAdvanceReplayCheckpoint();
+            try std.testing.expect(idx.experimental_posting_checkpoint_build == build);
+            try std.testing.expect(build.rebase_source != null);
+            try std.testing.expect(build.future != null);
+            build.awaitCompletion();
             try std.testing.expect(build.build_error == null);
             try std.testing.expect(build.staged_rebase != null);
             try std.testing.expectEqual(@as(u64, 4), staged.covered_source_sequence.load(.acquire));
@@ -32455,7 +32540,17 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             // than flattening it back into a corpus-wide mutable map.
             _ = try idx.collapseExperimentalPostingReadOverlays();
             try std.testing.expect(idx.experimental_posting_read_generation.? == build.rebase_source.?);
-            try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+            try std.testing.expect(idx.postingReplayAdmission() == .publish_if_ready);
+            const suffix = build.rebase_wal_bytes;
+            build.rebase_wal_bytes = suffix - 1;
+            try std.testing.expect(idx.postingReplayAdmission() == .capture);
+            try idx.tryAdvanceReplayCheckpoint();
+            try std.testing.expect(idx.experimental_posting_checkpoint_build == build);
+            build.rebase_wal_bytes = suffix;
+            try idx.tryAdvanceReplayCheckpoint();
+            try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
+            manager.dense_checkpoint_yield = false;
+            manager.dense_checkpoint_during_capture = false;
         }
         try std.testing.expectEqual(@as(usize, 1), idx.experimental_posting_write_store.?.deltaSegmentCount());
         try std.testing.expectEqual(@as(u64, 4), idx.experimental_posting_write_store.?.checkpoint.?.covered_source_sequence);

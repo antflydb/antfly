@@ -20279,9 +20279,13 @@ pub const IndexManager = struct {
                 const required = action == .publish;
                 if (self.native_backup_pin_mu.tryLock()) {
                     defer self.native_backup_pin_mu.unlock();
-                    const published = try entry.index.publishReadyExperimentalPostingCheckpointForRecovery();
-                    if (!published and required and entry.index.experimentalPostingCheckpointBuildPresent())
-                        return error.PostingRowBackpressure;
+                    if (required) {
+                        const published = try entry.index.publishReadyExperimentalPostingCheckpointForRecovery();
+                        if (!published and entry.index.experimentalPostingCheckpointBuildPresent())
+                            return error.PostingRowBackpressure;
+                    } else {
+                        try entry.index.tryAdvanceReplayCheckpoint();
+                    }
                 } else if (required) return error.PostingRowBackpressure;
             },
         };

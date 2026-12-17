@@ -557,6 +557,8 @@ def checkpoint_work(path):
             "lock_deferrals",
             "during_source_capture",
             "skipped_observations",
+            "replay_prepared",
+            "replay_install",
         ),
         "published": (
             "bytes",
@@ -1037,6 +1039,7 @@ def worker_windows(root, device, samples, *, terminal=None):
     repack_io = Counter()
     repack_ns = 0
     repack_times = []
+    pre_repack_times = []
     groups = {}
     ordered = sorted(samples, key=lambda x: x["i"])
     pos = worker = 0
@@ -1185,6 +1188,16 @@ def worker_windows(root, device, samples, *, terminal=None):
             if cuts[last - 1][3] > first:
                 label = "transition"
         latency = item["ms"] - dispatch
+        # A stable, fragmented cut after the last worker is not evidence
+        # of pre-consolidation service. Require a subsequent confirmed
+        # repack, and exclude requests crossing any checkpoint boundary.
+        if (
+            state == "outside"
+            and label == "checkpointed_with_debt"
+            and repack_starts
+            and guest[last] <= repack_starts[-1]
+        ):
+            pre_repack_times.append(latency)
         request_cuts[state].setdefault(label, []).append(latency)
         durations[state].append(latency)
     for state, values in durations.items():
@@ -1197,6 +1210,11 @@ def worker_windows(root, device, samples, *, terminal=None):
                     for label, times in request_cuts[state].items()
                 },
             }
+    if "outside" in groups:
+        groups["outside"]["before_repack"] = {
+            "completed": len(pre_repack_times),
+            "request_ms": summary(pre_repack_times),
+        }
     if "building" in groups:
         # Include only attempts fully observed in the measurement period.
         observed = [
@@ -1918,6 +1936,7 @@ def grouped_reads(work):
 POLICY_PARENT = {
     "reserve_scan_edges": "scan_edges",
     "delta_patch_reads": "patch_window",
+    "replay_handoff": "capture",
     "row_wal": "rows",
     "row_repack": "row_wal",
     "row_batch": "row_repack",
@@ -2087,10 +2106,22 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         .get("completed")
                     ):
                         report["review"].append(f"missing_worker_search_{name}")
-                    if name == arm and not windows.get("building", {}).get(
-                        "published_repack", {}
-                    ).get("completed"):
-                        report["review"].append("missing_published_repack_search")
+                    if name == arm:
+                        if (
+                            not windows.get("outside", {})
+                            .get("before_repack", {})
+                            .get("completed")
+                        ):
+                            report["review"].append("missing_pre_repack_search")
+                        repack = windows.get("building", {}).get("published_repack", {})
+                        if not repack.get("completed"):
+                            report["review"].append("missing_published_repack_search")
+                        if (
+                            not repack.get("whole_workers")
+                            or not repack.get("guest_ns")
+                            or not repack.get("io")
+                        ):
+                            report["review"].append("missing_repack_io_or_duration")
                     for phase in ("replacement_warm", "reopened_warm"):
                         wave = stats.get(phase)
                         if not wave:
@@ -2496,6 +2527,37 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     report["review"].append("no_physical_read_saving")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
+            elif arm == "replay_handoff":
+                # Count only published builds. The completion worker can
+                # legitimately win installation after replay prepared the tail.
+                triggered = (
+                    counters.get("work", {})
+                    .get("completion blockers.replay_prepared", {})
+                    .get("total", 0)
+                )
+
+                def worst_wait(name):
+                    return (
+                        receipts[name][1]
+                        .get("checkpoint_work", {})
+                        .get("stages_ms", {})
+                        .get("handoff.completed_wait", {})
+                        .get("max")
+                    )
+
+                for prior in ("shipping", "capture"):
+                    previous, current = worst_wait(prior), worst_wait(arm)
+                    if previous is None or current is None or current >= previous:
+                        report["review"].append("no_handoff_wait_saving_vs_" + prior)
+                    if (
+                        "_ranking_proof" not in receipts[prior][0]
+                        or "_ranking_proof" not in r
+                    ):
+                        report["review"].append(
+                            "missing_ordered_comparison_vs_" + prior
+                        )
+                    elif receipts[prior][0]["_ranking_proof"] != r["_ranking_proof"]:
+                        report["review"].append("ordered_change_vs_" + prior)
             elif arm == "capture":
                 triggered = (
                     counters.get("work", {})

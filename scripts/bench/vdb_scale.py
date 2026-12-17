@@ -632,6 +632,7 @@ POLICY_FLAGS = {
     "scan_edges": ("SCAN_EDGES",),
     "reserve_scan_edges": ("SCAN_EDGES", "RESERVE_SCAN_EDGES"),
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
+    "replay_handoff": ("CHECKPOINT_DURING_CAPTURE", "DENSE_CHECKPOINT_YIELD"),
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),
     "patch_window": ("PATCH_WINDOW",),

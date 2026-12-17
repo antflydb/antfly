@@ -603,6 +603,36 @@ class CompareTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, k):
                     compare(inputs)
 
+    def test_replay_handoff_needs_published_tail_and_lower_wait(self):
+        inputs = {
+            name: fixture(name) for name in ("shipping", "capture", "replay_handoff")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for prepared, wait in ((0, 1), (1, 11), (1, 3)):
+                for arm, ms in zip(inputs, (20, 11, wait), strict=True):
+                    log.write_text(
+                        f"dense checkpoint handoff generation=1 completed_wait_ns={ms * 1000000} install_ns=20\n"
+                        f"dense checkpoint completion blockers generation=1 replay_prepared={prepared} replay_install=0\n"
+                    )
+                    inputs[arm][1]["checkpoint_work"] = checkpoint_work(log)
+                    inputs[arm][0]["_ranking_proof"] = {"before": [1], "after": [1]}
+                flags = compare(inputs, policy="replay_handoff")["arms"][
+                    "replay_handoff"
+                ]["review"]
+                self.assertEqual(
+                    "checkpoint_policy_not_exercised" in flags, not prepared
+                )
+                self.assertEqual(
+                    "no_handoff_wait_saving_vs_capture" in flags, wait >= 11
+                )
+                self.assertNotIn("no_handoff_wait_saving_vs_shipping", flags)
+            inputs["capture"][0]["_ranking_proof"]["before"] = [2]
+            flags = compare(inputs, policy="replay_handoff")["arms"]["replay_handoff"][
+                "review"
+            ]
+            self.assertIn("ordered_change_vs_capture", flags)
+
     def test_capture_policy_requires_actual_publication(self):
         self.assertEqual(
             arm_args("capture"), ["-e", "ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE=1"]
@@ -795,7 +825,15 @@ class CompareTests(unittest.TestCase):
                 "building": {"request_interval": {"completed": 1}}
             }
         self.assertIn("missing_published_repack_search", result()["review"])
-        m["worker_windows"]["building"]["published_repack"] = {"completed": 1}
+        self.assertIn("missing_pre_repack_search", result()["review"])
+        self.assertIn("missing_repack_io_or_duration", result()["review"])
+        m["worker_windows"]["outside"] = {"before_repack": {"completed": 1}}
+        m["worker_windows"]["building"]["published_repack"] = {
+            "completed": 1,
+            "whole_workers": 1,
+            "guest_ns": 100,
+            "io": {"rios": 1},
+        }
         self.assertNotIn("missing_published_repack_search", result()["review"])
         m["progress"]["peak_layout"] = dict(
             clean, debt_leaves=5, debt_chunks=13, debt_runs=18
@@ -1815,6 +1853,53 @@ class CompareTests(unittest.TestCase):
                 trial(duplicates=2),
             ):
                 self.assertEqual(result["published_repack"]["completed"], 0)
+
+    def test_fragmented_search_must_precede_real_repack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = "generation=2 sequence=8 kind=delta attempt=120_1"
+            (root / "server.log").write_text(
+                f"dense posting checkpoint build started {key}\n"
+                f"dense checkpoint worker {key} queue_ns=0 admission_ns=0 build_wall_ns=10 success=true\n"
+                f"dense posting checkpoint published {key} repacked_leaves=2\n"
+            )
+            layout = {
+                "segments": 2,
+                "overlay_depth": 0,
+                "debt_leaves": 2,
+                "debt_chunks": 5,
+                "debt_runs": 6,
+            }
+            frontier = {"searchable": 8, "consolidated": 8, "layout": layout}
+            samples = [{"i": i, "dispatch_ms": 1, "ms": i + 10} for i in (1, 5, 7)]
+            for debt in (2, 0):
+                layout.update(
+                    debt_leaves=debt, debt_chunks=debt * 2, debt_runs=debt * 3
+                )
+                (root / "progress.jsonl").write_text(
+                    "".join(
+                        json.dumps(
+                            {
+                                "table": "replacement",
+                                "system": {
+                                    "monotonic_ns": 100 + i * 10,
+                                    "devices": {"x": {"rios": i}},
+                                },
+                                "observation_s": {
+                                    "system": [i, i + 0.1],
+                                    "dense": [i, i + 0.1],
+                                },
+                                "dense": {"dense_posting_frontier": frontier},
+                            }
+                        )
+                        + "\n"
+                        for i in range(5)
+                    )
+                )
+                result = worker_windows(root, "x", samples)["outside"]["before_repack"]
+                self.assertEqual(result["completed"], int(bool(debt)))
+                if debt:
+                    self.assertEqual(result["request_ms"]["p95"], 10)
 
     def test_guest_worker_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
