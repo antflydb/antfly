@@ -509,6 +509,7 @@ def checkpoint_work(path):
         "install": ("readers", "rebase", "durable", "swap", "cleanup"),
     }
     attempts = {}
+    shutdown_timeouts = []
     counts = {}
     stages = {}
     work = {}
@@ -563,6 +564,18 @@ def checkpoint_work(path):
     }
     with path.open(errors="replace") as lines:
         for line in lines:
+            if "graceful shutdown watchdog forcing exit" in line:
+                fields = dict(re.findall(r"\b(\w+)=(\w+)", line))
+                shutdown_timeouts.append(
+                    {
+                        "stage": fields.get("stage", "unknown"),
+                        **{
+                            key: int(fields[key])
+                            for key in ("stage_ms", "timeout_ms")
+                            if fields.get(key, "").isdecimal()
+                        },
+                    }
+                )
             if (
                 "dense posting WAL publication failed before applied watermark" in line
                 and "err=PostingWalTooLarge" in line
@@ -683,6 +696,15 @@ def checkpoint_work(path):
                         stages.setdefault(handoff + "." + stage, []).append(ms)
     return {
         "events": counts,
+        "watchdog_exits": shutdown_timeouts,
+        "successful_workers_without_handoff": sum(
+            1
+            for key, events in attempts.items()
+            if key[-1]
+            and len(events.get("worker", ())) == 1
+            and events["worker"][0].get("success") == "true"
+            and not events.get("handoff")
+        ),
         "longest_builds_ns": longest_builds(attempts, events),
         "matched_layouts": checkpoint_layouts(attempts),
         "layouts_by_trigger_depth": checkpoint_layouts(attempts, by_trigger=True),
@@ -1064,7 +1086,7 @@ def publication_windows(path, device, samples):
     return result
 
 
-def _schedule(root, r):
+def _schedule(root, r, *, partial=False):
     def load(name):
         return json.loads((root / name).read_text())
 
@@ -1072,9 +1094,21 @@ def _schedule(root, r):
     check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
     samples = load("reads.json")
     writes = load("writes_ms.json")
+    if partial:
+        check(
+            r["complete"] is False
+            and "ingestion_s" not in r
+            and type(r["acknowledged"]) is int
+            and 0 < r["acknowledged"] < rows
+            and r["batch"] > 0
+            and r["acknowledged"] % r["batch"] == 0,
+            "invalid partial ingestion",
+        )
+        rows = r["acknowledged"]
+    end = r["scheduled_seconds"] if partial else r["ingestion_s"]
     check(
         math.isfinite(r["scheduled_seconds"])
-        and r["scheduled_seconds"] >= r["ingestion_s"] > 0
+        and r["scheduled_seconds"] >= end > 0
         and r["acknowledged"] == rows
         and rows > 0
         and r["batch"] > 0,
@@ -1093,7 +1127,7 @@ def _schedule(root, r):
     counts = serving_counts(samples, r["scheduled_seconds"])
     check(
         all(r[k] == v for k, v in counts.items())
-        and r["serving_phases"] == serving_phases(samples, r["ingestion_s"]),
+        and r["serving_phases"] == serving_phases(samples, end),
         "read schedule mismatch",
     )
     check(
@@ -1102,6 +1136,67 @@ def _schedule(root, r):
     checkpoints = checkpoint_summary(root / "server.log")
     check(checkpoints == r["checkpoints"], "checkpoint counters mismatch")
     return samples, writes, checkpoints
+
+
+def partial_ingestion(root, device):
+    """A stopped prefix cannot demonstrate convergence, recovery or throughput."""
+    r = json.loads((root / "summary.json").read_text())
+    samples, writes, _ = _schedule(root, r, partial=True)
+    with (root / "progress.jsonl").open() as stream:
+        records = [x for x in map(json.loads, stream) if x["table"] == "replacement"]
+    end = r["scheduled_seconds"]
+    previous = r.get("initial_rows", 0)
+    prior_end = 0
+    limit = previous + r["acknowledged"]
+    for rec in records:
+        check(
+            previous < rec["rows"] <= limit
+            and prior_end <= rec["elapsed"] <= end
+            and rec.get("phase") != "drain"
+            and all(stop <= end for _, stop in rec.get("observation_s", {}).values()),
+            "invalid partial progress",
+        )
+        previous = rec["rows"]
+        prior_end = max(
+            (stop for _, stop in rec.get("observation_s", {}).values()),
+            default=rec["elapsed"],
+        )
+    check(records, "no partial observations")
+    last = records[-1]
+    io = device_difference(r["baseline"], last["system"])
+    check(device in io, "missing guest device")
+    interval = r.get("unconfirmed_batch")
+    if interval is not None:
+        check(
+            prior_end <= interval["begin_s"] <= interval["end_s"] <= end
+            and interval["rows"] == min(r["batch"], r["rows"] - limit),
+            "invalid unconfirmed batch",
+        )
+    # Exclude any known failed request from time attributed to the driver.
+    cutoff = interval["begin_s"] if interval else end
+    return {
+        "diagnostic_only": True,
+        "arm": r["arm"],
+        "binary_sha256": r["binary_sha256"],
+        "acknowledged": r["acknowledged"],
+        "planned_inserts": inserted(r),
+        "scheduled_seconds": end,
+        "acknowledged_writes_ms": summary(writes),
+        "unconfirmed_batch": interval,
+        "serving": serving_phases(samples, end)["ingestion"],
+        "timing_through_cutoff_s": cutoff,
+        "driver_timing": driver_timing(records, cutoff, writes, samples),
+        "last_sample_s": last["elapsed"],
+        "last_sample_rows": last["rows"],
+        "last_sample_backlog": backlog(last),
+        "index_progress": {
+            kind: indexing_intervals(records, kind) for kind in ("dense", "text")
+        },
+        "last_dense_rows": last["dense"].get("total_indexed"),
+        "io_through_last_sample": io[device],
+        "checkpoint_work": checkpoint_work(root / "server.log"),
+        "worker_windows": worker_windows(root, device, samples),
+    }
 
 
 def diagnose(root, device):
@@ -2004,6 +2099,7 @@ def review(r, m, control):
                 if observed["ms"]["p95"] >= 50:
                     flags.append(phase + "_latency")
     for issue, failed in {
+        "shutdown_watchdog": bool(m.get("checkpoint_work", {}).get("watchdog_exits")),
         "serving": not r["complete"] or m["errors"] or m["skips"],
         "ranking_changed": m["ordered_sha256"] != control["ordered_sha256"],
         "lower_recall": m["recall_at_100"] < control["recall_at_100"],
@@ -2087,8 +2183,15 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare profiled shipping, rotation and timed_rotation waves in order",
     )
+    mode.add_argument(
+        "--partial-ingestion",
+        action="store_true",
+        help="Report an interrupted load without a qualification verdict",
+    )
     args = parser.parse_args()
-    if args.require_matched and (args.scan_interference or args.diagnostic):
+    if args.require_matched and (
+        args.scan_interference or args.diagnostic or args.partial_ingestion
+    ):
         parser.error("--require-matched requires lifecycle trials")
     if args.scan_interference:
         if len(args.trials) != 3:
@@ -2104,11 +2207,17 @@ if __name__ == "__main__":
             )
         )
         parser.exit()
-    if args.diagnostic:
+    if args.diagnostic or args.partial_ingestion:
         if len(args.trials) != 1:
             parser.error("diagnostics require one trial")
         print(
-            json.dumps(diagnose(args.trials[0], args.device), indent=2, allow_nan=False)
+            json.dumps(
+                (partial_ingestion if args.partial_ingestion else diagnose)(
+                    args.trials[0], args.device
+                ),
+                indent=2,
+                allow_nan=False,
+            )
         )
         parser.exit()
     arms = comparison_arms(args.checkpoint_policies, args.policy)

@@ -158,6 +158,39 @@ class DiagnosticTests(unittest.TestCase):
         ):
             (self.root / (name + ".json")).write_text(json.dumps(obj))
 
+    def test_partial_load_keeps_uncertain_writes_out_of_success_metrics(self):
+        from vdb_compare import partial_ingestion
+
+        del self.receipt["ingestion_s"]
+        self.receipt.update(rows=256, serving_phases=serving_phases(self.samples, 2))
+        self.records.pop()
+        self.save()
+        report = partial_ingestion(self.root, "253:16")
+        self.assertIsNone(report["unconfirmed_batch"])
+        self.assertEqual(report["acknowledged"], 128)
+        self.assertEqual(report["serving"]["arrivals"], 4)
+        self.assertNotIn("rows_per_s", report)
+        with self.assertRaisesRegex(ValueError, "unfinished lifecycle"):
+            read(self.root, "253:16")
+        self.receipt["unconfirmed_batch"] = {
+            "begin_s": 1.2,
+            "end_s": 1.99,
+            "rows": 128,
+            "error": "ReadTimeout",
+        }
+        self.save()
+        self.assertEqual(
+            partial_ingestion(self.root, "253:16")["timing_through_cutoff_s"], 1.2
+        )
+        self.receipt["unconfirmed_batch"]["end_s"] = 3
+        self.save()
+        with self.assertRaisesRegex(ValueError, "invalid unconfirmed batch"):
+            partial_ingestion(self.root, "253:16")
+        self.receipt["complete"] = True
+        self.save()
+        with self.assertRaisesRegex(ValueError, "invalid partial ingestion"):
+            partial_ingestion(self.root, "253:16")
+
     def test_timeout_is_diagnostic_only(self):
         report = diagnose(self.root, "253:16")
         self.assertTrue(report["diagnostic_only"])
@@ -390,6 +423,24 @@ class CompareTests(unittest.TestCase):
                 )
                 self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
                 self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
+
+    def test_worker_without_handoff_and_provider_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            worker = "dense checkpoint worker generation=2 sequence=10 kind=delta success=true attempt=51_1"
+            handoff = "dense checkpoint handoff generation=2 sequence=10 kind=delta attempt=51_2"
+            watchdog = "error: graceful shutdown watchdog forcing exit timeout_ms=30000 stage=provider_jobs stage_ms=15271"
+            path.write_text(f"{worker}\n{handoff}\n{watchdog}")
+            report = checkpoint_work(path)
+            self.assertEqual(report["successful_workers_without_handoff"], 1)
+            self.assertEqual(
+                report["watchdog_exits"],
+                [{"timeout_ms": 30000, "stage": "provider_jobs", "stage_ms": 15271}],
+            )
+            path.write_text("\n".join([worker, handoff.replace("51_2", "51_1")]))
+            self.assertEqual(
+                checkpoint_work(path)["successful_workers_without_handoff"], 0
+            )
 
     def test_longest_checkpoint_only_joins_same_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
