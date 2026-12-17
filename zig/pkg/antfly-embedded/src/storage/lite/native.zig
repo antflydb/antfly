@@ -1312,6 +1312,76 @@ test "lite coordinated data readers retain their coordinator after writer shutdo
     try std.testing.expectEqualStrings("retained", value);
 }
 
+test "lite allocator proof read window bounds amplification on scattered pages" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "scattered-proof.aflite");
+    defer a.free(path);
+    var file = try NativeFile.createWithIo(a, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+    defer file.close();
+    const stride = 1024 * 1024;
+    const size = file.header.page_size;
+    const page = try a.alloc(u8, size);
+    defer a.free(page);
+    // A key-order traversal of packed records need not be in file order.
+    // Revisit more regions than can be buffered and verify the actual bytes.
+    for (0..16) |i| {
+        @memset(page, @intCast(i));
+        try file.file.writePositionalAll(std.testing.io, page, (i + 1) * stride);
+    }
+    var window: NativeFile.AllocatorProofWindow = undefined;
+    window.initInto(&file);
+    defer window.deinit();
+    file.test_backing_read_bytes.store(0, .monotonic);
+    for (0..64) |i| {
+        const index = i * 7 % 16;
+        try std.testing.expect(try window.read(page, (index + 1) * stride));
+        try std.testing.expect(std.mem.allEqual(u8, page, @intCast(index)));
+    }
+    try std.testing.expectEqual(@as(u64, 64) * size, file.test_backing_read_bytes.load(.monotonic));
+}
+
+test "lite allocator proof read window bounds real reopen reads for interleaved batches" {
+    var checked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+    defer if (checked.deinit() != 0) @panic("allocator proof fixture leaked allocations");
+    const a = checked.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "interleaved-proof.aflite");
+    defer a.free(path);
+    // Each batch is physically clustered. The proof visits its keys in
+    // index order, repeatedly jumping between distant parts of the file.
+    const batches = 12;
+    const rows = 128;
+    {
+        var owner = try NativeFile.createWithIo(a, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+        defer owner.close();
+        const value: [1800]u8 = @splat('v');
+        var keys: [rows][16]u8 = undefined;
+        var mutations: [rows]DocumentMutation = undefined;
+        for (0..batches) |batch| {
+            for (&mutations, &keys, 0..) |*mutation, *key, row| mutation.* = .{
+                .key = try std.fmt.bufPrint(key, "{d:0>4}-{d:0>2}", .{ row, batch }),
+                .value = &value,
+            };
+            try owner.putDocumentBatch(&mutations);
+        }
+    }
+    var file = try NativeFile.openWithIo(a, std.testing.io, path, .{ .no_sync = true });
+    defer file.close();
+    file.page_cache_enabled.store(false, .monotonic);
+    const checkpoint = file.activeCheckpoint();
+    const state = try file.loadLedger(checkpoint);
+    file.test_backing_read_bytes.store(0, .monotonic);
+    file.test_page_reads.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u64, batches * rows), try file.validateIndexedAllocator(checkpoint, state, null));
+    const requested = file.test_page_reads.load(.monotonic) * file.header.page_size;
+    const actual = file.test_backing_read_bytes.load(.monotonic);
+    if (actual > 3 * requested) std.debug.print("interleaved proof bytes requested={d} read={d}\n", .{ requested, actual });
+    try std.testing.expect(requested != 0 and actual <= 3 * requested);
+}
+
 test "lite allocator proof read window coalesces IO and still rejects corrupt value pages" {
     var checked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer if (checked.deinit() != 0) @panic("allocator proof fixture leaked allocations");
@@ -6660,11 +6730,13 @@ pub const NativeFile = struct {
     /// graphs. Its short-lived read window only coalesces backing I/O; it is
     /// discarded before any publication can mutate this file.
     const AllocatorProofWindow = struct {
+        const Span = struct { start: u64 = 0, len: usize = 0, base: usize = 0 };
         file: *NativeFile,
         buffer: ?[]u8 = null,
         reservation: ?resource_manager_mod.Reservation = null,
-        offset: u64 = 0,
-        length: usize = 0,
+        spans: [8]Span = @splat(.{}),
+        next: usize = 0,
+        credit: usize = 0,
         limit: u64 = 0,
 
         fn initInto(self: *@This(), file: *NativeFile) void {
@@ -6700,18 +6772,48 @@ pub const NativeFile = struct {
 
         fn read(self: *@This(), out: []u8, offset: u64) !bool {
             const buffer = self.buffer.?;
-            if (out.len > buffer.len or offset > self.limit or out.len > self.limit - offset) return false;
-            if (self.length == 0 or offset < self.offset or offset - self.offset > self.length or
-                out.len > self.length - @as(usize, @intCast(offset - self.offset)))
-            {
-                const start = offset / buffer.len * buffer.len;
-                const count: usize = @intCast(@min(buffer.len, self.limit - start));
-                if (out.len > count - @as(usize, @intCast(offset - start))) return false;
-                try self.file.readBackingPagesUncached(buffer[0..count], start);
-                self.offset = start;
-                self.length = count;
+            if (out.len == 0 or out.len > buffer.len or offset > self.limit or out.len > self.limit - offset) return false;
+            const end = offset + out.len;
+            // Index order can be arbitrarily far from physical order. Cold
+            // misses only fetch the requested bytes. Keep independent spans
+            // for interleaved tree, packed-record and external-value reads.
+            self.credit = @min(buffer.len, self.credit +| 2 *| out.len);
+            var adjacent = false;
+            var reverse = false;
+            for (self.spans) |span| {
+                if (span.len == 0) continue;
+                if (offset >= span.start and end <= span.start + span.len) {
+                    const begin = span.base + @as(usize, @intCast(offset - span.start));
+                    @memcpy(out, buffer[begin..][0..out.len]);
+                    return true;
+                }
+                if (offset == span.start + span.len or end == span.start) {
+                    adjacent = true;
+                    reverse = end == span.start;
+                }
             }
-            const begin: usize = @intCast(offset - self.offset);
+
+            const size: usize = self.file.header.page_size;
+            const capacity = @max(size, buffer.len / self.spans.len / size * size);
+            if (out.len > capacity) return false;
+            // Spend at most two extra bytes per byte requested across the
+            // proof, even if every short sequential run changes direction.
+            const extra = if (adjacent) @min(self.credit / size * size, capacity - out.len) else 0;
+            // Consecutive extents can be visited back to front within each
+            // forward-allocated run. Align full spans to share those reads.
+            const aligned = offset / capacity * capacity;
+            const full = extra + out.len == capacity and end - aligned <= capacity;
+            const start = if (full) aligned else if (reverse) offset -| extra else offset;
+            const stop = @min(self.limit, start +| (out.len + extra));
+            const count: usize = @intCast(stop - start);
+            self.credit -= count - out.len;
+            const slot = self.next;
+            self.next = (slot + 1) % @min(self.spans.len, buffer.len / capacity);
+            const base = slot * capacity;
+            self.spans[slot].len = 0;
+            try self.file.readBackingPagesUncached(buffer[base..][0..count], start);
+            self.spans[slot] = .{ .start = start, .len = count, .base = base };
+            const begin = base + @as(usize, @intCast(offset - start));
             @memcpy(out, buffer[begin..][0..out.len]);
             return true;
         }
