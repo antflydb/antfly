@@ -3534,7 +3534,8 @@ pub const AntflyApiHandler = struct {
         const pending_shards = if (result.shard_cursors.len > 0) result.shard_cursors.len else if (result.next_key != null) @as(usize, 1) else 0;
         _ = ctx.status(202);
         return ctx.json(.{
-            .reprocess = "triggered",
+            .review_preview = result.review_preview,
+            .reprocess = if (result.review_preview != null) "preview" else "triggered",
             .reprocess_status = if (pending_shards == 0) "complete" else "in_progress",
             .artifact_name = artifact_name,
             .scanned = result.scanned,

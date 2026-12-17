@@ -219,6 +219,28 @@ increase operator limits. These modes remain experimental. CUDA LightOn
 throughput is below the installed vLLM reference; the Florence canonical GEMM
 option remains opt-in while an older rare output mismatch is investigated.
 
+## Sparse grids with a spanning row
+
+For unprompted reads of eligible lossless page images, the image planner
+checks for repeated blank rows and one row where every interior divider
+breaks. It compares complete scanlines against a majority template and
+checks rule positions, crossing shades and row spacing. Only pixels at
+resampled rule edges get a one-level rounding allowance. The planner uses
+bounded arrays for at most 256 rows and 64 columns. Work is linear in the
+number of pixels.
+
+Keep the full width of a spanning note, including any ink extending past
+the outer rules. Report it at column zero with `column_span` equal to the
+table width. A separate footer remains outside the table. A blank spanning
+row needs no read when its interior is white and its borders match. The
+existing page budget covers all crops. A truncated result cannot supply a
+complete table. Ambiguous layouts fall back to ordinary processing.
+
+For qualification, check blank and populated merged rows, redactions at
+the edge, IDs below the grid and faint marks in a second row. Compare the
+spans and literal text with the source. Model completion alone cannot
+establish transcription accuracy.
+
 ## PDF ingestion qualification
 
 Token defaults, renderer caps, and memory policy must be compared independently.

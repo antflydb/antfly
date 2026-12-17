@@ -8829,9 +8829,10 @@ pub const Node = struct {
         try cells.ensureTotalCapacity(grid.count);
         for (grid.cells[0..grid.count]) |span| {
             var cell: std.json.ObjectMap = .empty;
-            try cell.ensureTotalCapacity(a, 3);
+            try cell.ensureTotalCapacity(a, 4);
             cell.putAssumeCapacity("row", .{ .integer = @intCast(span.cell.row) });
             cell.putAssumeCapacity("column", .{ .integer = @intCast(span.cell.column) });
+            if (span.cell.column_span > 1) cell.putAssumeCapacity("column_span", .{ .integer = @intCast(span.cell.column_span) });
             cell.putAssumeCapacity("text", .{ .string = result.text[span.start..span.end] });
             cells.appendAssumeCapacity(.{ .object = cell });
         }
@@ -56052,7 +56053,7 @@ fn checkHostedOcr(source: []const u8, expected_status: []const u8) !void {
 }
 test "dense ruled form reports native shape and cell text through the read API" {
     var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
-    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
+    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0, .column_span = 6 }, .start = 0, .end = 5 };
     var transcript = "27.50\nFORM01234567".*;
     const result = Node.GenerativeImageReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
     const json = try Node.gridDocument(std.testing.allocator, result, 0);
@@ -56065,6 +56066,7 @@ test "dense ruled form reports native shape and cell text through the read API" 
     try std.testing.expectEqualStrings("native", table.get("origin").?.string);
     const cell = table.get("cells").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 7), cell.get("row").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), cell.get("column_span").?.integer);
     try std.testing.expectEqualStrings("27.50", cell.get("text").?.string);
 }
 
