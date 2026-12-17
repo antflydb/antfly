@@ -50,7 +50,7 @@ pub fn resolve(cfg: gpt.Config, compute_major: i32, enabled: bool) Decision {
 pub fn apply(cfg: *gpt.Config, compute_major: i32, enabled: bool) Decision {
     const decision = resolve(cfg.*, compute_major, enabled);
     // Admission and state construction must see the same placement as dispatch.
-    cfg.qwen35_device_only_state = decision.placement == .cuda;
+    cfg.recurrent_device_only_state = decision.placement == .cuda;
     return decision;
 }
 
@@ -62,12 +62,12 @@ test "LightOnOCR3 CUDA recurrent placement supports A100 L4 and GB10 without thr
             const decision = apply(&cfg, major, true);
             try std.testing.expectEqual(.cuda, decision.placement);
             try std.testing.expectEqual(.supported_geometry, decision.reason);
-            try std.testing.expect(cfg.qwen35_device_only_state);
+            try std.testing.expect(cfg.recurrent_device_only_state);
         }
         var cfg = original;
         const disabled = apply(&cfg, 8, false);
         try std.testing.expectEqual(.operator_disabled, disabled.reason);
-        try std.testing.expect(!cfg.qwen35_device_only_state);
+        try std.testing.expect(!cfg.recurrent_device_only_state);
         try std.testing.expectEqual(.unsupported_device, resolve(original, 7, true).reason);
     }
 }

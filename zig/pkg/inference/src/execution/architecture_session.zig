@@ -8791,7 +8791,7 @@ fn eagerHostRecurrentLayout(raw: *anyopaque) !?@import("recurrent_state_admissio
     const self: *ArchSession = @ptrCast(@alignCast(raw));
     if (self.backend_type != .cuda or self.arch_config != .gpt or self.task != .generic) return null;
     const cfg = self.arch_config.gpt;
-    if (!cfg.isQwen35() or !cfg.qwen35_has_linear_attention or !cfg.qwen35_device_only_state or cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or cfg.qwen35_linear_conv_kernel_dim != 4) return null;
+    if (!cfg.isQwen35() or !cfg.qwen35_has_linear_attention or !cfg.recurrent_device_only_state or cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or cfg.qwen35_linear_conv_kernel_dim != 4) return null;
     const layout = @import("recurrent_state_admission.zig").Layout{ .key_heads = @intCast(cfg.qwen35_linear_num_key_heads), .value_heads = @intCast(cfg.qwen35_linear_num_value_heads) };
     _ = try layout.bytes();
     return layout;

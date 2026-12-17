@@ -27,7 +27,7 @@ const metal_compute_mod = @import("../metal_compute.zig");
 const MetalCompute = metal_compute_mod.MetalCompute;
 const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
-const Qwen35LinearState = metal_compute_mod.Qwen35LinearState;
+const MetalRecurrentState = metal_compute_mod.MetalRecurrentState;
 const testMetalWeightStoreInit = metal_compute_mod.testMetalWeightStoreInit;
 const metal_runtime = MetalCompute.metal_runtime;
 const toBuf = MetalCompute.toBuf;
@@ -67,7 +67,7 @@ pub fn gatedDeltaSideWeight(self: *MetalCompute, cb: *const ops.ComputeBackend, 
 
 /// The qualified 128-channel DeltaNet core has no host readbacks. Each
 /// invocation owns scratch; only history and small weights survive it.
-pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearState, request: anytype) !?CT {
+pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *MetalRecurrentState, request: anytype) !?CT {
     if (!cb.isDirect(.metal) or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
     if (request.seq_len == 0 or request.seq_len > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or request.value_heads == 0 or request.value_heads > 64 or request.value_heads % request.key_heads != 0) return error.InvalidTensorShape;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -187,7 +187,7 @@ fn tileStep(self: *MetalCompute, request: *const ops.GatedDeltaStepRequest, runt
 /// Retained views of a prefilled layer's current conv history and recurrent
 /// matrix: where a planned step's recurrent state is copied from and
 /// written back to.
-pub fn stateViews(cb: *const ops.ComputeBackend, state: *Qwen35LinearState) !?[2]CT {
+pub fn stateViews(cb: *const ops.ComputeBackend, state: *MetalRecurrentState) !?[2]CT {
     if (!cb.isDirect(.metal) or !state.initialized) return null;
     const conv = if (state.conv[0]) |*tensor| tensor else return null;
     const recurrent = if (state.recurrent) |*tensor| tensor else return null;

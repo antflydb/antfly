@@ -226,7 +226,7 @@ pub const Config = struct {
     qwen35_has_linear_attention: bool = false,
     /// Runtime-only resident Metal policy. Host fallback is unavailable when
     /// the page deliberately owns only device recurrent/convolution state.
-    qwen35_device_only_state: bool = false,
+    recurrent_device_only_state: bool = false,
     // Internal Metal-only vision admission contract; never loaded from model JSON.
     qwen35_metal_resident_vision: bool = false,
     qwen35_full_attention_interval: u32 = 0,

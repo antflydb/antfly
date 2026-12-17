@@ -186,7 +186,7 @@ const QuantizedStorage = weight_source_mod.QuantizedStorage;
 
 /// Request-owned Qwen3.5 recurrent buffers and immutable F32 side weights.
 /// Reset invalidates logical history; the next GPU invocation clears it.
-pub const Qwen35LinearState = if (build_options.enable_metal) struct {
+pub const MetalRecurrentState = if (build_options.enable_metal) struct {
     conv: [2]?MetalTensor = @splat(null),
     recurrent: ?MetalTensor = null,
     weights: [4]?MetalTensor = @splat(null),

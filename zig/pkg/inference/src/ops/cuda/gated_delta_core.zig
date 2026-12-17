@@ -1024,7 +1024,7 @@ test "CUDA persistent host-capable cache with actual raw recurrent producer keep
     try state.notePrefill(1);
     // Explicit host-capable persistent cache: a previously initialized CUDA
     // child may remain live even when this flag is false. Do not assume null.
-    try state.ensureQwen35LinearCache(.{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .qwen35_device_only_state = false, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 });
+    try state.ensureRecurrentStateCache(.{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .recurrent_device_only_state = false, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 });
     const mixed_values: [384]f32 = @splat(0);
     const width_values: [128]f32 = @splat(0);
     const convolution: [1536]f32 = @splat(0);
@@ -1046,7 +1046,7 @@ test "CUDA persistent host-capable cache with actual raw recurrent producer keep
     defer cb.free(alog);
     const dt = try cb.fromFloat32(&scalar);
     defer cb.free(dt);
-    const recurrent = &state.qwen35_linear_cache.?.layers[0].cuda_device;
+    const recurrent = &state.recurrent_state_cache.?.layers[0].cuda_device;
     const result = (try CudaCompute.gatedDeltaLinearCore(&cb, recurrent, .{ .destination = @as(?CT, null), .device_state_admitted = false, .mixed = mixed, .z = z, .beta = beta, .a = ap, .conv_weight = conv, .a_log = alog, .dt_bias = dt, .norm_weight = norm_w, .seq_len = @as(usize, 1), .key_heads = @as(usize, 1), .value_heads = @as(usize, 1), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6) })) orelse return error.MissingActualRecurrentProducer;
     defer cb.free(result);
     try compute.ctx.synchronize();

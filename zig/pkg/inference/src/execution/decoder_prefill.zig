@@ -1419,8 +1419,8 @@ pub const Runtime = struct {
     pub fn resetRecurrentPrompt(self: *Runtime) !void {
         const config = self.forward.context.gpt_config.*;
         if (config.isQwen35() and self.state.isPaged()) {
-            try self.state.ensureQwen35LinearCache(config);
-            self.state.resetQwen35LinearCache();
+            try self.state.ensureRecurrentStateCache(config);
+            self.state.resetRecurrentStateCache();
         }
     }
 

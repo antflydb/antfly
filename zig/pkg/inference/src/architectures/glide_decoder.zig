@@ -439,7 +439,7 @@ const Forward = struct {
         defer cb.free(hidden);
         if (profile.enabled) profile.embed_ns = Profile.now() - run_started;
 
-        var linear_states: [64]metal_compute_mod.Qwen35LinearState = @splat(.{});
+        var linear_states: [64]metal_compute_mod.MetalRecurrentState = @splat(.{});
         defer for (&linear_states) |*state| state.deinit();
         var cuda_states: [64]CudaLinearState = @splat(.{});
         defer for (&cuda_states) |*state| state.deinit();
@@ -565,7 +565,7 @@ const Forward = struct {
 
     /// One decoder layer over all packed tokens. With `prune`, only the
     /// readout rows leave the token mixer: the result is [batch, hidden].
-    fn decoderLayer(self: *Forward, hidden: CT, layer: usize, state: *metal_compute_mod.Qwen35LinearState, cuda_state: *CudaLinearState, prune: bool) !CT {
+    fn decoderLayer(self: *Forward, hidden: CT, layer: usize, state: *metal_compute_mod.MetalRecurrentState, cuda_state: *CudaLinearState, prune: bool) !CT {
         const cb = self.cb;
         const hidden_size: usize = self.config.hidden_size;
         const intermediate: usize = self.config.intermediate_size;
@@ -788,7 +788,7 @@ const Forward = struct {
         return joined;
     }
 
-    fn linearAttention(self: *Forward, normed: CT, layer: usize, state: *metal_compute_mod.Qwen35LinearState, cuda_state: *CudaLinearState) !CT {
+    fn linearAttention(self: *Forward, normed: CT, layer: usize, state: *metal_compute_mod.MetalRecurrentState, cuda_state: *CudaLinearState) !CT {
         const cb = self.cb;
         const hidden_size: usize = self.config.hidden_size;
         const key_heads: usize = self.config.qwen35_linear_num_key_heads;
@@ -919,7 +919,7 @@ const Forward = struct {
         return self.linear(core, n, layer, "linear_attn.out_proj.weight", dims.value_dim, dims.hidden_size);
     }
 
-    fn linearAttentionMetal(self: *Forward, normed: CT, layer: usize, state: *metal_compute_mod.Qwen35LinearState, dims: LinearDims) !CT {
+    fn linearAttentionMetal(self: *Forward, normed: CT, layer: usize, state: *metal_compute_mod.MetalRecurrentState, dims: LinearDims) !CT {
         const cb = self.cb;
         const n = self.plan.tokens;
         const hidden_size = dims.hidden_size;

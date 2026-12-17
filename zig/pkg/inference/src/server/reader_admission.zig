@@ -172,7 +172,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
                 // together with KV, recurrent history and both working sets.
                 const retained = if (self.packed_mixed) logits else std.math.add(usize, logits, hidden) catch return error.ResourceLimitExceeded;
                 retained_decoder.backend_scratch_bytes = @min(transient_decoder.backend_scratch_bytes, retained);
-                if (!cfg.qwen35_device_only_state)
+                if (!cfg.recurrent_device_only_state)
                     retained_decoder.host_scratch_bytes = std.math.add(usize, retained_decoder.host_scratch_bytes, logits) catch return error.ResourceLimitExceeded;
                 // Bound both an active and submitted set, plus the complete
                 // physical-batch vocabulary output. Power-of-two growth keeps
@@ -224,10 +224,10 @@ pub fn CohortMemory(comptime Hooks: type) type {
             const side_weights = std.math.add(usize, try product(&.{ cfg.qwen35_linear_num_value_heads, 2 }), value_dim) catch return error.ResourceLimitExceeded;
             const gpu_state = std.math.add(usize, try product(&.{ conv, 3 }), std.math.add(usize, recurrent, try product(&.{ side_weights, @sizeOf(f32) })) catch return error.ResourceLimitExceeded) catch return error.ResourceLimitExceeded;
             var persistent = runtime.tier.memory.AdmissionAmounts{};
-            if (cfg.qwen35_device_only_state) {
+            if (cfg.recurrent_device_only_state) {
                 // The resident cache still allocates one descriptor per layer,
                 // and first-token host logits can outlive the GPU gate.
-                persistent.host_scratch_bytes = std.math.add(usize, try product(&.{ cfg.num_hidden_layers, @sizeOf(@import("../architectures/gpt.zig").Qwen35LinearLayerState) }), try product(&.{ cfg.vocab_size, @sizeOf(f32) })) catch return error.ResourceLimitExceeded;
+                persistent.host_scratch_bytes = std.math.add(usize, try product(&.{ cfg.num_hidden_layers, @sizeOf(@import("../architectures/gpt.zig").RecurrentLayerState) }), try product(&.{ cfg.vocab_size, @sizeOf(f32) })) catch return error.ResourceLimitExceeded;
             }
             for (0..cfg.num_hidden_layers) |layer| if (cfg.layerUsesQwen35LinearAttention(layer)) {
                 // Each page retains its own proposal factors across an unlocked readback.
@@ -235,7 +235,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
                     const bytes = try @import("../ops/cuda/gated_delta.zig").verifiedRecordBytes(1, cfg.qwen35_linear_num_value_heads);
                     persistent = try persistent.merge(.{ .backend_scratch_bytes = bytes, .host_scratch_bytes = @sizeOf(usize) });
                 }
-                if (!cfg.qwen35_device_only_state)
+                if (!cfg.recurrent_device_only_state)
                     persistent.host_scratch_bytes = std.math.add(usize, persistent.host_scratch_bytes, host_state) catch return error.ResourceLimitExceeded;
                 persistent.backend_scratch_bytes = std.math.add(usize, persistent.backend_scratch_bytes, gpu_state) catch return error.ResourceLimitExceeded;
             };

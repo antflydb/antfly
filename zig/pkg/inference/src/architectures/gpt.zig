@@ -57,8 +57,8 @@ fn debugPrint(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt, args);
 }
 
-pub const Qwen35LinearLayerState = struct {
-    device: metal_compute_mod.Qwen35LinearState = .{},
+pub const RecurrentLayerState = struct {
+    device: metal_compute_mod.MetalRecurrentState = .{},
     cuda_device: if (build_options.enable_cuda) @import("../ops/cuda/gated_delta.zig").State else struct {
         pub fn deinit(_: *@This()) void {}
         pub fn reset(_: *@This()) void {}
@@ -68,10 +68,10 @@ pub const Qwen35LinearLayerState = struct {
     recurrent: []f32 = &.{},
     initialized: bool = false,
 
-    pub fn validateCleanup(self: *const Qwen35LinearLayerState, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn validateCleanup(self: *const RecurrentLayerState, current: @import("../execution/cleanup_context.zig").Context) !void {
         if (comptime build_options.enable_cuda) try self.cuda_device.validateCleanup(current);
     }
-    pub fn deinitWithCleanup(self: *Qwen35LinearLayerState, allocator: std.mem.Allocator, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn deinitWithCleanup(self: *RecurrentLayerState, allocator: std.mem.Allocator, current: @import("../execution/cleanup_context.zig").Context) !void {
         try self.validateCleanup(current);
         self.device.deinit();
         if (comptime build_options.enable_cuda) try self.cuda_device.deinitWithCleanup(current);
@@ -80,7 +80,7 @@ pub const Qwen35LinearLayerState = struct {
         self.* = .{};
     }
 
-    pub fn deinit(self: *Qwen35LinearLayerState, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *RecurrentLayerState, allocator: std.mem.Allocator) void {
         self.device.deinit();
         self.cuda_device.deinit();
         if (self.conv.len > 0) allocator.free(self.conv);
@@ -88,7 +88,7 @@ pub const Qwen35LinearLayerState = struct {
         self.* = .{};
     }
 
-    fn reset(self: *Qwen35LinearLayerState) void {
+    fn reset(self: *RecurrentLayerState) void {
         self.device.reset();
         self.cuda_device.reset();
         if (self.conv.len > 0) @memset(self.conv, 0);
@@ -97,9 +97,9 @@ pub const Qwen35LinearLayerState = struct {
     }
 };
 
-pub const Qwen35LinearCache = struct {
+pub const RecurrentStateCache = struct {
     allocator: std.mem.Allocator,
-    layers: []Qwen35LinearLayerState,
+    layers: []RecurrentLayerState,
     /// Present only for the actual cold-owned Native request cache. No quota
     /// or creation boundary is stored in ordinary raw cache instances.
     host_cleanup: ?HostCleanup = null,
@@ -112,20 +112,20 @@ pub const Qwen35LinearCache = struct {
         };
     };
 
-    pub fn init(allocator: std.mem.Allocator, config: Config) !Qwen35LinearCache {
+    pub fn init(allocator: std.mem.Allocator, config: Config) !RecurrentStateCache {
         const layer_count: usize = @intCast(config.num_hidden_layers);
-        const layers = try allocator.alloc(Qwen35LinearLayerState, layer_count);
+        const layers = try allocator.alloc(RecurrentLayerState, layer_count);
         for (layers) |*state| state.* = .{};
         errdefer {
             for (layers) |*state| state.deinit(allocator);
             allocator.free(layers);
         }
 
-        const geometry = try @import("../models/qwen35_state_layout.zig").Layout.init(config, @sizeOf(Qwen35LinearLayerState), @alignOf(Qwen35LinearLayerState));
+        const geometry = try @import("../models/qwen35_state_layout.zig").Layout.init(config, @sizeOf(RecurrentLayerState), @alignOf(RecurrentLayerState));
 
         for (layers, 0..) |*state, layer| {
             if (!config.layerUsesQwen35LinearAttention(layer)) continue;
-            state.device_only = config.qwen35_device_only_state;
+            state.device_only = config.recurrent_device_only_state;
             if (state.device_only) continue;
             state.conv = try allocator.alloc(f32, geometry.conv_elements);
             @memset(state.conv, 0);
@@ -138,7 +138,7 @@ pub const Qwen35LinearCache = struct {
 
     /// Called at the numerical decoder entry, never in an inner kernel. The
     /// current worker copies owned facts; it retains no cache/parent pointer.
-    pub fn registerOwnershipObservation(self: *const Qwen35LinearCache) void {
+    pub fn registerOwnershipObservation(self: *const RecurrentStateCache) void {
         const registry = @import("../execution/allocation_registry.zig");
         if (!registry.enabled()) return;
         if (self.host_cleanup) |host| {
@@ -150,29 +150,29 @@ pub const Qwen35LinearCache = struct {
         } else registry.missing(.compute);
     }
 
-    pub fn validateCleanup(self: *const Qwen35LinearCache, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn validateCleanup(self: *const RecurrentStateCache, current: @import("../execution/cleanup_context.zig").Context) !void {
         if (self.host_cleanup) |host| try host.access(host.ptr, .{ .cleanup = current });
         for (self.layers) |*state| try state.validateCleanup(current);
     }
-    pub fn deinitWithCleanup(self: *Qwen35LinearCache, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn deinitWithCleanup(self: *RecurrentStateCache, current: @import("../execution/cleanup_context.zig").Context) !void {
         try self.validateCleanup(current);
         for (self.layers) |*state| try state.deinitWithCleanup(self.allocator, current);
         self.allocator.free(self.layers);
         self.* = undefined;
     }
 
-    pub fn deinit(self: *Qwen35LinearCache) void {
+    pub fn deinit(self: *RecurrentStateCache) void {
         if (self.host_cleanup) |host| host.access(host.ptr, .{ .cleanup = .{ .outside_execution = true } }) catch platform.inference_process_supervisor.restartWorker();
         for (self.layers) |*state| state.deinit(self.allocator);
         self.allocator.free(self.layers);
         self.* = undefined;
     }
 
-    pub fn reset(self: *Qwen35LinearCache) void {
+    pub fn reset(self: *RecurrentStateCache) void {
         for (self.layers) |*state| state.reset();
     }
 
-    fn layerState(self: *Qwen35LinearCache, layer: usize) ?*Qwen35LinearLayerState {
+    fn layerState(self: *RecurrentStateCache, layer: usize) ?*RecurrentLayerState {
         if (layer >= self.layers.len) return null;
         if (!self.layers[layer].device_only and
             (self.layers[layer].conv.len == 0 or self.layers[layer].recurrent.len == 0)) return null;
@@ -813,7 +813,7 @@ pub fn qwen35PlainStepServes(config: *const Config) bool {
 /// `writeBack` returns the committed state to it.
 pub const PlainRecurrentState = struct {
     allocator: std.mem.Allocator,
-    cache: *Qwen35LinearCache,
+    cache: *RecurrentStateCache,
     conv: [][2]?CT,
     recurrent: [][2]?CT,
     /// Positions whose state the slots hold: `committed % 2` is the state
@@ -822,7 +822,7 @@ pub const PlainRecurrentState = struct {
     conv_elements: usize,
     recurrent_elements: usize,
 
-    fn views(cb: *const ComputeBackend, state: *Qwen35LinearLayerState) !?[2]CT {
+    fn views(cb: *const ComputeBackend, state: *RecurrentLayerState) !?[2]CT {
         if (comptime build_options.enable_cuda) {
             if (cb.kind() == .cuda) return @import("../ops/cuda/cuda_compute.zig").CudaCompute.recurrentStateViews(cb, &state.cuda_device);
         }
@@ -836,7 +836,7 @@ pub const PlainRecurrentState = struct {
 
     /// Null when the backend keeps no device state to copy. `position` is
     /// the first row the planned steps will write.
-    pub fn borrow(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, cache: *Qwen35LinearCache, position: usize) !?PlainRecurrentState {
+    pub fn borrow(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, cache: *RecurrentStateCache, position: usize) !?PlainRecurrentState {
         const layers = cache.layers.len;
         const conv = try allocator.alloc([2]?CT, layers);
         errdefer allocator.free(conv);
@@ -980,8 +980,8 @@ pub const DecodeContext = struct {
     kv_batch: ?[]const KvBatchView = null,
     deepseek_v4_compressed_cache: ?*DeepSeekV4CompressedCache = null,
     moe_runtime: ?*runtime.moe.runtime.MoeRuntime = null,
-    qwen35_linear_cache: ?*Qwen35LinearCache = null,
-    qwen35_linear_batch: ?[]const ?*Qwen35LinearCache = null,
+    recurrent_state_cache: ?*RecurrentStateCache = null,
+    qwen35_linear_batch: ?[]const ?*RecurrentStateCache = null,
     /// Logical page lengths in a physically contiguous [1, sum(lengths)] query.
     /// Attention and recurrent state must split at these boundaries; dense
     /// projections operate on the complete tensor without padding.
@@ -4553,7 +4553,7 @@ fn finishQwenForwardFrame(cb: *const ComputeBackend, track_prefill: bool, frame:
 
 fn lightOnPrefillSplitEligible(config: Config, batch: usize, query: usize, paged_prefill: bool, owns_frame: bool, layers: usize) bool {
     return paged_prefill and owns_frame and batch == 1 and query > 1 and query <= 1024 and
-        config.qwen35_device_only_state and layers >= 1 and layers <= 16 and
+        config.recurrent_device_only_state and layers >= 1 and layers <= 16 and
         layers < config.num_hidden_layers and config.hasQwen35VisionArchitectureContract() and
         ((config.hidden_size == 1024 and config.num_hidden_layers == 24) or
             (config.hidden_size == 2560 and config.num_hidden_layers == 32));
@@ -4563,7 +4563,7 @@ test "LightOnOCR3 prefill streaming preserves prompt and frame eligibility" {
     inline for (.{ "../models/testdata/lightonocr3/config.json", "../models/testdata/lightonocr3/config-4b.json" }) |path| {
         var config = try gpt_config.parseConfig(std.testing.allocator, @embedFile(path));
         try std.testing.expect(!lightOnPrefillSplitEligible(config, 1, 512, true, true, 8));
-        config.qwen35_device_only_state = true;
+        config.recurrent_device_only_state = true;
         for ([_]usize{ 2, 432, 554, 662, 1024 }) |query| {
             for ([_]usize{ 1, 2, 4, 8, 16 }) |layers| {
                 try std.testing.expect(lightOnPrefillSplitEligible(config, 1, query, true, true, layers));
@@ -7382,10 +7382,10 @@ fn decoderBlockImpl(
         } and
             layer0_attn_norm_override == null and layer0_fused_qkv_override == null and layer0_q_override == null and layer0_k_override == null and layer0_v_override == null)
         {
-            var states: [64]*metal_compute_mod.Qwen35LinearState = undefined;
+            var states: [64]*metal_compute_mod.MetalRecurrentState = undefined;
             var count: usize = 0;
             if (batch == 1) {
-                if (decode_context.?.qwen35_linear_cache) |cache| if (cache.layerState(layer)) |state| {
+                if (decode_context.?.recurrent_state_cache) |cache| if (cache.layerState(layer)) |state| {
                     states[0] = &state.device;
                     count = 1;
                 };
@@ -9968,12 +9968,12 @@ fn qwen35LinearAttentionWithResidual(
                 if (batch == 1) {
                     if (getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) break :core null;
                     const dc = decode_context orelse break :core null;
-                    const cache = dc.qwen35_linear_cache orelse break :core null;
+                    const cache = dc.recurrent_state_cache orelse break :core null;
                     const state = cache.layerState(layer) orelse break :core null;
                     break :core try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, &state.device, request);
                 }
                 if (batch > 16 or !metal_compute_mod.MetalCompute.lightOnDirectCoreOutputEnabled(cb)) break :core null;
-                var states: [16]*metal_compute_mod.Qwen35LinearState = undefined;
+                var states: [16]*metal_compute_mod.MetalRecurrentState = undefined;
                 for (decode_context.?.qwen35_linear_batch.?, 0..) |cache, row| {
                     const state = cache.?.layerState(layer) orelse break :core null;
                     states[row] = &state.device;
@@ -10037,7 +10037,7 @@ fn qwen35LinearAttentionWithResidual(
     };
 
     if (comptime build_options.enable_cuda) {
-        if (packed_lengths == null and seq_len > 1 and batch > 1 and batch <= 16 and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_PREFIX") and cb.kind() == .cuda and config.qwen35_device_only_state) {
+        if (packed_lengths == null and seq_len > 1 and batch > 1 and batch <= 16 and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_PREFIX") and cb.kind() == .cuda and config.recurrent_device_only_state) {
             var states: [16]*@import("../ops/cuda/gated_delta.zig").State = undefined;
             var count: usize = 0;
             if (decode_context) |dc| if (dc.qwen35_linear_batch) |caches| {
@@ -10076,7 +10076,7 @@ fn qwen35LinearAttentionWithResidual(
         }
     }
     if (comptime build_options.enable_cuda) {
-        if (packed_lengths == null and seq_len == 1 and batch > 1 and batch <= 64 and cb.kind() == .cuda and config.qwen35_device_only_state) {
+        if (packed_lengths == null and seq_len == 1 and batch > 1 and batch <= 64 and cb.kind() == .cuda and config.recurrent_device_only_state) {
             var states: [64]*@import("../ops/cuda/gated_delta.zig").State = undefined;
             var count: usize = 0;
             if (decode_context) |dc| if (dc.qwen35_linear_batch) |caches| {
@@ -10121,7 +10121,7 @@ fn qwen35LinearAttentionWithResidual(
         return qwen35OutputProjection(cb, core, out_weight, residual, total, value_dim, hidden_size);
     }
     if (packed_lengths == null and batch == 1) {
-        const state = if (decode_context) |dc| if (dc.qwen35_linear_cache) |cache| cache.layerState(layer) else null else null;
+        const state = if (decode_context) |dc| if (dc.recurrent_state_cache) |cache| cache.layerState(layer) else null else null;
         const core = try qwen35ProjectedCore(cb, allocator, config, mixed, z, beta_proj, a_proj, conv_w, a_log_w, dt_bias_w, norm_w, state, seq_len, null);
         defer cb.free(core);
         const out_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.out_proj.weight", .{layer}) catch return error.NameTooLong;
@@ -10152,7 +10152,7 @@ fn qwen35LinearAttentionWithResidual(
             assembled = try cb.allocUninitF32Shape(&.{ @intCast(total), @intCast(value_dim) });
     }
     if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and config.qwen35_device_only_state and
+        if (cb.kind() == .cuda and config.recurrent_device_only_state and
             key_head_dim == 128 and value_head_dim == 128 and config.qwen35_linear_conv_kernel_dim == 4)
         {
             var resident_states = true;
@@ -10175,7 +10175,7 @@ fn qwen35LinearAttentionWithResidual(
     };
     for (0..batch) |row| {
         const state = if (decode_context) |dc| blk: {
-            const cache = if (dc.qwen35_linear_batch) |caches| caches[row] else dc.qwen35_linear_cache;
+            const cache = if (dc.qwen35_linear_batch) |caches| caches[row] else dc.recurrent_state_cache;
             break :blk if (cache) |c| c.layerState(layer) else null;
         } else null;
         const mixed_row = try cb.sliceRows2D(allocator, mixed, row * seq_len, seq_len, conv_dim);
@@ -10255,7 +10255,7 @@ fn qwen35PackedProjectedCore(
     if (comptime build_options.enable_cuda) {
         const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         const verified: ?*CudaCompute.VerifiedPair = if (context.verified_greedy_transaction) |ptr| @ptrCast(@alignCast(ptr)) else null;
-        if (config.qwen35_device_only_state and CudaCompute.lightOnRaggedCoreEnabled(cb)) ragged: {
+        if (config.recurrent_device_only_state and CudaCompute.lightOnRaggedCoreEnabled(cb)) ragged: {
             if (caches.len != lengths.len) return error.InvalidPackedQueryShape;
             var states: [max_packed_qwen_items]*@import("../ops/cuda/gated_delta.zig").State = undefined;
             for (caches, 0..) |cache, index| {
@@ -10302,7 +10302,7 @@ fn qwen35PackedProjectedCore(
                 var count: usize = 1;
                 while (count < metal_compute_mod.MetalCompute.lightOnRecurrentGroupRows(cb) and index + count < lengths.len and lengths[index + count] == 1) : (count += 1) {}
                 if (count < 2) break :grouped;
-                var states: [64]*metal_compute_mod.Qwen35LinearState = undefined;
+                var states: [64]*metal_compute_mod.MetalRecurrentState = undefined;
                 for (0..count) |row| {
                     const cache = caches[index + row] orelse break :grouped;
                     const state = cache.layerState(layer) orelse break :grouped;
@@ -10328,7 +10328,7 @@ fn qwen35PackedProjectedCore(
             }
         }
         if (comptime build_options.enable_cuda) {
-            if (cb.kind() == .cuda and config.qwen35_device_only_state and lengths[index] == 1 and
+            if (cb.kind() == .cuda and config.recurrent_device_only_state and lengths[index] == 1 and
                 key_dim == 128 and value_head_dim == 128 and key_heads == 16 and
                 (value_heads == 16 or value_heads == 32) and config.qwen35_linear_conv_kernel_dim == 4)
             cuda_grouped: {
@@ -10407,7 +10407,7 @@ fn qwen35ProjectedCore(
     a_log_w: CT,
     dt_bias_w: CT,
     norm_w: CT,
-    maybe_state: ?*Qwen35LinearLayerState,
+    maybe_state: ?*RecurrentLayerState,
     seq_len: usize,
     destination: ?CT,
 ) !CT {
@@ -10438,13 +10438,13 @@ fn qwen35ProjectedCore(
         })) |core| return core;
     }
     if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and (config.qwen35_device_only_state or
+        if (cb.kind() == .cuda and (config.recurrent_device_only_state or
             (maybe_state != null and (maybe_state.?.cuda_device.initialized or maybe_state.?.cuda_device.failed))))
         {
             // Session.run, comparison tools and other full-prefix forwards
             // have no decode cache. Give that invocation a fresh device owner;
             // unlike cached histories it has no caller-owned persistent lease.
-            var temporary_state: Qwen35LinearLayerState = undefined;
+            var temporary_state: RecurrentLayerState = undefined;
             const state = maybe_state orelse state: {
                 temporary_state = .{ .device_only = true };
                 break :state &temporary_state;
@@ -10506,7 +10506,7 @@ fn qwen35ProjectedCore(
 
     // A resident page has no host matrices to fall back to. Never restart its
     // history from zero, or allocate unadmitted host state after a GPU decline.
-    if (config.qwen35_device_only_state or
+    if (config.recurrent_device_only_state or
         (maybe_state != null and maybe_state.?.device_only)) return error.ResidentImageOperationUnavailable;
 
     // Decode rows are small: collect the four projection results on-device
@@ -11023,9 +11023,9 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
     var compute = try metal_compute_mod.MetalCompute.init(a, &store, null);
     defer compute.deinit();
     const cb = compute.computeBackend();
-    var state: metal_compute_mod.Qwen35LinearState = .{};
+    var state: metal_compute_mod.MetalRecurrentState = .{};
     defer state.deinit();
-    var peer_state: metal_compute_mod.Qwen35LinearState = .{};
+    var peer_state: metal_compute_mod.MetalRecurrentState = .{};
     defer peer_state.deinit();
     const seq = 6;
     const key_heads = 1;
@@ -16212,14 +16212,14 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
     try putDenseTestWeight(a, &store, prefix ++ "A_log", &.{1}, &.{-0.2});
     try putDenseTestWeight(a, &store, prefix ++ "dt_bias", &.{1}, &.{0.1});
     try putDenseTestWeight(a, &store, prefix ++ "norm.weight", &.{2}, &.{ 1, 0.8 });
-    var caches: [4]Qwen35LinearCache = undefined;
-    for (&caches) |*cache| cache.* = try Qwen35LinearCache.init(a, cfg);
+    var caches: [4]RecurrentStateCache = undefined;
+    for (&caches) |*cache| cache.* = try RecurrentStateCache.init(a, cfg);
     defer for (&caches) |*cache| cache.deinit();
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();
     var views: [2]DecodeContext.KvBatchView = undefined;
     for (&views, 0..) |*view, row| view.* = .{ .kv_manager = &manager, .kv_cache = .{ .sequence_id = @intCast(row), .pool_id = 0, .logical_block_count = 0, .tail_tokens = 0 } };
-    const batch_caches = [_]?*Qwen35LinearCache{ &caches[2], &caches[3] };
+    const batch_caches = [_]?*RecurrentStateCache{ &caches[2], &caches[3] };
     var name: [256]u8 = undefined;
     // Equal-length prefill batches must preserve each page's complete history.
     const prefix_len = 3;
@@ -16235,7 +16235,7 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
     for (0..2) |row| {
         const input = try cb.fromFloat32Shape(prefix_values[row * 12 ..][0..12], &.{ 3, 4 });
         defer cb.free(input);
-        const context = DecodeContext{ .total_sequence_len = prefix_len, .query_sequence_len = prefix_len, .kv_sequence_len = 0, .qwen35_linear_cache = &caches[row] };
+        const context = DecodeContext{ .total_sequence_len = prefix_len, .query_sequence_len = prefix_len, .kv_sequence_len = 0, .recurrent_state_cache = &caches[row] };
         const output = try qwen35LinearAttention(&cb, a, cfg, input, 1, prefix_len, 0, &context, &name);
         defer cb.free(output);
         const expected = try cb.toFloat32(output, a);
@@ -16257,7 +16257,7 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
         for (0..2) |row| {
             const single_input = try cb.fromFloat32Shape(values[row * 4 ..][0..4], &.{ 1, 4 });
             defer cb.free(single_input);
-            const single_context = DecodeContext{ .total_sequence_len = step + prefix_len + 1, .query_sequence_len = 1, .kv_sequence_len = step + prefix_len, .qwen35_linear_cache = &caches[row] };
+            const single_context = DecodeContext{ .total_sequence_len = step + prefix_len + 1, .query_sequence_len = 1, .kv_sequence_len = step + prefix_len, .recurrent_state_cache = &caches[row] };
             const single = try qwen35LinearAttention(&cb, a, cfg, single_input, 1, 1, 0, &single_context, &name);
             defer cb.free(single);
             const expected = try cb.toFloat32(single, a);
@@ -16284,7 +16284,7 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
     for (packed_lengths, 0..) |len, row| {
         const single_input = try cb.fromFloat32Shape(packed_values[packed_offset * 4 ..][0 .. len * 4], &.{ @intCast(len), 4 });
         defer cb.free(single_input);
-        const single_context = DecodeContext{ .total_sequence_len = 7 + len, .query_sequence_len = len, .kv_sequence_len = 7, .qwen35_linear_cache = &caches[row] };
+        const single_context = DecodeContext{ .total_sequence_len = 7 + len, .query_sequence_len = len, .kv_sequence_len = 7, .recurrent_state_cache = &caches[row] };
         const single = try qwen35LinearAttention(&cb, a, cfg, single_input, 1, len, 0, &single_context, &name);
         defer cb.free(single);
         const expected = try cb.toFloat32(single, a);
@@ -16303,8 +16303,8 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
 
 test "LightOnOCR3 device recurrent cache omits CPU matrices and refuses host fallback" {
     const a = std.testing.allocator;
-    const cfg = Config{ .family = .qwen3_5, .hidden_size = 4, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
-    var cache = try Qwen35LinearCache.init(a, cfg);
+    const cfg = Config{ .family = .qwen3_5, .hidden_size = 4, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
+    var cache = try RecurrentStateCache.init(a, cfg);
     defer cache.deinit();
     for (cache.layers, 0..) |layer, index| {
         try std.testing.expectEqual(cfg.layerUsesQwen35LinearAttention(index), layer.device_only);
@@ -16347,7 +16347,7 @@ test "LightOnOCR3 device recurrent cache omits CPU matrices and refuses host fal
 test "LightOnOCR3 device recurrent cache unwinds descriptor allocation failure" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var cache = try Qwen35LinearCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
+            var cache = try RecurrentStateCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
             defer cache.deinit();
         }
     };
@@ -16357,7 +16357,7 @@ test "LightOnOCR3 device recurrent cache unwinds descriptor allocation failure" 
 test "LightOnOCR3 page cache initialization releases every earlier layer on allocation failure" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var cache = try Qwen35LinearCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
+            var cache = try RecurrentStateCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
             defer cache.deinit();
         }
     };
@@ -16640,8 +16640,8 @@ test "LightOnOCR3 packed metadata rejects aliases and malformed later pages befo
     var manager = runtime.kv.manager.KvManager.init(std.testing.allocator);
     defer manager.deinit();
     // Metadata validation never dereferences a layer cache or a KV block.
-    var cache_storage: [2]Qwen35LinearCache = undefined;
-    var caches = [_]?*Qwen35LinearCache{ &cache_storage[0], &cache_storage[1] };
+    var cache_storage: [2]RecurrentStateCache = undefined;
+    var caches = [_]?*RecurrentStateCache{ &cache_storage[0], &cache_storage[1] };
     const lengths = [_]usize{ 3, 1 };
     const positions: [12]u32 = @splat(0);
     var views: [2]DecodeContext.KvBatchView = undefined;
@@ -16932,7 +16932,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
         compute.lighton.fused_batch_recurrent = true;
         compute.lighton.cached_recurrent_gates = true;
         const cb = compute.computeBackend();
-        const cfg = Config{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = vh, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .norm_eps = 1e-6 };
+        const cfg = Config{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = vh, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .norm_eps = 1e-6 };
         const channels = (32 + vh) * 128;
         const width = vh * 128;
         const counts = [_]usize{ channels * 4, vh, vh, 128 };
@@ -16957,11 +16957,11 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
             } else weights[wi] = try cb.fromFloat32(values);
             loaded += 1;
         }
-        var caches: [6]Qwen35LinearCache = undefined;
+        var caches: [6]RecurrentStateCache = undefined;
         var initialized: usize = 0;
         defer for (caches[0..initialized]) |*cache| cache.deinit();
         for (&caches) |*cache| {
-            cache.* = try Qwen35LinearCache.init(a, cfg);
+            cache.* = try RecurrentStateCache.init(a, cfg);
             initialized += 1;
         }
         // Seed every state through the independently qualified single-page
@@ -17018,7 +17018,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
                 inputs[which] = try cb.fromFloat32Shape(values, &.{ @intCast(total), @intCast(dim) });
                 filled += 1;
             }
-            var pages: [3]?*Qwen35LinearCache = undefined;
+            var pages: [3]?*RecurrentStateCache = undefined;
             for (&pages, order) |*page, id| page.* = &caches[id];
             const context = DecodeContext{ .total_sequence_len = total, .query_sequence_len = total, .kv_sequence_len = total, .qwen35_linear_batch = &pages, .packed_recurrent_groups = &group_count, .packed_recurrent_rows = &group_rows };
             if (ragged and round == 2) {
@@ -17115,7 +17115,7 @@ test "LightOnOCR3 default CUDA dispatch keeps admitted recurrent histories on de
         defer lease.release();
         compute.ctx.video_cache_budget.admission = .{ .controller = &controller, .limits = limits, .check_live_memory = false };
         defer compute.ctx.video_cache_budget.admission = null;
-        var cache = try Qwen35LinearCache.init(a, cfg);
+        var cache = try RecurrentStateCache.init(a, cfg);
         defer cache.deinit();
         try std.testing.expectEqual(@as(usize, 0), cache.layers[0].conv.len);
         try std.testing.expectEqual(@as(usize, 0), cache.layers[0].recurrent.len);
@@ -17219,9 +17219,9 @@ test "LightOnOCR3 CUDA uncached hidden and logits forwards own admitted temporar
     {
         var lease = try controller.tryAcquire(.gpu, limits, .{ .backend_scratch_bytes = try runtime.tier.memory.gptRecurrentBackendStateBytes(.cuda, cfg) }, false);
         defer lease.release();
-        var cache = try Qwen35LinearCache.init(a, cfg);
+        var cache = try RecurrentStateCache.init(a, cfg);
         defer cache.deinit();
-        const context = DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = ids.len, .kv_sequence_len = 0, .qwen35_linear_cache = &cache };
+        const context = DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = ids.len, .kv_sequence_len = 0, .recurrent_state_cache = &cache };
         const cached = try forward(&cb, a, cfg, &ids, 1, ids.len, &context);
         defer a.free(cached);
         try std.testing.expectEqualSlices(f32, logits, cached);

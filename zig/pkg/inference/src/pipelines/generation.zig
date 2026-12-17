@@ -6349,7 +6349,7 @@ pub const NativeGenerationPipeline = struct {
         plain.position_delta = decode_state.qwen3vl_mrope_position_delta orelse 0;
         if (plain.position_delta != 0 and self.gpt_config.family != .qwen3_5) return error.UnsupportedOperation;
         if (self.gpt_config.family == .qwen3_5) {
-            const cache = if (decode_state.qwen35_linear_cache) |*value| value else return error.UnsupportedOperation;
+            const cache = if (decode_state.recurrent_state_cache) |*value| value else return error.UnsupportedOperation;
             if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, ids.len - 1)) orelse return error.UnsupportedOperation;
         }
         // A recurrent model's pipelined steps run at a tenth of its ordinary
@@ -8024,7 +8024,7 @@ pub const NativeGenerationPipeline = struct {
     fn plainKvStepServes(decode_state: *const NativeDecodeState, seq_len: usize) bool {
         const view = decode_state.kvView() orelse return false;
         return view.position_offset == 0 and !decode_state.selection_capture_enabled and
-            ((decode_state.qwen3vl_mrope_position_delta orelse 0) == 0 or decode_state.qwen35_linear_cache != null) and
+            ((decode_state.qwen3vl_mrope_position_delta orelse 0) == 0 or decode_state.recurrent_state_cache != null) and
             view.token_count <= seq_len and view.token_count + 1 >= seq_len;
     }
 
@@ -13815,24 +13815,24 @@ test "LightOnOCR3 decoder cohorts preserve page caches and heterogeneous image p
     defer first.deinit();
     var second = NativeDecodeState.initPaged(allocator, &manager, pool, null);
     defer second.deinit();
-    try first.ensureQwen35LinearCache(cfg);
-    try second.ensureQwen35LinearCache(cfg);
+    try first.ensureRecurrentStateCache(cfg);
+    try second.ensureRecurrentStateCache(cfg);
     try first.notePrefill(6);
     try second.notePrefill(10);
     first.qwen3vl_mrope_position_delta = -3;
     second.qwen3vl_mrope_position_delta = -6;
-    first.qwen35_linear_cache.?.layers[0].recurrent[0] = 42;
-    second.qwen35_linear_cache.?.layers[0].recurrent[0] = 99;
+    first.recurrent_state_cache.?.layers[0].recurrent[0] = 42;
+    second.recurrent_state_cache.?.layers[0].recurrent[0] = 99;
     var cohort = try decode_batch.buildMixed(allocator, &.{
         .{ .state = &first, .total_sequence_len = 7, .query_sequence_len = 1, .kv_sequence_len = 6, .kv_position_offset = 0, .attention_mode = .paged_decode },
         .{ .state = &second, .total_sequence_len = 11, .query_sequence_len = 1, .kv_sequence_len = 10, .kv_position_offset = 0, .attention_mode = .paged_decode },
     });
     defer cohort.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 3, 4, 3, 4, 3, 4 }, cohort.context.mrope_positions.?);
-    try std.testing.expectEqual(&first.qwen35_linear_cache.?, cohort.context.qwen35_linear_batch.?[0].?);
-    try std.testing.expectEqual(&second.qwen35_linear_cache.?, cohort.context.qwen35_linear_batch.?[1].?);
+    try std.testing.expectEqual(&first.recurrent_state_cache.?, cohort.context.qwen35_linear_batch.?[0].?);
+    try std.testing.expectEqual(&second.recurrent_state_cache.?, cohort.context.qwen35_linear_batch.?[1].?);
     cohort.context.qwen35_linear_batch.?[0].?.reset();
-    try std.testing.expectEqual(@as(f32, 99), second.qwen35_linear_cache.?.layers[0].recurrent[0]);
+    try std.testing.expectEqual(@as(f32, 99), second.recurrent_state_cache.?.layers[0].recurrent[0]);
     const prefill_items = [_]MixedBatchDecodeItem{
         .{ .state = &first, .total_sequence_len = 9, .query_sequence_len = 3, .kv_sequence_len = 6, .kv_position_offset = 0, .attention_mode = .paged_prefill },
         .{ .state = &second, .total_sequence_len = 13, .query_sequence_len = 3, .kv_sequence_len = 10, .kv_position_offset = 0, .attention_mode = .paged_prefill },
@@ -13844,8 +13844,8 @@ test "LightOnOCR3 decoder cohorts preserve page caches and heterogeneous image p
     complete_positions[0] = 999;
     try std.testing.expectEqualSlices(u32, &expected_positions, prefill.context.mrope_positions.?);
     try std.testing.expect(prefill.context.kv_batch.?[0].kv_cache.sequence_id != prefill.context.kv_batch.?[1].kv_cache.sequence_id);
-    try std.testing.expectEqual(&first.qwen35_linear_cache.?, prefill.context.qwen35_linear_batch.?[0].?);
-    try std.testing.expectEqual(&second.qwen35_linear_cache.?, prefill.context.qwen35_linear_batch.?[1].?);
+    try std.testing.expectEqual(&first.recurrent_state_cache.?, prefill.context.qwen35_linear_batch.?[0].?);
+    try std.testing.expectEqual(&second.recurrent_state_cache.?, prefill.context.qwen35_linear_batch.?[1].?);
     try std.testing.expectError(error.InvalidQwen3VlMropeShape, buildOwnedMixedBatchDecodeContextWithMrope(allocator, &prefill_items, complete_positions[0..17]));
     try std.testing.expectError(error.Qwen3VlMixedBatchMropeUnsupported, decode_batch.buildMixed(allocator, &prefill_items));
     const packed_items = [_]MixedBatchDecodeItem{
@@ -13869,17 +13869,17 @@ test "LightOnOCR3 decoder cohorts preserve page caches and heterogeneous image p
     });
     defer tail.deinit();
     try std.testing.expect(tail.context.kv_batch == null);
-    try std.testing.expectEqual(&second.qwen35_linear_cache.?, tail.context.qwen35_linear_cache.?);
+    try std.testing.expectEqual(&second.recurrent_state_cache.?, tail.context.recurrent_state_cache.?);
     try std.testing.expectEqualSlices(u32, &.{ 5, 5, 5 }, tail.context.mrope_positions.?);
     var peer = NativeDecodeState.initPaged(allocator, &manager, pool, null);
     defer peer.deinit();
-    try peer.ensureQwen35LinearCache(cfg);
+    try peer.ensureRecurrentStateCache(cfg);
     try peer.notePrefill(6);
     peer.qwen3vl_mrope_position_delta = -1;
     var uniform = try decode_batch.buildUniform(allocator, &.{ &first, &peer }, 7, 1);
     defer uniform.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 3, 5, 3, 5, 3, 5 }, uniform.context.mrope_positions.?);
-    try std.testing.expectEqual(&peer.qwen35_linear_cache.?, uniform.context.qwen35_linear_batch.?[1].?);
+    try std.testing.expectEqual(&peer.recurrent_state_cache.?, uniform.context.qwen35_linear_batch.?[1].?);
 }
 
 test "LightOnOCR3 dedicated executor publishes without request-side execution" {
