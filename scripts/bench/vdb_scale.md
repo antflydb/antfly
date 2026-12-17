@@ -3035,3 +3035,45 @@ The cause is unresolved. Subsequent fixtures record the individual
 switches alongside `steady_tail`. These are separate from the measured
 binary above. Keep incremental rows opt-in until the seeded ingestion
 test validates serving and convergence at scale.
+
+### Fragmented search and consolidation repeat on main at `1e04fc83f4`
+
+The Linux ReleaseFast checkpoint fixture had SHA-256
+`b37a17a41cead09c8777b39558fb9e7f348ff32e61396253694153a4778ab2b5`.
+The seven-window diagnostic used 18,432 rows, a 4,096-row prefix and
+`ANTFLY_BENCH_SYNTHETIC_QUERY_OFFSET=22528` to preserve the query set.
+Window seven recorded 0.875–1.016 ms fragmented p95 against 1.478–1.621 ms
+for defaults. The earlier spike did not repeat. Both arms missed full
+rewrite coverage, so the diagnostic correctly failed qualification.
+The report lists missing coverage separately from throughput and steady
+latency failures in `costs[].failed_checks`.
+
+The nine-window repeat used the same binary and query set, 22,528 rows,
+both execution orders and both reader loads with `--require-foreground`.
+Both arms performed a full rewrite in window nine in all four comparisons.
+All ordered results matched and both arms recovered 549/800 exhaustive
+neighbors. The candidate's smallest steady p95 improvement was 23.3%.
+Search values below use the final window except for the pooled worker
+phase. Totals include all nine windows. Exact vectors reside in memory.
+
+| Measurement | PR defaults | Incremental rows |
+|---|---:|---:|
+| Ingestion search p95, ms | 3.29–4.52 | 1.15–1.30 |
+| Fragmented search p95, ms | 1.57–1.70 | 0.97–1.12 |
+| Worker overlap search p95, ms | 1.46–1.55 | 0.95–0.96 |
+| Drained search p95, ms | 1.23–2.05 | 0.86–0.93 |
+| Peak fragmented leaves / chunks | 0 / 0 | 228 / 990 |
+| Active consolidation, s | 5.50–5.51 | 1.83–1.91 |
+| Eligibility waits, s | 0 | 4.50–4.54 |
+| Apply and drain rows/s including waits | 2,211–2,251 | 2,612–2,645 |
+| Guest reads / bytes | 3,290 / 16,441,344 | 270 / 3,325,952 |
+| Guest writes | 110–120 | 101–116 |
+| Device write bytes per insert | 1,460.00 | 1,469.78 |
+| Device write bytes per WAL byte | 2.666 | 2.300 |
+| HBC reopen time, ms | 1.08–1.21 | 1.43–2.64 |
+
+Charging eligibility waits, the candidate spent longer consolidating
+but indexed 17.5–19.1% more rows per second overall. Its larger WAL
+denominator makes the write ratio look favorable even though device
+bytes per row increased by 0.67%. This repeat predates the nonblocking
+completion sweep and does not measure that change or the server path.
