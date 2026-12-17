@@ -87,6 +87,10 @@ func TestReviewJournal(t *testing.T) {
 	}
 	cmd := reviewCommand{Action: "publish", Version: version, Row: "42", Fragments: []reviewFragment{{Text: "été", Box: []float64{0, 0, 1, 1}}}}
 	run(cmd, "", 401)
+	run(map[string]any{"action": "publish", "row_version": "42", "version": version, "fragments": []any{map[string]any{"text": "bad", "bbox": []any{nil, 0, 1, 1}}}}, token, 400)
+	cmd.Version = strings.Repeat("a", 64) + ":1"
+	run(cmd, token, 409)
+	cmd.Version = version
 	run(map[string]string{"version": version, "reviewer": "bob"}, token, 400)
 	cmd.Row = "41"
 	run(cmd, token, 409)

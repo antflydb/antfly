@@ -559,6 +559,12 @@ def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
     before = published()
     assert before["quality_counts"]["needs_review"] == 1, before
     assert not before["ocr_failed_page_numbers"]
+    invalid = stateful_api.s.post(
+        stateful_api.url + endpoint,
+        json={"selection": "preview_review"},
+        timeout=10,
+    )
+    assert invalid.status_code == 400
     params = {"selection": "needs_review", "dry_run": True}
     preview = stateful_api.post(endpoint, {**params, "reasons": ["garbled_text"]})
     assert preview["review_preview"]["pages"] == 0

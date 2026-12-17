@@ -146,6 +146,18 @@ pub const Store = struct {
     ) ![]u8 {
         const now_ms = nowMillis();
         const reserved = self.reserveJobId();
+        // Retain the first occurrence of each reason. Bound persisted state
+        // and every subsequent cursor advance independently of request size.
+        const Reason = db_mod.types.ReviewReason;
+        var reasons: [@typeInfo(Reason).@"enum".field_names.len]Reason = undefined;
+        var n: usize = 0;
+        var seen = std.EnumSet(Reason).empty;
+        for (req.reasons) |reason| {
+            if (seen.contains(reason)) continue;
+            seen.insert(reason);
+            reasons[n] = reason;
+            n += 1;
+        }
         const encoded = try encodeState(alloc, .{
             .job_id = reserved.job_id,
             .attempt_id = 0,
@@ -156,7 +168,7 @@ pub const Store = struct {
             .from_key = req.from_key,
             .to_key = req.to_key,
             .selection = req.selection,
-            .reasons = req.reasons,
+            .reasons = reasons[0..n],
             .limit = if (req.limit == 0) 100 else req.limit,
             .cancel_requested = false,
             .created_at_millis = now_ms,
@@ -735,7 +747,7 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         defer store.deinit();
         try store.attachOpenedStore(opened);
 
-        const started = try store.startJob(alloc, "docs", "document_units_v1", .{ .limit = 1, .selection = .needs_review, .reasons = &.{ .footer_only, .low_confidence } });
+        const started = try store.startJob(alloc, "docs", "document_units_v1", .{ .limit = 1, .selection = .needs_review, .reasons = &.{ .footer_only, .low_confidence, .footer_only } });
         defer alloc.free(started);
         var parsed = try std.json.parseFromSlice(JobState, alloc, started, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();

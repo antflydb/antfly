@@ -24580,6 +24580,7 @@ pub const ProvisionedTableWriteSource = struct {
                 var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         } else {
@@ -24599,6 +24600,7 @@ pub const ProvisionedTableWriteSource = struct {
                 var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, req)) orelse continue;
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         }
@@ -27526,7 +27528,12 @@ pub const HostedProvisionedTableWriteSource = struct {
                     .remote => |remote| blk: {
                         var client = self.httpClient(alloc);
                         var response = client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body) catch |err| switch (err) {
-                            error.NotFound, error.UnexpectedHttpStatus => continue,
+                            error.NotFound, error.UnexpectedHttpStatus => {
+                                // A mixed-version owner may reject a selective request.
+                                // Never report partial coverage as a completed pass.
+                                if (req.selection != .all) return err;
+                                continue;
+                            },
                             else => return err,
                         };
                         defer response.deinit(alloc);
@@ -27535,12 +27542,14 @@ pub const HostedProvisionedTableWriteSource = struct {
                 };
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
                 continue;
             }
             var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
             defer group_result.deinit(alloc);
             handled_any = true;
+            if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
             try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
         }
         if (!handled_any) return null;

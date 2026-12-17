@@ -11402,14 +11402,13 @@ pub const DB = struct {
         // A missing producer definition means this artifact cannot currently be
         // regenerated. A missing source document is a distinct, actionable
         // repair outcome and must reach the repair API as `missing_source_docs`.
-        // Bind selective repair to the exact row we read. A source edit
-        // between inspection and batch admission must win, even if TTL
-        // timestamps are reused.
-        var observed = if (only_incomplete) (try self.getDocument(alloc, doc_key, .{
+        // A reprocess rewrites the row. Fence all selections, including
+        // managed repairs, against updates that reuse a TTL timestamp.
+        var observed = (try self.getDocument(alloc, doc_key, .{
             .include_primary_digest = true,
-        })) orelse return error.NotFound else types.LookupResult{ .json = (try self.get(alloc, doc_key)) orelse return error.NotFound };
+        })) orelse return error.NotFound;
         defer observed.deinit(alloc);
-        const predicates: []const types.TransactionVersionPredicate = if (only_incomplete) &.{.{ .key = doc_key, .expected_version = observed.version orelse return error.EnrichmentSourceChanged, .expected_content_digest = observed.expected_content_digest orelse return error.EnrichmentSourceChanged }} else &.{};
+        const predicates: []const types.TransactionVersionPredicate = &.{.{ .key = doc_key, .expected_version = observed.version orelse return error.EnrichmentSourceChanged, .expected_content_digest = observed.expected_content_digest orelse return error.EnrichmentSourceChanged }};
         const writes = [_]types.BatchWrite{.{
             .key = doc_key,
             .value = observed.json,
@@ -13322,12 +13321,20 @@ pub const DB = struct {
         var cfg = (try self.getEnrichment(alloc, kind, issue.artifact_name)) orelse return false;
         defer cfg.deinit(alloc);
         const document = if (issue.parent_doc_key.len != 0) issue.parent_doc_key else issue.doc_key;
-        const value = try self.get(alloc, document) orelse return error.NotFound;
-        defer alloc.free(value);
+        var observed = (try self.getDocument(alloc, document, .{
+            .include_primary_digest = true,
+        })) orelse return error.NotFound;
+        defer observed.deinit(alloc);
+        const predicates: []const types.TransactionVersionPredicate = &.{.{ .key = document, .expected_version = observed.version orelse return error.EnrichmentSourceChanged, .expected_content_digest = observed.expected_content_digest orelse return error.EnrichmentSourceChanged }};
+        const writes = [_]types.BatchWrite{.{
+            .key = document,
+            .value = observed.json,
+        }};
         var visibility = execution_resources.BatchVisibilityCompletion{};
         defer visibility.deinit(self.alloc);
         try self.batchInternal(.{
-            .writes = &.{.{ .key = document, .value = value }},
+            .writes = &writes,
+            .predicates = predicates,
             .sync_level = .write,
         }, null, .{
             .force_generated_artifact_names = &.{issue.artifact_name},
@@ -20300,6 +20307,8 @@ pub const DB = struct {
         req: types.DocumentArtifactTableReprocessRequest,
     ) !types.DocumentArtifactTableReprocessResult {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, artifact_name, req });
+        // Reject invalid previews before dispatching any catalog activation.
+        if (req.selection != .all and @import("../../privacy/document.zig").isArtifactName(artifact_name)) return error.InvalidArgument;
         if (@import("../../privacy/document.zig").isArtifactName(artifact_name) and try self.maintenanceRequiresOrderedApply()) {
             var catalog = try self.artifactInventoryCommand(alloc);
             defer catalog.catalogs.deinit(alloc);
@@ -20353,7 +20362,7 @@ pub const DB = struct {
         if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return self.reprocessPrivacyRange(alloc, artifact_name, effective_req);
         const scan_limit = if (limit == std.math.maxInt(u32)) limit else limit + 1;
         var scanned = try self.scan(alloc, effective_req.from_key, effective_req.to_key, .{
-            .include_documents = true,
+            .include_documents = false,
             .limit = scan_limit,
             .resume_from_key = effective_req.resume_from_key,
         });
@@ -20370,10 +20379,11 @@ pub const DB = struct {
         };
         errdefer result.deinit(alloc);
 
-        const process_len = @min(scanned.documents.len, @as(usize, @intCast(limit)));
+        const process_len = @min(scanned.hashes.len, @as(usize, @intCast(limit)));
         const review = effective_req.selection == .needs_review or effective_req.selection == .preview_review;
+        const review_mask = types.ReviewReason.mask(effective_req.reasons);
         if (effective_req.selection == .preview_review) result.review_preview = .{};
-        for (scanned.documents[0..process_len]) |doc| {
+        for (scanned.hashes[0..process_len]) |doc| {
             result.scanned += 1;
             if (review) {
                 const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
@@ -20384,8 +20394,15 @@ pub const DB = struct {
                     continue;
                 };
                 defer alloc.free(manifest);
-                const published = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, manifest);
-                const selected = published.quality.selected(types.ReviewReason.mask(req.reasons));
+                const published = @import("enrichment/document_extraction_completion.zig").snapshot(alloc, manifest) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        result.failed += 1;
+                        try appendArtifactReprocessFailure(alloc, &failures, doc.id, err);
+                        continue;
+                    },
+                };
+                const selected = published.quality.selected(review_mask);
                 if (selected == 0 or !published.complete() or published.pdf_sha256 == null or published.review_pages == 0 or (published.retained_ocr orelse 0) < published.review_pages) {
                     if (result.review_preview) |*preview| if (!published.quality_known) {
                         preview.unknown_documents += 1;
@@ -20421,7 +20438,7 @@ pub const DB = struct {
                     }
                 }
             }
-            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = types.ReviewReason.mask(req.reasons) } else if (effective_req.selection == .incomplete) .incomplete else .all, null) catch |err| switch (err) {
+            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else .all, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     result.failed += 1;
@@ -20436,8 +20453,8 @@ pub const DB = struct {
             }
         }
 
-        if (scanned.documents.len > process_len and process_len > 0) {
-            result.next_key = try alloc.dupe(u8, scanned.documents[process_len - 1].id);
+        if (scanned.hashes.len > process_len and process_len > 0) {
+            result.next_key = try alloc.dupe(u8, scanned.hashes[process_len - 1].id);
         }
         result.failures = try failures.toOwnedSlice(alloc);
         return result;

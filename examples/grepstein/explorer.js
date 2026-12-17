@@ -158,7 +158,8 @@ function reviewControls(side, original, page, version) {
     });
     if (!response.ok) throw new Error(response.status === 409 ? "Review changed. Load the latest decision." :
       response.status === 401 ? "Check your reviewer token." : "Review unavailable. Check access, source and fragments.");
-    return { data: await response.json(), pending: response.status === 202 };
+    return { data: await response.json(), pending: response.status === 202,
+      repair: response.headers?.get("X-Antfly-Commit-Status") === "committed_repair_required" };
   }
   side.append(token);
   button(side, "Load review", async () => {
@@ -186,11 +187,11 @@ function reviewControls(side, original, page, version) {
     fragments.value = JSON.stringify(head.fragments?.length ? head.fragments : [{text:"",bbox:[0,0,1,1]}], null, 2);
     editor.append(help, fragments);
     async function commit(action) {
-      const {pending} = await request("", {action, version, row_version:data.row_version, previous:head.event,
+      const {pending, repair} = await request("", {action, version, row_version:data.row_version, previous:head.event,
         fragments:action === "publish" ? JSON.parse(fragments.value) : []});
       editor.replaceChildren();
       token.value = "";
-      message.textContent = pending ? "Decision committed. Visibility pending." : "Decision saved.";
+      message.textContent = repair ? "Decision committed. Contact the operator for transaction repair." : pending ? "Decision committed. Visibility pending." : "Decision saved.";
     }
     if (!head.event) button(editor, "Queue for review", () => commit("queue"));
     button(editor, "Publish fragments", () => commit("publish"));

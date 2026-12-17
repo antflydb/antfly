@@ -24945,7 +24945,7 @@ fn recoverTruncatedPdfPage(
         // not a verified transcription. Reject echoes and conflicting IDs.
         const footer = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
         if (text.items.len < 8 or !document_extraction_mod.hasMeaningfulOcrContent(text.items)) return .empty_band_result;
-        var tokens = std.mem.tokenizeAny(u8, text.items, &std.ascii.whitespace);
+        var tokens = std.mem.tokenizeAny(u8, text.items, " \t\r\n:|,;[](){}<>.!?");
         while (tokens.next()) |token| if (document_extraction_mod.footerIdentifier(token) and std.mem.startsWith(u8, token, footer[0..2])) return .reference_mismatch;
         try text.append(work, '\n');
         try text.appendSlice(work, unit.text);
@@ -29243,8 +29243,10 @@ const RuntimeDocumentExtractionCollectContext = struct {
             var retained = old.*;
             const reason = if (std.mem.eql(u8, candidate.extraction_status orelse "", "failed_ocr")) "reader_failed" else if (document_extraction_mod.identifiersConflict(old.text, candidate.text)) "identifier_disagreement" else "coverage_not_improved";
             const previous = old.extraction_warning orelse "";
-            const prefix = previous[0 .. std.mem.indexOf(u8, previous, ";quality_retry=") orelse previous.len];
-            const warning = try std.fmt.allocPrint(a, "{s};quality_retry={s}", .{ prefix, reason });
+            const prefix = document_extraction_mod.beforeRetry(previous);
+            // A subsequent unsuccessful attempt cannot clear conflicting evidence.
+            const outcome = if (std.mem.endsWith(u8, previous, ";quality_retry=identifier_disagreement")) "identifier_disagreement" else reason;
+            const warning = try std.fmt.allocPrint(a, "{s};quality_retry={s}", .{ prefix, outcome });
             defer a.free(warning);
             retained.extraction_warning = warning;
             return self.acceptUnit(&retained, null);
@@ -29280,11 +29282,16 @@ const RuntimeDocumentExtractionCollectContext = struct {
             if (candidate.text_regions.len != 0 or candidate.text_blocks.len != 0 or old.text.len == 0 or std.mem.count(u8, candidate.text, old.text) != 1) return false;
         }
         const before = std.mem.trim(u8, old.text, &std.ascii.whitespace);
-        if (before.len == 0 or candidate.text.len <= before.len or std.mem.indexOf(u8, candidate.text, before) == null) return false;
-        // Repeated footer text is not evidence of newly read content.
-        var tokens = std.mem.tokenizeAny(u8, candidate.text, &std.ascii.whitespace);
-        while (tokens.next()) |token| if (!std.mem.eql(u8, token, before) and document_extraction_mod.hasMeaningfulOcrContent(token)) return true;
-        return false;
+        if (before.len == 0 or candidate.text.len <= before.len) return false;
+        // Require new material outside the retained transcript. Tokenizing
+        // the whole candidate mistakes any multi-word repeat for a gain.
+        const offset = std.mem.indexOf(u8, candidate.text, before) orelse return false;
+        const tail = candidate.text[offset + before.len ..];
+        if (std.mem.indexOf(u8, candidate.text[offset + 1 ..], before) != null) return false;
+        // A new transcript alone cannot resolve conflicting machine IDs.
+        if (document_extraction_mod.pageQuality(old).retryReason(old) == .identifier_disagreement) return false;
+        return document_extraction_mod.hasMeaningfulOcrContent(candidate.text[0..offset]) or
+            document_extraction_mod.hasMeaningfulOcrContent(tail);
     }
 
     // Borrow the new extraction's native text and geometry. acceptUnit clones

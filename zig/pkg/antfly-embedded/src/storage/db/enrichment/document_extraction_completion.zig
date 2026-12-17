@@ -192,6 +192,13 @@ pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
         std.math.sub(u64, attempts, h.ocr_failed_count) catch null
     else
         null;
+    // A partially written or malformed histogram must not underflow the
+    // preview's reuse count or cause selection to diverge during replay.
+    if (h.quality_counts) |q| if (q.version == 1) {
+        var remaining = q.retryable_pages;
+        for (q.by_reason) |count| remaining = std.math.sub(usize, remaining, count) catch return error.InvalidDocumentExtractionManifest;
+        if (remaining != 0 or q.retryable_pages > q.needs_review) return error.InvalidDocumentExtractionManifest;
+    };
     const digest: ?[64]u8 = if (h.pdf_sha256) |hex| blk: {
         if (hex.len != 64) return error.InvalidDocumentExtractionManifest;
         for (hex) |byte| if (!std.ascii.isHex(byte)) return error.InvalidDocumentExtractionManifest;
@@ -388,4 +395,10 @@ test "incomplete PDF resume restricts crop recovery to output failures" {
     try std.testing.expect(permitsRegionRecovery("ReadOutputTruncated"));
     try std.testing.expect(!permitsRegionRecovery("ReadTransientFailure"));
     try std.testing.expect(!permitsRegionRecovery("ReadOutputTruncatedOther"));
+}
+
+test "OCR resume rejects inconsistent review histograms before computing reuse" {
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, snapshot(std.testing.allocator,
+        \\{"quality_counts":{"version":1,"needs_review":1,"retryable_pages":1,"by_reason":[1,1,0,0,0,0,0,0]}}
+    ));
 }

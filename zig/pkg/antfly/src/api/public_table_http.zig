@@ -3118,7 +3118,8 @@ pub fn handleReprocessDocumentArtifactRange(
 
     if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "reasons require needs_review") };
     if (parsed.value.dry_run and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "dry_run requires needs_review") };
-    const preview = parsed.value.dry_run or parsed.value.selection == .preview_review;
+    if (parsed.value.selection == .preview_review) return .{ .status = 400, .body = try alloc.dupe(u8, "use dry_run with needs_review") };
+    const preview = parsed.value.dry_run;
     var result = api.executeReprocessDocumentArtifactRange(alloc, table_name, artifact_name, .{
         .selection = if (preview) .preview_review else parsed.value.selection,
         .reasons = parsed.value.reasons,

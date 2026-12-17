@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -42,6 +43,33 @@ type reviewFragment struct {
 	Text string    `json:"text"`
 	Box  []float64 `json:"bbox"`
 }
+
+// encoding/json accepts null into a float64 as zero. A missing coordinate
+// must never become a valid top or left edge.
+func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
+	var value struct {
+		Text string     `json:"text"`
+		Box  []*float64 `json:"bbox"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&value); err != nil {
+		return err
+	}
+	if len(value.Box) != 4 {
+		return errors.New("expected four coordinates")
+	}
+	fragment.Text = value.Text
+	fragment.Box = make([]float64, 4)
+	for i, v := range value.Box {
+		if v == nil {
+			return errors.New("missing coordinate")
+		}
+		fragment.Box[i] = *v
+	}
+	return nil
+}
+
 type reviewCommand struct {
 	Action    string           `json:"action"`
 	Version   string           `json:"version"`
@@ -56,6 +84,12 @@ type reviewEvent struct {
 	Reviewer string `json:"reviewer"`
 	Event    string `json:"event"`
 	At       string `json:"at"`
+}
+
+func (event reviewEvent) identity(table string) string {
+	event.Event, event.At = "", ""
+	canonical, _ := json.Marshal([]any{table, event})
+	return reviewHash(canonical)
 }
 
 func reviewHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
@@ -183,7 +217,11 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		}
 		lookup := func(base, key string, value any) (string, error) {
 			var h http.Header
-			raw, e := corpusRequestHeaders(r.Context(), client, "GET", base+"/documents/"+url.PathEscape(key), nil, nil, &h)
+			target := base + "/documents/" + url.PathEscape(key)
+			if base == tableURL {
+				target += "?fields=version,metadata,mime_type"
+			}
+			raw, e := corpusRequestHeaders(r.Context(), client, "GET", target, nil, nil, &h)
 			var apiErr *corpusHTTPError
 			if errors.As(e, &apiErr) && apiErr.StatusCode == 404 {
 				return "0", nil
@@ -214,7 +252,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		var head reviewEvent
 		headVersion, err := lookup(ledger, headKey, &head)
 		valid := func(e reviewEvent) bool {
-			return e.ID == id && e.Page == page && e.Version == doc.Version && reviewDigest.MatchString(e.Event)
+			return e.ID == id && e.Page == page && e.Version == doc.Version && e.Event == e.identity(table)
 		}
 		if err != nil || headVersion != "0" && !valid(head) {
 			fail()
@@ -240,13 +278,16 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		var cmd reviewCommand
 		decoder := json.NewDecoder(bytes.NewReader(body))
 		decoder.DisallowUnknownFields()
-		if err != nil || !utf8.Valid(body) || decoder.Decode(&cmd) != nil || decoder.Decode(new(any)) != io.EOF || cmd.Version != doc.Version {
+		if err != nil || !utf8.Valid(body) || decoder.Decode(&cmd) != nil || decoder.Decode(new(any)) != io.EOF {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
+		if cmd.Version != doc.Version {
+			conflict()
+			return
+		}
 		event := reviewEvent{reviewCommand: cmd, ID: id, Page: page, Reviewer: reviewer}
-		canonical, _ := json.Marshal([]any{table, event})
-		event.Event = reviewHash(canonical)
+		event.Event = event.identity(table)
 		event.At = time.Now().UTC().Format(time.RFC3339Nano)
 		if event.Event == head.Event {
 			json.NewEncoder(w).Encode(head)
@@ -307,6 +348,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		case "committed":
 			json.NewEncoder(w).Encode(event)
 		case "committed_visibility_pending", "committed_recovery_pending", "committed_repair_required":
+			w.Header().Set("X-Antfly-Commit-Status", result.Status)
 			w.WriteHeader(202)
 			json.NewEncoder(w).Encode(event)
 		case "aborted":
@@ -387,7 +429,7 @@ func replayReviews(args []string) error {
 				return err
 			}
 			var event reviewEvent
-			if json.Unmarshal(data, &event) != nil || !reviewDigest.MatchString(event.Event) || !reviewVersion.MatchString(event.Version) {
+			if json.Unmarshal(data, &event) != nil || event.Event != event.identity(*table) || !reviewVersion.MatchString(event.Version) {
 				return errors.New("invalid review head")
 			}
 			if event.Action != "publish" && event.Action != "withdraw" {
@@ -423,8 +465,25 @@ func replayReviews(args []string) error {
 					stale++
 					continue
 				}
-				if event.Action == "publish" && projected.Location.Decision == event.Event {
+				if !reviewDigest.MatchString(projected.Location.Decision) {
+					stale++
 					continue
+				}
+				if event.Action == "publish" && projected.Location.Decision == event.Event {
+					// A full-row import may retain the event ID but corrupt the
+					// projection. Compare its content independently of JSON order.
+					expected, ok := event.projection(first)
+					if !ok {
+						return errors.New("invalid review fragments")
+					}
+					encoded, err := json.Marshal(expected)
+					if err != nil {
+						return err
+					}
+					var want, got any
+					if json.Unmarshal(encoded, &want) == nil && json.Unmarshal(prior, &got) == nil && reflect.DeepEqual(want, got) {
+						continue
+					}
 				}
 			} else if event.Action == "withdraw" {
 				continue

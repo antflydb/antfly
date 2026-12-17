@@ -4130,21 +4130,7 @@ components:
           type: string
           enum:
             - triggered
-            - preview
-          description: Indicates acceptance or a read-only estimate.
-        review_preview:
-          type: object
-          nullable: true
-          properties:
-            documents:
-              type: integer
-            pages:
-              type: integer
-              description: Upper bound on page rereads for this pass, excluding transport retries.
-            reused_ocr_pages:
-              type: integer
-            unknown_documents:
-              type: integer
+          description: Indicates that reprocessing was accepted.
         accepted_sequence:
           type: integer
           format: uint64
@@ -4251,7 +4237,21 @@ components:
           type: string
           enum:
             - triggered
-          description: Indicates that reprocessing was accepted.
+            - preview
+          description: Indicates acceptance or a read-only estimate.
+        review_preview:
+          type: object
+          nullable: true
+          properties:
+            documents:
+              type: integer
+            pages:
+              type: integer
+              description: Upper bound on page rereads for this pass, excluding transport retries.
+            reused_ocr_pages:
+              type: integer
+            unknown_documents:
+              type: integer
         reprocess_status:
           type: string
           enum:
