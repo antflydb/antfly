@@ -1135,6 +1135,7 @@ fn prepareHostDeps(
             prepared.host.backup_restore_bootstrapper = bootstrapper.iface();
         }
         if (effective_metadata_builder == null) {
+            if (prepared.host.metadata_proposal_admission != null) return error.ConflictingMetadataAdmission;
             const owned_store = try alloc.create(metadata_storage.RaftApplyStore);
             errdefer alloc.destroy(owned_store);
             owned_store.* = if (comptime linked_storage)
@@ -1148,6 +1149,7 @@ fn prepareHostDeps(
                     .root_dir = replica_root_dir,
                     .no_sync = replica_apply_store_no_sync,
                 });
+            prepared.host.metadata_proposal_admission = .{ .ptr = owned_store, .check = metadata_storage.raft_apply_store.checkStatementFrontierAppend };
             prepared.owned_metadata_store = owned_store;
             effective_metadata_builder = owned_store.snapshotBuilder();
         }
