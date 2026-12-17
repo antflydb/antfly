@@ -6664,6 +6664,8 @@ def mounted_plan(mixed_snapshots, tmp_path):
         "changed",
         "extra",
         "missing_live",
+        "missing_session_key",
+        "missing_table_keys",
     ],
 )
 def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
@@ -6691,6 +6693,11 @@ def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
         (root / "nested" / "directory.key").write_bytes(b"extra")
     elif fault == "missing_live":
         (tmp_path / "daily.afe").unlink()
+    elif fault == "missing_session_key":
+        (root / "api-transaction-sessions").mkdir()
+        (root / "api-transaction-sessions" / "wal.protection").touch()
+    elif fault == "missing_table_keys":
+        (root / "table-directory-key.enrolled").touch()
     result = reconcile()
     outcome = result["fleet"]["snapshot_recovery"]
     if fault:

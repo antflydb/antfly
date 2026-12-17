@@ -25,6 +25,37 @@ class VerificationError(Exception):
     """Provider or recovery evidence could not be verified."""
 
 
+def enrollment_envelopes(marker):
+    """Return independent keys required by a physical enrollment marker."""
+    if marker.name == "table-directory-key.enrolled":
+        primary = marker.parent / "table-db"
+        return (primary / "directory.key", primary / "change_journal" / "directory.key")
+    if marker.name != "wal.protection":
+        return ()
+    # Secondary index WALs may inherit their parent key. Only stores with
+    # independent wrapping keys require a local envelope.
+    directory = marker.parent
+    # Generation exchange keeps both staged and retained stores under
+    # <live-name>.restore-stage-<hex>-<hex>. Require the key at the
+    # physical path, never substitute the current generation's envelope.
+    name = re.sub(r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+\Z", "", directory.name)
+    independent = {
+        "api-transaction-sessions",
+        "data-apply-store",
+        "metadata-apply-store",
+        "table-db",
+        "change_journal",
+        "wal",
+    }
+    if (
+        name in independent
+        or directory.parent.name == "data-apply-groups"
+        or (name == "state-wal" and directory.parent.name == "raft-log")
+    ):
+        return (directory / "directory.key",)
+    return ()
+
+
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):

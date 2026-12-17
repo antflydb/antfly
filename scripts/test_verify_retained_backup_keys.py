@@ -303,6 +303,19 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
         assert result["copies"][1]["status"] == "requires_key"
 
 
+PROTECTED_STORES = (
+    "api-transaction-sessions",
+    "api-transaction-sessions.restore-stage-2a-F",
+    "data-apply-store",
+    "metadata/metadata-apply-store",
+    "data-apply-groups/group-1",
+    "group-1/node-4/wal",
+    "wal.restore-stage-f-1",
+    "group-1/table-db.restore-stage-1-f",
+    "group-1/table-db.restore-stage-2-a/change_journal",
+)
+
+
 @pytest.mark.parametrize(
     ("scenario", "exit_code", "reason"),
     [
@@ -312,6 +325,7 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_archive", 2, "incomplete_directory_envelopes"),
         ("missing_raft_wal", 2, "incomplete_directory_envelopes"),
+        *((store, 2, "incomplete_directory_envelopes") for store in PROTECTED_STORES),
         ("duplicate", 2, "incomplete_directory_envelopes"),
         ("changed", 2, "directory_envelope_contents_changed"),
         ("new_envelope", 2, "directory_envelope_contents_changed"),
@@ -348,6 +362,13 @@ def test_directory_envelope_coverage(
     ]
     if scenario == "omitted":
         entries.pop()
+    # Index WALs inherit protection from the primary.
+    (primary / "index").mkdir()
+    (primary / "index" / "wal.protection").touch()
+    if scenario in PROTECTED_STORES:
+        store = root / scenario
+        store.mkdir(parents=True)
+        (store / "wal.protection").touch()
     if scenario == "missing_raft_wal":
         wal = group / "node-4" / "raft-log" / "state-wal"
         wal.mkdir(parents=True)

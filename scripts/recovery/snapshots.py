@@ -23,7 +23,7 @@ from collections import Counter
 from itertools import chain
 from pathlib import Path
 
-from recovery.evidence import file_generation, string_set
+from recovery.evidence import enrollment_envelopes, file_generation, string_set
 
 GCP_DISK = "gcp-disk-retirement"
 EBS = "ebs-retirement"
@@ -185,6 +185,11 @@ def verify_mounted_files(owners, restored, envelopes, *, max_entries=2**21):
         directory = stat.S_ISDIR(info.st_mode)
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
+        dependencies = enrollment_envelopes(path)
+        if dependencies and (
+            directory or any(key not in envelopes for key in dependencies)
+        ):
+            raise ValueError("incomplete mounted enrollment")
         generation = observed[path] = file_generation(info)
         identity = generation[:2]
         previous = identities.get(identity)

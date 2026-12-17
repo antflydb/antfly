@@ -39,7 +39,7 @@ from recovery.archives import (
     managed_table_inventory,
     validate_archive_metadata,
 )
-from recovery.evidence import file_generation, unique_fields
+from recovery.evidence import enrollment_envelopes, file_generation, unique_fields
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
     RAFT_SNAPSHOT_OWNER,
@@ -2829,10 +2829,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
         history = copy.get("quepaxa_history")
         if history is not None:
             root = source_path.parent.parent.absolute()
-            envelopes, _, generations, _ = directory_envelope_members(
+            envelopes, required, generations, _ = directory_envelope_members(
                 root, track_payloads=True
             )
-            if envelopes != {source_path.absolute()}:
+            if envelopes != {source_path.absolute()} or not required <= envelopes:
                 return {
                     "status": "unverified",
                     "reason": "unexpected_history_envelopes",
@@ -3130,20 +3130,8 @@ def directory_envelope_members(root, *, track_payloads=False):
                     and item.is_dir(follow_symlinks=False)
                 ):
                     snapshot_files.add(member)
-                protected_wal = item.name == "wal.protection" and (
-                    (
-                        directory.name == "state-wal"
-                        and directory.parent.name == "raft-log"
-                    )
-                    or (
-                        directory.name == "wal"
-                        and directory.parent.parent.name == "quepaxa-history-archives"
-                    )
-                )
-                if protected_wal or item.name in (
-                    "directory.key",
-                    "table-directory-key.enrolled",
-                ):
+                dependencies = enrollment_envelopes(member)
+                if dependencies or item.name == "directory.key":
                     info = item.stat(follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
                         raise ValueError(
@@ -3152,16 +3140,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     generations[member] = file_generation(info)
                     if item.name == "directory.key":
                         envelopes.add(member)
-                    elif protected_wal:
-                        required.add(directory / "directory.key")
-                    else:
-                        primary = directory / "table-db"
-                        required.update(
-                            (
-                                primary / "directory.key",
-                                primary / "change_journal" / "directory.key",
-                            )
-                        )
+                    required.update(dependencies)
                 elif item.is_dir(follow_symlinks=False):
                     directories.append(member)
                 elif not item.is_file(follow_symlinks=False):

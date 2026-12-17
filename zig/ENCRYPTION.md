@@ -8301,6 +8301,16 @@ nine and repeating the inventory and cold recovery cleared the directory
 dependencies across all four disks. A retained `raft-log/state-wal`
 with a protection marker but no envelope fails the local retirement audit.
 
+Local inventory and mounted snapshot verification share the enrollment
+rules in [recovery evidence](../scripts/recovery/evidence.py). A
+`wal.protection` marker in an independently wrapped session, projection,
+table, journal or consensus WAL store requires a physical `directory.key`
+in that store. A retained or staged generation needs its own envelope,
+even when the current generation has already been rewrapped. Secondary
+indexes that inherit a primary key need no separate envelope. A scan
+cannot prove a whole directory was never removed. Reconcile it with the
+planned voter inventory before retirement.
+
 Each local Raft snapshot payload carries a separate wrapped key. Keep
 its historical WAL wrapping key until every dependent snapshot has been
 retired or independently migrated and verified. Directory rewrap alone
