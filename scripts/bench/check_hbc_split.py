@@ -96,7 +96,31 @@ def lifecycle(path, rows, arm):
         ):
             raise ValueError(f"{path} changed {phase} results")
         results[phase] = scores, digest
-    return text.splitlines()[0], results
+    inputs = re.findall(r"^quick_input .*", text, re.M)
+    if len(inputs) > 1 or ("dims=1536" in text.splitlines()[0] and not inputs):
+        raise ValueError(f"{path} missing or repeated input identity")
+    dims = re.search(r"\bdims=(\d+)\b", text.splitlines()[0])
+    if inputs and (not dims or f" dims={dims[1]} " not in inputs[0]):
+        raise ValueError(f"{path} header and input dimensions differ")
+    if inputs and not re.fullmatch(
+        rf"quick_input rows={seq} dims=(128|1536) queries=256 hash=[a-f0-9]+", inputs[0]
+    ):
+        raise ValueError(f"{path} invalid input shape")
+    policy = re.findall(r"^quick_allocator .*", text, re.M)
+    if len(policy) > 1 or (
+        policy and not re.fullmatch(r"quick_allocator process=(true|false)", policy[0])
+    ):
+        raise ValueError(f"{path} invalid allocator policy")
+    return " ".join([text.splitlines()[0], *inputs, *policy]), results
+
+
+def paired_interval(left, right):
+    # Fixed query order and seed. Resample query identities together.
+    differences = [b - a for a, b in zip(left, right)]
+    n = len(differences)
+    rng = random.Random(1)
+    samples = sorted(sum(rng.choices(differences, k=n)) for _ in range(5000))
+    return samples[125] * 10 / n, samples[4874] * 10 / n
 
 
 def compare_lifecycle(args):
@@ -111,8 +135,9 @@ def compare_lifecycle(args):
         a, b = control[phase][0], candidate[phase][0]
         n = min(len(a), len(b))
         left, right = (100 * sum(s[:n]) / (10 * n) for s in (a, b))
+        low, high = paired_interval(a[:n], b[:n])
         print(
-            f"{phase} paired_queries={n} control={left:.3f}% candidate={right:.3f}% delta_pp={right - left:+.3f}"
+            f"{phase} paired_queries={n} control={left:.3f}% candidate={right:.3f}% delta_pp={right - left:+.3f} paired_95=[{low:.3f}, {high:.3f}]"
         )
         # The overlapping subsets depend on worker speed, so keep them diagnostic.
         if (
@@ -140,8 +165,7 @@ def main():
     if args.rollback and read(args.rollback, args.rows)[:3] != control[:3]:
         raise SystemExit("Rollback changed order, recall or loader count")
     delta = [b - a for a, b in zip(control[1], candidate[1])]
-    rng = random.Random(1)
-    samples = sorted(sum(rng.choices(delta, k=256)) for _ in range(5000))
+    low, high = paired_interval(control[1], candidate[1])
     scale = 100 / 2560
     for name, (digest, scores, loads, reads) in zip(
         ("control", "reuse"), (control, candidate)
@@ -149,9 +173,7 @@ def main():
         print(
             f"{name} hash={digest} recall={sum(scores) * scale:.3f}% loads={loads} reads={reads}"
         )
-    print(
-        f"delta_pp={sum(delta) * scale:.3f} paired_95=[{samples[125] * scale:.3f}, {samples[4874] * scale:.3f}]"
-    )
+    print(f"delta_pp={sum(delta) * scale:.3f} paired_95=[{low:.3f}, {high:.3f}]")
     if candidate[2] >= control[2]:
         raise SystemExit("No loader reduction")
     if not (0 <= args.budget_pp <= 100 and sum(delta) * scale >= -args.budget_pp):

@@ -20969,9 +20969,6 @@ pub const HBCIndex = struct {
         return null;
     }
 
-    /// A split may reuse only the clean payload immediately preceding one
-    /// membership append. The caller verifies the ordered prefix and every
-    /// suffix row against the batch before it routes any reconstructed row.
     pub fn splitRefinementPercent(_: *HBCIndex) usize {
         const experiments = @import("dense_perf_experiments.zig");
         if (!experiments.enabled("ANTFLY_EXPERIMENT_IMMEDIATE_SPLIT_REUSE")) return 0;
@@ -20980,6 +20977,9 @@ pub const HBCIndex = struct {
         return if (pct <= 100) pct else 0;
     }
 
+    /// A split may reuse only the clean payload immediately preceding one
+    /// membership append. The caller verifies the ordered prefix and every
+    /// suffix row against the batch before it routes any reconstructed row.
     pub fn splitAppendPrefix(self: *HBCIndex, arena: Allocator, leaf: *const Node) !?vectorindex_hbc_runtime.NativeLeafScanView {
         if (!platform.env.getenvBoolDefault("ANTFLY_HBC_SPLIT_REUSE", true)) return null;
         if (builtin.is_test) {

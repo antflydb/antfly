@@ -24,6 +24,8 @@ policy=${4:-local}
 source_mode=${5:-memory}
 samples=${6:-64}
 target=${HBC_BUILD_TARGET:-native}
+dims=${HBC_QUICK_DIMS:-128}
+case "$dims" in 128|1536) ;; *) exit 2;; esac
 case "$target" in native|aarch64-linux-musl|x86_64-linux-musl) ;; *) exit 2;; esac
 case "$source_mode" in
   memory|mapped) ;;
@@ -37,8 +39,8 @@ trap 'rm -rf -- "$work"' EXIT
 opt=${OPTIMIZE:-Debug}
 device=zig/pkg/antfly-embedded/src/storage/benchmark_device_io.zig
 driver=$(cat "$0" zig/tools/bench_hbc_quick.zig "$device" | shasum -a 256 | cut -d" " -f1)
-cache="$PWD/zig/zig-out/quick/$rev-$driver-$(zig version)-$(uname -sm | tr " " _)-$target-$opt"
-echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size cache=$policy source=$source_mode samples=$samples target=$target"
+cache="$PWD/zig/zig-out/quick/$rev-$driver-$(zig version)-$(uname -sm | tr " " _)-$target-$opt-$dims"
+echo "revision=$rev zig=$(zig version) optimize=$opt driver=$driver mode=$mode suffix=$size cache=$policy source=$source_mode samples=$samples target=$target dims=$dims"
 run_or_export() {
   if [[ "$target" != native ]]; then
     echo "binary=$cache"
@@ -64,10 +66,14 @@ s=p.read_text()
 assert s.count("tools/bench_hbc_publication.zig")==1
 p.write_text(s.replace("tools/bench_hbc_publication.zig","tools/bench_hbc_quick.zig"))
 PY
+echo "pub const quick_dims = $dims;" >>pkg/antfly-embedded/src/storage/hbc_adapter.zig
 cat >>pkg/antfly-embedded/src/storage/hbc_adapter.zig <<'ZIG'
 
 pub const QuickDeviceIo = @import("quick_device_io.zig");
 pub const QuickResources = resource_manager_mod.ResourceManager;
+pub fn quickProcessAllocator() std.mem.Allocator {
+    return platform.allocator.processAllocator(platform.allocator.concurrentFallback());
+}
 pub fn quickStart(idx: *HBCIndex, full: bool) !void {
     if (!try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, if (full) .full else .delta)) return error.NotStarted;
 }

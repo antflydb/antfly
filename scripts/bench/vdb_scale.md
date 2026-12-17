@@ -4515,3 +4515,118 @@ on worker speed, so those rows are diagnostic and zero overlap fails.
 A loss above 0.5 percentage points on any fully sampled stage returns a
 nonzero exit and preserves both logs. Recheck with
 `python3 scripts/bench/check_hbc_split.py --lifecycle 4096 /tmp/hbc-quality-01/{0,1}.log`.
+
+### Measure real-vector split quality
+
+Use the OpenAI large 5M training and test shards with the same names
+and shapes as the scale driver. The example takes 8,192 vectors in file
+order and 256 held-out queries, independent of the synthetic text. The
+extractor emits little-endian float32 rows and prints a SHA-256 digest.
+
+```bash
+out=$(mktemp -d)
+uv run --with pyarrow --with numpy python scripts/bench/hbc_real_prefix.py \
+  "$DATA/shuffle_train-00-of-10.parquet" "$DATA/test.parquet" "$out/sample.f32"
+HBC_QUICK_DIMS=1536 ANTFLY_BENCH_HBC_F32="$out/sample.f32" \
+  OPTIMIZE=ReleaseFast scripts/bench/run_hbc_recall.sh "$out/pair" 4096
+```
+
+For the first 8,192 rows and 256 queries, the sample SHA-256 was
+`090bc852ae9e987556abe1c351e3d8c330c69ad47178b38aaad15e3cf439e10a`.
+The lifecycle checker rejects different input hashes across arms. Each
+run uses exact cosine ground truth for its own visible prefix, four-bit
+HBC at effort 0.50 and 64-row leaves. This measures the small split
+fixture. The larger production index has a different tree and workload.
+
+An optional routing experiment sets
+`ANTFLY_EXPERIMENT_SPLIT_REFINE_PERCENT` to 1–100 on top of
+`ANTFLY_EXPERIMENT_IMMEDIATE_SPLIT_REUSE=1`. Zero leaves reconstruction
+unchanged. A trial split estimates the absolute difference in cosine
+distance to the two centroids. Reload that percentage of old rows with
+the smallest gap in batches of up to 32, restore the original random
+stream and split again. At 100% the splitter uses exact coordinates
+directly. Child scoring still inherits quantized codes. This is a
+routing heuristic and carries no exact-ranking guarantee.
+
+### Distinguish scheduling, memory and search work
+
+The standalone driver prints thread CPU nanoseconds for each steady
+query phase before computing latency percentiles. Divide by the matching
+query count. Set `ANTFLY_BENCH_WAVE_RSS=1` on Linux to record the process
+resident, anonymous, file and high-water sizes between phases. Collect
+cgroup memory events and peak in parallel. The cgroup includes file cache
+and other memory beyond process RSS.
+
+The historical control uses Zig's SMP allocator. Set
+`ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR=1` to select the same process allocator
+as the server for the index and driver. Hold inputs and storage settings
+fixed. Report these arms separately, including failed runs.
+
+Use `ANTFLY_BENCH_WAVE_RSS=2` for a diagnostic that counts live bytes
+through the driver allocator before and after the search loop and after
+close. This excludes allocations routed elsewhere and filesystem cache.
+Keep these instrumented runs out of latency comparisons.
+
+To isolate repeat searches without a concurrent reader or forced eviction,
+use the steady profile. It samples 16,384 queries per stationary phase.
+Keep the mixed profile for concurrent ingestion and consolidation.
+
+```sh
+ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR=1 scripts/bench/run_hbc_edge_trials.sh "$bin" warm /dev/vda 254:0 8g steady
+python3 scripts/bench/summarize_hbc_edges.py warm
+```
+
+### Focused HBC results, December 17
+
+Local arm64 Linux containers used four CPUs, 8 GiB and 300 read IOPS.
+The synthetic mixed fixture appended 24,576 128-dimensional rows to 4,096
+rows with mapped, cold source vectors. These are single observations
+subject to host load. The last column includes 64 queries after reopening.
+Edges means only `ANTFLY_EXPERIMENT_SCAN_EDGES=1` on the same PR binary.
+
+| Engine | Inserts/s | Fragmented / consolidating / published search p95 (µs) | Checkpoint ms | Device reads in checkpoint | Reopen + probes ms |
+|---|---:|---:|---:|---:|---:|
+| main 81daa532bd | 1,587 | 335 / 329 / 329 | 2,302 | 666 | 2,425 |
+| PR 96fbeced33 | 2,273 | 204 / 217 / 192 | 2,222 | 658 | 3,332 |
+| PR with edges | 2,278 | 209 / 249 / 193 | 84 | 9 | 817 |
+| v0.3.x 084bf3bf51 | 2,250 | 413 / 468 / 323 | 2,322 | 666 | 2,424 |
+| PR d2fb6fc910 | 2,279 | 563 / 263 / 227 | 2,288 | 658 | 3,317 |
+| PR with edges | 2,279 | 296 / 288 / 275 | 127 | 9 | 827 |
+
+All six returned the same ordered digest `e7906771abc533b0`.
+Both PRs regressed on reopening at default settings. Under a separate
+160 MiB cap, every stress run hit the memory limit without an OOM kill.
+The main PR with edges had one 2,356 ms checkpoint under pressure.
+
+With the historical SMP allocator, median published p95 over four steady
+trials per arm moved from 195.5 to 190 µs on main and 199 to 235.5 µs on
+the backport. In a search-only backport diagnostic, anonymous RSS grew
+from 48,196 to 350,276 KiB between 2,048 and 32,768 requests. A change
+to an unused environment variable also changed this behavior. The process
+allocator stayed near 34,728 KiB. Both reported 23,228,360 live bytes
+before and after each loop and zero after close. This isolates sensitivity
+to allocation and process layout without establishing the cause.
+
+For the 1,536-dimensional public sample above, both PRs returned 1,580
+of 2,560 exhaustive top-ten hits after maintenance. Immediate reuse gave
+1,578 (−0.078 percentage points, paired 95% interval −2.227 to +2.031).
+Refining half the old rows gave 1,560 (−0.781 points), outside the
+provisional 0.5-point budget. Exact routing with inherited codes recovered
+all baseline hits and order. Each arm preserved its own order through
+publication, settlement and restart. These 256 queries cannot establish
+noninferiority of approximate routing.
+
+With the server process allocator, the steady profile ran four times
+per arm in alternating order on each branch. Each trial verified its
+ordered result digest. The table shows medians with scan edges off → on.
+
+| PR | Checkpoint reads | Checkpoint ms | Reopen + probes ms | Published p95 µs | Published CPU µs/query |
+|---|---:|---:|---:|---:|---:|
+| 96fbeced33 | 658.5 → 9 | 2,196 → 96 | 3,324 → 828 | 201 → 215 | 161.57 → 166.21 |
+| d2fb6fc910 | 658.5 → 9 | 2,190 → 87 | 3,320 → 823 | 209 → 222 | 164.86 → 169.13 |
+
+The p95 increases of 7.0% and 6.2% both fail the strict under-5% gate.
+The timing samples alone cannot attribute this difference to edge hints.
+Even before the delta checkpoint, fragmented p95 moved −7.6% on main
+and +16.4% on the backport. Keep scan edges experimental. The summary
+command exits unsuccessfully when any series fails the p95 gate.
