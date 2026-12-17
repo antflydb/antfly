@@ -100,6 +100,9 @@ func explorerProvenanceFields(profile string) []string {
 	if profile == "transcription" {
 		return []string{"provenance.start_time_ms", "provenance.end_time_ms", "provenance.transcript_spans", "provenance.speaker"}
 	}
+	if profile == "pdf" {
+		return []string{"provenance.page_number", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox", "provenance.text_regions"}
+	}
 	return []string{"provenance.page_number"}
 }
 

@@ -1537,3 +1537,33 @@ migrate_pdf v1 restore --expected-index document_text_v2 --idempotency-key rollb
 
 Use fresh idempotency keys for distinct changes. Reuse a key only for the same
 request. No migration action deletes artifacts or indexes.
+
+### Inspect suspect transcriptions
+
+The PDF explorer labels each returned citation. Filter by quality, reason
+or verification to narrow the displayed records. Counts cover returned
+records and cited pages only. Open **Review transcription** to compare the
+matching passage with the original PDF. The separate coordinate map shows
+up to 128 source rectangles when available. Rotation changes the map only.
+No review action writes data or starts inference.
+
+See [selective repair](../../docs/design/derived-documents/reprocess-diagnostics.md#inspect-and-repair-suspect-ocr)
+for the read-only estimate, job controls and publication checks. For Grepstein
+keep 0.8B and 4B pinned, use model-input rendering and cap each item at 8192
+tokens. Qualify changed recipes beside the current producer before switching.
+
+Run `python3 check_ocr_pilot.py IMAGE RESPONSE --reference-content LABELS.json`
+for a private single-image read. Include the image SHA-256 in the response
+document source and in the reviewed labels. Example labels follow.
+
+```json
+{"image_sha256":"<64 lowercase hex characters>","source_generation":"123","reviewer":"<independent reviewer>","transcript":"S/N A100","identifiers":["A100"],"barcodes":["A100"]}
+```
+
+Supply independently decoded barcode values only when visible text must
+match them. Keep originals and labels private. The command emits counts and
+fails for any literal difference or barcode conflict. Also run the existing
+grid checks. Sample prior successes alongside failures. Block expansion on
+any lost text, identifier mismatch, missing redaction, grid regression,
+unexpected read on a blank control or budget overrun. Record model calls,
+peak memory and latency against the serving generation before promotion.

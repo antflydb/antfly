@@ -344,3 +344,89 @@ test "ruled reader context preserves each band and never includes neighboring te
         last = c.bottom;
     }
 }
+
+/// Cheap stroke projections nominate a crop, never a replacement transcript.
+/// Require several tiles with short strokes across multiple scanlines, off
+/// the footer. A flat image or isolated grid rules cannot meet that test.
+pub const Photo = struct { box: Box, sideways: bool };
+pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
+    if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len / stride < h) return null;
+    const tile = 48;
+    var bounds = Box{ .left = w, .top = h, .right = 0, .bottom = 0 };
+    var count: u32 = 0;
+    var vertical: u32 = 0;
+    var horizontal: u32 = 0;
+    var y: u32 = 0;
+    while (y + tile <= h * 9 / 10) : (y += tile) {
+        try owner.check();
+        var x: u32 = 0;
+        while (x + tile <= w) : (x += tile) {
+            var rows: [tile]u8 = @splat(0);
+            var cols: [tile]u8 = @splat(0);
+            for (2..tile - 2) |j| for (2..tile - 2) |i| {
+                const k = (y + j) * stride + (x + i) * 4;
+                const v: u16 = rgba[k + 1];
+                if (v >= 215 or rgba[k + 3] != 255) continue;
+                if (rgba[k - 8 + 1] >= v + 19 and rgba[k + 8 + 1] >= v + 16) rows[j] += 1;
+                if (rgba[k - 2 * stride + 1] >= v + 19 and rgba[k + 2 * stride + 1] >= v + 16) cols[i] += 1;
+            };
+            var r: u32 = 0;
+            var c: u32 = 0;
+            for (rows, cols) |a, b| {
+                if (a >= 3 and a <= 12) r += 1;
+                if (b >= 3 and b <= 12) c += 1;
+            }
+            if (@max(r, c) < 5 or @max(r, c) > 37) continue;
+            horizontal += r;
+            vertical += c;
+            count += 1;
+            bounds.left = @min(bounds.left, x);
+            bounds.top = @min(bounds.top, y);
+            bounds.right = @max(bounds.right, x + tile);
+            bounds.bottom = @max(bounds.bottom, y + tile);
+        }
+    }
+    if (count < 5 or bounds.right - bounds.left < tile * 3 or bounds.bottom - bounds.top < tile * 2) return null;
+    padBox(&bounds, w, h, tile);
+    return .{ .box = bounds, .sideways = vertical > horizontal * 2 };
+}
+
+pub fn quarterTurn(a: std.mem.Allocator, bytes: []const u8, w: u32, h: u32, stride: usize, clockwise: bool, owner: anytype) ![]u8 {
+    if (w == 0 or h == 0 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or bytes.len < @as(usize, h - 1) *| stride +| @as(usize, w) * 4) return error.InvalidArgument;
+    const rotated = try a.alloc(u8, @as(usize, w) * h * 4);
+    errdefer a.free(rotated);
+    for (0..h) |y| {
+        if (y % 32 == 0) try owner.check();
+        for (0..w) |x| {
+            const dest = if (clockwise) x * h + h - 1 - y else (w - 1 - x) * h + y;
+            @memcpy(rotated[dest * 4 ..][0..4], bytes[y * stride + x * 4 ..][0..4]);
+        }
+    }
+    return rotated;
+}
+
+test "OCR quality photo detector excludes footer and honors padded strides and orientation" {
+    const a = std.testing.allocator;
+    const owner = struct {
+        pub fn check(_: @This()) !void {}
+    }{};
+    const pixels = try a.alloc(u8, 400 * 404 * 4);
+    defer a.free(pixels);
+    @memset(pixels, 255);
+    @memset(pixels[380 * 404 * 4 ..], 0);
+    try std.testing.expect((try photo(pixels, 400, 400, 404 * 4, owner)) == null);
+    for (1..5) |tx| for (1..4) |ty| {
+        for (6..20) |xx| for (0..4) |i| {
+            const k = ((ty * 48 + 5 + i * 7) * 404 + tx * 48 + xx) * 4;
+            @memset(pixels[k..][0..3], 0);
+        };
+    };
+    const selected = (try photo(pixels, 400, 400, 404 * 4, owner)).?;
+    try std.testing.expect(selected.sideways);
+    try std.testing.expect(selected.box.bottom < 380);
+    const rotated = try quarterTurn(a, pixels, 400, 400, 404 * 4, true, owner);
+    defer a.free(rotated);
+    const restored = try quarterTurn(a, rotated, 400, 400, 400 * 4, false, owner);
+    defer a.free(restored);
+    for (0..400) |i| try std.testing.expectEqualSlices(u8, pixels[i * 404 * 4 ..][0..1600], restored[i * 1600 ..][0..1600]);
+}

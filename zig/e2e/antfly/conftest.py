@@ -1903,6 +1903,7 @@ class PdfOcrE2EServer:
         self.generator_calls = []
         self.generator_text = "FOOTER"
         self.generator_finish_reason = "stop"
+        self.whole_page_text: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
@@ -2086,6 +2087,8 @@ class PdfOcrE2EServer:
                         ):
                             status = "truncated"
                             text = "partial"
+                        elif outer.whole_page_text is not None:
+                            text = outer.whole_page_text
                         elif page_number == 0:
                             text = (
                                 "OfficeQA scanned table transcription.\n"

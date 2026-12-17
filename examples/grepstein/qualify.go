@@ -110,24 +110,54 @@ func (f ocrFailure) guidance() string {
 	return fmt.Sprintf(" (%s%s). %s", code, where, advice)
 }
 
+type pageQualitySummary struct {
+	Version     int `json:"version"`
+	Accepted    int `json:"accepted"`
+	Recovered   int `json:"recovered"`
+	NeedsReview int `json:"needs_review"`
+	Unresolved  int `json:"unresolved"`
+	Failed      int `json:"failed"`
+	Unknown     int `json:"unknown"`
+}
+
+func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
+	if q == nil || q.Version != 1 {
+		return pageQualitySummary{Unknown: pages}, nil
+	}
+	left := pages
+	for _, n := range []int{q.Accepted, q.Recovered, q.NeedsReview, q.Unresolved, q.Failed, q.Unknown} {
+		if n < 0 || n > left {
+			return pageQualitySummary{}, fmt.Errorf("invalid page quality inventory")
+		}
+		left -= n
+	}
+	result := *q
+	result.Unknown += left
+	return result, nil
+}
+
 type extractionQualification struct {
-	UnitsArtifact      string  `json:"units_artifact"`
-	PublicationSHA256  string  `json:"publication_sha256"`
-	Profile            string  `json:"profile"`
-	At                 string  `json:"at"`
-	Complete           bool    `json:"complete"`
-	Records            int     `json:"records"`
-	Pages              int     `json:"pages"`
-	Units              int     `json:"units"`
-	AudioRecords       int     `json:"audio_records"`
-	ImageRecords       int     `json:"image_records"`
-	GroundedBlocks     int     `json:"grounded_blocks"`
-	TranscriptSegments int     `json:"transcript_segments"`
-	OCRAttempted       int     `json:"ocr_attempted"`
-	OCRFailed          int     `json:"ocr_failed"`
-	IncompleteUnits    int     `json:"incomplete_units"`
-	Concurrency        int     `json:"concurrency"`
-	Seconds            float64 `json:"seconds"`
+	Quality            pageQualitySummary `json:"page_quality"`
+	ReviewRecords      int                `json:"needs_review_records"`
+	UnknownRecords     int                `json:"unknown_quality_records"`
+	PendingRecords     int                `json:"pending_records"`
+	UnitsArtifact      string             `json:"units_artifact"`
+	PublicationSHA256  string             `json:"publication_sha256"`
+	Profile            string             `json:"profile"`
+	At                 string             `json:"at"`
+	Complete           bool               `json:"complete"`
+	Records            int                `json:"records"`
+	Pages              int                `json:"pages"`
+	Units              int                `json:"units"`
+	AudioRecords       int                `json:"audio_records"`
+	ImageRecords       int                `json:"image_records"`
+	GroundedBlocks     int                `json:"grounded_blocks"`
+	TranscriptSegments int                `json:"transcript_segments"`
+	OCRAttempted       int                `json:"ocr_attempted"`
+	OCRFailed          int                `json:"ocr_failed"`
+	IncompleteUnits    int                `json:"incomplete_units"`
+	Concurrency        int                `json:"concurrency"`
+	Seconds            float64            `json:"seconds"`
 }
 
 // Index readiness and successful document extraction are separate milestones.
@@ -268,6 +298,16 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 			q.OCRAttempted += result.OCRAttempted
 			q.OCRFailed += result.OCRFailed
 			q.IncompleteUnits += result.IncompleteUnits
+			q.Quality.Version = 1
+			q.Quality.Accepted += result.Quality.Accepted
+			q.Quality.Recovered += result.Quality.Recovered
+			q.Quality.NeedsReview += result.Quality.NeedsReview
+			q.Quality.Unresolved += result.Quality.Unresolved
+			q.Quality.Failed += result.Quality.Failed
+			q.Quality.Unknown += result.Quality.Unknown
+			q.ReviewRecords += result.ReviewRecords
+			q.UnknownRecords += result.UnknownRecords
+			q.PendingRecords += result.PendingRecords
 			counts.Unlock()
 			return err
 		})
@@ -351,6 +391,9 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if err = json.Unmarshal(raw, &artifact); err != nil {
 		return q, err
 	}
+	if artifact.Refresh != nil && artifact.Refresh.Status == "pending" {
+		q.PendingRecords = 1
+	}
 	if err := artifact.Refresh.check(record.ID, artifact.Generation); err != nil {
 		return q, err
 	}
@@ -367,17 +410,30 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	// The summary API defaults absent OCR counters to zero. Only the raw
 	// manifest can distinguish known zero coverage from missing evidence.
 	var coverage struct {
-		Failures            []ocrFailure `json:"ocr_failure_details"`
-		Attempted           *int         `json:"ocr_attempted_count"`
-		Failed              *int         `json:"ocr_failed_count"`
-		Incomplete          *int         `json:"incomplete_unit_count"`
-		RetryableIncomplete *int         `json:"retryable_incomplete_unit_count"`
+		Quality             *pageQualitySummary `json:"quality_counts"`
+		Failures            []ocrFailure        `json:"ocr_failure_details"`
+		Attempted           *int                `json:"ocr_attempted_count"`
+		Failed              *int                `json:"ocr_failed_count"`
+		Incomplete          *int                `json:"incomplete_unit_count"`
+		RetryableIncomplete *int                `json:"retryable_incomplete_unit_count"`
 	}
 	if err = json.Unmarshal([]byte(artifact.Manifest), &coverage); err != nil {
 		return q, fmt.Errorf("%s: missing or invalid extraction manifest: %w", record.ID, err)
 	}
 	if coverage.Attempted == nil || coverage.Failed == nil || *coverage.Attempted < 0 || *coverage.Failed < 0 || *coverage.Failed > *coverage.Attempted {
 		return q, fmt.Errorf("%s: OCR coverage is unknown or invalid", record.ID)
+	}
+	if profile.Evidence == pdfPageEvidence {
+		q.Quality, err = coverage.Quality.counts(*artifact.Units)
+		if err != nil {
+			return q, err
+		}
+		if q.Quality.NeedsReview > 0 {
+			q.ReviewRecords = 1
+		}
+		if q.Quality.Unknown > 0 {
+			q.UnknownRecords = 1
+		}
 	}
 	q.OCRAttempted += *coverage.Attempted
 	q.OCRFailed += *coverage.Failed

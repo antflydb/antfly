@@ -10425,6 +10425,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             try appendJsonFieldUsize(alloc, &out, &first, "unit_count", extraction.units.len);
             try appendJsonFieldUsize(alloc, &out, &first, "chunk_count", chunk_keys.len);
+            var quality_counts: document_extraction_mod.QualityCounts = .{};
             var ocr_attempted_count: usize = 0;
             var ocr_selected_count: usize = 0;
             var ocr_retained_embedded_count: usize = 0;
@@ -10432,6 +10433,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var failed_pages: [32]u32 = undefined;
             var failed_pages_len: usize = 0;
             for (extraction.units) |unit| {
+                quality_counts.record(unit);
                 if (!unit.ocr_attempted) continue;
                 ocr_attempted_count += 1;
                 if (unit.ocr_used) ocr_selected_count += 1;
@@ -10446,6 +10448,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
             }
+            const quality_json = try std.json.Stringify.valueAlloc(alloc, quality_counts.summary, .{});
+            defer alloc.free(quality_json);
+            try appendJsonFieldName(alloc, &out, &first, "quality_counts");
+            try out.appendSlice(alloc, quality_json);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_attempted_count", ocr_attempted_count);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_selected_count", ocr_selected_count);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_retained_embedded_count", ocr_retained_embedded_count);

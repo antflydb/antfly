@@ -39,20 +39,21 @@ type ocrSnapshot struct {
 }
 
 type ocrInventory struct {
-	Name        string `json:"_artifact_name"`
-	URL         string `json:"source_url"`
-	ID          string `json:"_parent_doc_key"`
-	Generation  uint64 `json:"generation"`
-	Fingerprint string `json:"source_fingerprint"`
-	Count       int    `json:"unit_count"`
-	PDFDigest   string `json:"pdf_sha256"`
-	Route       string `json:"route_type"`
-	Failed      *int   `json:"ocr_failed_count"`
-	Attempted   *int   `json:"ocr_attempted_count"`
-	Incomplete  *int   `json:"incomplete_unit_count"`
-	Retryable   *int   `json:"retryable_incomplete_unit_count"`
-	Truncated   bool   `json:"ocr_failed_pages_truncated"`
-	Pages       []int  `json:"ocr_failed_page_numbers"`
+	Quality     *pageQualitySummary `json:"quality_counts,omitempty"`
+	Name        string              `json:"_artifact_name"`
+	URL         string              `json:"source_url"`
+	ID          string              `json:"_parent_doc_key"`
+	Generation  uint64              `json:"generation"`
+	Fingerprint string              `json:"source_fingerprint"`
+	Count       int                 `json:"unit_count"`
+	PDFDigest   string              `json:"pdf_sha256"`
+	Route       string              `json:"route_type"`
+	Failed      *int                `json:"ocr_failed_count"`
+	Attempted   *int                `json:"ocr_attempted_count"`
+	Incomplete  *int                `json:"incomplete_unit_count"`
+	Retryable   *int                `json:"retryable_incomplete_unit_count"`
+	Truncated   bool                `json:"ocr_failed_pages_truncated"`
+	Pages       []int               `json:"ocr_failed_page_numbers"`
 }
 
 var pdfDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -106,16 +107,18 @@ func (s ocrSnapshot) pinnedPDFDigest() string {
 }
 
 type ocrComparison struct {
-	BaselineUnverified        bool  `json:"baseline_refresh_unverified,omitempty"`
-	BaselineCoverageUnknown   bool  `json:"baseline_incomplete_count_unknown,omitempty"`
-	BaselineDigestFromLocator bool  `json:"baseline_digest_from_locator,omitempty"`
-	AttemptedBefore           int   `json:"attempted_before"`
-	AttemptedAfter            int   `json:"attempted_after"`
-	FingerprintChanged        bool  `json:"fingerprint_changed"`
-	NoLongerFailed            []int `json:"no_longer_failed"`
-	StillFailed               []int `json:"still_failed"`
-	NewlyFailed               []int `json:"newly_failed"`
-	Incomplete                int   `json:"incomplete_units"`
+	QualityBefore             pageQualitySummary `json:"quality_before"`
+	QualityAfter              pageQualitySummary `json:"quality_after"`
+	BaselineUnverified        bool               `json:"baseline_refresh_unverified,omitempty"`
+	BaselineCoverageUnknown   bool               `json:"baseline_incomplete_count_unknown,omitempty"`
+	BaselineDigestFromLocator bool               `json:"baseline_digest_from_locator,omitempty"`
+	AttemptedBefore           int                `json:"attempted_before"`
+	AttemptedAfter            int                `json:"attempted_after"`
+	FingerprintChanged        bool               `json:"fingerprint_changed"`
+	NoLongerFailed            []int              `json:"no_longer_failed"`
+	StillFailed               []int              `json:"still_failed"`
+	NewlyFailed               []int              `json:"newly_failed"`
+	Incomplete                int                `json:"incomplete_units"`
 }
 
 func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
@@ -152,7 +155,16 @@ func compareOCR(before, after ocrSnapshot) (ocrComparison, error) {
 		return result, fmt.Errorf("no new published retry after generation %d", before.Generation)
 	}
 
+	previousQuality, err := old.Quality.counts(before.Count)
+	if err != nil {
+		return result, err
+	}
+	nextQuality, err := next.Quality.counts(after.Count)
+	if err != nil {
+		return result, err
+	}
 	result = ocrComparison{
+		QualityBefore: previousQuality, QualityAfter: nextQuality,
 		BaselineUnverified:        before.Refresh != nil && before.Refresh.Status == "unverified",
 		BaselineCoverageUnknown:   old.Incomplete == nil,
 		BaselineDigestFromLocator: fromLocator,
@@ -195,7 +207,7 @@ func compareOCRCmd(args []string) error {
 	if err := printCorpusJSON(result); err != nil {
 		return err
 	}
-	if result.BaselineCoverageUnknown || result.BaselineUnverified || result.Incomplete > 0 || result.FingerprintChanged || result.AttemptedBefore != result.AttemptedAfter {
+	if result.QualityAfter.NeedsReview > 0 || result.QualityAfter.Unknown > 0 || result.QualityAfter.Unresolved > 0 || result.QualityAfter.Failed > 0 || result.BaselineCoverageUnknown || result.BaselineUnverified || result.Incomplete > 0 || result.FingerprintChanged || result.AttemptedBefore != result.AttemptedAfter {
 		return fmt.Errorf("review extraction changes before continuing")
 	}
 	return nil

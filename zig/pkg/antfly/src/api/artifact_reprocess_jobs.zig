@@ -60,6 +60,7 @@ pub const JobPhase = enum {
 
 pub const StartRequest = struct {
     selection: db_mod.types.ArtifactReprocessSelection = .all,
+    reasons: []const db_mod.types.ReviewReason = &.{},
     from_key: []const u8 = "",
     to_key: []const u8 = "",
     limit: u32 = 100,
@@ -68,6 +69,7 @@ pub const StartRequest = struct {
 
 pub const JobState = struct {
     selection: db_mod.types.ArtifactReprocessSelection = .all,
+    reasons: []const db_mod.types.ReviewReason = &.{},
     job_id: u64,
     attempt_id: u64 = 0,
     table_name: []const u8,
@@ -154,6 +156,7 @@ pub const Store = struct {
             .from_key = req.from_key,
             .to_key = req.to_key,
             .selection = req.selection,
+            .reasons = req.reasons,
             .limit = if (req.limit == 0) 100 else req.limit,
             .cancel_requested = false,
             .created_at_millis = now_ms,
@@ -212,6 +215,7 @@ pub const Store = struct {
             .from_key = previous.from_key,
             .to_key = previous.to_key,
             .selection = previous.selection,
+            .reasons = previous.reasons,
             .limit = previous.limit,
             .next_key = previous.next_key,
             .scanned = previous.scanned,
@@ -269,6 +273,7 @@ pub const Store = struct {
             .from_key = previous.from_key,
             .to_key = previous.to_key,
             .selection = previous.selection,
+            .reasons = previous.reasons,
             .limit = pass.limit,
             .next_key = pass.next_key,
             .scanned = previous.scanned + pass.scanned,
@@ -323,6 +328,7 @@ pub const Store = struct {
             .from_key = current.from_key,
             .to_key = current.to_key,
             .selection = current.selection,
+            .reasons = current.reasons,
             .limit = current.limit,
             .next_key = current.next_key,
             .scanned = current.scanned,
@@ -367,6 +373,7 @@ pub const Store = struct {
             .from_key = current.from_key,
             .to_key = current.to_key,
             .selection = current.selection,
+            .reasons = current.reasons,
             .limit = current.limit,
             .next_key = current.next_key,
             .scanned = current.scanned,
@@ -500,6 +507,7 @@ pub const Store = struct {
                     .from_key = parsed.value.from_key,
                     .to_key = parsed.value.to_key,
                     .selection = parsed.value.selection,
+                    .reasons = parsed.value.reasons,
                     .limit = parsed.value.limit,
                     .next_key = parsed.value.next_key,
                     .scanned = parsed.value.scanned,
@@ -544,6 +552,7 @@ pub const Store = struct {
             .from_key = current.from_key,
             .to_key = current.to_key,
             .selection = current.selection,
+            .reasons = current.reasons,
             .limit = current.limit,
             .next_key = current.next_key,
             .scanned = current.scanned,
@@ -726,7 +735,7 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         defer store.deinit();
         try store.attachOpenedStore(opened);
 
-        const started = try store.startJob(alloc, "docs", "document_units_v1", .{ .limit = 1, .selection = .incomplete });
+        const started = try store.startJob(alloc, "docs", "document_units_v1", .{ .limit = 1, .selection = .needs_review, .reasons = &.{ .footer_only, .low_confidence } });
         defer alloc.free(started);
         var parsed = try std.json.parseFromSlice(JobState, alloc, started, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
@@ -753,7 +762,8 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         defer parsed_first.deinit();
         try std.testing.expectEqual(@as(u64, 1), parsed_first.value.job_id);
         try std.testing.expectEqualStrings("queued", parsed_first.value.phase);
-        try std.testing.expectEqual(.incomplete, parsed_first.value.selection);
+        try std.testing.expectEqual(.needs_review, parsed_first.value.selection);
+        try std.testing.expectEqualSlices(db_mod.types.ReviewReason, &.{ .footer_only, .low_confidence }, parsed_first.value.reasons);
     }
 }
 

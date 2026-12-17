@@ -1248,6 +1248,7 @@ pub const DocumentArtifactManifest = struct {
     unsupported_reason: ?[]u8 = null,
     unit_count: usize = 0,
     chunk_count: usize = 0,
+    quality_counts: ?QualitySummary = null,
     ocr_attempted_count: usize = 0,
     ocr_selected_count: usize = 0,
     ocr_retained_embedded_count: usize = 0,
@@ -2050,10 +2051,50 @@ pub const DocumentArtifactReprocessShardResume = struct {
     limit: u32 = 0,
 };
 
-pub const ArtifactReprocessSelection = enum { all, incomplete };
+pub const ReviewReason = enum(u3) {
+    footer_only,
+    uncovered_text_regions,
+    identifier_disagreement,
+    identifier_unverified,
+    low_confidence,
+    garbled_text,
+    redaction_marker,
+    table_fragment,
+    pub fn mask(items: []const ReviewReason) u8 {
+        var result: u8 = 0;
+        for (items) |item| result |= @as(u8, 1) << @backingInt(item);
+        return result;
+    }
+    pub fn matches(reason: ReviewReason, bits: u8) bool {
+        return bits == 0 or bits & (@as(u8, 1) << @backingInt(reason)) != 0;
+    }
+};
+pub const QualitySummary = struct {
+    version: u8 = 1,
+    accepted: usize = 0,
+    recovered: usize = 0,
+    needs_review: usize = 0,
+    unresolved: usize = 0,
+    failed: usize = 0,
+    unknown: usize = 0,
+    retryable_pages: usize = 0,
+    partial_reviews: usize = 0,
+    by_reason: [8]usize = @splat(0),
+    pub fn selected(self: @This(), bits: u8) usize {
+        if (self.version != 1) return 0;
+        if (bits == 0) return self.retryable_pages;
+        var n: usize = 0;
+        for (self.by_reason, 0..) |count, i| if (ReviewReason.matches(@fromBackingInt(@intCast(i)), bits)) {
+            n +|= count;
+        };
+        return n;
+    }
+};
+pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     selection: ArtifactReprocessSelection = .all,
+    reasons: []const ReviewReason = &.{},
     from_key: []const u8 = "",
     to_key: []const u8 = "",
     limit: u32 = 100,
@@ -2067,7 +2108,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else true;
+            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
@@ -2103,7 +2144,14 @@ pub const DocumentArtifactReprocessShardCursor = struct {
     }
 };
 
+pub const ReviewPreview = struct {
+    documents: usize = 0,
+    pages: usize = 0,
+    reused_ocr_pages: usize = 0,
+    unknown_documents: usize = 0,
+};
 pub const DocumentArtifactTableReprocessResult = struct {
+    review_preview: ?ReviewPreview = null,
     scanned: usize = 0,
     reprocessed: usize = 0,
     skipped: usize = 0,

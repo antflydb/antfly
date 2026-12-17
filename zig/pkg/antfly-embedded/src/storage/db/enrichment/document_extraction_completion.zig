@@ -62,6 +62,7 @@ const ManifestHeader = struct {
     retryable_incomplete_unit_count: u64 = 0,
     pdf_sha256: ?[]const u8 = null,
     ocr_attempted_count: ?u64 = null,
+    quality_counts: ?@import("../types.zig").QualitySummary = null,
     ocr_failed_count: u64 = 0,
     ocr_retryable_failed_count: u64 = 0,
     retryable_unit_error: ?[]const u8 = null,
@@ -163,6 +164,9 @@ pub const Snapshot = struct {
     // Distinguish all-failed PDFs (safe to regenerate) from partial results.
     // An older manifest without counts must not authorize discarding text.
     retained_ocr: ?u64 = 0,
+    quality_known: bool = false,
+    quality: @import("../types.zig").QualitySummary = .{},
+    review_pages: u64 = 0,
     failed_ocr: u64 = 0,
     pdf_sha256: ?[64]u8 = null,
     reprocess_sequence: u64 = 0,
@@ -193,7 +197,7 @@ pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
         for (hex) |byte| if (!std.ascii.isHex(byte)) return error.InvalidDocumentExtractionManifest;
         break :blk hex[0..64].*;
     } else null;
-    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0, .pdf_sha256 = digest };
+    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .quality_known = h.quality_counts != null and h.quality_counts.?.version == 1, .quality = h.quality_counts orelse .{}, .review_pages = if (converged_pdf and h.quality_counts != null) h.quality_counts.?.retryable_pages else 0, .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0, .pdf_sha256 = digest };
 }
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {

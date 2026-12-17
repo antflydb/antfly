@@ -877,6 +877,10 @@ fn mergeDocumentArtifactTableReprocessResult(
     group_id: ?u64,
     src: db_mod.types.DocumentArtifactTableReprocessResult,
 ) !void {
+    if (src.review_preview) |preview| {
+        if (dst.review_preview == null) dst.review_preview = .{};
+        inline for (comptime std.meta.fieldNames(db_mod.types.ReviewPreview)) |f| @field(dst.review_preview.?, f) += @field(preview, f);
+    }
     dst.scanned += src.scanned;
     dst.reprocessed += src.reprocessed;
     dst.skipped += src.skipped;
@@ -935,6 +939,7 @@ fn documentArtifactReprocessRequestForCursor(
         .resume_from_key = true,
         .to_key = req.to_key,
         .selection = req.selection,
+        .reasons = req.reasons,
         .limit = if (cursor.limit != 0) cursor.limit else req.limit,
     };
 }
@@ -1228,6 +1233,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         limit: u32 = 0,
     };
     const RemoteResult = struct {
+        review_preview: ?db_mod.types.ReviewPreview = null,
         reprocess: ?[]const u8 = null,
         reprocess_status: ?[]const u8 = null,
         artifact_name: ?[]const u8 = null,
@@ -1278,6 +1284,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
     }
 
     return .{
+        .review_preview = parsed.value.review_preview,
         .scanned = parsed.value.scanned,
         .reprocessed = parsed.value.reprocessed,
         .skipped = parsed.value.skipped,

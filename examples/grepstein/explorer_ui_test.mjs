@@ -137,3 +137,29 @@ test("image evidence links retain image semantics without PDF page controls", as
   assert.equal(nodes.find(x => x.tagName === "summary").textContent, "Source and image evidence");
   assert.equal(nodes.some(x => x.tagName === "audio"), false);
 });
+
+test("PDF quality is conservative, filters records and opens only the cited page on demand", async () => {
+  const f = fixture(async () => reply({ hits: [
+    hit("Photo", [{page_number: 2, page_bbox: [0,0,100,200], text_regions: [{bbox:[10,20,50,60]}], quality: {version: 1, status: "needs_review", reasons: ["footer_only"]}}], {page_start: 4}),
+    hit("Legacy", [{page_number: 1, quality: {version: 2, status: "accepted", human_verified: true}}]),
+  ] }));
+  await flush();
+  await f.submit();
+  const [photo, legacy, filter] = f.ids.get("#results").children;
+  assert.ok(descendants(legacy).some(x => x.textContent === "Quality unknown · Unverified"));
+  assert.ok(descendants(photo).some(x => x.textContent.includes("Needs review · footer_only")));
+  filter.value = "Reason · footer_only";
+  filter.onchange();
+  assert.equal(legacy.hidden, true);
+  assert.equal(photo.hidden, false);
+  assert.ok(!descendants(photo).some(x => x.tagName === "iframe"));
+  const panel = descendants(photo).find(x => x.ontoggle);
+  panel.open = true;
+  panel.ontoggle();
+  assert.match(descendants(panel).find(x => x.tagName === "iframe").src, /#page=5$/);
+  const region = descendants(panel).find(x => x.title?.startsWith("Region 1"));
+  assert.equal(region.style.left, "10%");
+  assert.equal(region.style.top, "70%");
+  region.onclick();
+  assert.ok(descendants(panel).some(x => x.textContent === region.title));
+});

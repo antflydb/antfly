@@ -162,3 +162,17 @@ func TestLegacyOCRBaseline(t *testing.T) {
 		}
 	}
 }
+
+func TestPageQualityInventory(t *testing.T) {
+	var legacy *pageQualitySummary
+	if q, err := legacy.counts(3); err != nil || q.Unknown != 3 {
+		t.Fatal(q, err)
+	}
+	evidence := pageQualitySummary{Version: 1, Accepted: 1, NeedsReview: 1}
+	if q, err := evidence.counts(3); err != nil || q.Unknown != 1 || q.NeedsReview != 1 {
+		t.Fatal(q, err)
+	}
+	if _, err := evidence.counts(1); err == nil {
+		t.Fatal("overlapping inventory accepted")
+	}
+}

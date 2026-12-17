@@ -89,3 +89,61 @@ sequence unresolved while discovery can continue for independent sources.
 A runtime with backlog support can read older retry state. A downgrade to an
 older runtime requires draining the backlog first so the older runtime cannot
 advance past retry debt it cannot read.
+
+## Inspect and repair suspect OCR
+
+Read `quality_counts` on the artifact and `provenance.quality` on its page
+units. Version 1 classifies a page as `accepted`, `recovered`, `needs_review`,
+`unresolved`, `failed` or `unknown`. These are automated signals. Look at
+`extraction_status` for execution and `human_verified` separately for review.
+Absence of quality evidence on old units means unknown. A reviewed fragment
+does not certify the rest of the page. Published partial text remains searchable.
+
+Use the existing range operation to estimate work. Run only on a fleet that
+understands the new selection, including the storage owners.
+
+```http
+POST /db/v1/tables/{table}/artifacts/{artifact}/reprocess
+Content-Type: application/json
+
+{"selection":"needs_review","reasons":["footer_only","uncovered_text_regions","identifier_disagreement"],"dry_run":true,"limit":100}
+```
+
+Follow the range cursors. Sum `review_preview.documents`, `pages`,
+`reused_ocr_pages` and `unknown_documents` across passes. The preview reads
+published manifests and schedules no work. Each selected page allows at most
+one whole-page model call during a successful pass, excluding provider retries.
+The estimate can change as writes arrive. Unknown, incomplete, incompatible
+and missing publications can require separate handling. Use `incomplete` for
+operational failures. Stage recipe changes on a separate producer.
+
+Remove `dry_run` to submit the pass, or send the selection and reasons to
+`reprocess-jobs` to use durable cursor, cancellation and restart handling.
+Omitting reasons selects all retryable review pages. The reason counts in
+`by_reason` use the following fixed v1 order. Each page has one leading reason.
+
+1. `footer_only`
+2. `uncovered_text_regions`
+3. `identifier_disagreement`
+4. `identifier_unverified`
+5. `low_confidence`
+6. `garbled_text`
+7. `redaction_marker`
+8. `table_fragment`
+
+Admission checks the source row. Replay checks the producer, PDF digest,
+retained units and page inventory. A repair produces a new generation even
+when the candidate is rejected. Compare the published generation and receipt
+and inspect `extraction_warning` for `quality_retry`. Longer output alone
+cannot replace the retained transcript. A replacement must pass automated
+checks, preserve the prior text and retain unambiguous source coordinates.
+Cancellation stops subsequent job passes. Already accepted document work
+can still finish. Check receipts before resubmitting.
+
+For initial extraction, photo recovery requires an explicitly configured
+pinned recovery reader and a positive region budget. The detector looks for
+clusters of narrow strokes outside the footer, then uses at most one crop,
+rotating it a quarter turn when the stroke evidence favors sideways text.
+The bounding box is in original page points. A recovered photo fragment
+remains flagged for review. Color and contrast can fool the detector.
+No perspective correction or barcode decoding is implied.
