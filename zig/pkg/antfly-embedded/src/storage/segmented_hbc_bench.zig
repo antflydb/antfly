@@ -478,11 +478,16 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const measure_idle = lifecycle or platform.env.getenvBool("ANTFLY_BENCH_DRAIN_ROWS");
     var reference: [5][8]Top = undefined;
     var steady: [2]u64 = .{ 0, 0 };
+    var paired: [2]u64 = .{ 0, 0 };
+    var control_dir: ?Directory = null;
+    defer if (control_dir) |*dir| dir.cleanup();
     var ingest_ns: [2]u64 = .{ 0, 0 };
     const layouts: []const Layout = if (lifecycle) &.{ .defaults, .rows } else &.{ .full, .delta, .rows };
     for (layouts, 0..) |layout, arm| {
         var resources = @import("resource_manager.zig").ResourceManager.init(.{});
         defer resources.deinit(alloc);
+        resources.dense_batch_row_repack = layout == .rows and resources.dense_batch_row_repack;
+        resources.dense_defer_age_repack = layout == .rows and resources.dense_defer_age_repack;
         resources.dense_batch_scalar_metadata = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA");
         resources.dense_stage_hot_rows = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS");
         resources.dense_delta_metadata_ranges = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES");
@@ -491,7 +496,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         resources.dense_trim_row_wal = false;
         resources.dense_ingest_row_repack = layout == .rows and platform.env.getenvBool("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK");
         var dir = try Directory.init("checkpoint-layout");
-        defer dir.cleanup();
+        defer {
+            if (lifecycle and arm == 0) control_dir = dir else dir.cleanup();
+        }
         var source = Source{ .items = items, .first_id = 1, .visible = .init(0) };
         var ingest = ServingProbe.Summary{};
         var suffix: CheckpointCost = .{};
@@ -636,6 +643,49 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         const probes = probe_ns[0 .. count * 4];
         std.mem.sort(u64, probes, {}, std.sort.asc(u64));
         if (lifecycle) {
+            if (arm == 1) {
+                // Reopen both completed representations at the same boundary.
+                // Alternate first mover for every query on successive waves.
+                var defaults = @import("resource_manager.zig").ResourceManager.init(.{});
+                defer defaults.deinit(alloc);
+                defaults.dense_batch_row_repack = false;
+                defaults.dense_defer_age_repack = false;
+                defaults.dense_batch_scalar_metadata = false;
+                defaults.dense_stage_hot_rows = false;
+                defaults.dense_delta_metadata_ranges = false;
+                defaults.dense_posting_row_deltas = false;
+                defaults.dense_trim_row_delta = false;
+                defaults.dense_trim_row_wal = false;
+                defaults.dense_ingest_row_repack = false;
+                var control = try hbc.HBCIndex.open(alloc, control_dir.?.path().ptr, config);
+                defer control.close();
+                control.setIo(runtime.io());
+                control.attachResourceManager(&defaults);
+                control.setExternalVectorLoader(&source, Source.load);
+                if (batch) control.setExternalVectorBatchScratchLoader(&source, Source.batch);
+                control.setBypassExternalVectorCache(true);
+                try control.activateExperimentalPostingReads(rows);
+                if (control.stats().active_count != rows) return error.IncompleteReopen;
+                const indexes = [_]*hbc.HBCIndex{ &control, &reopened };
+                var samples = [_]ServingProbe.Summary{ .{}, .{} };
+                var streams: [2]ServingProbe = @splat(.{ .data = &data, .expected = reference[4][0..count] });
+                const start_io = platform.process_memory.processDiskBytes();
+                for (0..34) |wave| {
+                    for (0..count) |q| {
+                        const first = (wave + q) % 2;
+                        for ([_]usize{ first, 1 - first }) |which| {
+                            const sample = try streams[which].run(indexes[which]);
+                            if (wave >= 2) samples[which].add(sample);
+                        }
+                    }
+                }
+                reportIo("both", "interleaved", start_io);
+                for (&samples, 0..) |*stats, which| {
+                    stats.report(@tagName(layouts[which]), "interleaved");
+                    if (stats.n < 20) return error.InsufficientSteadySamples;
+                    paired[which] = stats.times[(stats.n * 95 - 1) / 100];
+                }
+            }
             std.debug.print("checkpoint_recovery arm={s} inserted={} close_ns={} reopen_ns={} recall_hits={} recall_total={} ordered=true\n", .{ @tagName(layout), rows - base, open_start - close_start, opened - open_start, correct, count * k });
             continue;
         }
@@ -647,7 +697,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         const search_ok = steadyPass(steady[0], steady[1]);
         const ingest_ok = ingest_ns[0] > 0 and ingest_ns[1] > 0 and @as(u128, ingest_ns[0]) * 100 > @as(u128, ingest_ns[1]) * 95;
         std.debug.print("checkpoint_gate ordered=true defaults_ns={} candidate_ns={} steady_ok={} throughput_ok={}\n", .{ steady[0], steady[1], search_ok, ingest_ok });
-        if (!search_ok) return error.SteadySearchRegression;
+        const paired_ok = steadyPass(paired[0], paired[1]);
+        std.debug.print("checkpoint_interleaved defaults_ns={} candidate_ns={} paired_ok={}\n", .{ paired[0], paired[1], paired_ok });
+        if (!search_ok or !paired_ok) return error.SteadySearchRegression;
         if (!ingest_ok) return error.IngestThroughputRegression;
     }
 }

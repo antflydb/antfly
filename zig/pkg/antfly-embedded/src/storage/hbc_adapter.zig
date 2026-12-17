@@ -4195,6 +4195,41 @@ const NativePostingRowDebtPlan = struct {
         entries[lo] = debt;
     }
 
+    // An already-funded idle rewrite can absorb a small remaining tail
+    // instead of invalidating every cached reader again one age window
+    // later. Keep due work first and decline partial tails or extra turns.
+    const IdleTail = struct {
+        entries: [16]NativePostingRowDebt = undefined,
+        len: usize = 0,
+        overflow: bool = false,
+
+        fn observe(self: *@This(), plan: *NativePostingRowDebtPlan, debt: NativePostingRowDebt, at: u64) void {
+            if (debt.deadline() <= at or plan.workspace == null or plan.ingest)
+                return plan.consider(debt, at);
+            if (self.overflow) return;
+            for (self.entries[0..self.len]) |entry|
+                if (entry.stats.identity.leaf == debt.stats.identity.leaf) return;
+            if (self.len == self.entries.len) {
+                self.overflow = true;
+                return;
+            }
+            self.entries[self.len] = debt;
+            self.len += 1;
+        }
+
+        fn finish(self: *const @This(), plan: *NativePostingRowDebtPlan) void {
+            const buffer = plan.workspace orelse return;
+            if (plan.ingest or self.overflow or self.len == 0 or self.len > plan.len / 8 or
+                self.len > buffer.len - plan.len) return;
+            var due_bytes: u64 = 0;
+            var extra: u64 = 0;
+            for (plan.selected()) |item| due_bytes +|= item.stats.physical_bytes;
+            for (self.entries[0..self.len]) |item| extra +|= item.stats.physical_bytes;
+            if (extra > due_bytes / 8 or extra +| due_bytes > posting_rows.Policy.hard_bytes) return;
+            for (self.entries[0..self.len]) |item| plan.consider(item, std.math.maxInt(u64));
+        }
+    };
+
     fn selected(self: *const @This()) []const NativePostingRowDebt {
         const entries: []const NativePostingRowDebt = self.workspace orelse &self.entries;
         return entries[0..self.len];
@@ -4847,16 +4882,19 @@ const ExperimentalPostingReadGeneration = struct {
 
     fn planRows(self: *@This(), at_ns: u64, ingest: bool, workspace: ?[]NativePostingRowDebt) NativePostingRowDebtPlan {
         var result = NativePostingRowDebtPlan{ .ingest = ingest, .workspace = workspace };
+        var tail = NativePostingRowDebtPlan.IdleTail{};
         var current: ?*@This() = self;
         while (current) |generation| : (current = generation.parent) {
             var ids = generation.row_debts.keyIterator();
-            while (ids.next()) |id| if (self.rowDebt(id.*)) |debt| result.consider(debt, at_ns);
+            while (ids.next()) |id| if (self.rowDebt(id.*)) |debt| tail.observe(&result, debt, at_ns);
             if (generation.root) |root| {
                 var root_ids = root.row_debts.keyIterator();
-                while (root_ids.next()) |id| if (self.rowDebt(id.*)) |debt| result.consider(debt, at_ns);
+                while (root_ids.next()) |id| if (self.rowDebt(id.*)) |debt| tail.observe(&result, debt, at_ns);
             }
         }
+        const planned = result.len;
         result.boundBytes();
+        if (result.len == planned) tail.finish(&result);
         return result;
     }
 
@@ -12783,8 +12821,10 @@ pub const HBCIndex = struct {
         }
     }
 
-    fn appendRowRepack(alloc: Allocator, writer: anytype, sink: anytype, snapshot: *const posting_rows.Snapshot, sequence: u64, serial_namespace: u64, age_ns: u64, emitted: *std.AutoHashMapUnmanaged(u64, void)) !bool {
-        if (!(posting_rows.Policy{}).needsRepack(snapshot, age_ns)) return false;
+    fn appendRowRepack(alloc: Allocator, writer: anytype, sink: anytype, snapshot: *const posting_rows.Snapshot, sequence: u64, serial_namespace: u64, age_ns: u64, absorb_tail: bool, emitted: *std.AutoHashMapUnmanaged(u64, void)) !bool {
+        var policy = posting_rows.Policy{};
+        if (absorb_tail) policy.max_age_ns = 0;
+        if (!policy.needsRepack(snapshot, age_ns)) return false;
         const posting_id = snapshot.identity.leaf;
         if (serial_namespace >= (@as(u64, 1) << 31) or posting_id > std.math.maxInt(u32)) return error.PostingRowIdentityExhausted;
         const serial = (@as(u64, 1) << 63) | (serial_namespace << 32) | posting_id;
@@ -12838,7 +12878,7 @@ pub const HBCIndex = struct {
         }
         if (segment_generation) |serial_namespace| {
             const age_ns = if (generation.rowDebt(posting_id)) |debt| nowNs() -| debt.observed_ns else 0;
-            if (try appendRowRepack(alloc, writer, sink, &snapshot, sequence, serial_namespace, age_ns, emitted)) {
+            if (try appendRowRepack(alloc, writer, sink, &snapshot, sequence, serial_namespace, age_ns, false, emitted)) {
                 for (snapshot.runs) |run| if (reclaimer) |pages| pages.observe(run.chunk.bytes);
                 return;
             }
@@ -13660,7 +13700,7 @@ pub const HBCIndex = struct {
                 defer snapshot.deinit();
                 if (snapshot.identity.leaf != id or snapshot.coverage > covered_source_sequence) return error.Corrupted;
                 if (!std.meta.eql(snapshot.identity, debt.stats.identity) or snapshot.revision != debt.stats.revision) return error.PostingRowsSuperseded;
-                if (try appendRowRepack(alloc, writer, null, &snapshot, covered_source_sequence, policy.generation, repack_at_ns -| debt.observed_ns, &redirected_chunks)) {
+                if (try appendRowRepack(alloc, writer, null, &snapshot, covered_source_sequence, policy.generation, repack_at_ns -| debt.observed_ns, debt.deadline() > repack_at_ns, &redirected_chunks)) {
                     repacked_leaves += 1;
                 } else {
                     // A newer manifest may already resolve through durable
@@ -34959,6 +34999,33 @@ test "native posting row debt is revision scoped oldest first and bounded" {
         try std.testing.expect(!pressure_plan.deferred_append);
         try std.testing.expect(!busy.deferSoftChunks(.ingest, quiet, debt.urgent(), 1, managedPostingMaxDeltaSegments));
     }
+    // A young leaf cannot trigger a checkpoint or displace due debt.
+    // Multiple overlays may advertise the same resolved leaf.
+    var storage: [10]NativePostingRowDebt = undefined;
+    var batched = NativePostingRowDebtPlan{ .workspace = &storage };
+    var tail = NativePostingRowDebtPlan.IdleTail{};
+    const young = NativePostingRowDebt.observe(stats, null, 100);
+    tail.observe(&batched, young, 101);
+    tail.observe(&batched, young, 101);
+    tail.finish(&batched);
+    try std.testing.expectEqual(0, batched.len);
+    for (2..10) |id| {
+        var due = early;
+        due.stats.identity.leaf = id;
+        tail.observe(&batched, due, 101);
+    }
+    tail.entries[0].stats.physical_bytes += 1;
+    tail.finish(&batched);
+    try std.testing.expectEqual(8, batched.len);
+    tail.entries[0].stats.physical_bytes -= 1;
+    batched.ingest = true;
+    tail.finish(&batched);
+    try std.testing.expectEqual(8, batched.len);
+    batched.ingest = false;
+    tail.finish(&batched);
+    try std.testing.expectEqual(9, batched.len);
+    try std.testing.expectEqual(1, batched.selected()[0].stats.identity.leaf);
+
     const old = NativePostingRowDebt.observe(stats, null, 100);
     var later = stats;
     later.revision = 10;
@@ -40204,7 +40271,21 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                             const limit: u64 = if (pending != 0) RowCheckpointSchedule.quiet_ns else age;
                             if (age_wait_ns >= limit) return error.StalledIdleDebt;
                             const sleep_start = nowNs();
-                            try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(limit - age_wait_ns), .awake);
+                            // Keep the published generation serving across age
+                            // delays. Do not count these probes as worker overlap.
+                            const budget = limit - age_wait_ns;
+                            var waiting = fixture.ServingProbe.Summary{};
+                            while (elapsedSince(sleep_start) < budget) {
+                                if (lifecycle and waiting.n < waiting.times.len)
+                                    waiting.add(try probe.run(idx));
+                                const remaining = budget -| elapsedSince(sleep_start);
+                                const wake = if (lifecycle and waiting.n < waiting.times.len)
+                                    @min(remaining, (@as(u64, waiting.n) * 500 * std.time.ns_per_ms) -| elapsedSince(sleep_start))
+                                else
+                                    remaining;
+                                if (wake != 0) try idx.runtimeIo().sleep(std.Io.Duration.fromNanoseconds(wake), .awake);
+                            }
+                            if (lifecycle) waiting.report(arm, "age_wait");
                             age_wait_ns += elapsedSince(sleep_start);
                             continue;
                         }
@@ -40229,7 +40310,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 if (build.build_error) |err| return err;
                 const result = build.result orelse return error.MissingCheckpoint;
                 worker_ns += build.completed_ns - build.admitted_test_ns;
-                for (samples[0..n]) |sample| overlap.intersect(sample, build.admitted_test_ns, build.completed_ns);
+                var turn = fixture.ServingProbe.Summary{};
+                for (samples[0..n]) |sample| {
+                    overlap.intersect(sample, build.admitted_test_ns, build.completed_ns);
+                    turn.intersect(sample, build.admitted_test_ns, build.completed_ns);
+                }
                 if (build.covered_source_sequence > through or (!lifecycle and
                     (build.covered_source_sequence != through or build.flattened_wal_bytes != 0 or
                         result.deferred_append_repack))) return error.WrongCheckpointBoundary;
@@ -40239,6 +40324,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 handoff_wait_ns += publishing - build.completed_ns;
                 if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.CheckpointNotPublished;
                 publish_ns += elapsedSince(publishing);
+                if (lifecycle) turn.report(arm, "worker_turn");
                 written += result.segment_len;
                 turns += 1;
                 std.debug.print("checkpoint_idle_turn kind={s} planned={} written={} warmed={}\n", .{ @tagName(kind), pending, result.segment_len, warmed });
