@@ -467,3 +467,31 @@ func TestNativeGrepUsesExtractionUnitsWithoutReingestion(t *testing.T) {
 		t.Fatal("expected compact PDF page locations")
 	}
 }
+
+func TestPublicationSpill(t *testing.T) {
+	for _, duplicate := range []bool{false, true} {
+		var ids publicationIDs
+		for i := 0; i < 2*publicationRunSize; i++ {
+			if err := ids.add(fmt.Sprint(i)); err != nil {
+				ids.close()
+				t.Fatal(err)
+			}
+		}
+		last := "extra"
+		if duplicate {
+			last = "1"
+		}
+		if err := ids.add(last); err != nil {
+			ids.close()
+			t.Fatal(err)
+		}
+		err := ids.check()
+		ids.close()
+		if (err != nil) != duplicate || (err != nil && !strings.Contains(err.Error(), "duplicate")) {
+			t.Fatal(duplicate, err)
+		}
+		if _, e := os.Stat(ids.file.Name()); !os.IsNotExist(e) {
+			t.Fatal("leaked publication file", e)
+		}
+	}
+}

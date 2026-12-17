@@ -227,7 +227,7 @@ func TestProfileMediaTypesAndGraphLimits(t *testing.T) {
 			t.Error("incorrect media profile", ext)
 		}
 	}
-	payload, err := explorerProfileQuery("hello", "graph", "transcription")
+	payload, err := explorerCollection{Profile: "transcription"}.query("hello", "graph")
 	if err != nil || payload["limit"] != 8 {
 		t.Fatal("graph root bound changed")
 	}
@@ -277,7 +277,7 @@ func TestExplorerGraphChecksConfigurationBeforeEmptyAnchors(t *testing.T) {
 					}
 				}))
 				defer upstream.Close()
-				var handler http.Handler = explorerCollectionHandler(upstream.URL+"/tables/pdf_table", "pdf", upstream.Client(), "", nil)
+				var handler http.Handler = explorerCollection{tableURL: upstream.URL + "/tables/pdf_table", Profile: "pdf"}.handler(upstream.Client(), "", nil)
 				if aggregate {
 					handler = explorerCollectionsHandler(collectionFixture(t, upstream.URL), upstream.Client(), "", nil)
 				}
@@ -293,6 +293,51 @@ func TestExplorerGraphChecksConfigurationBeforeEmptyAnchors(t *testing.T) {
 					t.Fatalf("status=%d lookups=%d queries=%d", out.Code, lookups.Load(), queries.Load())
 				}
 			})
+		}
+	}
+}
+
+func TestExplorerCollectionIndexIsolation(t *testing.T) {
+	t.Setenv("GREPSTEIN_TEXT_INDEX", "global_should_never_apply")
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		want := map[string]string{"/tables/pdf_table/query": "document_search", "/tables/audio_table/query": corpusTextIndex}[r.URL.Path]
+		if want == "" || body["full_text_index"] != want {
+			t.Errorf("%s got %v want %s", r.URL.Path, body["full_text_index"], want)
+		}
+		fmt.Fprint(w, `{"responses":[{"hits":{"hits":[]}}]}`)
+	}))
+	defer upstream.Close()
+	raw := strings.Replace(testExplorerCollections, `"profile":"pdf"`, `"profile":"pdf","text_index":"document_search"`, 1)
+	cs, err := parseExplorerCollections(upstream.URL, "ignored", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := explorerCollectionsHandler(cs, upstream.Client(), "", nil)
+	for _, path := range []string{"/api/collections", "/api/search?q=x&collection=pdf&text_index=override", "/api/search?q=x&collection=all&mode=text&full_text_index=override"} {
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, httptest.NewRequest("GET", path, nil))
+		if out.Code != 200 || strings.Contains(out.Body.String(), "document_search") {
+			t.Fatal(path, out.Code, out.Body.String())
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatal(calls.Load())
+	}
+	for _, mode := range []string{"graph", "semantic"} {
+		body, err := cs[0].query("x", mode)
+		if err != nil || body["full_text_index"] == "document_search" {
+			t.Fatal(mode, err)
+		}
+	}
+	for _, bad := range []string{"../other", "_private", "enrichments", "resolvers", strings.Repeat("a", 129)} {
+		if _, err := parseExplorerCollections(upstream.URL, "ignored", strings.Replace(raw, "document_search", bad, 1)); err == nil {
+			t.Error("accepted", bad)
 		}
 	}
 }

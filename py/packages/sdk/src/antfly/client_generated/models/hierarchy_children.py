@@ -29,16 +29,20 @@ class HierarchyChildren:
             Scalar member payloads are returned as {"$": value} in _source so
             every query hit retains an object-shaped projection. Continuation
             requires the remote_snapshot returned with the first page.
-        artifact (str | Unset): Producer name; required for member traversal and omitted for unit traversal.
+        artifact (str | Unset): Producer name. Required for members. For units, select one extraction producer before
+            paging.
         literal_hint (HierarchyChildrenLiteralHint | Unset): Optional case-sensitive necessary literal for member
             traversal. The server may omit members only when their published text cannot contain it at the retained cut.
             Callers verify returned members. Unsupported or unproven plans may return the full traversal.
+        index_alias (str | Unset): For unit traversal, follow the unique extraction producer of this index alias.
+            Mutually exclusive with artifact.
     """
 
     parent: HierarchyChildParent
     level: HierarchyChildrenLevel
     artifact: str | Unset = UNSET
     literal_hint: HierarchyChildrenLiteralHint | Unset = UNSET
+    index_alias: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         parent = self.parent.to_dict()
@@ -50,6 +54,8 @@ class HierarchyChildren:
         literal_hint: dict[str, Any] | Unset = UNSET
         if not isinstance(self.literal_hint, Unset):
             literal_hint = self.literal_hint.to_dict()
+
+        index_alias = self.index_alias
 
         field_dict: dict[str, Any] = {}
 
@@ -63,6 +69,8 @@ class HierarchyChildren:
             field_dict["artifact"] = artifact
         if literal_hint is not UNSET:
             field_dict["literal_hint"] = literal_hint
+        if index_alias is not UNSET:
+            field_dict["index_alias"] = index_alias
 
         return field_dict
 
@@ -85,11 +93,14 @@ class HierarchyChildren:
         else:
             literal_hint = HierarchyChildrenLiteralHint.from_dict(_literal_hint)
 
+        index_alias = d.pop("index_alias", UNSET)
+
         hierarchy_children = cls(
             parent=parent,
             level=level,
             artifact=artifact,
             literal_hint=literal_hint,
+            index_alias=index_alias,
         )
 
         return hierarchy_children
