@@ -380,6 +380,24 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(result["other_driver_s"], 1)
         self.assertEqual(result["by_operation_s"]["vector_probe"], 5)
         self.assertIsNone(driver_timing([rec, {}], 15, [1000])["diagnostics_s"])
+        # The witness spans [5,10). Slot 30 belongs to drain. Results
+        # arrive out of order, and a skipped request has no dispatch time.
+        slots = [
+            {"i": 30, "skip": True},
+            {"i": 20, "ms": 2},
+            {"i": 10, "skip": True},
+            {"i": 9, "ms": 2000},
+            {"i": 19, "error": "timeout"},
+        ]
+        timing = driver_timing([rec, final], 15, [1000], slots)
+        self.assertEqual(timing["vector_probe_count"], 1)
+        self.assertEqual(timing["vector_probe_max_s"], 5)
+        groups = timing["scheduled_reads"]
+        self.assertEqual(groups["during_vector_probe"]["arrivals"], 2)
+        self.assertEqual(groups["during_vector_probe"]["skips"], 1)
+        self.assertEqual(groups["during_vector_probe"]["errors"], 1)
+        self.assertEqual(groups["outside_vector_probe"]["arrivals"], 2)
+        self.assertEqual(groups["outside_vector_probe"]["skips"], 0)
         for bad in ([1, 3], [3, 2], [2, float("nan")], [2, float("inf")]):
             rec["observation_s"]["text"] = bad
             with self.assertRaises(ValueError):
