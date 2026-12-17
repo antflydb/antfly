@@ -1396,6 +1396,66 @@ Linux and macOS. Async writeback can cross phase boundaries. These are
 byte counts across all threads, not device operations. Missing counters
 require a separate storage measurement before qualification.
 
+### Consolidation acceptance across traffic profiles
+
+Use the nine-window compact rerank recipe with both arm orders and both
+traffic profiles. The paired gate now requires a SHA-256 digest of all
+ordered top-100 IDs for every query at the prefix and every append boundary.
+The Zig fixture checks each layout directly against the same reference,
+including pinned reads during ingestion, worker probes and recovery.
+The digest additionally detects changes across processes even at identical
+recall. Keep the same architecture and binary across trials. Older logs
+without a digest remain usable for single-run diagnostics only.
+
+The report compares p95 by phase and window, including the pooled sample of
+queries overlapping a checkpoint. Inspect the matched first cycle as well.
+It separates the first request maximum from subsequent latency while keeping
+every request in the original comparison. Every drained window, the paired
+live probe and the reopened probe must stay strictly below 1.05 times the
+corresponding default p95. The apply throughput floor is strictly above 95%.
+Report elapsed time including the policy delay separately.
+
+On Linux ARM64 ReleaseFast with four CPUs, 8 GiB and 300 read IOPS, the
+main fixture binary with SHA-256
+`e5987eca7045f972b84bdb91c566ef2f0a6b25014ea2a1c0055b38df64e665f7`
+used a 4,096-row prefix and nine 2,048-row windows of 64-dimensional
+synthetic vectors. All four runs included a full rewrite in window nine,
+matched at 37 boundaries and recovered 549/800 exhaustive neighbors.
+Values for ingestion, published and drained search are the median of nine
+window p95s, with ranges across trials. Worker p95 pools overlapping probes.
+
+| Measurement | PR defaults | Incremental rows and compact sorting |
+|---|---:|---:|
+| Ingestion search p95 | 2.58–2.77 ms | 1.01–1.12 ms |
+| Published before drain p95 | 1.27–1.38 ms | 0.82–0.94 ms |
+| Worker p95 under continuous traffic | 1.52–1.61 ms | 1.03–1.10 ms |
+| Worker p95 under intermittent traffic | 1.55–1.57 ms | 2.01–2.24 ms |
+| Drained p95 | 1.33–1.79 ms | 0.73–0.83 ms |
+| Peak leaves with debt / chunks | 0 / 0 | 228 / 990 |
+| Guest reads / writes | 3,289–3,290 / 108–120 | 269–270 / 111–116 |
+| Logical bytes per WAL byte | 2.64 | 2.28 |
+| Physical write bytes per inserted row | 1,460 | 1,470 |
+| Consolidation work | 3.55–3.58 s | 0.22–0.30 s |
+| Total eligibility waiting | 0 s | 18.01–18.25 s |
+| Apply rows/s | 6,527–6,583 | 26,538–29,267 |
+| Rows/s including work and waits | 2,881–2,902 | 960–977 |
+
+The intermittent first cycle had 72 matched query positions in each order,
+zero major faults and up to 3.26 ms on the first query after waiting.
+Subsequent p95s were 1.51 and 2.06 ms against 1.64 and 1.67 ms.
+Continuous traffic improved both orders. The two-second quiet period per
+forced drain dominates charged throughput. This fixture alone cannot
+justify removing that safeguard or enabling incremental rows by default.
+
+The lifecycle runs enabled patch windows but grouped zero entries.
+Measure that optimization separately with the cold delta recipe.
+With patch windows enabled, adding directory edge retention reduced the
+four checkpoints from 927 to 250 device reads, 8.44 to 5.65 MB read,
+and 2.93 to 0.59 s. The `checkpoint_reader` records attribute 2.174 s
+versus 0.85 ms to loading delta scan blocks. Both wrote 6,289,459 segment
+bytes. The combined arm requested 3,739,648 bytes of retention across the
+four files. This is cache advice and the OS can reclaim those pages.
+
 ### Throttled checkpoint and lifecycle diagnostics
 
 Local Linux ARM64 Debug, four CPUs, 8 GiB, 300 device reads/s.

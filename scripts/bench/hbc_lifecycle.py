@@ -104,6 +104,18 @@ def worker_cycle(records, windows):
         positions = {}
         for k in pairs:
             positions.setdefault(int(data[k]["pos"]), []).append(int(data[k]["ns"]))
+        # A short worker can finish before the second burst. Keep its first
+        # request visible alongside the inclusive latency distribution.
+        rest = sorted(
+            value for pos, group in positions.items() if pos for value in group
+        )
+        result[arm]["first_max_ms"] = (
+            max(positions[0]) / 1e6 if 0 in positions else None
+        )
+        result[arm]["subsequent_count"] = len(rest)
+        result[arm]["subsequent_p95_ms"] = (
+            rest[(95 * len(rest) - 1) // 100] / 1e6 if len(rest) >= 20 else None
+        )
         result[arm]["by_position"] = [
             {"pos": pos, "n": len(values), "mean_ms": sum(values) / len(values) / 1e6}
             for pos, values in sorted(positions.items())
@@ -404,6 +416,24 @@ def summarize(log, *, payload_only=False):
         result["configuration"] = config
         if any(k == "fixture" for k, _ in records):
             result["fixture"] = get("fixture")[0]
+    if any(kind == "policy" for kind, _ in records):
+        policy = get("policy")[0]
+        require(
+            policy and all(v in ("true", "false") for v in policy.values()),
+            "invalid checkpoint policy",
+        )
+        result["configuration"]["checkpoint_policy"] = policy
+    if any(kind == "order" for kind, _ in records):
+        order_trace = get("order")[0]
+        digest = order_trace["sha256"]
+        require(
+            0 < int(order_trace["queries"]) <= 8
+            and int(order_trace["boundaries"]) == n * 4 + 1
+            and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest),
+            "incomplete ranking trace",
+        )
+        result["ranking_trace"] = order_trace
     result["payload"] = payload_diagnostics(
         records, n, result.get("configuration", {}).get("disk_payload", "false")
     )
@@ -654,6 +684,13 @@ def summarize(log, *, payload_only=False):
             for k, r in records
             if k == "hints" and r["arm"] == arm and r["phase"] == "drained"
         ]
+        if any("window_entries" in r for r in hints):
+            require(
+                len(hints) == n
+                and all(r.get("window_entries", "").isdecimal() for r in hints),
+                "invalid patch window coverage",
+            )
+            result[arm]["window_entries"] = total(hints, "window_entries")
         if any("direct_node_bytes" in r for r in hints):
             require(
                 len(hints) == n
@@ -673,6 +710,7 @@ def summarize(log, *, payload_only=False):
                 ),
                 "invalid compact hint coverage",
             )
+            result[arm]["edge_hint_bytes"] = total(hints, "edge_hint_bytes")
             result[arm]["compact_hint_bytes"] = total(hints, "compact_hint_bytes")
             if any("directory_hint_bytes" in r for r in hints):
                 require(
@@ -796,10 +834,18 @@ def summarize(log, *, payload_only=False):
             == [int(w[key]) for w in windows],
             "window latency mismatch",
         )
+    # Retain window alignment. Pool only the worker samples collected while
+    # consolidation was actually running. Shorter workers change sample counts.
+    base, candidate = (result[name]["search_p95_ms"] for name in ("defaults", "rows"))
+    result["phase_p95_regression_pct"] = {
+        phase: [100 * (candidate[phase][i] / base[phase][i] - 1) for i in range(n)]
+        for phase in ("ingest", "published_warm", "drained_warm")
+    }
+    result["phase_p95_regression_pct"]["building_all"] = 100 * (
+        candidate["building_all"] / base["building_all"] - 1
+    )
     result["steady_p95_regression_pct"] = {
-        "windows": [
-            100 * (int(w["candidate_ns"]) / int(w["defaults_ns"]) - 1) for w in windows
-        ],
+        "windows": result["phase_p95_regression_pct"]["drained_warm"],
         **{
             p: 100
             * (
@@ -863,7 +909,8 @@ def check_orders(a, b):
         "need opposite arm orders",
     )
     require(
-        a["configuration"] == b["configuration"]
+        a["configuration"].get("checkpoint_policy")
+        and a["configuration"] == b["configuration"]
         and a["configuration"].get("calibration") == "false",
         "unmatched or calibration arms",
     )
@@ -878,6 +925,10 @@ def check_orders(a, b):
         a["configuration"].get("paired_windows") != "true", "diagnostic paired windows"
     )
     require(a.get("fixture") and a["fixture"] == b.get("fixture"), "unmatched fixtures")
+    require(
+        a.get("ranking_trace") and a["ranking_trace"] == b.get("ranking_trace"),
+        "missing or divergent ordered results",
+    )
     for run in (a, b):
         cycle = run.get("worker_cycle")
         if cycle is not None:
@@ -912,6 +963,10 @@ def check_cycle_coverage(run):
 
 def check_lifecycle(a, b, c, d):
     """Require opposite orders under both loads, including full compaction."""
+    require(
+        a.get("ranking_trace") == c.get("ranking_trace"),
+        "different load-profile rankings",
+    )
     first = check_orders(a, b)
     second = check_orders(c, d)
     require(a["sustained_drain"] != c["sustained_drain"], "missing load profile")

@@ -112,6 +112,9 @@ class Lifecycle(unittest.TestCase):
             log = log.replace(marker, "\n".join(cycle))
         result = summarize(log)["worker_cycle"]
         self.assertEqual(result["matched"], 2)
+        self.assertEqual(result["rows"]["first_max_ms"], 3)
+        self.assertEqual(result["rows"]["subsequent_count"], 1)
+        self.assertIsNone(result["rows"]["subsequent_p95_ms"])
         self.assertEqual(result["matched_windows"], 1)
         self.assertEqual(
             result["paired_change_ms"], {"mean": 0, "p95": None, "slower": 0}
@@ -140,6 +143,9 @@ class Lifecycle(unittest.TestCase):
     def test_opposite_orders(self):
         headers = "1/1 test...checkpoint_fixture dims=64\ncheckpoint_loader mode=distance\ncheckpoint_lifecycle rows_first=false calibration=false\n"
 
+        headers += "checkpoint_order queries=8 boundaries=5 sha256=" + "a" * 64 + "\n"
+        headers += "checkpoint_policy window=false nodes=false\n"
+
         def trial(arms):
             return receipt(arms).replace(
                 "arm=defaults phase=loaded debt_leaves=5 chunks=12",
@@ -163,6 +169,28 @@ class Lifecycle(unittest.TestCase):
                 dict(b, fixture=dict(b["fixture"], query_hash="different")),
             )
         self.assertTrue(check_orders(a, b))
+        phases = a["phase_p95_regression_pct"]
+        self.assertEqual(phases["ingest"], [0])
+        self.assertEqual(phases["published_warm"], [0])
+        self.assertEqual(phases["building_all"], 0)
+        self.assertAlmostEqual(phases["drained_warm"][0], 4)
+        with self.assertRaisesRegex(ValueError, "divergent ordered"):
+            check_orders(
+                a, dict(b, ranking_trace=dict(b["ranking_trace"], sha256="b" * 64))
+            )
+        with self.assertRaisesRegex(ValueError, "incomplete ranking"):
+            summarize(
+                headers.replace("boundaries=5", "boundaries=4")
+                + trial(("defaults", "rows"))
+            )
+        with self.assertRaisesRegex(ValueError, "unmatched or calibration"):
+            check_orders(
+                a,
+                summarize(
+                    opposite.replace("nodes=false", "nodes=true")
+                    + trial(("rows", "defaults"))
+                ),
+            )
         with self.assertRaisesRegex(ValueError, "shifted worker queries"):
             check_orders(a, dict(b, worker_cycle={"matched": 4, "same_position": 3}))
         self.assertFalse(check_orders(a, dict(b, steady_ok=False)))
@@ -183,6 +211,13 @@ class Lifecycle(unittest.TestCase):
             for name in ("defaults", "rows"):
                 r[name]["full_windows"] = [1]
         self.assertTrue(check_lifecycle(a, b, c, d))
+        with self.assertRaisesRegex(ValueError, "different load-profile rankings"):
+            check_lifecycle(
+                a,
+                b,
+                dict(c, ranking_trace=dict(c["ranking_trace"], sha256="c" * 64)),
+                d,
+            )
         for n, w in ((19, 1), (20, 0)):
             with self.assertRaisesRegex(
                 ValueError, "insufficient paired worker coverage"
@@ -255,6 +290,12 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(rows["reopened_mean_ms"]["score"], 0)
         self.assertEqual(rows["work_s"], 1)
         self.assertEqual(rows["age_wait_s"], 2)
+
+    def test_patch_window_coverage(self):
+        header = "checkpoint_hints arm=rows phase=drained window_entries=0\n"
+        self.assertEqual(summarize(header + receipt())["rows"]["window_entries"], 0)
+        with self.assertRaisesRegex(ValueError, "invalid patch window"):
+            summarize(header.replace("entries=0", "entries=-1") + receipt())
 
     def test_recovery_samples(self):
         log = receipt().replace(
