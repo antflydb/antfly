@@ -19725,6 +19725,7 @@ fn searchDenseInternalScoped(
             profile.hbc_admission_selected_scan_bytes = profiled.profile.admission_selected_scan_bytes;
             profile.hbc_admission_peak_reserved_bytes = profiled.profile.admission_peak_reserved_bytes;
             profile.hbc_admission_reservations = profiled.profile.admission_reservations;
+            profile.hbc_timed_scan_yields = profiled.profile.timed_scan_yields;
             profile.hbc_admission_fallback_leaves = profiled.profile.admission_fallback_leaves;
             profile.hbc_leaf_scan_bytes = profiled.profile.leaf_scan_bytes;
             profile.hbc_native_leaf_lookup_ns = profiled.profile.native_leaf_lookup_ns;

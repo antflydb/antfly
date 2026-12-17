@@ -1434,7 +1434,9 @@ pub const ResourceManager = struct {
     dense_search_active_queries: u64 = 0,
     dense_search_peak_active_queries: u64 = 0,
     dense_search_waiters: DenseSearchWaiters = .{},
-    dense_search_queued_queries: u64 = 0,
+    // All writers hold dense_search_admission_mutex. Pinned scans can
+    // sample contention without taking that mutex at every leaf.
+    dense_search_queued_queries: std.atomic.Value(u64) = .init(0),
     dense_search_peak_queued_queries: u64 = 0,
     dense_search_admissions: u64 = 0,
     dense_search_waits: u64 = 0,
@@ -1445,6 +1447,7 @@ pub const ResourceManager = struct {
     dense_driver_admission: DenseWorkAdmission.Queue = .{},
     dense_aggregate_admission: bool = false,
     dense_scan_rotation: bool = false,
+    dense_timed_scan_rotation: bool = false,
     dense_scan_windows: bool = false,
     dense_phase_admission: bool = false,
     dense_adjacent_leaf_reads: bool = false,
@@ -1595,6 +1598,7 @@ pub const ResourceManager = struct {
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
             .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
             .dense_scan_prediction = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_PREDICTION"),
@@ -2097,7 +2101,7 @@ pub const ResourceManager = struct {
         while (self.dense_search_waiters.head) |head| {
             if (!self.canGrantDenseSearchLocked(head.payload.bytes)) return;
             const waiter = self.dense_search_waiters.pop().?;
-            self.dense_search_queued_queries -|= 1;
+            self.dense_search_queued_queries.store(self.dense_search_queued_queries.load(.monotonic) - 1, .release);
             self.noteDenseSearchGrantLocked(waiter.payload.bytes);
             waiter.payload.queue_ns = platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
             self.dense_search_wait_ns +|= waiter.payload.queue_ns;
@@ -2118,7 +2122,7 @@ pub const ResourceManager = struct {
         } else {
             const removed = self.dense_search_waiters.remove(waiter);
             std.debug.assert(removed);
-            self.dense_search_queued_queries -|= 1;
+            self.dense_search_queued_queries.store(self.dense_search_queued_queries.load(.monotonic) - 1, .release);
             self.dense_search_wait_ns +|= platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
         }
         self.dense_search_cancellations +|= 1;
@@ -2154,8 +2158,9 @@ pub const ResourceManager = struct {
             .handoff = .{ .io = wait_io },
         };
         self.dense_search_waiters.enqueue(&waiter);
-        self.dense_search_queued_queries += 1;
-        self.dense_search_peak_queued_queries = @max(self.dense_search_peak_queued_queries, self.dense_search_queued_queries);
+        const queued = self.dense_search_queued_queries.load(.monotonic) + 1;
+        self.dense_search_queued_queries.store(queued, .release);
+        self.dense_search_peak_queued_queries = @max(self.dense_search_peak_queued_queries, queued);
         self.dense_search_waits +|= 1;
         self.dense_search_admission_mutex.unlock();
 
@@ -2186,7 +2191,7 @@ pub const ResourceManager = struct {
             .peak_active_bytes = self.dense_search_peak_active_bytes,
             .active_queries = self.dense_search_active_queries,
             .peak_active_queries = self.dense_search_peak_active_queries,
-            .queued_queries = self.dense_search_queued_queries,
+            .queued_queries = self.dense_search_queued_queries.load(.monotonic),
             .peak_queued_queries = self.dense_search_peak_queued_queries,
             .admissions = self.dense_search_admissions,
             .waits = self.dense_search_waits,

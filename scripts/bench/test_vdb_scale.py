@@ -22,6 +22,59 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_restored_interference_keeps_control_slots_and_rechecks_order(self):
+        from unittest.mock import patch
+
+        from vdb_scale import parse_args, scan_interference
+
+        args = parse_args(
+            [
+                "--dataset",
+                "d",
+                "--binary",
+                "b",
+                "--output",
+                "o",
+                "--snapshot",
+                "s",
+                "--arm",
+                "timed_rotation",
+                "--rows",
+                "1000000",
+                "--scan-interference",
+            ]
+        )
+        self.assertTrue(args.profile_scans)
+        arrivals = []
+
+        def serve(start, count):
+            arrivals.extend(
+                {"i": i, "ms": 100, "dispatch_ms": 0} for i in reversed(range(count))
+            )
+
+        def run(last):
+            arrivals.clear()
+            orders = iter([[3, 5], last])
+
+            def replacement(obs):
+                obs["scan"] = {}
+                return next(orders)
+
+            ticks = iter([0, 16, 16, 16.25, 16.25, 17.5, 32, 32, 48])
+            with patch("vdb_scale.time.sleep"):
+                return scan_interference(
+                    serve, arrivals, replacement, dict, lambda: next(ticks)
+                )
+
+        waves = run([3, 5])
+        self.assertEqual(waves["overlap"]["scheduled_during_probe"], 2)
+        self.assertEqual(waves["overlap"]["requests_overlapping_probe"], 2)
+        for wave in waves.values():
+            self.assertEqual(wave["arrivals"], 32)
+            self.assertEqual(wave["requests"][0]["i"], 0)
+        with self.assertRaisesRegex(ValueError, "ranking changed"):
+            run([5, 3])
+
     def test_restart_open_profiles_keep_only_current_stage_times(self):
         from vdb_scale import restart_profiles
 

@@ -25,6 +25,7 @@ from pathlib import Path
 
 from vdb_scale import (
     POLICY_FLAGS,
+    SCAN_FIELDS,
     N,
     arm_args,
     backlog,
@@ -56,6 +57,30 @@ MATCH = (
 def check(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def scan_costs(rows):
+    scans = [r["scan"] for r in rows if "scan" in r]
+    if not scans:
+        return None
+    check(
+        all(
+            isinstance(s, dict)
+            and set(s) == set(SCAN_FIELDS)
+            and all(type(v) is int and v >= 0 for v in s.values())
+            for s in scans
+        ),
+        "invalid scan telemetry",
+    )
+    return {
+        "queries": len(scans),
+        "yielding": sum(s["hbc_timed_scan_yields"] > 0 for s in scans),
+        "queueing": sum(s["hbc_scan_bandwidth_queue_ns"] > 0 for s in scans),
+        "counters": {
+            k: {"total": sum(s[k] for s in scans), **summary([s[k] for s in scans])}
+            for k in SCAN_FIELDS
+        },
+    }
 
 
 def driver_timing(records, ingestion_s, writes, arrivals=None):
@@ -115,6 +140,15 @@ def driver_timing(records, ingestion_s, writes, arrivals=None):
             groups["during_vector_probe" if inside else "outside_vector_probe"].append(
                 read
             )
+        observed = [
+            r["probe"]
+            for r in records
+            if "probe" in r and r["observation_s"]["vector_probe"][0] < ingestion_s
+        ]
+        result["scan_costs"] = {
+            "witness": scan_costs(observed),
+            **{name: scan_costs(group) for name, group in groups.items()},
+        }
         result["vector_probe_count"] = len(probes)
         result["vector_probe_max_s"] = max((b - a for a, b in probes), default=None)
         result["scheduled_reads"] = {
@@ -1304,6 +1338,7 @@ POLICY_PARENT = {
     "row_directory": "row_cache",
     "row_bounds": "row_directory",
     "row_overflow": "row_bounds",
+    "timed_rotation": "rotation",
     "row_sort": "row_overflow",
     "row_nodes": "row_sort",
     "row_inherit": "row_nodes",
@@ -1335,6 +1370,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     cap = verified_cap(base)
     for receipt, _ in receipts.values():
         check(verified_cap(receipt) == cap, "unmatched read limits")
+        check(
+            receipt.get("profile_scans", False) == base.get("profile_scans", False),
+            "unmatched scan profiling",
+        )
         check(
             inserted(receipt) == inserted(base)
             and receipt.get("seed_sha256") == base.get("seed_sha256"),
@@ -1370,6 +1409,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             "unmatched replacement warm interval",
         )
         report = review(r, m, control)
+        if r.get("profile_scans"):
+            report["review"].append("diagnostic_scan_profile")
         # A combined improvement over shipping can conceal a regression
         # from the last switch. Compare against its actual parent too.
         parent = POLICY_PARENT.get(arm)
@@ -1633,6 +1674,16 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         report["review"].append("no_saving_" + field)
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
+            elif arm in ("rotation", "timed_rotation"):
+                costs = (m.get("source_progress", {}).get("driver_timing") or {}).get(
+                    "scan_costs"
+                ) or {}
+                trigger = "yielding" if arm == "timed_rotation" else "queueing"
+                triggered = sum(c[trigger] for c in costs.values() if c)
+                if not r.get("profile_scans"):
+                    report["review"].append("scan_contention_unverified")
+                if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                    report["review"].append("missing_ordered_comparison")
             elif arm == "capture":
                 triggered = (
                     counters.get("work", {})
@@ -1647,7 +1698,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 }[arm]
                 triggered = counters.get("events", {}).get(effect, 0)
             if triggered <= 0:
-                report["review"].append("checkpoint_policy_not_exercised")
+                report["review"].append(
+                    "no_observed_" + trigger
+                    if arm in ("rotation", "timed_rotation")
+                    else "checkpoint_policy_not_exercised"
+                )
         if "_ranking_proof" in base and "_ranking_proof" in r:
             report["replacement_changes_vs_shipping"] = {
                 phase: sum(
@@ -1666,6 +1721,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             report["review"].append("missing_shipping_rankings")
         result[arm] = report
     matched = {k: base[k] for k in MATCH}
+    if base.get("profile_scans"):
+        matched["diagnostic_scan_profile"] = True
     matched["read_cap"] = cap
     if base.get("seed_sha256"):
         matched.update(
