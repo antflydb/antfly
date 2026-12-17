@@ -1881,6 +1881,8 @@ typedef struct antfly_metal_decode_runtime {
     // Paged-attention block tables too long for setBytes, by content.
     id<MTLBuffer> block_table_buffers[4];
     uint32_t block_table_buffer_next;
+    // A vision tower's projections take the MPP tensor-op tiles (rows >= 32).
+    bool vision_mpp_projections;
     id<MTLLibrary> precise_library;
     id<MTLComputePipelineState> moe_slot_activation_pack_f32_pipeline;
     // The legacy precise slot may contain a fast fallback. Strict consumers
@@ -26903,6 +26905,17 @@ int antfly_metal_configure_vision_row_norm(antfly_metal_decode_runtime *runtime,
     return 0;
 }
 
+static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime *runtime);
+
+// Scoped by a vision tower: its BF16 projections over many rows take the MPP
+// tensor-op tiles (F32 activations, F32 accumulation) where the shape has one.
+int antfly_metal_configure_vision_mpp_projections(antfly_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    if (enable) antfly_metal_initialize_lightonocr3_mpp(runtime);
+    runtime->vision_mpp_projections = enable != 0;
+    return 0;
+}
+
 int antfly_metal_configure_prefill_sg(antfly_metal_decode_runtime *runtime, int enable) {
     if (runtime == NULL) return -1;
     if (enable && runtime->attention_paged_prefill_sg_pipeline == nil) {
@@ -51116,7 +51129,8 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
     const bool wide_head = wide_rows && out_dim == 248320 && (in_dim == 1024 || in_dim == 2560);
     const bool small_rows = small_default || wide_decode || wide_head || short_prefill || (rows >= 2 && rows <= 8 &&
         antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_LIGHTONOCR3_SMALL_MPP));
-    if (!antfly_metal_lightonocr3_fast_projections(runtime) || (rows < 32 && !small_rows) || rows > 16384 ||
+    const bool vision_rows = runtime->vision_mpp_projections && rows >= 32;
+    if (!(antfly_metal_lightonocr3_fast_projections(runtime) || vision_rows) || (rows < 32 && !small_rows) || rows > 16384 ||
         (rows > 2048 && antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_LARGE_MPP)) || input_offset % 16 != 0 ||
         output_offset % 4 != 0 || antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_MPP) ||
         runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16)

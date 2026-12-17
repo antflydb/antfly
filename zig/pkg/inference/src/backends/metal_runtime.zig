@@ -20210,6 +20210,7 @@ pub extern fn antfly_metal_decode_runtime_argmax_into(
     out_offset: usize,
 ) c_int;
 pub extern fn antfly_metal_configure_vision_row_norm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+pub extern fn antfly_metal_configure_vision_mpp_projections(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;

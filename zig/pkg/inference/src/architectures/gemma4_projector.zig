@@ -4882,6 +4882,15 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     defer if (comptime @import("build_options").enable_metal) if (vision_row_norm) {
         _ = Metal.setVisionRowNorm(cb, false);
     };
+    // ANTFLY_METAL_GEMMA4_VISION_MPP=1: the tower's projections on the MPP
+    // tensor-op tiles (an A/B against the SIMD-group BF16 kernels).
+    const vision_mpp = if (comptime @import("build_options").enable_metal)
+        vision_row_norm and platform.env.getenvBool("ANTFLY_METAL_GEMMA4_VISION_MPP") and Metal.setVisionMppProjections(cb, true)
+    else
+        false;
+    defer if (comptime @import("build_options").enable_metal) if (vision_mpp) {
+        _ = Metal.setVisionMppProjections(cb, false);
+    };
     if (cfg.embedding_gemma2_f32_attention) if (cb.vtable.embeddingRotaryPrepare) |prepare| try prepare(cb.ptr, .{ .vision = true, .dim = @intCast(cfg.vision_hidden / cfg.head_count), .x = @intCast(geometry.grid_x), .y = @intCast(geometry.grid_y), .theta = cfg.rope_theta });
     const previous = cb.requireVisionWorkspace(cfg.require_prepared_vision);
     defer _ = cb.requireVisionWorkspace(previous);
