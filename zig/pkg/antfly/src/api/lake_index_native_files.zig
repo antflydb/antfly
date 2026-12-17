@@ -1617,6 +1617,8 @@ test "external lake execution missing native chunks remain artifact failures" {
         var reader: Reader = .{ .root = root, .prefix = "/missing", .store = store, .context = .{}, .scratch = a };
         defer reader.deinit();
         try std.testing.expectEqual(@as(u64, 8), try reader.storage().fileSize("/missing/manifest.bin"));
+        try reader.storage().syncFileContentsAbsolute("/missing/manifest.bin");
+        try std.testing.expectError(error.FileNotFound, reader.storage().syncFileContentsAbsolute("/missing/not-declared"));
         try std.testing.expectError(error.FileNotFound, reader.storage().fileSize("/missing/not-declared"));
         const PageStore = @import("../serverless/graph_segment/page_store.zig").PageStore;
         const page_id = if (failure == 1) try PageStore.identity(root.domain, descriptor.chunk_root.?) else if (failure == 2) try PageStore.identity(root.domain, root.directory.?) else undefined;

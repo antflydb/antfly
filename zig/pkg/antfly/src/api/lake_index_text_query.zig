@@ -535,7 +535,7 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     var selected = blk: {
         const publication_started = @import("antfly_platform").time.monotonicNs();
         defer if (request_profile) |profile| profile.record(&server.lake_query_metrics, .publication, publication_started);
-        break :blk (try @import("lake_index_selection.zig").selectCachedWithLeasePipelined(ca, sql_table, &source, store, context, .required, &server.lake_read_cache, lease, &prepared.opening_pending)) orelse return error.ExternalLakeIndexUnavailable;
+        break :blk (try @import("lake_index_selection.zig").selectCachedWithLeasePipelined(ca, sql_table, &source, store, context, .required, &server.lake_read_cache, lease, &prepared.opening_pending, table)) orelse return error.ExternalLakeIndexUnavailable;
     };
     defer if (!transferred) selected.deinit();
 
