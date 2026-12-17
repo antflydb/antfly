@@ -4276,6 +4276,8 @@ pub const DocumentArtifactManifest = struct {
     unit_count: i64,
     /// Number of indexable chunks derived from the units.
     chunk_count: i64,
+    /// Versioned page quality counts for this generation. Missing legacy evidence is unknown.
+    quality_counts: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Number of pages for which OCR was attempted.
     ocr_attempted_count: ?i64 = null,
     /// Number of pages where OCR text was selected over embedded text.
@@ -4328,6 +4330,7 @@ pub const DocumentArtifactManifest = struct {
         .{ "unsupported_reason", "unsupported_reason", false },
         .{ "unit_count", "unit_count", false },
         .{ "chunk_count", "chunk_count", false },
+        .{ "quality_counts", "quality_counts", false },
         .{ "ocr_attempted_count", "ocr_attempted_count", true },
         .{ "ocr_selected_count", "ocr_selected_count", true },
         .{ "ocr_retained_embedded_count", "ocr_retained_embedded_count", true },
@@ -4392,6 +4395,17 @@ pub const DocumentArtifactManifest = struct {
         try jw.write(self.unit_count);
         try jw.objectField("chunk_count");
         try jw.write(self.chunk_count);
+        switch (self.quality_counts) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("quality_counts");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("quality_counts");
+                try jw.write(value);
+            },
+        }
         if (self.ocr_attempted_count) |value| {
             try jw.objectField("ocr_attempted_count");
             try jw.write(value);
@@ -4502,7 +4516,9 @@ pub const DocumentArtifactReprocessFailure = struct {
 };
 
 pub const DocumentArtifactReprocessJob = struct {
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// Select pages matching any reason. Only valid for needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Server-assigned durable repair job identifier.
     job_id: u64,
@@ -4551,6 +4567,7 @@ pub const DocumentArtifactReprocessJob = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "reasons", "reasons", true },
         .{ "selection", "selection", true },
         .{ "job_id", "job_id", false },
         .{ "attempt_id", "attempt_id", false },
@@ -4586,6 +4603,10 @@ pub const DocumentArtifactReprocessJob = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
         if (self.selection) |value| {
             try jw.objectField("selection");
             try jw.write(value);
@@ -4658,7 +4679,9 @@ pub const DocumentArtifactReprocessJob = struct {
 
 /// Request to create a durable table artifact reprocess job.
 pub const DocumentArtifactReprocessJobStartRequest = struct {
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// Select pages matching any reason. Only valid for needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Exclusive lower bound source document key.
     from_key: ?[]const u8 = null,
@@ -4671,6 +4694,7 @@ pub const DocumentArtifactReprocessJobStartRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "reasons", "reasons", true },
         .{ "selection", "selection", true },
         .{ "from_key", "from_key", true },
         .{ "to_key", "to_key", true },
@@ -4688,6 +4712,10 @@ pub const DocumentArtifactReprocessJobStartRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
         if (self.selection) |value| {
             try jw.objectField("selection");
             try jw.write(value);
@@ -5010,7 +5038,11 @@ pub const DocumentArtifactRetryBacklog = struct {
 
 /// Bounded request for reprocessing a derived artifact across source rows in key order.
 pub const DocumentArtifactTableReprocessRequest = struct {
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// With needs_review, inspect retained quality evidence without scheduling work or calling inference.
+    dry_run: ?bool = null,
+    /// Select pages matching any reason. Only valid for needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Exclusive lower bound source document key. Use the prior response next_key to continue.
     from_key: ?[]const u8 = null,
@@ -5023,6 +5055,8 @@ pub const DocumentArtifactTableReprocessRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "dry_run", "dry_run", true },
+        .{ "reasons", "reasons", true },
         .{ "selection", "selection", true },
         .{ "from_key", "from_key", true },
         .{ "to_key", "to_key", true },
@@ -5040,6 +5074,14 @@ pub const DocumentArtifactTableReprocessRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.dry_run) |value| {
+            try jw.objectField("dry_run");
+            try jw.write(value);
+        }
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
         if (self.selection) |value| {
             try jw.objectField("selection");
             try jw.write(value);
@@ -5065,8 +5107,9 @@ pub const DocumentArtifactTableReprocessRequest = struct {
 };
 
 pub const DocumentArtifactTableReprocessResponse = struct {
-    /// Indicates that reprocessing was accepted.
+    /// Indicates acceptance or a read-only estimate.
     reprocess: []const u8,
+    review_preview: OpenApiOptionalNullable(std.json.Value) = .absent,
     /// Completion state for this bounded pass. `in_progress` means the caller should persist the returned cursor(s) and schedule another pass; `complete` means no continuation cursor remains.
     reprocess_status: []const u8,
     /// Name of the derived artifact that was reprocessed.
@@ -5093,6 +5136,17 @@ pub const DocumentArtifactTableReprocessResponse = struct {
         try jw.beginObject();
         try jw.objectField("reprocess");
         try jw.write(self.reprocess);
+        switch (self.review_preview) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("review_preview");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("review_preview");
+                try jw.write(value);
+            },
+        }
         try jw.objectField("reprocess_status");
         try jw.write(self.reprocess_status);
         try jw.objectField("artifact_name");

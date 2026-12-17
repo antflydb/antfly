@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 
@@ -39,7 +40,11 @@ type explorerCollection struct {
 }
 
 func (c explorerCollection) public() map[string]string {
-	return map[string]string{"id": c.ID, "label": c.Label, "profile": c.Profile}
+	m := map[string]string{"id": c.ID, "label": c.Label, "profile": c.Profile}
+	if c.Profile == "pdf" && reviewHandler(c.tableURL, nil) != nil {
+		m["reviews"] = "enabled"
+	}
+	return m
 }
 
 var explorerCollectionID = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
@@ -73,6 +78,9 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 	ids, tables := map[string]bool{}, map[string]bool{}
 	for i := range cs {
 		c := &cs[i]
+		if c.Table == os.Getenv("GREPSTEIN_REVIEW_TABLE") {
+			return nil, fmt.Errorf("review journal cannot be an explorer collection")
+		}
 		if !explorerCollectionID.MatchString(c.ID) || c.ID == "all" || ids[c.ID] || !explorerTableName.MatchString(c.Table) || tables[c.Table] {
 			return nil, fmt.Errorf("invalid or duplicate collection ID/table")
 		}
@@ -99,6 +107,9 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 func explorerProvenanceFields(profile string) []string {
 	if profile == "transcription" {
 		return []string{"provenance.start_time_ms", "provenance.end_time_ms", "provenance.transcript_spans", "provenance.speaker"}
+	}
+	if profile == "pdf" {
+		return []string{"provenance.page_number", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox", "provenance.text_regions"}
 	}
 	return []string{"provenance.page_number"}
 }
@@ -213,7 +224,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			json.NewEncoder(w).Encode(map[string]any{"responses": groups})
 			return
 		}
-		if r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" {
+		if r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
 			id := r.URL.Query().Get("collection")
 			if id == "" {
 				id = cs[0].ID

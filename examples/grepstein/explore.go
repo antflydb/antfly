@@ -49,8 +49,8 @@ func exploreCmd(args []string) error {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	// The hosted process uses a table-scoped read key. It never exposes that key
-	// or accepts arbitrary API paths, query bodies, or mutation operations.
+	// Ordinary exploration needs only table read access. Authenticated
+	// reviews opt into a fixed set of guarded journal and projection writes.
 	configured, err := parseExplorerCollections(*endpoint, *table, *collections)
 	if err != nil {
 		return err
@@ -85,6 +85,10 @@ func explorerHandlerWithStorage(tableURL string, client *http.Client, bucket str
 func (c explorerCollection) handler(client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
 	tableURL, profile := c.tableURL, c.Profile
 	mux := http.NewServeMux()
+	if handler := reviewHandler(tableURL, client); profile == "pdf" && handler != nil {
+		mux.HandleFunc("GET /api/reviews", handler)
+		mux.HandleFunc("POST /api/reviews", handler)
+	}
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -99,7 +103,9 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'")
 		fmt.Fprint(w, explorerHTML)
 	})
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") })
+	health := func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }
+	mux.HandleFunc("GET /healthz", health)
+	mux.HandleFunc("GET /api/health", health)
 	mux.HandleFunc("GET /api/search", func(w http.ResponseWriter, r *http.Request) {
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		mode := r.URL.Query().Get("mode")
@@ -151,6 +157,10 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 		}
 		if nested, ok := doc["_source"].(map[string]any); ok {
 			doc = nested
+		}
+		if expected := r.URL.Query().Get("version"); expected != "" && doc["version"] != expected {
+			http.Error(w, "Source version changed", 409)
+			return
 		}
 		original, _ := doc["original_url"].(string)
 		u, err := url.Parse(original)
@@ -218,7 +228,7 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 func boundExplorerRequests(next http.Handler, limit int) http.Handler {
 	active := make(chan struct{}, limit)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/pdf" && r.URL.Path != "/original" {
+		if r.URL.Path == "/api/health" || (!strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/pdf" && r.URL.Path != "/original") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -266,7 +276,7 @@ func explorerQuery(q, mode string) (map[string]any, error) {
 }
 func (c explorerCollection) query(q, mode string) (map[string]any, error) {
 	profile := c.Profile
-	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata"}}
+	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata", "version"}}
 	switch mode {
 	case "", "text":
 		index := c.TextIndex
