@@ -1269,6 +1269,60 @@ Patch windows covered 127 records. Forced eviction makes old-base I/O
 a larger share here than in the server observation. These single runs
 do not establish a server speedup or qualify a change of defaults.
 
+### Cold immutable patch chains
+
+For a focused Linux diagnostic, run the standalone checkpoint layout
+fixture on a disposable volume with `ANTFLY_BENCH_COLD_PATCH_CHAIN=1`
+instead of `ANTFLY_BENCH_COLD_PATCH_BASE=1`. The fixture syncs and evicts
+every preceding segment before each of four classic deltas. The WAL and
+application caches remain resident. Use separate processes, the same
+binary, and the same device cap. For the 6,144-row synthetic case use
+1,536 dimensions, a 4,096-row prefix and the DB policy. Enable scan
+edges, patch windows and inherited scans in both processes. Set
+`ANTFLY_EXPERIMENT_DELTA_PATCH_READS=1` only in the second process.
+
+Run `python3 scripts/bench/hbc_lifecycle.py control.log --cold-chain candidate.log`.
+The report requires matching ordered IDs across all five boundaries and
+reconciles phase counters with device totals. The patch interval includes
+key selection and writing logical values. The next interval covers scan
+construction and sealing. Reader staging and publication are separate.
+Counters include all cgroup I/O over each interval. The fixture excludes
+concurrent production traffic and cannot establish a lifecycle pass.
+
+The optional Linux patch-window extension issues a bounded WILLNEED hint
+on the pinned mapping for a selected cold delta value larger than a
+page. The range starts on the first cold page, ends at the selected
+value and is capped at 256 KiB. Mapped bytes remain authoritative and go
+through the same checksums and recursive patch validation. Values outside
+the size bounds, warm values and unsupported mappings retain normal
+access. For server comparisons use `--policy delta_patch_reads` with
+`shipping`, `patch_window` and `delta_patch_reads`. Published call and byte
+counters measure requested bytes. Use guest device counters to evaluate
+actual savings through catch-up and validation.
+
+The Linux ReleaseFast binary with SHA-256
+`a05be725ab59a91ff618d5b9352d1669c44bda27c27d74e9f1b39fab8a9e0a70`
+ran both orders under 4 CPUs, 8 GiB with swap disabled and 300 read
+IOPS. Across four checkpoints each run read 26,103,808 device bytes
+and wrote 32,266,555 segment bytes for 8,123,200 WAL bytes. Each run
+returned identical ordered results, including after reopen, with 503/800
+exhaustive neighbors recovered. Eight queries at five boundaries had
+the same ordered ID digest.
+
+| Cold chain total | Patch window | Patch window plus bounded delta advice |
+|---|---:|---:|
+| Physical reads during patch processing | 3,113 | 1,564 |
+| Additional reader preparation reads | 14 | 14 |
+| Build and publish seconds | 10.21–10.25 | 4.99–5.02 |
+
+A discarded buffered-read prototype took 3.00 seconds but increased
+device bytes to 34,353,152. The server comparison flags over 5% extra
+bytes per insert through catch-up or through validation against either
+control. The isolated trial does not establish concurrent serving
+performance. It leaves Linux advice off by default.
+
+### Writer advice under pressure
+
 Use `--policy reserve_scan_edges` with `shipping`, `scan_edges` and
 `reserve_scan_edges` to isolate contention within the existing 32 MiB
 writer allowance. The last arm adds `ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1`.

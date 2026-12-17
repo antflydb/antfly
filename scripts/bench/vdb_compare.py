@@ -569,6 +569,8 @@ def checkpoint_work(path):
             "window_warm",
             "edge_hint_bytes",
             "scan_edge_bytes",
+            "delta_prime_calls",
+            "delta_prime_bytes",
             "compact_hint_bytes",
             "directory_hint_bytes",
             "direct_node_bytes",
@@ -679,6 +681,23 @@ def checkpoint_work(path):
                     attempts.setdefault(key, {}).setdefault(name, []).append(fields)
             if name == "start":
                 continue
+            if name == "published" and (
+                "delta_prime_calls" in fields or "delta_prime_bytes" in fields
+            ):
+                calls = fields.get("delta_prime_calls", "")
+                size = fields.get("delta_prime_bytes", "")
+                if not (
+                    calls.isdecimal()
+                    and size.isdecimal()
+                    and (
+                        int(calls) == int(size) == 0
+                        or fields.get("kind") == "delta"
+                        and 0 < int(calls) <= int(size) <= int(calls) * 256 * 1024
+                    )
+                ):
+                    counts["invalid_delta_prime"] = (
+                        counts.get("invalid_delta_prime", 0) + 1
+                    )
             if name == "published" and fields.get("direct_node_bytes", "0") != "0":
                 direct = fields["direct_node_bytes"]
                 wal = fields.get("wal_prefix_bytes", "")
@@ -1506,6 +1525,11 @@ def validation_metrics(r, device, rows):
             if "rios" in through[device]
             else {}
         ),
+        **(
+            {"read_bytes_per_row_through_validation": through[device]["rbytes"] / rows}
+            if "rbytes" in through[device]
+            else {}
+        ),
         "write_bytes_per_row_through_validation": through[device]["wbytes"] / rows,
         "peak_cgroup_through_validation": end["peak"],
         "disk_growth_through_validation": r["baseline"]["disk_free"] - end["disk_free"],
@@ -1893,6 +1917,7 @@ def grouped_reads(work):
 
 POLICY_PARENT = {
     "reserve_scan_edges": "scan_edges",
+    "delta_patch_reads": "patch_window",
     "row_wal": "rows",
     "row_repack": "row_wal",
     "row_batch": "row_repack",
@@ -2013,6 +2038,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
         for metric in (
             "checkpoint_bytes_per_row",
             "guest_read_bytes_per_row",
+            "read_bytes_per_row_through_validation",
             "guest_reads_per_row",
             "reads_per_row_through_validation",
             "guest_write_bytes_per_row",
@@ -2264,7 +2290,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     "events", {}
                 ).get("omitted_row_payload_bytes"):
                     report["review"].append("no_wal_rows_pruned")
-            elif arm in ("patch_window", "node_budget"):
+            elif arm in ("patch_window", "node_budget", "delta_patch_reads"):
                 work = counters.get("work", {})
                 if arm == "node_budget":
                     triggered = work.get("published.delta.direct_node_bytes", {}).get(
@@ -2294,6 +2320,52 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         or candidate_ms >= control_ms
                     ):
                         report["review"].append("no_node_lookup_saving")
+                elif arm == "delta_patch_reads":
+                    calls = work.get("published.delta.delta_prime_calls", {})
+                    size = work.get("published.delta.delta_prime_bytes", {})
+                    published = counters.get("events", {}).get("published.delta", 0)
+                    triggered = calls.get("total", 0)
+                    if (
+                        counters.get("events", {}).get("invalid_delta_prime")
+                        or calls.get("samples") != published
+                        or size.get("samples") != published
+                        or not 0 < size.get("total", 0) <= triggered * 256 * 1024
+                    ):
+                        report["review"].append("invalid_delta_prime_counters")
+                    previous = receipts["patch_window"]
+                    if not grouped_reads(
+                        previous[1].get("checkpoint_work", {}).get("work", {})
+                    ):
+                        report["review"].append("missing_patch_window_control")
+                    if previous[0].get("_ranking_proof") != r.get("_ranking_proof"):
+                        report["review"].append("missing_or_different_parent_order")
+                    for field in (
+                        "guest_reads_per_row",
+                        "reads_per_row_through_validation",
+                    ):
+                        if not 0 < m.get(field, 0) < previous[1].get(field, 0):
+                            report["review"].append(
+                                "no_saving_" + field + "_vs_patch_window"
+                            )
+                    for baseline in (control, previous[1]):
+                        if (
+                            baseline.get("checkpoint_work", {})
+                            .get("work", {})
+                            .get("published.delta.delta_prime_calls", {})
+                            .get("total")
+                        ):
+                            report["review"].append("primed_delta_control")
+                        if (
+                            any(
+                                not 0 < m.get(field, 0) <= baseline.get(field, 0) * 1.05
+                                for field in (
+                                    "guest_read_bytes_per_row",
+                                    "read_bytes_per_row_through_validation",
+                                )
+                            )
+                            and "excess_delta_prime_read_bytes" not in report["review"]
+                        ):
+                            report["review"].append("excess_delta_prime_read_bytes")
                 else:
                     triggered = grouped_reads(work)
                 if (

@@ -3823,6 +3823,14 @@ const ExperimentalPostingReadState = struct {
         return self.resolveSegmentWindow(alloc, segment_count, posting_id, kind, null);
     }
 
+    fn patchInput(self: *@This(), index: usize, id: u64, kind: vectorindex_posting_segment.EntryKind, window: ?*PatchReadWindow) !?[]const u8 {
+        if (window) |w| if (w.prime_deltas and index < self.retained_segments.len) {
+            const hint = PatchReadWindow.DeltaHint{ .window = w, .segment = &self.retained_segments[index] };
+            return self.segments[index].getValueWithReadHint(id, kind, hint);
+        };
+        return self.segments[index].getValue(id, kind);
+    }
+
     fn resolveSegmentWindow(
         self: *ExperimentalPostingReadState,
         alloc: Allocator,
@@ -3835,14 +3843,14 @@ const ExperimentalPostingReadState = struct {
         var index = @min(segment_count, self.leafSegmentLimit(posting_id, kind));
         while (index > 1) {
             index -= 1;
-            if (try self.segments[index].getValue(posting_id, entry_kind)) |value_bytes| {
+            if (try self.patchInput(index, posting_id, entry_kind, window)) |value_bytes| {
                 return .{ .bytes = value_bytes };
             }
             if (experimentalPostingSegmentTombstoneKind(kind)) |tombstone_kind| {
                 if (try self.segments[index].getValue(posting_id, tombstone_kind)) |_| return error.NotFound;
             }
             if (experimentalPostingSegmentPatchKind(kind)) |patch_kind| {
-                if (try self.segments[index].getValue(posting_id, patch_kind)) |patch_bytes| {
+                if (try self.patchInput(index, posting_id, patch_kind, window)) |patch_bytes| {
                     var base = (try self.resolveSegmentWindow(alloc, index, posting_id, kind, window)) orelse
                         return error.PostingPatchBaseMismatch;
                     defer base.deinit(alloc);
@@ -6230,6 +6238,40 @@ const PatchReadWindow = struct {
     warm_skips: usize = 0,
     check_residency: bool = true,
 
+    prime_deltas: bool = false,
+    delta_calls: usize = 0,
+    delta_bytes: usize = 0,
+
+    // Ask for only the mapped pages containing this winning value. A
+    // buffered read can trigger speculative readahead on the shared file
+    // descriptor, including unrelated vector payloads and posting lists.
+    const DeltaHint = struct {
+        window: *PatchReadWindow,
+        segment: *const posting_segment_store_mod.RetainedSegment,
+
+        pub fn prime(self: @This(), bytes: []const u8) !void {
+            const cap = 256 * 1024;
+            if (bytes.len <= std.heap.pageSize() or bytes.len > cap) return;
+            const mapping = self.segment.borrowMapping() orelse return;
+            const start = @intFromPtr(bytes.ptr) -% @intFromPtr(mapping.bytes.ptr);
+            if (start > mapping.bytes.len or bytes.len > mapping.bytes.len - start) return;
+            const w = self.window;
+            const prefix = if (w.check_residency) warmPrefix(bytes, 0) else 0;
+            const size = bytes.len - prefix;
+            if (size <= std.heap.pageSize()) return;
+            const offset = std.mem.alignBackward(usize, start + prefix, std.heap.pageSize());
+            const len = start + bytes.len - offset;
+            if (len > cap) return;
+            if (builtin.os.tag == .linux) {
+                const address = @intFromPtr(mapping.bytes.ptr) + offset;
+                if (address % std.heap.pageSize() != 0) return;
+                std.posix.madvise(@ptrFromInt(address), len, std.posix.MADV.WILLNEED) catch return;
+            } else if (!builtin.is_test) return;
+            w.delta_calls += 1;
+            w.delta_bytes += len;
+        }
+    };
+
     // Query page residency once per forward span, before looking ahead at
     // patch chains. A stale hint only changes which verified reader we use.
     const Darwin = struct {
@@ -6353,6 +6395,8 @@ test "checkpoint patch window bounds full node fallback and excludes compaction"
 
 const CheckpointPatchStats = struct {
     scan_edge_bytes: usize = 0,
+    delta_prime_calls: usize = 0,
+    delta_prime_bytes: usize = 0,
     direct_node_bytes: usize = 0,
     edge_hint_bytes: usize = 0,
     compact_hint_bytes: usize = 0,
@@ -6713,6 +6757,7 @@ const ExperimentalPostingCheckpointBuild = struct {
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
+                self.pacing.samplePhase(1);
                 const readers_started_ns = nowNs();
                 const paused_before_readers = self.pacing.waited_ns;
                 defer {
@@ -6726,6 +6771,7 @@ const ExperimentalPostingCheckpointBuild = struct {
                     return;
                 };
                 self.stageHotRows();
+                self.pacing.samplePhase(2);
             }
         }
     }
@@ -6975,11 +7021,21 @@ const PostingFinishControl = struct {
 const PostingCheckpointPacing = struct {
     stop: std.atomic.Value(bool) = .init(false),
     pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    // Test-only samples taken by the builder. Capture counters before the
+    // publication call can release the completed worker and its staging data.
+    phase_io: if (builtin.is_test) [3]?Device else void = if (builtin.is_test) @splat(null) else {},
+
     forced: std.atomic.Value(bool) = .init(false),
     serving_debt: std.atomic.Value(bool) = .init(false),
     yield_after_ns: u64 = 0,
     foreground_pause_ns: u64 = work_slice_ns,
     waited_ns: u64 = 0,
+    const Device = @import("benchmark_device_io.zig").Device;
+    fn samplePhase(self: *@This(), comptime index: usize) void {
+        if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN")) return;
+        self.phase_io[index] = Device.sample() catch null;
+    }
+
     // A small delta can own the only build slot long before the WAL
     // reaches a debt threshold. Give it the compaction quiet-window
     // budget, then allow one work slice even under continuous traffic.
@@ -12080,7 +12136,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} delta_prime_calls={} delta_prime_bytes={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -12107,6 +12163,8 @@ pub const HBCIndex = struct {
             result.patch_stats.directory_hint_bytes,
             result.patch_stats.direct_node_bytes,
             result.patch_stats.scan_edge_bytes,
+            result.patch_stats.delta_prime_calls,
+            result.patch_stats.delta_prime_bytes,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -14717,6 +14775,8 @@ pub const HBCIndex = struct {
                 if (mapping.try_read_into != null) window = .{ .alloc = alloc, .mapping = mapping, .latest = &latest, .repacked = &repacked };
             }
         }
+        if (window) |*w| w.prime_deltas = builtin.os.tag == .linux and root.segments.len > 1 and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_PATCH_READS");
         defer if (window) |*w| w.deinit();
         for (keys, 1..) |key, visited| {
             const id = experimentalPostingValueKeyId(key);
@@ -14832,6 +14892,7 @@ pub const HBCIndex = struct {
         if (row_repack) |policy| if (repacked_leaves != 0) {
             std.log.info("dense posting row checkpoint generation={} sequence={} leaves={} selective=true", .{ policy.generation, covered_source_sequence, repacked_leaves });
         };
+        if (builtin.is_test) if (pacing) |worker| worker.samplePhase(0);
         if (streaming and writer.retain_edges) writer.sink.reserveStreamEdges(0);
         const prior_hints = if (streaming) writer.sink.retainedEdgeBytes() else 0;
         const scan_build = if (metadata) |index_metadata| try appendExperimentalDeltaScanBlocks(
@@ -14849,6 +14910,10 @@ pub const HBCIndex = struct {
         if (streaming) patch_stats.scan_edge_bytes = writer.sink.retainedEdgeBytes() - prior_hints;
         patch_stats.direct_node_bytes = node_budget.spent;
         if (window) |*w| {
+            if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN"))
+                std.debug.print("checkpoint_prime through={} calls={} bytes={}\n", .{ covered_source_sequence, w.delta_calls, w.delta_bytes });
+            patch_stats.delta_prime_calls = w.delta_calls;
+            patch_stats.delta_prime_bytes = w.delta_bytes;
             patch_stats.window_calls = w.calls;
             patch_stats.window_entries = w.used;
             patch_stats.window_bytes = w.requested;
@@ -29409,6 +29474,36 @@ test "posting capture value leases release reconstructed patches at transaction 
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
 }
 
+test "checkpoint patch window primes only selected delta bytes without bypassing checksums" {
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 2 * std.heap.pageSize());
+    defer alloc.free(payload);
+    @memset(payload, 0x53);
+    const bytes = try buildTestExperimentalPostingSegment(alloc, 11, .base_patch, 9, payload);
+    defer alloc.free(bytes);
+    const file = try alloc.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_max), bytes.len);
+    defer alloc.free(file);
+    @memcpy(file, bytes);
+    const seg = posting_segment_store_mod.RetainedSegment{ .mapped = .{ .bytes = file } };
+    var latest: ExperimentalPostingLatestValues = .empty;
+    var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
+    var window = PatchReadWindow{ .alloc = alloc, .mapping = seg.mapped, .latest = &latest, .repacked = &repacked, .check_residency = false };
+    defer window.deinit();
+    const hint = PatchReadWindow.DeltaHint{ .window = &window, .segment = &seg };
+    try hint.prime(file[0..std.heap.pageSize()]);
+    try std.testing.expectEqual(0, window.delta_calls);
+    var reader = try vectorindex_posting_segment.VerifiedReader.init(alloc, file);
+    defer reader.deinit();
+    try std.testing.expect(try reader.getValueWithReadHint(10, .base_patch, hint) == null);
+    try std.testing.expectEqualSlices(u8, payload, (try reader.getValueWithReadHint(11, .base_patch, hint)).?);
+    try std.testing.expectEqual(1, window.delta_calls);
+    try std.testing.expectEqual(payload.len, window.delta_bytes);
+    var second = try vectorindex_posting_segment.VerifiedReader.init(alloc, file);
+    defer second.deinit();
+    file[0] ^= 1;
+    try std.testing.expectError(error.PostingSegmentChecksumMismatch, second.getValueWithReadHint(11, .base_patch, hint));
+}
+
 test "checkpoint patch window coalesces adjacent bases and authenticates every private read" {
     const alloc = std.testing.allocator;
     const Device = struct {
@@ -42333,7 +42428,10 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
 
         pub fn publish(idx: *HBCIndex, layout: Layout, through: usize) !fixture.CheckpointCost {
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
-            const initial = if (layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
+            const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
+            const initial = if (cold_chain)
+                try coldBase(idx, through, true)
+            else if (layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))
                 try coldBase(idx, through, false)
             else if (layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN"))
                 try coldBase(idx, through, true)
@@ -42350,6 +42448,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const wal = build.flattened_wal_bytes;
             const readers = build.readers_stage_ns;
             const reader_open = build.reader_open_ns;
+            const phase_io = build.pacing.phase_io;
             const reader_blocks = build.reader_blocks_ns;
             const reader_scan = build.reader_scan_ns;
             const reader_debt = build.reader_debt_ns;
@@ -42362,6 +42461,15 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 const last_io = try device_io.Device.sample() orelse return error.MissingBenchmarkDevice;
                 const delta = try last_io.difference(first);
                 if (delta.reads == 0 or delta.bytes == 0) return error.MissingColdBaseReads;
+                if (cold_chain) {
+                    var prior = first;
+                    for ([_]?device_io.Device{ phase_io[0], phase_io[1], phase_io[2], last_io }, [_][]const u8{ "patch", "scan_and_seal", "readers", "publish" }) |sample, name| {
+                        const boundary = sample orelse return error.MissingPhaseCounter;
+                        const part = try boundary.difference(prior);
+                        std.debug.print("checkpoint_chain through={} phase={s} reads={} read_bytes={} writes={} write_bytes={}\n", .{ through, name, part.reads, part.bytes, part.writes.?, part.written.? });
+                        prior = boundary;
+                    }
+                }
                 std.debug.print("checkpoint_reader through={} open_ns={?} blocks_ns={?} scan_ns={?} debt_ns={?}\n", .{ through, reader_open, reader_blocks, reader_scan, reader_debt });
                 std.debug.print("checkpoint_cold through={} reads={} read_bytes={} writes={} write_bytes={} wall_ns={}\n", .{
                     through, delta.reads, delta.bytes, delta.writes orelse return error.MissingBenchmarkDevice, delta.written orelse return error.MissingBenchmarkDevice, installed - started,

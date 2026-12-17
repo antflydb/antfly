@@ -635,6 +635,7 @@ POLICY_FLAGS = {
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),
     "patch_window": ("PATCH_WINDOW",),
+    "delta_patch_reads": ("PATCH_WINDOW", "DELTA_PATCH_READS"),
     "node_budget": ("NODE_PATCH_BUDGET",),
     "rows": ROW_STORAGE,
     "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),
