@@ -171,6 +171,11 @@ Legacy requests using `semantic_search` or `embeddings` can use
 `index_distance_bounds` keyed by index name. Keep that map separate from
 `retrievers` and the global `distance_under` and `distance_over` options.
 
+Use distinct fusion keys. For example, a query with one text list already
+uses `full_text` for its scores. A bounded vector index cannot share that
+key. Older requests without per-index bounds still run, and the profile
+omits any dense index whose scores would be ambiguous.
+
 With profiling enabled, `profile.dense_indexes` reports the requested
 neighbor count (`k`), effective bounds and `page_hits` for each dense index.
 This last count includes hits on the returned page with a contribution from

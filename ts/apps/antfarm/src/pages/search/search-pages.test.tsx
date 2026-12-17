@@ -669,6 +669,33 @@ describe("Search", () => {
     expect(within(order).queryByRole("button", { name: "Sort by field title" })).toBeNull();
   });
 
+  it("shows all contributions for the same page hit from one dense index", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    const contributions = [
+      { position: 1, rank: 1, score: 0.85, contribution: 0.25 },
+      { position: 1, rank: 2, score: 0.75, contribution: 0.15 },
+    ];
+    const result = {
+      hits: { total: { value: 1, relation: "exact" }, hits: [{ _id: "doc-a", _score: 0.4 }] },
+      profile: { dense_indexes: { by_meaning: { page_hits: 1, contributions } } },
+    };
+    server.override(({ method, path }) =>
+      method === "POST" && path.endsWith("/tables/docs/query")
+        ? { status: 200, body: { responses: [result] } }
+        : undefined
+    );
+    const errors = vi.spyOn(console, "error");
+    try {
+      renderConsole(ROUTES, "/tables/docs/search?q=river&index=by_meaning&trace=1");
+      const scores = await screen.findByRole("table", { name: "Vector scores before reranking" });
+      expect(within(scores).getAllByText("doc-a")).toHaveLength(2);
+      expect(within(scores).getAllByText("by_meaning")).toHaveLength(2);
+      expect(errors.mock.calls.flat().join(" ")).not.toMatch(/same key/i);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it("shows the trace under the documents", async () => {
     fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search?q=river&trace=1");

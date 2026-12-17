@@ -270,9 +270,10 @@ function Trace({ result, asked }: { result: SearchResult; asked: boolean }) {
   const hits = searchHits(result);
   const contributions = Object.entries(result.profile?.dense_indexes ?? {}).flatMap(
     ([name, index]) =>
-      (index.contributions ?? []).map((row) => ({
+      (index.contributions ?? []).map((row, ordinal) => ({
         ...row,
         name,
+        ordinal,
         document: hits[row.position - 1]?._id ?? `Result ${row.position}`,
       }))
   );
@@ -287,7 +288,7 @@ function Trace({ result, asked }: { result: SearchResult; asked: boolean }) {
         <RecordsTable
           label="Vector scores before reranking"
           rows={contributions}
-          rowKey={(row) => `${row.position}:${row.name}`}
+          rowKey={(row) => `${row.ordinal}:${row.name}`}
           columns={[
             { header: "Document", cell: (row) => row.document },
             { header: "Index", cell: (row) => row.name },

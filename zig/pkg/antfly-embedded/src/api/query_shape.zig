@@ -695,6 +695,15 @@ const Lowering = struct {
         } else if (text_lists.items.len > 1) {
             try self.put(full_text_queries_field, .{ .array = text_lists });
         }
+        // Fusion weights are lowered before catalog aliases are bound.
+        // A collision here would lose a weight even if alias resolution
+        // later gave the vector a distinct physical name.
+        if (bounds.count() > 0) {
+            for (self.retrievers.items) |retriever| {
+                if (retriever.kind != .text and retriever.kind != .traverse) continue;
+                if (bounds.contains(retriever.list_name)) return error.InvalidQueryRequest;
+            }
+        }
         if (indexes.items.len > 0) try self.put("indexes", .{ .array = indexes });
         if (semantic_text) |text| try self.put("semantic_search", text);
         if (embeddings.count() > 0) try self.put("embeddings", .{ .object = embeddings });
@@ -1634,5 +1643,13 @@ test "api query contract rejects ambiguous filter targets before binding" {
         \\{"retrievers":{"frames":{"text":{"query":{"match_all":{}}},"filter":{"doc_id":["one"]}},
         \\ "body":{"text":{"query":{"match_all":{}}}},
         \\ "video":{"semantic":{"index":"frames","vector":[1,0]}}}}
+    ));
+}
+
+test "api query contract prevents losing a bounded alias weight before catalog binding" {
+    try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(std.testing.allocator,
+        \\{"retrievers":{"keyword":{"text":{"query":{"match":{"field":"body","text":"cat"}}}},
+        \\ "video":{"semantic":{"index":"full_text","vector":[1,0],"max_distance":0.3}}},
+        \\ "fusion":{"weights":{"keyword":1,"video":0.5}}}
     ));
 }
