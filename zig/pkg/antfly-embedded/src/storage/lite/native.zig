@@ -6590,6 +6590,14 @@ pub const ChangeCapture = struct {
     key_bytes: usize = 0,
     count: usize = 0,
     overflow: bool = false,
+    // Set while a vacuum is copying the pinned source. Only the atomic
+    // signal crosses threads. The map and overflow flag stay owner-locked.
+    copy_cancel: ?*maintenance.CancelToken = null,
+
+    pub fn abandon(self: *ChangeCapture) void {
+        self.overflow = true;
+        if (self.copy_cancel) |token| token.request();
+    }
 
     pub fn deinit(self: *ChangeCapture, allocator: Allocator) void {
         for (&self.keys) |*map| {
@@ -6605,16 +6613,16 @@ pub const ChangeCapture = struct {
         const map = &self.keys[@backingInt(root)];
         if (map.contains(key)) return;
         if (key.len > max_key_bytes - self.key_bytes or self.count == max_keys) {
-            self.overflow = true;
+            self.abandon();
             return;
         }
         const owned = allocator.dupe(u8, key) catch {
-            self.overflow = true;
+            self.abandon();
             return;
         };
         map.put(allocator, owned, {}) catch {
             allocator.free(owned);
-            self.overflow = true;
+            self.abandon();
             return;
         };
         self.count += 1;
@@ -14821,11 +14829,39 @@ pub const NativeFile = struct {
     /// Called by the serialized owner before starting the caller's transaction.
     pub fn reclaimRetirementPressure(self: *NativeFile) !void {
         if (!self.header.indexed_reclamation or self.read_only) return;
-        for (0..16) |_| {
+        try self.refreshIfWriterBaseStale(false);
+        var stalled: usize = 0;
+        for (0..16) |round| {
             const state = try self.loadLedger(self.activeCheckpoint());
-            if (state.pending.count() <= state.pending_limit / 2) return;
+            const pending = state.pending.count();
+            if (pending <= state.pending_limit / 4) return;
+            const required = pending > state.pending_limit / 2;
+            // An online rewrite pins both the data and metadata frontiers.
+            // Give it time to drop the pin before admission becomes mandatory.
+            if (self.change_capture) |capture| {
+                capture.abandon();
+                if (required) return error.FileBusy;
+                return;
+            }
+            const eligible = state.eligible(self.reuseFrontier(), self.metadataReuseFrontier()) != null;
+            if (!required) {
+                // Contribute at most one pass per group. An unbudgeted
+                // redo writer can always have an unfolded overlay, which
+                // would defer ordinary maintenance indefinitely. Explicit
+                // reclamation folds it before touching the physical ledger.
+                if (round != 0 or !eligible or !try self.retirementNeedsService()) return;
+                _ = try self.reclaimPages(4096);
+                return;
+            }
+            const collected = state.collected;
             if (!try self.retirementNeedsService()) return error.FileBusy;
             _ = try self.reclaimPages(4096);
+            // Two publications can advance both recovery slots. Beyond
+            // that, no completions means another owner must release a pin.
+            const after = try self.loadLedger(self.activeCheckpoint());
+            stalled = if (after.collected == collected) stalled + 1 else 0;
+            if (stalled >= 2 and after.pending.count() > after.pending_limit / 2 and
+                (eligible or after.eligible(self.reuseFrontier(), self.metadataReuseFrontier()) == null)) return error.FileBusy;
         }
         // No caller mutation has started. Readers may retain the remaining debt;
         // reject admission rather than overflowing or spinning under the lock.
@@ -15033,7 +15069,7 @@ pub const NativeFile = struct {
         // report whether this transaction actually holds the exclusive
         // scan fence, independent of whether `self.epoch_window` ended up
         // populated (cross-process readers only).
-        const fence_held = pages.data_lock_file != null or pages.coordinated_reader_window;
+        const fence_held = pages.data_lock_file != null or (pages.coordinated_reader_window and self.reader_window_lock != null);
         const count = try self.drainRetirement(pages.ledger.?, before, work, fence_held);
         const state = pages.ledger.?;
         if (state.checkpointDue()) {
@@ -35636,6 +35672,15 @@ test "lite native immutable value traversal needs no heap scratch for ordinary e
     std.debug.print("LITE_CURSOR_TRAVERSAL bytes=1048576 traversals=24 heap_allocations={d}\n", .{budget.alloc_calls});
 }
 
+test "lite vacuum capture overflow signals the pinned copy immediately" {
+    var token = maintenance.CancelToken{};
+    var capture = ChangeCapture{ .copy_cancel = &token, .count = ChangeCapture.max_keys };
+    defer capture.deinit(std.testing.allocator);
+    capture.record(std.testing.allocator, .documents, "over-limit");
+    try std.testing.expect(capture.overflow);
+    try std.testing.expectError(error.MaintenanceCanceled, token.check());
+}
+
 test "lite sustained writers reclaim bounded retirement pressure before admission" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -35663,6 +35708,15 @@ test "lite sustained writers reclaim bounded retirement pressure before admissio
     }
     try file.commitTransaction();
     const state = try file.loadLedger(file.activeCheckpoint());
+    // Stop a competing rewrite before the admission threshold. The
+    // current group can still proceed while the copy releases its pin.
+    state.pending_limit = state.pending.count() * 3;
+    var token = maintenance.CancelToken{};
+    var capture = ChangeCapture{ .copy_cancel = &token };
+    file.change_capture = &capture;
+    try file.reclaimRetirementPressure();
+    file.change_capture = null;
+    try std.testing.expectError(error.MaintenanceCanceled, token.check());
     state.pending_limit = state.pending.count() + 64;
     try std.testing.expectError(error.FileBusy, file.reclaimRetirementPressure());
     const old = (try file.getDocumentAtCheckpointAlloc(a, pinned, "item-0")).?;

@@ -1992,6 +1992,58 @@ test "lite reclamation capacity reserve drains wide value graphs" {
     try std.testing.expect((try store.checkWithCancel(null)).valid);
 }
 
+test "lite vacuum capture abandonment releases the pin and permits a fresh copy" {
+    const Hook = struct {
+        store: *Store,
+        fn notify(ptr: *anyopaque, phase: Store.MaintenancePhase) !void {
+            if (phase != .copy) return;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // Model a full retirement queue while the copy holds the old roots.
+            const state = self.store.file.ledger.?;
+            const original_limit = state.pending_limit;
+            state.pending_limit = state.pending.count();
+            defer self.store.file.ledger.?.pending_limit = original_limit;
+            try std.testing.expectError(error.LiteRetirementBacklogExceeded, self.store.putCatalogRecord("meta", "rejected"));
+            try std.testing.expect(self.store.file.change_capture.?.overflow);
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "vacuum-abandon.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    store.file.retirement_work_pages = 0;
+    for (0..16) |_| try store.putCatalogRecord("meta", "before");
+    try std.testing.expect(try store.file.retirementNeedsService());
+    var hook: Hook = .{ .store = &store };
+    store.test_maintenance_hook = .{ .ptr = &hook, .notify = Hook.notify };
+    try std.testing.expectError(error.FileBusy, store.vacuum());
+    store.test_maintenance_hook = null;
+    try std.testing.expect(store.file.change_capture == null);
+    try store.maintenance_cancel.check();
+    const previous = (try store.getCatalogRecordAlloc(a, "meta")).?;
+    defer a.free(previous);
+    try std.testing.expectEqualStrings("before", previous);
+
+    // Between the low and high watermarks the next group services debt
+    // without waiting for a worker. Inline collection remains disabled.
+    const state = store.file.ledger.?;
+    const original_limit = state.pending_limit;
+    const collected = state.collected;
+    state.pending_limit = state.pending.count() * 3;
+    try store.putCatalogRecord("meta", "after");
+    store.file.ledger.?.pending_limit = original_limit;
+    try std.testing.expect(store.file.ledger.?.collected > collected);
+    _ = try store.vacuum();
+    const stored = (try store.getCatalogRecordAlloc(a, "meta")).?;
+    defer a.free(stored);
+    try std.testing.expectEqualStrings("after", stored);
+    try std.testing.expect((try store.checkWithCancel(null)).valid);
+}
+
 test "lite reclamation owner vacuum reports final publication size" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5631,7 +5683,16 @@ pub const Store = struct {
     fn performVacuum(self: *Store, cancel: ?*const maintenance.CancelToken, automatic: bool, from_background_worker: bool) !native.VacuumReport {
         if (self.read_only) return error.ReadOnly;
         const io = self.file.runtime();
-        var capture = native.ChangeCapture{};
+        // Overflow makes publication impossible. Cancel only this copy,
+        // without canceling the maintenance worker or any future rewrite.
+        const Parent = struct {
+            fn check(ptr: *const anyopaque) !void {
+                const token: *const maintenance.CancelToken = @ptrCast(@alignCast(ptr));
+                try token.check();
+            }
+        };
+        var copy_cancel = maintenance.CancelToken{ .parent = if (cancel) |token| .{ .ptr = token, .check_fn = Parent.check } else .none };
+        var capture = native.ChangeCapture{ .copy_cancel = &copy_cancel };
         defer capture.deinit(self.allocator);
         var source = blk: {
             const configured = self.writerAdmission();
@@ -5717,7 +5778,11 @@ pub const Store = struct {
             self.mutex.unlock();
         }
         if (@import("builtin").is_test) if (self.test_maintenance_hook) |hook| try hook.notify(hook.ptr, .copy);
-        var image = try source.prepareVacuum(cancel);
+        var image = source.prepareVacuum(&copy_cancel) catch |err| {
+            if (cancel) |token| try token.check();
+            if (err == error.MaintenanceCanceled and copy_cancel.requested.load(.acquire)) return error.FileBusy;
+            return err;
+        };
         defer image.deinit();
         if (redo_rewrite) {
             source.close();
@@ -7563,7 +7628,12 @@ pub const Store = struct {
         if (artifact_lease_only) {
             try self.file.beginArtifactLeaseTransaction();
         } else {
-            try self.file.reclaimRetirementPressure();
+            // This is before beginTransaction and before any member applied.
+            // Preserve generic FileBusy elsewhere, especially after publication.
+            self.file.reclaimRetirementPressure() catch |err| switch (err) {
+                error.FileBusy => return error.LiteRetirementBacklogExceeded,
+                else => return err,
+            };
             try self.file.beginTransaction();
         }
         errdefer self.file.abortTransaction();

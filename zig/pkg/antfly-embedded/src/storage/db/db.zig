@@ -146086,6 +146086,19 @@ test "db text merge descriptor admission failures retry without quarantine" {
             try std.testing.expectEqual(@as(u64, 0), canceled_stats.in_flight_merges);
         }
     }
+    // A contended Lite publication must leave its sources eligible for
+    // the next turn, including when the failure arrives at finish.
+    for ([_]anyerror{ error.FileBusy, error.LiteRetirementBacklogExceeded, error.WouldBlock, error.WriterLocked }) |busy| {
+        text_merge_runtime_mod.test_task_failure_error = busy;
+        for ([_]*std.atomic.Value(u32){ &text_merge_runtime_mod.test_execute_admission_failures_remaining, &text_merge_runtime_mod.test_finish_admission_failures_remaining }) |counter| {
+            counter.store(1, .release);
+            try std.testing.expect(!try runtime.runOnce());
+            const busy_stats = runtime.stats();
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.failed_merges);
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.quarantined_merges);
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.in_flight_merges);
+        }
+    }
     text_merge_runtime_mod.test_task_failure_error = error.PersistentDescriptorAdmissionExhausted;
 
     text_merge_runtime_mod.test_execute_admission_failures_remaining.store(1, .release);
