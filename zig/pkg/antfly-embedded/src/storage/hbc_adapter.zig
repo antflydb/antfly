@@ -5225,6 +5225,26 @@ fn collectExperimentalPostingStreamingCompactionValues(
     }
 }
 
+// The topology pass writes the root and native row manifests. Without a
+// row cursor a non-root patch is consumed exclusively by the later scan
+// pass, which still reconstructs and authenticates the entire chain.
+fn topologyQuantizedValue(
+    alloc: Allocator,
+    latest: *const ExperimentalPostingLatestValues,
+    deferred_patches: *const ExperimentalPostingDeferredPatches,
+    root: *ExperimentalPostingReadState,
+    id: u64,
+    root_id: u64,
+    defer_nonroot: bool,
+    skipped: *usize,
+) !?ExperimentalPostingResolvedValue {
+    if (defer_nonroot and id != root_id and deferred_patches.contains(experimentalPostingValueKey(id, .quantized_checkpoint))) {
+        skipped.* += 1;
+        return null;
+    }
+    return experimentalPostingStreamingCheckpointValue(alloc, latest, deferred_patches, root, id, .quantized_checkpoint);
+}
+
 fn experimentalPostingStreamingCheckpointValue(
     alloc: Allocator,
     latest: *const ExperimentalPostingLatestValues,
@@ -12429,7 +12449,10 @@ pub const HBCIndex = struct {
         defer row_chunks.deinit(alloc);
         var row_leaves = std.AutoHashMapUnmanaged(u64, void).empty;
         defer row_leaves.deinit(alloc);
-        if (try generation.value(0, .row_chunk)) |cursor|
+        const row_cursor = try generation.value(0, .row_chunk);
+        const defer_nonroot = row_cursor == null and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES");
+        var deferred_count: usize = 0;
+        if (row_cursor) |cursor|
             try writer.appendValueAt(sink, 0, .row_chunk, covered_source_sequence, cursor);
 
         var metadata_buf: [IndexMetadata.encoded_size]u8 = undefined;
@@ -12491,13 +12514,15 @@ pub const HBCIndex = struct {
                 base_reclaimer.observe(posting_state);
             }
             {
-                if (try experimentalPostingStreamingCheckpointValue(
+                if (try topologyQuantizedValue(
                     alloc,
                     &latest,
                     &deferred_patches,
                     root,
                     node_id,
-                    .quantized_checkpoint,
+                    metadata.root_node,
+                    defer_nonroot,
+                    &deferred_count,
                 )) |resolved_quantized| {
                     var quantized_value = resolved_quantized;
                     defer quantized_value.deinit(alloc);
@@ -12615,7 +12640,9 @@ pub const HBCIndex = struct {
                 base_reclaimer.observe(packed_node);
                 continue;
             }
-            if (reuse_rows and cold_base_reader != null and quantized_file_offset != null and
+            // Never let an encoded-row shortcut bypass a deferred patch.
+            const needs_patch = defer_nonroot and deferred_patches.contains(experimentalPostingValueKey(node_id, .quantized_checkpoint));
+            if (reuse_rows and !needs_patch and cold_base_reader != null and quantized_file_offset != null and
                 decoded_node.header.is_leaf and effective_projection_source != null and
                 !effective_projection_source.?.retain_projection_plane)
             reuse: {
@@ -12671,6 +12698,7 @@ pub const HBCIndex = struct {
                 var quantized_value = resolved_quantized;
                 defer quantized_value.deinit(alloc);
                 const quantized = quantized_value.bytes;
+                if (needs_patch and posting_rows.isManifest(quantized)) return error.Corrupted;
                 var decoded_quantized = proto.RaBitQuantizedVectorSet.decode(alloc, quantized) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.Corrupted,
@@ -12826,11 +12854,12 @@ pub const HBCIndex = struct {
         const finish = try writer.finish(sink);
         const staged = try staged_writer.finish(finish.admission_checksum);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
-        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={}", .{
+        std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={}", .{
             covered_source_sequence,                   staged.bytes,
             overlay_finished_ns -| stage_started_ns,   topology_finished_ns -| overlay_finished_ns,
             scans_finished_ns -| topology_finished_ns, directory_finished_ns -| scans_finished_ns,
             nowNs() -| directory_finished_ns,          elapsedSince(stage_started_ns),
+            deferred_count,
         });
         return .{
             .result = .{
@@ -27760,6 +27789,25 @@ test "quantized patches resolve their logical base from a native full checkpoint
             (try state.segments[0].getValue(0, .quantized_directory)).?,
         );
 
+        var deferred = ExperimentalPostingDeferredPatches.empty;
+        defer deferred.deinit(alloc);
+        try deferred.put(alloc, experimentalPostingValueKey(id, .quantized_checkpoint), {});
+        const latest: ExperimentalPostingLatestValues = .empty;
+        var skipped: usize = 0;
+        // An allocation failure on the very first decode proves the control
+        // actually touches the chain. The optimized topology pass must not.
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        try std.testing.expect((try topologyQuantizedValue(failing.allocator(), &latest, &deferred, state, id, 1, true, &skipped)) == null);
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectError(error.OutOfMemory, topologyQuantizedValue(failing.allocator(), &latest, &deferred, state, id, 1, false, &skipped));
+        try std.testing.expect(failing.has_induced_failure);
+        var as_root = (try topologyQuantizedValue(alloc, &latest, &deferred, state, id, id, true, &skipped)).?;
+        defer as_root.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, replacement_bytes, as_root.bytes);
+        try std.testing.expectEqual(1, skipped);
+        var scan_value = (try experimentalPostingStreamingCheckpointValue(alloc, &latest, &deferred, state, id, .quantized_checkpoint)).?;
+        defer scan_value.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, replacement_bytes, scan_value.bytes);
         const resolved = (try state.value(id, .quantized_checkpoint)).?;
         try std.testing.expectEqualSlices(u8, replacement_bytes, resolved);
         try std.testing.expectEqual(resolved.ptr, (try state.value(id, .quantized_checkpoint)).?.ptr);
