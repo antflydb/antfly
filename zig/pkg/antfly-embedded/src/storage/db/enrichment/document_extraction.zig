@@ -1362,6 +1362,7 @@ pub const Result = struct {
     route_type: []u8,
     unsupported_reason: []u8 = "",
     units: []Unit,
+    pdf_sha256: ?[64]u8 = null,
     ocr_attempted_count: usize = 0,
     ocr_selected_count: usize = 0,
     ocr_retained_embedded_count: usize = 0,

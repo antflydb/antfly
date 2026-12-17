@@ -178,7 +178,7 @@ def markdown_tables(text, words=None):
             if not row or re.match(
                 r"^(?:>|#{1,6}(?:\s|$)|[-+*](?:\s|$)|-{3,}$|\*{3,}$|_{3,}$|\d{1,9}[.)]\s|!\[[^\]]+\]\(\s*\d+\s*(?:,\s*\d+\s*){3}\)$|\x60{3}|~~~|<table(?=[\s>/]|$))",
                 row,
-                re.I,
+                re.IGNORECASE,
             ):
                 break
             fields = markdown_fields(row)
@@ -198,7 +198,7 @@ def markdown_tables(text, words=None):
 
 def flat_grid(text, columns=None):
     grid = FlatTable(columns)
-    if re.search(r"<table(?=[\s>/]|$)", text, re.I):
+    if re.search(r"<table(?=[\s>/]|$)", text, re.IGNORECASE):
         try:
             grid.feed(text)
             grid.close()
@@ -250,21 +250,21 @@ def score_grid(image, response, reference):
             mismatches += label.split() != value.split()
     require(checked > 0, "reference has no checked cells")
     total = len(expected) * len(expected[0])
-    return dict(
-        image_sha256=digest,
-        response_bound=bound is not None,
-        checked=checked,
-        unchecked=total - checked,
-        mismatches=mismatches,
-        exact=bound is not None and checked == total and mismatches == 0,
-    )
+    return {
+        "image_sha256": digest,
+        "response_bound": bound is not None,
+        "checked": checked,
+        "unchecked": total - checked,
+        "mismatches": mismatches,
+        "exact": bound is not None and checked == total and mismatches == 0,
+    }
 
 
 def comparison_view(text):
     # Keep plain text (including literal redaction markers) out of HTMLParser.
     words = []
     tables = markdown_tables(text, words)
-    grid = flat_grid(re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.M))
+    grid = flat_grid(re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.MULTILINE))
     require(not (tables and grid.tables), "mixed table markup")
     if grid.tables:
         return grid.words, grid.layout
@@ -320,6 +320,17 @@ def audit(response):
     )
     for position, item in enumerate(items):
         try:
+            if isinstance(item, dict) and (
+                item.get("status") == "truncated" or item.get("truncated")
+            ):
+                text = item.get("text")
+                tail = text[-512:].encode()[-512:] if isinstance(text, str) else b""
+                if len(tail) == 512 and any(
+                    tail[n:] == tail[:-n] for n in range(1, 65)
+                ):
+                    raise InvalidEvidence(
+                        "truncated with repeating suffix, review orientation and crops"
+                    )
             text = page({"data": [item]})["text"]
             markdown_tables(text)
             flat_grid(text)
@@ -399,6 +410,24 @@ def check(image, response, required, rows=0, columns=0):
         if model == ALIAS + "accurate":
             expected.extend([("decision", "accurate"), ("reading", model)])
         expected.extend([("decision", "accept"), ("accepted", None)])
+        # The executor accepts the selection. The service can then report
+        # completion of that same page before completing the document.
+        if [e["phase"] for e in events[-3:]] == ["accepted", "accepted", "complete"]:
+            selection, completion, terminal = events[-3:]
+            source = doc["sources"][0].get("id")
+            require(
+                source
+                and all(
+                    e.get("source_id") == source
+                    and e.get("page_number") == 1
+                    and all(e.get(k) is None for k in ("action", "model", "finding"))
+                    for e in (selection, completion)
+                )
+                and selection.get("status") is None
+                and completion.get("status") == terminal.get("status") == "complete",
+                "invalid page completion",
+            )
+            expected.append(("accepted", None))
         observed = [
             (
                 e["phase"],
@@ -447,15 +476,15 @@ def check(image, response, required, rows=0, columns=0):
             usage["physical_model_calls"] >= 3 and state == "accepted",
             "missing replacement evidence",
         )
-    return dict(
-        image_sha256=digest,
-        runtime=doc["runtime_version"],
-        calls=usage["physical_model_calls"],
-        actions=actions,
-        producer=model,
-        characters=len(text),
-        definition=doc["definition_sha256"],
-    )
+    return {
+        "image_sha256": digest,
+        "runtime": doc["runtime_version"],
+        "calls": usage["physical_model_calls"],
+        "actions": actions,
+        "producer": model,
+        "characters": len(text),
+        "definition": doc["definition_sha256"],
+    }
 
 
 def load_response(path):
