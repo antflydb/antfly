@@ -6491,7 +6491,7 @@ local append reports an unknown outcome. The coordinator can request
 the active data endpoints for the exact enrolled roots in the same
 catalog lookup. It retries a write on another voter only when the
 transport proves it was never sent or the peer confirms it was never
-proposed. Metadata topology protocol 276 lets an administrator advance
+proposed. Metadata topology protocol 292 lets an administrator advance
 the installed table's grant revision with a compare-and-swap. Managed
 point operations re-resolve the current revision and update the mounted
 verifier without reopening its encrypted file. Earlier grants fail
@@ -6529,9 +6529,25 @@ apply, including when the caller uses the default propose setting. It
 rejects cross-shard requests before proposal and returns HTTP 409 when a
 submitted write's outcome is uncertain. Upgrade all voters serving managed
 document batches before use. Multi-shard transactions, transforms, artifact
-seeding remain open. A permission change blocks new grants as soon as the local user manager observes it. An already issued grant can
-remain valid until it expires or the table's grant revision advances.
-Automatic revision updates from role changes remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+seeding remain open.
+
+Managed document and SQL point reads recheck the local authorization
+revision, user instance and credential after the data response. SQL
+range reads retain the admitting credential and repeat the check before
+accepting each page. A local policy change during a read invalidates the
+result. A document grant already sent to a different process can remain
+valid there until expiry or an administrative revision change.
+
+From metadata protocol 352, relational routes add the current SQL
+catalog revision to the table's persisted grant counter. Both point and
+range coordinators and the data voter use the same rule. A role change
+invalidates previously issued SQL grants, including retained pages.
+A subsequent grant cannot revive a stale cursor. Unrelated catalog
+changes can also force a fresh statement. Use the route's
+`administrative_grant_revision` for the administrative compare-and-swap
+when present. Earlier protocols use `publication.grant_revision` for
+both purposes. The effective revision is computed during routing and
+does not rewrite persisted tables. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. The relational point coordinator resolves a
@@ -7745,7 +7761,10 @@ pin requires the archive stream descriptor and both descriptors for
 every managed table. The verifier checks the file scope against the
 table kind, the file revision against the page suite, and the field
 member against the same owner binding and file ID. A partial set of
-table descriptors fails even without a pin. Fleet reconciliation also
+descriptors across the stream and tables fails even without a pin.
+The same rule covers the GCS Lite archive and restored file, and the
+outer Raft snapshot and its nested transfer members. Entirely legacy
+reports remain readable unless the plan requires descriptors. Fleet reconciliation also
 checks that reports for identical archive bytes agree on each described
 table generation. When a report includes a file or policy ID, the
 verifier validates its encoding and compares it with other observations
@@ -10737,12 +10756,15 @@ must verify if present. A snapshot carrying hybrid evidence requires
 decoder 350 or later, and a retained fenced plan requires 351.
 
 [Checkpoint verification](pkg/antfly/src/metadata/schema_validation/retained.zig)
-checks each retained hybrid preparation, observation, historical proof,
+checks each retained classical or hybrid preparation, observation, historical proof,
 parent and root epoch against the public enrollment of the original
 signing store and root incarnation. This includes completed jobs. Keep
 that enrollment and its public verifier for as long as recovery depends
 on these records. A successor's enrollment cannot replace it. Antfly
-does not yet archive retired verifiers separately.
+does not yet archive retired verifiers separately. Snapshot installation
+and standby replay preserve both classical and hybrid enrollment rows.
+A classical enrollment may acquire its first post-quantum verifier.
+It cannot be removed or replaced by another identity.
 
 Snapshot installation checks the staged ledger before committing its
 watermark. Both snapshots and HA checkpoints enforce the decoder
@@ -11187,6 +11209,11 @@ previous inventory base. QuePaxa can use complete WAL history before
 protocol 119 enables protected native snapshots. A mandatory snapshot
 still requires an available protected image. This drill keeps metadata
 membership and software versions fixed.
+
+Raft and QuePaxa use a shared storage image classifier. The QuePaxa
+file and memory readers require agreement between the snapshot format,
+witness protection and storage image. A valid package MAC alone cannot
+authorize a plaintext image paired with a protected witness.
 
 ### Local Kubernetes recovery drills
 

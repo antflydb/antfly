@@ -795,6 +795,44 @@ def function_flow(source, name):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_managed_reads_revalidate_before_release(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        for name in ("readResolvedManagedDocumentPoint", "readManagedSqlPoint"):
+            flow = function_flow(server, name)
+            read = flow.index("client.read(")
+            self.assertIn("ManagedReadFence.capture(", flow[:read])
+            self.assertIn(
+                "fence.confirm(context)", flow[read : flow.index("returnresult;", read)]
+            )
+        ranges = server[server.index("pub const ManagedSqlRange = struct") :]
+        for name, call in (("readPage", ".exchange("), ("readShard", ".fetch(")):
+            flow = function_flow(ranges, name)
+            self.assertIn("self.fence.confirm(context)", flow[flow.index(call) :])
+
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        for name in ("streamRetainedManagedRange", "streamManagedRange"):
+            flow = function_flow(runtime, name)
+            delivery = flow.index("writeManagedRangePage(")
+            self.assertIn(
+                "checkManagedRangeRoute(", flow[flow.index("cursor.next(") : delivery]
+            )
+            self.assertIn("checkManagedRangeRoute(", flow[delivery:])
+
+    def test_consensus_owners_share_image_classification(self):
+        src = ROOT / "antfly/src"
+        for path in (
+            "raft/managed_host.zig",
+            "data/runtime.zig",
+            "quepaxa/application_snapshot.zig",
+        ):
+            body = (src / path).read_text()
+            self.assertIn(".Image.classify(", body, path)
+        validation = function_flow(
+            (src / "quepaxa/application_snapshot.zig").read_text(), "validateNative"
+        )
+        self.assertIn("formatForManifest(manifest)!=format", validation)
+        self.assertIn("Image.classify(prefix)", validation)
+
     def test_filtered_lookup_capabilities_and_public_entry_points(self):
         # New adapters that promise owner-side filtering need integration coverage.
         capability = "supports_credential_filtered_lookup"

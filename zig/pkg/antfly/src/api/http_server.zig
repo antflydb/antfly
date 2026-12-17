@@ -10789,6 +10789,40 @@ pub const ApiHttpServer = struct {
         return self.readResolvedManagedDocumentPoint(alloc, identity, serving_lookup, route, minimum_index, decrypt, context);
     }
 
+    // Capture before grant issuance. Check after network I/O, before the
+    // caller accepts a result (including a missing row or an empty page).
+    // No user-manager lock may be held while a shard is executing.
+    const ManagedReadFence = struct {
+        manager: *usermgr.UserManager,
+        revision: u64,
+        username: []const u8,
+        instance: [16]u8,
+        credential: []const u8,
+
+        fn capture(identity: *const AuthenticatedIdentity) !ManagedReadFence {
+            const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
+            return .{
+                .manager = manager,
+                .revision = manager.authorization_revision.load(.acquire),
+                .username = identity.username,
+                .instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired,
+                .credential = identity.credential_principal,
+            };
+        }
+
+        fn retain(self: ManagedReadFence, arena: std.mem.Allocator) !ManagedReadFence {
+            var owned = self;
+            owned.username = try arena.dupe(u8, self.username);
+            owned.credential = try arena.dupe(u8, self.credential);
+            return owned;
+        }
+
+        fn confirm(self: ManagedReadFence, context: api_operation.RequestContext) !void {
+            try context.ensureActive();
+            try self.manager.confirmReadRevision(self.revision, self.username, self.instance, self.credential);
+        }
+    };
+
     pub fn readResolvedManagedDocumentPoint(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
@@ -10800,19 +10834,23 @@ pub const ApiHttpServer = struct {
         context: api_operation.RequestContext,
     ) !?managed_client.OwnedRow {
         if (!lookup.require_serving or (decrypt and context.forbid_managed_field_decryption)) return error.Forbidden;
+        const fence = try ManagedReadFence.capture(identity);
         const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .read, decrypt);
         defer {
             std.crypto.secureZero(u8, grant);
             self.alloc.free(grant);
         }
         const client = try self.managedPointClient();
-        return client.read(alloc, route, .{
+        var result = try client.read(alloc, route, .{
             .lookup = lookup,
             .expected = route.range,
             .grant = grant,
             .minimum_index = minimum_index,
             .decrypt = decrypt,
         }, context);
+        errdefer if (result) |*found| found.deinit();
+        try fence.confirm(context);
+        return result;
     }
 
     pub const ManagedSqlDecryption = union(enum) {
@@ -10848,6 +10886,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn readManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, minimum_index: u64, decrypt: ManagedSqlDecryption, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, context: api_operation.RequestContext) !?managed_client.OwnedRow {
+        const fence = try ManagedReadFence.capture(identity);
         var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, .select, mutation, decrypt, false, context);
         defer admitted.deinit();
         const route = admitted.route.value.?;
@@ -10858,8 +10897,12 @@ pub const ApiHttpServer = struct {
             .grant = admitted.grant,
             .minimum_index = minimum_index,
             .decrypt = decrypt != .none,
-        }, context)) orelse return null;
+        }, context)) orelse {
+            try fence.confirm(context);
+            return null;
+        };
         errdefer result.deinit();
+        try fence.confirm(context);
         if (result.row.version == null or (decrypt != .none and result.row.private_value == null)) return error.InvalidManagedReadResult;
         return result;
     }
@@ -11135,6 +11178,7 @@ pub const ApiHttpServer = struct {
         client: managed_ranges.Client,
         input: ManagedSqlRangeInput,
         grant: []u8,
+        fence: ManagedReadFence,
 
         pub fn deinit(self: *ManagedSqlRange) void {
             std.crypto.secureZero(u8, self.grant);
@@ -11153,7 +11197,9 @@ pub const ApiHttpServer = struct {
             var scan = request;
             scan.minimum_index = minimum_index;
             scan.conditions = conditions;
-            return self.client.fetch(a, self.plan(), shard_index, scan, max_bytes, consumer, context);
+            const prefix = try self.client.fetch(a, self.plan(), shard_index, scan, max_bytes, consumer, context);
+            try self.fence.confirm(context);
+            return prefix;
         }
 
         pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
@@ -11184,6 +11230,7 @@ pub const ApiHttpServer = struct {
                 .rows = rows,
             } };
             const page = try self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.max_page_bytes, consumer, captured, context);
+            try self.fence.confirm(context);
             return page.proof.more;
         }
 
@@ -11237,6 +11284,7 @@ pub const ApiHttpServer = struct {
     /// enrolled destinations. The resulting grant is shared by those shards.
     pub fn admitManagedSqlRange(self: *ApiHttpServer, a: std.mem.Allocator, identity: *const AuthenticatedIdentity, input: ManagedSqlRangeInput, context: api_operation.RequestContext) !ManagedSqlRange {
         const principal = try self.managedSqlPrincipal(identity, input.decrypt, context);
+        const fence = try ManagedReadFence.capture(identity);
         switch (input.decrypt) {
             .none => if (input.private_columns.len != 0) return error.InvalidSqlBackendResponse,
             .selected => |fields| if (input.private_columns.len == 0 or input.private_columns.len != fields.count()) return error.InvalidSqlBackendResponse,
@@ -11258,6 +11306,7 @@ pub const ApiHttpServer = struct {
         errdefer parsed.deinit();
         const cut = parsed.value orelse return error.ReadUnavailable;
         const scope = try managedGrantScope(input.target, cut.scope, cut.publication, .read);
+        const retained_fence = try fence.retain(parsed.arena.allocator());
         const grant = try self.signManagedSqlCut(a, identity, input.target, scope, cut.publication, cut.grant_authority, cut.sql_authority, .{
             .table_id = input.table_id,
             .physical_table = input.physical_table,
@@ -11270,6 +11319,7 @@ pub const ApiHttpServer = struct {
             .client = .{ .executor = transport.executor, .secret = transport.secret, .issuer = transport.issuer },
             .input = input,
             .grant = grant,
+            .fence = retained_fence,
         };
     }
 
@@ -45929,6 +45979,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         delivered: usize = 0,
         transport_error: ?anyerror = null,
         decrypted: usize = 0,
+        revoke_on_read: ?*usermgr.UserManager = null,
         planned_ranges: usize = 0,
         streamed_ranges: usize = 0,
         confirmed_ranges: usize = 0,
@@ -46073,6 +46124,11 @@ test "HTTP managed table principal issues live document and typed SQL point gran
 
             self.beginRangeStatement(.protected_join, false);
             request.statement = "SELECT DISTINCT ON (notes) l._id FROM research.records l JOIN research.records r ON l._id = r._id";
+            // Both aliases are readable until the decrypt role is removed.
+            try std.testing.expectError(error.AmbiguousSqlColumn, backend.vtable.execute(backend.context, alloc, login, request));
+            try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
+            self.route.sql_authority.?.roles = initial_roles;
+            self.beginRangeStatement(.protected_join, false);
             try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
             try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
 
@@ -46403,6 +46459,10 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try self.check(alloc, parsed.value.lookup, parsed.value.grant, .read, parsed.value.decrypt, null);
                 try std.testing.expect(parsed.value.minimum_index == 8 or (parsed.value.minimum_index == 0 and self.route.grant_authority.?.kind == .relational));
                 if (parsed.value.decrypt) self.decrypted += 1;
+                if (self.revoke_on_read) |manager| {
+                    self.revoke_on_read = null;
+                    try manager.removeRoleFromUser("clinician", "clinical");
+                }
                 if (!self.managed_row_exists) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
                 return .{ .status = 200, .body = try (points.Row{
                     .json = if (self.route.grant_authority.?.kind == .relational) "{\"visits\":3}" else "{}",
@@ -46517,6 +46577,12 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     }
     try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{}));
     try auth.manager.addRoleToUser("clinician", "clinical");
+    // The remote owner already verified this grant. A local revocation
+    // during its response must still prevent delivery of the private bytes.
+    fixture.revoke_on_read = &auth.manager;
+    try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{}));
+    try std.testing.expect(fixture.revoke_on_read == null);
+    try auth.manager.addRoleToUser("clinician", "clinical");
     fixture.route.publication.grant_revision += 1;
     {
         var row = (try server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{})).?;
@@ -46537,7 +46603,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectError(error.Forbidden, server.writeManagedDocumentPoint(a, &identity, lookup, null, .{}));
     identity.user_instance_id = @splat(8);
     try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, false, .{}));
-    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
 
     identity.user_instance_id = user.instance_id;
     const reader: sql.Role = .{ .id = 3, .instance = @splat(17), .name = "reader", .creator = .bootstrap };
@@ -46614,7 +46680,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectError(error.Forbidden, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .all, producer));
     fixture.route.sql_authority.?.principal.instance = @splat(7);
     try std.testing.expectError(error.InvalidSqlGrant, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .all, .{}));
-    try std.testing.expectEqual(@as(usize, 5), fixture.delivered);
+    try std.testing.expectEqual(@as(usize, 6), fixture.delivered);
     try auth.manager.removePermissionFromUser("clinician", logical, .table);
     fixture.route.sql_authority.?.principal.instance = user.instance_id;
     fixture.route.sql_authority.?.roles = &.{reader};
@@ -46647,7 +46713,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     req.statement = "SELECT notes FROM research.records WHERE _id = 'row'";
     try std.testing.expectError(error.Forbidden, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
     try fixture.checkRangeSql(ra, pg_backend, login, req, reader, decryptor);
-    try std.testing.expectEqual(@as(usize, 6), fixture.delivered);
+    try std.testing.expectEqual(@as(usize, 7), fixture.delivered);
 
     fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
     const before = fixture.decrypted;

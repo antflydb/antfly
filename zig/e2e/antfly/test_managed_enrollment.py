@@ -6800,6 +6800,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
         # Pull one row per request from the upper shard's retained snapshot.
         # An in-place update between pages must be visible only to a new read.
+        # Membership changes since enrollment invalidate the initial grants.
+        routes = [point_route(lookup) for lookup in lookups]
         upper_route = routes[1]
         upper_leader = wait_until(
             lambda: cluster.managed_row_leader(upper_route, lookups[1]),
@@ -6866,6 +6868,40 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "sequence": int.from_bytes(opened.content[88:96], "little"),
                 "slot": int.from_bytes(opened.content[96:100], "little"),
             }
+
+        # Revoke between capture and the first page. The direct voter has
+        # no SQL principal and must derive the same new revision as pgwire.
+        stale = open_lease()
+        old_publication = upper_route["publication"]
+        change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        revoked = point_route(lookups[1])
+        assert (
+            revoked["publication"]["grant_revision"] > old_publication["grant_revision"]
+        )
+        assert (
+            revoked["administrative_grant_revision"]
+            == upper_route["administrative_grant_revision"]
+        )
+        denied = retained({"page": {"token": stale, "sequence": 0, "rows": 1}})
+        assert (
+            denied.status_code == 409 and "CatalogGenerationChanged" in denied.text
+        ), denied.text
+        retained({"close": stale}).raise_for_status()
+        change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
+        routes = [point_route(lookup) for lookup in lookups]
+        upper_route = routes[1]
+        assert (
+            upper_route["publication"]["grant_revision"]
+            > revoked["publication"]["grant_revision"]
+        )
+        denied = retained({"open": {}})
+        assert (
+            denied.status_code == 409 and "CatalogGenerationChanged" in denied.text
+        ), denied.text
+        range_request.update(
+            publication=upper_route["publication"],
+            grant=cluster.managed_relational_grant(upper_route, "read"),
+        )
 
         # The prepared read matrix can exceed the writer idle timeout.
         # Keep the reader and its plans, then open a writer for both updates.

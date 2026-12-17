@@ -7155,9 +7155,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         base: *docstore.DocStore.Txn,
                         verifier: ?[]const u8,
                         enrollment: ?[]const u8 = null,
+                        missing: bool = false,
                         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
                             if (std.mem.endsWith(u8, key, store_root_enrollment.pq_key_suffix))
                                 return self.verifier orelse error.NotFound;
+                            if (self.missing) return error.NotFound;
                             if (self.enrollment) |row| return row;
                             return self.base.get(key);
                         }
@@ -7199,6 +7201,24 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 damaged.verifier = &public;
                 damaged.enrollment = try std.json.Stringify.valueAlloc(a, successor, .{});
                 try Archive.check(a, &damaged, group, .preparation, hybrid, false);
+                try Archive.check(a, &damaged, group, .preparation, retained, false);
+                try Archive.check(a, &damaged, group, .proof, signed, false);
+                damaged.missing = true;
+                try Archive.check(a, &damaged, group, .preparation, retained, false);
+                try Archive.check(a, &damaged, group, .proof, observation, false);
+                // A standby and a voter must both retain the classical root
+                // across promotion. A new incarnation cannot replace it.
+                var enrollment_buf: [256]u8 = undefined;
+                const archived_key = try store_root_enrollment.key(&enrollment_buf, group, proof.identity.store_id, proof.identity.root_incarnation);
+                const prior = [_]docstore.OwnedKVPair{.{ .key = @constCast(archived_key), .value = try std.json.Stringify.valueAlloc(a, proof.identity.legacy(), .{}) }};
+                var promoted = prior;
+                promoted[0].value = try a.dupe(u8, try txn.get(archived_key));
+                try requireSnapshotRetainsEnrollments(a, group, &prior, &promoted);
+                try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &promoted, &prior));
+                try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &prior, &.{}));
+                var substituted = prior;
+                substituted[0].value = @constCast(damaged.enrollment.?);
+                try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &prior, &substituted));
                 // A different physical root can use the same signing key,
                 // but must supply fresh evidence from both algorithms.
                 var replacement = hybrid;
@@ -21492,15 +21512,7 @@ pub const ApplyStore = struct {
                 @memcpy(self.buf[0..self.len], parent);
             }
             const previous = (try stagingGet(txn, key)) orelse return;
-            if (std.mem.eql(u8, previous, next)) return;
-            // A classical identity may acquire its first ML-DSA key. The
-            // physical identity and every enrolled verifier remain pinned.
-            if (key.len != parent.len) return error.InvalidMetadataHAEffect;
-            var prior = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, previous, .{});
-            defer prior.deinit();
-            var replacement = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, next, .{});
-            defer replacement.deinit();
-            if (!replacement.value.matchesClaim(prior.value)) return error.InvalidMetadataHAEffect;
+            if (!try retainsRootEnrollment(alloc, key, previous, next)) return error.InvalidMetadataHAEffect;
         }
     };
 
@@ -27382,6 +27394,7 @@ pub const ApplyStore = struct {
         } else &.{};
         return .{
             .publication = cut.publication,
+            .administrative_grant_revision = cut.administrative_grant_revision,
             .range = shard.authority.binding(),
             .cohort_digest = shard.digest,
             .primary_policy = cut.pending.primary_policy,
@@ -27398,6 +27411,7 @@ pub const ApplyStore = struct {
         pending: managed_birth.Pending,
         table: metadata.TableRecord,
         publication: managed_birth.Publication,
+        administrative_grant_revision: ?u64,
         policy_digest: [32]u8,
         protocol_version: u32,
         catalog_revision: u64,
@@ -27466,10 +27480,14 @@ pub const ApplyStore = struct {
             }
             break :cut .{ .principal = user, .roles = selected.items };
         } else null;
+        // Both the coordinator and principal-free voter routes must use
+        // the same catalog cut, even when no membership was requested.
+        const routed = try publication.routed(pending.definition.relational_schema != null, activation.version, view.meta.revision);
         return .{
             .pending = pending,
             .table = table,
-            .publication = publication,
+            .publication = routed,
+            .administrative_grant_revision = if (routed.grant_revision != publication.grant_revision) publication.grant_revision else null,
             .policy_digest = policy_digest,
             .protocol_version = activation.version,
             .catalog_revision = view.meta.revision,
@@ -45077,7 +45095,7 @@ pub const ApplyStore = struct {
             break :blk try self.collectMetadataSnapshotRowsTxn(alloc, &read_txn, group_id, null, false);
         };
         defer freeMetadataSnapshotRows(alloc, existing);
-        try requireSnapshotRetainsPqEnrollments(alloc, group_id, existing, rows);
+        try requireSnapshotRetainsEnrollments(alloc, group_id, existing, rows);
         var cluster_buf: [160]u8 = undefined;
         const cluster_key = try metadataIncarnationKeyForGroup(&cluster_buf, group_id);
         const cluster = for (rows) |row| {
@@ -70459,11 +70477,24 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: any
 
 const metadata_snapshot_group_policy_floors = GroupFloor.all;
 
-/// An already enrolled recipient cannot install a later Raft snapshot that
-/// rewinds its PQ policy to a legacy state, even if that snapshot is internally
-/// consistent. Existing root verifiers and committed hybrid cutover evidence
-/// are immutable for their scope.
-fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, incoming: []const docstore.OwnedKVPair) !void {
+/// Standby effects and Raft snapshots have the same immutable root history.
+/// A classical enrollment can acquire its first PQ verifier. Existing key
+/// bytes and policy markers cannot change. The caller validates the complete
+/// incoming enrollment (including the public key matching the new pin).
+fn retainsRootEnrollment(alloc: std.mem.Allocator, key: []const u8, previous: []const u8, next: []const u8) !bool {
+    if (std.mem.eql(u8, previous, next)) return true;
+    const parent = store_root_enrollment.recordParent(key) orelse return false;
+    if (key.len != parent.len) return false;
+    var prior = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, previous, .{});
+    defer prior.deinit();
+    var replacement = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, next, .{});
+    defer replacement.deinit();
+    return replacement.value.matchesClaim(prior.value);
+}
+
+/// Never let a snapshot remove the original verifier for an already
+/// admitted proof, even after a reporter or store incarnation changes.
+fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, incoming: []const docstore.OwnedKVPair) !void {
     var buf: [256]u8 = undefined;
     const prefix = try store_root_enrollment.prefix(&buf, group);
     var file_buf: [96]u8 = undefined;
@@ -70511,13 +70542,6 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
             continue;
         }
         if (!std.mem.startsWith(u8, row.key, prefix)) continue;
-        if (!std.mem.endsWith(u8, row.key, store_root_enrollment.pq_key_suffix) and
-            !std.mem.endsWith(u8, row.key, store_root_enrollment.native_restore_pq_required_suffix))
-        {
-            var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, row.value, .{});
-            defer parsed.deinit();
-            if (parsed.value.pq_key_id == null) continue;
-        }
         try pins.put(alloc, row.key, row.value);
     }
     if (pins.count() == 0 and before_activation == null) return;
@@ -70528,6 +70552,10 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
         }
         if (pins.fetchRemove(row.key)) |prior| {
             if (std.mem.eql(u8, prior.value, row.value)) continue;
+            if (std.mem.startsWith(u8, row.key, prefix)) {
+                if (!try retainsRootEnrollment(alloc, row.key, prior.value, row.value)) return error.InvalidMetadataSnapshot;
+                continue;
+            }
             if (!std.mem.startsWith(u8, row.key, file_prefix)) return error.InvalidMetadataSnapshot;
             const old = try managed_file.validateStored(alloc, group, row.key, prior.value);
             const next = try managed_file.validateStored(alloc, group, row.key, row.value);
@@ -85669,12 +85697,12 @@ test "metadata raft apply store topology activation survives snapshots and fence
     var key_buf: [160]u8 = undefined;
     const key = try topology_protocol.activationKey(&key_buf, group_id);
     const prior = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = proof_bytes }};
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group_id, &prior, &.{}));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group_id, &prior, &.{}));
     var lowered = proof;
     lowered.version = topology_protocol.managed_file_installation_pq_version;
     const lower_bytes = try std.json.Stringify.valueAlloc(a, lowered, .{});
     defer a.free(lower_bytes);
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group_id, &prior, &.{.{ .key = @constCast(key), .value = lower_bytes }}));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group_id, &prior, &.{.{ .key = @constCast(key), .value = lower_bytes }}));
     for ([_]?[]const u8{ null, lower_bytes }) |replacement| {
         var txn = try reopened.store.beginWriteTxn();
         defer txn.abort();
@@ -95816,14 +95844,14 @@ test "SQL relation boot proof snapshot retains the signature and store floor" {
         try std.testing.expect(!sql_binding_auth.validProofRow(row.key[prefix.len..], row.value[1..]));
     }
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, &rows));
-    try requireSnapshotRetainsPqEnrollments(a, group, &rows, &rows);
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, &rows, rows[1..]));
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, &rows, rows[0..1]));
+    try requireSnapshotRetainsEnrollments(a, group, &rows, &rows);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &rows, rows[1..]));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &rows, rows[0..1]));
     var changed = rows;
     var altered = sig;
     altered[0] ^= 1;
     changed[1].value = &altered;
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, &rows, &changed));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &rows, &changed));
 }
 
 test "SQL native runtime reports preserve catalog projection and publication proofs across observation time" {
@@ -104146,7 +104174,7 @@ fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Alloc
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, modified_rows));
     modified_entry.rotation.?.cutover = fixture.legacy_cutover.commit_rotation.proof;
     modified_row.value = try std.json.Stringify.valueAlloc(scratch, modified_entry, .{});
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, hybrid_rows, modified_rows));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, hybrid_rows, modified_rows));
 }
 
 fn pendingCohortReceiver(_: *anyopaque, _: @import("../store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {

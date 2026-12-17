@@ -2911,9 +2911,8 @@ pub const RaftTableApplyStateMachine = struct {
         if (snapshot) |value| if (value.metadata.index > completed_index) {
             // The native-aware raw builder already prepared both stores from
             // one checkpoint and published through the generation-CAS path.
-            if (@import("../replication/native_snapshot_delegate.zig").isNative(value.data) or
-                std.mem.startsWith(u8, value.data, @import("antfly_local_sources").storage_encrypted_backup.magic))
-            {
+            const image = try @import("../replication/native_snapshot_delegate.zig").Image.classify(value.data);
+            if (image != .projection) {
                 lockAtomic(&self.applied_mutex);
                 const installed = self.retry_apply_checkpoints.get(group_id).?.native_snapshot_installed;
                 self.applied_mutex.unlock();
@@ -13497,6 +13496,11 @@ pub const DataServer = struct {
                 defer page.deinit(a);
                 var proof = try managedRangeProof(&lease.cursor, request.expected.group_id, controls);
                 proof.more = page.more;
+                // A failed terminal check cannot retract bytes already sent.
+                // Revalidate after materialization, before starting the response.
+                try checkManagedRangeRoute(source, a, request, context);
+                _ = try lease.cursor.check(controls);
+                try borrow.validate(time.monotonicNs());
                 try context.ensureActive();
                 try sink.start();
                 proof.write(&output.writer) catch |err| return output.failure orelse err;
@@ -13545,6 +13549,10 @@ pub const DataServer = struct {
         defer std.crypto.secureZero(u8, &output.buffer);
         proof.write(&output.writer) catch |err| return output.failure orelse err;
         while (true) {
+            if (page.rows.len != 0) {
+                try checkManagedRangeRoute(source, a, request, context);
+                _ = try cursor.check(controls);
+            }
             try writeManagedRangePage(&output, page, context);
             if (!page.more) break;
             page.deinit(a);

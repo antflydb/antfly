@@ -78,13 +78,9 @@ fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: any
     // A removed countersignature changes the Ed25519 signing input. Check
     // that choice even when the decoder sees only a classical receipt.
     receipt.proof.verify(try receipt.evidenceDigest()) catch return error.InvalidCatalogRecord;
-    if (receipt.schema_validation_mldsa87 == null) {
-        if (@hasField(@TypeOf(receipt), "preparation")) {
-            if (receipt.preparation.schema_validation_mldsa87 != null) return error.InvalidCatalogRecord;
-            receipt.preparation.proof.verify(try receipt.preparation.evidenceDigest()) catch return error.InvalidCatalogRecord;
-        }
-        return false;
-    }
+    // Every schema proof was admitted under an administrative enrollment.
+    // An old Ed25519 receipt can predate PQ promotion, but the embedded
+    // public key alone is never evidence of that enrollment.
     const identity = receipt.proof.identity;
     var buf: [256]u8 = undefined;
     const raw = reader.get(try enrollment.key(&buf, group, identity.store_id, identity.root_incarnation)) catch |err| switch (err) {
@@ -95,6 +91,13 @@ fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: any
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCatalogRecord,
     };
+    if (receipt.schema_validation_mldsa87 == null) {
+        if (@hasField(@TypeOf(receipt), "preparation")) {
+            if (receipt.preparation.schema_validation_mldsa87 != null) return error.InvalidCatalogRecord;
+            receipt.preparation.proof.verify(try receipt.preparation.evidenceDigest()) catch return error.InvalidCatalogRecord;
+        }
+        return false;
+    }
     const public = try hybrid.retainedVerifier(reader, group, enrolled, true);
     receipt.verifyCountersignature(a, public) catch return error.InvalidCatalogRecord;
     return true;

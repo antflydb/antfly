@@ -148,6 +148,9 @@ pub const PointRouteRequest = struct {
 /// substitute their storage engines for this enrolled owner.
 pub const PointRoute = struct {
     publication: Publication,
+    /// The persisted compare-and-swap counter when the routed revision also
+    /// includes SQL catalog changes. Never use this value to sign a grant.
+    administrative_grant_revision: ?u64 = null,
     range: keys.SnapshotBinding,
     cohort_digest: [32]u8,
     primary_policy: [16]u8,
@@ -190,6 +193,8 @@ pub const PointRoute = struct {
                 self.data_urls.len != 0
             else if (comptime std.mem.eql(u8, field, "grant_authority"))
                 self.grant_authority != null
+            else if (comptime std.mem.eql(u8, field, "administrative_grant_revision"))
+                self.administrative_grant_revision != null
             else if (comptime std.mem.eql(u8, field, "sql_authority"))
                 self.sql_authority != null
             else
@@ -393,6 +398,16 @@ pub const Publication = struct {
     copies: u32,
     installation: [32]u8,
     grant_revision: u64 = 1,
+
+    /// Only routing uses this derived revision. Persist and compare-and-swap
+    /// the original publication so a catalog update never rewrites every table.
+    pub fn routed(self: Publication, relational: bool, version: u32, catalog_revision: u64) !Publication {
+        if (!relational or version < @import("topology_protocol.zig").managed_sql_grant_cut_version) return self;
+        if (catalog_revision == 0 or self.grant_revision == 0) return error.InvalidCatalogRecord;
+        var result = self;
+        result.grant_revision = std.math.add(u64, self.grant_revision, catalog_revision) catch return error.InvalidCatalogRecord;
+        return result;
+    }
 
     pub fn sameInstallation(self: Publication, other: Publication) bool {
         var left = self;
@@ -835,6 +850,28 @@ pub fn validateStored(a: A, group: u64, cluster: incarnation.MetadataClusterInca
     const entry = try names.Entry.decode(stored);
     try relation.validateEntry(entry);
     if (!entry.eql(try (try pending.claim(a)).entry())) return error.InvalidMetadataSnapshot;
+}
+
+test "managed table birth binds hidden owner grants to the activated SQL catalog cut" {
+    const version = @import("topology_protocol.zig").managed_sql_grant_cut_version;
+    var seal: Publication = .{
+        .table_id = 1,
+        .policy_id = @splat(2),
+        .catalog_epoch = 3,
+        .ranges = 1,
+        .copies = 1,
+        .installation = @splat(4),
+    };
+    try std.testing.expectEqualDeep(seal, try seal.routed(false, version, 10));
+    try std.testing.expectEqualDeep(seal, try seal.routed(true, version - 1, 10));
+    const first = try seal.routed(true, version, 10);
+    const changed = try seal.routed(true, version, 11);
+    try std.testing.expect(first.sameInstallation(changed));
+    try std.testing.expectEqual(first.grant_revision + 1, changed.grant_revision);
+    seal.grant_revision += 1;
+    try std.testing.expectEqual(changed.grant_revision + 1, (try seal.routed(true, version, 11)).grant_revision);
+    try std.testing.expectError(error.InvalidCatalogRecord, seal.routed(true, version, 0));
+    try std.testing.expectError(error.InvalidCatalogRecord, seal.routed(true, version, std.math.maxInt(u64)));
 }
 
 test "managed table birth binds hidden owner to catalog identity and policy epoch" {

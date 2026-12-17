@@ -945,9 +945,8 @@ fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.S
             snapshot: []const u8,
         ) !void {
             const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-            if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot) or
-                std.mem.startsWith(u8, snapshot, @import("antfly_local_sources").storage_encrypted_backup.magic))
-            {
+            const image = try @import("../replication/native_snapshot_delegate.zig").Image.classify(snapshot);
+            if (image != .projection) {
                 const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
                 const install = if (history != .prune) delegate.install_quepaxa orelse delegate.install else delegate.install;
                 return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);

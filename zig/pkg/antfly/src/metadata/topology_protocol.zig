@@ -563,7 +563,9 @@ pub const logical_capture_pq_version: u16 = 349;
 pub const schema_validation_pq_version: u16 = 350;
 /// Schema admission checks the originating SQL statement before staging work.
 pub const fenced_schema_validation_version: u16 = 351;
-pub const current_version: u16 = fenced_schema_validation_version;
+/// Managed SQL routes bind signed grants to the same catalog cut as role closure.
+pub const managed_sql_grant_cut_version: u16 = 352;
+pub const current_version: u16 = managed_sql_grant_cut_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

@@ -58,14 +58,12 @@ pub const Snapshot = struct {
     }
 
     fn validateNative(format: Format, manifest: []const u8, prefix: []const u8) !void {
-        switch (format) {
-            .split => return error.InvalidApplicationSnapshot,
-            .native => if (!native_snapshot.isNative(prefix)) return error.InvalidApplicationSnapshot,
-            .protected_native => {
-                if (formatForManifest(manifest) != .protected_native) return error.InvalidApplicationSnapshot;
-                _ = encrypted.declaredCipher(prefix) catch return error.InvalidApplicationSnapshot;
-            },
-        }
+        // Require agreement between the outer package, the witness and
+        // the actual storage image, even when the package MAC is valid.
+        if (format == .split or formatForManifest(manifest) != format) return error.InvalidApplicationSnapshot;
+        const image = native_snapshot.Image.classify(prefix) catch return error.InvalidApplicationSnapshot;
+        const expected: native_snapshot.Image = if (format == .native) .native else .protected_native;
+        if (image != expected) return error.InvalidApplicationSnapshot;
     }
 
     pub const Images = struct {
@@ -284,7 +282,7 @@ pub const Snapshot = struct {
         var buffer: [@max(64 * 1024, checkpoint_storage.Artifact.max_application_manifest_bytes)]u8 = undefined;
         const expected = try authenticateFile(io, file, &buffer, layout.tag_at, key, incarnation);
         if (!std.crypto.timing_safe.eql([tag_len]u8, tag, expected)) return error.InvalidApplicationSnapshot;
-        const manifest = if (layout.format == .protected_native) buffer[0 .. layout.native_at - header_len] else buffer[0..0];
+        const manifest = buffer[0 .. layout.native_at - header_len];
         if (manifest.len != 0 and try file.readPositionalAll(io, manifest, header_len) != manifest.len)
             return error.InvalidApplicationSnapshot;
         try validateNative(layout.format, manifest, prefix);
@@ -349,6 +347,10 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
     const key: [32]u8 = @splat(3);
     const incarnation: [32]u8 = @splat(4);
     const plaintext = "AFDS\x04private document fixture";
+    try std.testing.expectEqual(native_snapshot.Image.projection, try native_snapshot.Image.classify("AFDS\x03"));
+    try std.testing.expectEqual(native_snapshot.Image.native, try native_snapshot.Image.classify(plaintext));
+    try std.testing.expectError(error.InvalidEncryptedBackup, native_snapshot.Image.classify(encrypted.magic));
+    try std.testing.expectError(error.UnsupportedBackupEncryption, native_snapshot.Image.classify(encrypted.magic ++ "\xff\xff"));
     const witness_plaintext = "native image witness fixture";
     var ciphertext: std.Io.Writer.Allocating = .init(a);
     defer ciphertext.deinit();
@@ -356,6 +358,7 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
     defer sealed.stream.deinit(a);
     try sealed.stream.interface.writeAll(plaintext);
     try sealed.stream.finish();
+    try std.testing.expectEqual(native_snapshot.Image.protected_native, try native_snapshot.Image.classify(ciphertext.written()));
     const witness = try authority.sealWitness(a, io, cut.group, cut.index, sealed.materialization, witness_plaintext);
     defer a.free(witness);
 
@@ -414,6 +417,15 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
 
         bytes[Snapshot.header_len] ^= 1;
         @memcpy(bytes[0..8], Snapshot.native_magic);
+        bytes[tag_offset..][0..Snapshot.tag_len].* = Snapshot.authenticate(key, incarnation, bytes[0..tag_offset]);
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.open(bytes, key, incarnation, limit));
+        try file.writePositionalAll(io, bytes, 0);
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.openNativeFile(io, file, key, incarnation, limit));
+
+        // A native prefix and native outer tag cannot repurpose an
+        // encrypted witness. Check both streaming and in-memory readers.
+        const image_at = Snapshot.header_len + manifest.len;
+        @memcpy(bytes[image_at..][0..plaintext.len], plaintext);
         bytes[tag_offset..][0..Snapshot.tag_len].* = Snapshot.authenticate(key, incarnation, bytes[0..tag_offset]);
         try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.open(bytes, key, incarnation, limit));
         try file.writePositionalAll(io, bytes, 0);
