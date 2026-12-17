@@ -16438,6 +16438,7 @@ pub const ApiHttpServer = struct {
         if (request.indexes != null) return error.UnsupportedQueryRequest;
         if (request.exclusion_query != null) return error.UnsupportedQueryRequest;
         if (request.embeddings != null) return error.UnsupportedQueryRequest;
+        if (request.index_distance_bounds != null) return error.UnsupportedQueryRequest;
         if (request.distance_under != null) return error.UnsupportedQueryRequest;
         if (request.distance_over != null) return error.UnsupportedQueryRequest;
         if (request.merge_config != null) return error.UnsupportedQueryRequest;

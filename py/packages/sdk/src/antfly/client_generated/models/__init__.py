@@ -1009,6 +1009,7 @@ from .index_alias import IndexAlias
 from .index_alias_request import IndexAliasRequest
 from .index_alias_request_require import IndexAliasRequestRequire
 from .index_alias_require import IndexAliasRequire
+from .index_distance_bounds import IndexDistanceBounds
 from .index_execution_config import IndexExecutionConfig
 from .index_maintenance_owner_proof import IndexMaintenanceOwnerProof
 from .index_maintenance_request import IndexMaintenanceRequest
@@ -2233,6 +2234,11 @@ from .query_namespace_table_privacy_findings_response_412 import QueryNamespaceT
 from .query_namespace_table_privacy_findings_response_422 import QueryNamespaceTablePrivacyFindingsResponse422
 from .query_namespace_table_privacy_findings_response_428 import QueryNamespaceTablePrivacyFindingsResponse428
 from .query_profile import QueryProfile
+from .query_profile_dense_indexes import QueryProfileDenseIndexes
+from .query_profile_dense_indexes_additional_property import QueryProfileDenseIndexesAdditionalProperty
+from .query_profile_dense_indexes_additional_property_contributions_item import (
+    QueryProfileDenseIndexesAdditionalPropertyContributionsItem,
+)
 from .query_profile_value_verification import QueryProfileValueVerification
 from .query_profile_value_verification_plans_item import QueryProfileValueVerificationPlansItem
 from .query_profile_value_verification_plans_item_operation import QueryProfileValueVerificationPlansItemOperation
@@ -2241,6 +2247,7 @@ from .query_request import QueryRequest
 from .query_request_aggregations import QueryRequestAggregations
 from .query_request_embeddings import QueryRequestEmbeddings
 from .query_request_foreign_sources import QueryRequestForeignSources
+from .query_request_index_distance_bounds import QueryRequestIndexDistanceBounds
 from .query_request_params import QueryRequestParams
 from .query_request_query import QueryRequestQuery
 from .query_request_select import QueryRequestSelect
@@ -3724,6 +3731,7 @@ __all__ = (
     "IndexAliasRequest",
     "IndexAliasRequestRequire",
     "IndexAliasRequire",
+    "IndexDistanceBounds",
     "IndexExecutionConfig",
     "IndexMaintenanceOwnerProof",
     "IndexMaintenanceRequest",
@@ -4732,6 +4740,9 @@ __all__ = (
     "QueryNamespaceTablePrivacyFindingsResponse422",
     "QueryNamespaceTablePrivacyFindingsResponse428",
     "QueryProfile",
+    "QueryProfileDenseIndexes",
+    "QueryProfileDenseIndexesAdditionalProperty",
+    "QueryProfileDenseIndexesAdditionalPropertyContributionsItem",
     "QueryProfileValueVerification",
     "QueryProfileValueVerificationPlansItem",
     "QueryProfileValueVerificationPlansItemOperation",
@@ -4740,6 +4751,7 @@ __all__ = (
     "QueryRequestAggregations",
     "QueryRequestEmbeddings",
     "QueryRequestForeignSources",
+    "QueryRequestIndexDistanceBounds",
     "QueryRequestParams",
     "QueryRequestQuery",
     "QueryRequestSelect",

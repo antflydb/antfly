@@ -22405,9 +22405,11 @@ pub const GlobalStatefulQueryRequest = struct {
     search_after: ?[]const std.json.Value = null,
     /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
     search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
+    /// Bounds keyed by selected dense index name for semantic_search or embeddings. Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded. Cannot be combined with distance_under or distance_over.
+    index_distance_bounds: ?std.json.ArrayHashMap(IndexDistanceBounds) = null,
+    /// Maximum distance threshold for semantic similarity search. Results with distance greater than or equal to this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
     distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
+    /// Minimum distance threshold for semantic similarity search. Results with distance less than or equal to this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
     distance_over: ?f32 = null,
     /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
     merge_config: ?MergeConfig = null,
@@ -22474,6 +22476,7 @@ pub const GlobalStatefulQueryRequest = struct {
         .{ "order_by", "order_by", true },
         .{ "search_after", "search_after", true },
         .{ "search_before", "search_before", true },
+        .{ "index_distance_bounds", "index_distance_bounds", true },
         .{ "distance_under", "distance_under", true },
         .{ "distance_over", "distance_over", true },
         .{ "merge_config", "merge_config", true },
@@ -22623,6 +22626,10 @@ pub const GlobalStatefulQueryRequest = struct {
         }
         if (self.search_before) |value| {
             try jw.objectField("search_before");
+            try jw.write(value);
+        }
+        if (self.index_distance_bounds) |value| {
+            try jw.objectField("index_distance_bounds");
             try jw.write(value);
         }
         if (self.distance_under) |value| {
@@ -29221,6 +29228,41 @@ pub const IndexConfig = struct {
         }
         if (self.where) |value| {
             try jw.objectField("where");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Exclusive distance bounds in the dense index's native metric. Supply at least one. When both are set, min_distance must be smaller than max_distance.
+pub const IndexDistanceBounds = struct {
+    /// Keep only distances strictly below this value. For cosine, 0.30 keeps similarity above 0.70.
+    max_distance: ?f32 = null,
+    /// Keep only distances strictly above this value.
+    min_distance: ?f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "max_distance", "max_distance", true },
+        .{ "min_distance", "min_distance", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.max_distance) |value| {
+            try jw.objectField("max_distance");
+            try jw.write(value);
+        }
+        if (self.min_distance) |value| {
+            try jw.objectField("min_distance");
             try jw.write(value);
         }
         try jw.endObject();
@@ -48295,6 +48337,8 @@ pub const QueryHitsTotal = struct {
 
 /// Detailed execution profiling for a query. Present in the response when the request sets `profile: true`.
 pub const QueryProfile = struct {
+    /// Per-index dense search settings and contributions to the returned page. A zero count can also result from fusion or paging.
+    dense_indexes: ?std.json.ArrayHashMap(std.json.Value) = null,
     /// Aggregation execution path, such as materialized_temporal or scan. Present when the executor reports it.
     aggregation_execution: ?[]const u8 = null,
     /// Actual logical value verification work, summed across participating shards; plans describe selected physical fields and scan fallback reasons. Budgets remain per shard.
@@ -48314,6 +48358,7 @@ pub const QueryProfile = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "dense_indexes", "dense_indexes", true },
         .{ "aggregation_execution", "aggregation_execution", true },
         .{ "value_verification", "value_verification", true },
         .{ "shards", "shards", true },
@@ -48334,6 +48379,10 @@ pub const QueryProfile = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.dense_indexes) |value| {
+            try jw.objectField("dense_indexes");
+            try jw.write(value);
+        }
         if (self.aggregation_execution) |value| {
             try jw.objectField("aggregation_execution");
             try jw.write(value);
@@ -48424,9 +48473,11 @@ pub const QueryRequest = struct {
     search_after: ?[]const std.json.Value = null,
     /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
     search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
+    /// Bounds keyed by selected dense index name for semantic_search or embeddings. Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded. Cannot be combined with distance_under or distance_over.
+    index_distance_bounds: ?std.json.ArrayHashMap(IndexDistanceBounds) = null,
+    /// Maximum distance threshold for semantic similarity search. Results with distance greater than or equal to this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
     distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
+    /// Minimum distance threshold for semantic similarity search. Results with distance less than or equal to this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
     distance_over: ?f32 = null,
     /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
     merge_config: ?MergeConfig = null,
@@ -48484,6 +48535,7 @@ pub const QueryRequest = struct {
         .{ "order_by", "order_by", true },
         .{ "search_after", "search_after", true },
         .{ "search_before", "search_before", true },
+        .{ "index_distance_bounds", "index_distance_bounds", true },
         .{ "distance_under", "distance_under", true },
         .{ "distance_over", "distance_over", true },
         .{ "merge_config", "merge_config", true },
@@ -48628,6 +48680,10 @@ pub const QueryRequest = struct {
         }
         if (self.search_before) |value| {
             try jw.objectField("search_before");
+            try jw.write(value);
+        }
+        if (self.index_distance_bounds) |value| {
+            try jw.objectField("index_distance_bounds");
             try jw.write(value);
         }
         if (self.distance_under) |value| {
@@ -58344,9 +58400,11 @@ pub const StatefulQueryRequest = struct {
     search_after: ?[]const std.json.Value = null,
     /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
     search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
+    /// Bounds keyed by selected dense index name for semantic_search or embeddings. Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded. Cannot be combined with distance_under or distance_over.
+    index_distance_bounds: ?std.json.ArrayHashMap(IndexDistanceBounds) = null,
+    /// Maximum distance threshold for semantic similarity search. Results with distance greater than or equal to this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
     distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
+    /// Minimum distance threshold for semantic similarity search. Results with distance less than or equal to this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
     distance_over: ?f32 = null,
     /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
     merge_config: ?MergeConfig = null,
@@ -58408,6 +58466,7 @@ pub const StatefulQueryRequest = struct {
         .{ "order_by", "order_by", true },
         .{ "search_after", "search_after", true },
         .{ "search_before", "search_before", true },
+        .{ "index_distance_bounds", "index_distance_bounds", true },
         .{ "distance_under", "distance_under", true },
         .{ "distance_over", "distance_over", true },
         .{ "merge_config", "merge_config", true },
@@ -58554,6 +58613,10 @@ pub const StatefulQueryRequest = struct {
         }
         if (self.search_before) |value| {
             try jw.objectField("search_before");
+            try jw.write(value);
+        }
+        if (self.index_distance_bounds) |value| {
+            try jw.objectField("index_distance_bounds");
             try jw.write(value);
         }
         if (self.distance_under) |value| {
