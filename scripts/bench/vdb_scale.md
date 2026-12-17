@@ -172,7 +172,13 @@ node against the lesser of 64 MiB and 1/16 of the sealed WAL bytes.
 `direct_node_bytes` reports this charge, which bounds foregone patch
 savings before file framing and alignment. This policy does not bypass
 quantized lookups or inherited patch resolution during compaction.
-Compare node lookup time and device writes as well as total reads.
+For the database comparison, run `--arm shipping` and `--arm node_budget`
+from the same stopped seed and compare with `--policy node_budget`.
+Require a published delta with a positive charge within the per-checkpoint
+cap, lower total node lookup time and fewer guest reads through both
+catch-up and validation. Device bytes written per insert must increase
+by less than 5% in each interval. Include failed worker attempts when
+summing lookup times. Only publication proves use of the new layout.
 
 With `ANTFLY_BENCH_RESIDENT_PATCH=1`, the test writer constructs optional
 patches only when the base already resides in the decoded patch cache.
@@ -848,6 +854,22 @@ rebuilding scan admission and reconstructing consolidation debt.
 `reader_pause` overlaps those stages and is included in both
 `readers_stage` and `build_pause`. Missing stage timings are omitted.
 
+When incremental row storage is active, the worker can copy a leaf's
+logical scan cost from the newest captured overlay that changed its
+membership, posting state or quantization record. This requires exactly
+one new delta and the same physical prefix. A new shadow without a cost
+forces lookup. Reopen reconstructs from the files independently. Published
+directories still take precedence. Row membership, checksums and cursor
+validation remain part of loading a leaf for scoring.
+
+The lifecycle report lists `reader_costs` by turn. `captured_costs`
+counts the borrowed costs and `resolved_costs` counts fallback resolutions.
+Neither includes unchanged prefix summaries or directory-covered leaves.
+A null scan time means no completed staged scan was recorded. Database
+worker logs use `reader_captured_costs` and `reader_resolved_costs` and
+include unsuccessful builds. These counters measure logical work, not
+physical I/O.
+
 In two additional diagnostics using the earlier unequal idle delays,
 the defaults-first run missed window five (+38.1%) and the reversed run
 passed. Neither run is eligible for the full gate. The newer diagnostic
@@ -875,6 +897,27 @@ found no consistent increase in mean interference, but individual
 queries still slowed. Retain both measurements. The forced drains also
 reduce effective throughput, so these tests alone cannot authorize a
 default change.
+
+A follow-up arm64 Linux ReleaseFast run with captured scan costs used
+binary SHA-256
+`1bcb68295f611e5fcb2c7787476a2f1d016d0e0fc6ec522cdb4840a342cf0b4a`.
+Both loads and orders passed the combined gate. In each run, the
+incremental arm used 1,151 captured costs and no fallback resolutions
+during drain turns. Final-window search p95 was 1.55–1.66 ms during
+ingestion, 1.32–1.47 ms before consolidation and 1.17–1.24 ms after it.
+Continuous worker p95 was 1.29–1.37 ms versus 1.52–1.63 ms for defaults.
+Intermittent worker p95 was 2.25–2.65 ms versus 1.52 ms. Guest reads
+remained at 269–270 for rows, indistinguishable from the preceding
+candidate. This small run establishes reuse and equivalent results.
+The cost of reconstructing cold node patches at scale remains open.
+
+A single continuous defaults-first diagnostic with the same binary and
+the node budget enabled charged 636,257 direct node bytes. Compared
+with the continuous defaults-first row arm above, guest reads changed
+from 270 to 268 and guest write bytes per insert rose from 1,470 to
+1,486. Active work changed from 227 to 225 ms. Neither the small timing
+difference nor two saved reads establish a win. Keep the budget off
+pending a cold, larger comparison.
 
 ### Checkpoint isolation from the search cache
 

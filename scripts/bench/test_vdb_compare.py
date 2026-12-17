@@ -843,7 +843,7 @@ class CompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
             log.write_text(
-                "dense checkpoint worker kind=delta queue_ns=2000000 build_thread_cpu_ns=null success=true reader_open_ns=3000000 reader_scan_ns=2000000 reader_debt_ns=null reader_pause_ns=0\n"
+                "dense checkpoint worker kind=delta queue_ns=2000000 build_thread_cpu_ns=null success=true reader_open_ns=3000000 reader_scan_ns=2000000 reader_debt_ns=null reader_pause_ns=0 reader_captured_costs=37 reader_resolved_costs=0\n"
                 "dense checkpoint worker kind=delta queue_ns=0 build_thread_cpu_ns=3000000 success=true\n"
                 "dense checkpoint worker kind=delta queue_ns=9000000 success=false\n"
                 "dense checkpoint completion blockers maintenance_capture_overlap_ns=7000000\n"
@@ -861,6 +861,12 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(stages["worker.delta.true.reader_scan"]["total"], 2)
         self.assertEqual(stages["worker.delta.true.reader_pause"]["samples"], 1)
         self.assertNotIn("worker.delta.true.reader_debt", stages)
+        self.assertEqual(
+            result["work"]["worker.delta.true.reader_captured_costs"]["total"], 37
+        )
+        self.assertEqual(
+            result["work"]["worker.delta.true.reader_resolved_costs"]["total"], 0
+        )
         self.assertEqual(
             stages["completion blockers.maintenance_capture_overlap"]["total"], 7
         )
@@ -1275,6 +1281,45 @@ class CompareTests(unittest.TestCase):
                 for _, m in trials.values():
                     del m["reopened_warm"]
                 self.assertIn("missing_reopened_warm", issues())
+
+    def test_node_budget_requires_bounded_publication_and_measured_savings(self):
+        self.assertEqual(
+            arm_args("node_budget"), ["-e", "ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET=1"]
+        )
+        trials = {a: fixture(a) for a in ("shipping", "node_budget")}
+        for name, (_, m) in trials.items():
+            m["guest_reads_per_row"] = m["reads_per_row_through_validation"] = (
+                2 if name == "shipping" else 1
+            )
+            m["guest_write_bytes_per_row"] = m[
+                "write_bytes_per_row_through_validation"
+            ] = 100
+        candidate = trials["node_budget"][1]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            event = "dense posting checkpoint published kind=delta wal_prefix_bytes=1600 direct_node_bytes="
+            path.write_text(
+                "dense checkpoint patch costs node_lookup_ns=4000000\n" + event + "0"
+            )
+            trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
+
+            def issues(charge, ns=2000000):
+                path.write_text(
+                    f"dense checkpoint patch costs node_lookup_ns={ns}\n{event}{charge}"
+                )
+                candidate["checkpoint_work"] = checkpoint_work(path)
+                return compare(trials, policy="node_budget")["arms"]["node_budget"][
+                    "review"
+                ]
+
+            self.assertEqual([], issues(100))
+            self.assertIn("invalid_node_budget", issues(101))
+            self.assertIn("checkpoint_policy_not_exercised", issues(0))
+            self.assertIn("no_node_lookup_saving", issues(100, 4000000))
+            candidate["guest_write_bytes_per_row"] = 105
+            self.assertIn("write_amplification_guest_write_bytes_per_row", issues(100))
+            candidate["reads_per_row_through_validation"] = 2
+            self.assertIn("no_saving_reads_per_row_through_validation", issues(100))
 
     def test_patch_window_requires_committed_group_reads(self):
         self.assertEqual(
