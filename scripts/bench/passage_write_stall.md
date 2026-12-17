@@ -7221,15 +7221,27 @@ schedule and checks. The operator's launcher still owns the disposable
 volume, server process, auth, frozen inputs, cache reset and restart.
 Keep private inputs and event streams on that VM. Export only aggregates.
 
-Bind each of the 408 entries to a no-argument callable returning the
-outer HTTP status and inner Antfly query response, the authorized tenant,
-and an independent ordered list of (ID, page) pairs for this four-bit
-configuration. Bind the write callback to the disposable replacement
-batch endpoint. It takes encoded bytes and returns the HTTP status and
+Use a separate four-bit control copy for the untimed reference. Each
+transport accepts a tenant name and encoded query body, selects that
+tenant’s credential and returns the HTTP status and decoded outer response.
+Use the same table name on both copies. The binder checks the exact request
+bytes, including the structured filter, and makes no warm-up requests.
+It validates every control hit against the source scope, page, identity
+and cosine order. Exhaustive recall@10 and recall@100 measure ANN quality.
+Only the audited control order is required for storage-only changes.
+Keep the control file private and use a fresh path for a new configuration.
+
+The batch transport takes encoded bytes and returns the HTTP status and
 decoded batch response. Construct both adapters before timing.
 
 ```python
-reads = FrozenReads(entries)
+from passage_exact import capture_control, bind_frozen
+from passage_frozen import FrozenWrites
+from passage_lifecycle import run_http
+
+inputs = (corpus, workload, exact_path, control_path, plan["active_table"])
+quality = capture_control(*inputs, control_post)
+reads, checked_quality = bind_frozen(*inputs, trial_post)
 writes = FrozenWrites(post_batch, batches, plan["replacement_row"])
 serving = reads.serving_only(serving_events_path)
 replacement = run_http(
