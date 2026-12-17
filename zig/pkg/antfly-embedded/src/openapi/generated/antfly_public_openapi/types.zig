@@ -4741,16 +4741,14 @@ pub const DocumentArtifactReprocessJobStartRequest = struct {
 };
 
 pub const DocumentArtifactReprocessResponse = struct {
-    /// Indicates acceptance or a read-only estimate.
+    /// Indicates that reprocessing was accepted.
     reprocess: []const u8,
-    review_preview: OpenApiOptionalNullable(std.json.Value) = .absent,
     /// Committed replay sequence for a deferred native extraction request. Scope to the accepting shard and the artifact identified by this route.
     accepted_sequence: ?u64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "reprocess", "reprocess", false },
-        .{ "review_preview", "review_preview", false },
         .{ "accepted_sequence", "accepted_sequence", true },
     };
 
@@ -4766,17 +4764,6 @@ pub const DocumentArtifactReprocessResponse = struct {
         try jw.beginObject();
         try jw.objectField("reprocess");
         try jw.write(self.reprocess);
-        switch (self.review_preview) {
-            .absent => {},
-            .null_value => {
-                try jw.objectField("review_preview");
-                try jw.write(@as(?u8, null));
-            },
-            .value => |value| {
-                try jw.objectField("review_preview");
-                try jw.write(value);
-            },
-        }
         if (self.accepted_sequence) |value| {
             try jw.objectField("accepted_sequence");
             try jw.write(value);
@@ -5120,8 +5107,9 @@ pub const DocumentArtifactTableReprocessRequest = struct {
 };
 
 pub const DocumentArtifactTableReprocessResponse = struct {
-    /// Indicates that reprocessing was accepted.
+    /// Indicates acceptance or a read-only estimate.
     reprocess: []const u8,
+    review_preview: OpenApiOptionalNullable(std.json.Value) = .absent,
     /// Completion state for this bounded pass. `in_progress` means the caller should persist the returned cursor(s) and schedule another pass; `complete` means no continuation cursor remains.
     reprocess_status: []const u8,
     /// Name of the derived artifact that was reprocessed.
@@ -5148,6 +5136,17 @@ pub const DocumentArtifactTableReprocessResponse = struct {
         try jw.beginObject();
         try jw.objectField("reprocess");
         try jw.write(self.reprocess);
+        switch (self.review_preview) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("review_preview");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("review_preview");
+                try jw.write(value);
+            },
+        }
         try jw.objectField("reprocess_status");
         try jw.write(self.reprocess_status);
         try jw.objectField("artifact_name");

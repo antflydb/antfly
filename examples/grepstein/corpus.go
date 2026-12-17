@@ -797,6 +797,9 @@ func corpusLoadCmd(args []string) error {
 		return err
 	}
 	client := &http.Client{Timeout: 10 * time.Minute}
+	if journal := os.Getenv("GREPSTEIN_REVIEW_TABLE"); journal != "" && (!reviewTableName.MatchString(journal) || !reviewTableName.MatchString(*table) || journal == *table) {
+		return errors.New("invalid journal or source table")
+	}
 	tableURL := strings.TrimRight(*endpoint, "/") + "/tables/" + url.PathEscape(*table)
 	var sourceConfig corpusConfig
 	if err = readCorpusJSON(filepath.Join(*state, "sources.json"), &sourceConfig); err != nil {

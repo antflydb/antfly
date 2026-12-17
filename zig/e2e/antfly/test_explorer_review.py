@@ -107,9 +107,16 @@ def test_explorer_review_journal(stateful_api):
         published = submit("publish", [{"text": "Serial XY", "bbox": [0, 0, 1, 1]}])
         assert get(queue=1)["items"] == []
         assert "Serial XY" in str(api.lookup_key_with_version(table, "doc")[0])
-        api.batch_write(table, inserts={"doc": row}, sync_level="write")
+        # A replacement can preserve the receipt but damage the projection.
+        damaged, _ = api.lookup_key_with_version(table, "doc")
+        page = next(iter(damaged["ocr_reviews"].values()))["p3"]
+        page["text"] = "incorrect"
+        api.batch_write(table, inserts={"doc": damaged}, sync_level="write")
         assert get()["decision"] == published
-        for expected in ("restored=1", "restored=0"):
+        for attempt, expected in enumerate(("restored=1", "restored=1", "restored=0")):
+            if attempt == 1:
+                assert "Serial XY" in str(api.lookup_key_with_version(table, "doc")[0])
+                api.batch_write(table, inserts={"doc": row}, sync_level="write")
             result = subprocess.run(
                 [binary, "replay-reviews", "-url", api.url, "-table", table, "-apply"],
                 capture_output=True,
@@ -120,6 +127,8 @@ def test_explorer_review_journal(stateful_api):
             )
             assert expected in result.stderr, result.stderr
         assert "Serial XY" in str(api.lookup_key_with_version(table, "doc")[0])
+        api.batch_write(table, inserts={"doc": row}, sync_level="write")
+        assert get()["decision"] == published
         corrected = submit("publish", [{"text": "Serial XZ", "bbox": [0, 0, 1, 1]}])
         assert get(event=corrected["previous"])["decision"] == published
         submit("withdraw", [])

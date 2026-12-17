@@ -1414,7 +1414,7 @@ pub const PageQuality = struct {
     partial_review: bool = false,
     human_verified: bool = false,
     pub fn retryReason(self: @This(), u: Unit) ?@import("../types.zig").ReviewReason {
-        if (self.status != .needs_review or self.partial_review or !u.ocr_attempted or u.page_number == null or self.reasons.len == 0) return null;
+        if (self.status != .needs_review or self.partial_review or u.tables_json != null or !u.ocr_attempted or u.page_number == null or self.reasons.len == 0) return null;
         return std.meta.stringToEnum(@import("../types.zig").ReviewReason, self.reasons[0]);
     }
 };
@@ -1442,7 +1442,8 @@ fn uncertainIdentifier(text: []const u8) bool {
 pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
     if (!footerIdentifier(old) and !uncertainIdentifier(old)) return false;
     if (old.len > 4096 or new.len > 65536) return true;
-    var ids = std.mem.tokenizeAny(u8, old, " \t\r\n:|,;[]()");
+    const separators = " \t\r\n:|,;[]().!?<>\"'{}";
+    var ids = std.mem.tokenizeAny(u8, old, separators);
     while (ids.next()) |id| {
         if (id.len < 4 or id.len > 64) continue;
         var digits: usize = 0;
@@ -1451,7 +1452,7 @@ pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
         };
         if (digits < 3) continue;
         var found = false;
-        var candidates = std.mem.tokenizeAny(u8, new, " \t\r\n:|,;[]()");
+        var candidates = std.mem.tokenizeAny(u8, new, separators);
         while (candidates.next()) |value| {
             if (std.mem.eql(u8, id, value)) found = true else if (footerIdentifier(id) and footerIdentifier(value) and std.mem.eql(u8, id[0..2], value[0..2])) return true;
         }
@@ -1459,6 +1460,16 @@ pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
     }
     return false;
 }
+// Strip only a terminal machine outcome. Photo evidence may contain
+// arbitrary printable Code 128 payloads, including the marker itself.
+pub fn beforeRetry(warning: []const u8) []const u8 {
+    inline for (.{ "reader_failed", "coverage_not_improved", "identifier_disagreement" }) |outcome| {
+        const suffix = ";quality_retry=" ++ outcome;
+        if (std.mem.endsWith(u8, warning, suffix)) return warning[0 .. warning.len - suffix.len];
+    }
+    return warning;
+}
+
 pub fn pageQuality(u: Unit) PageQuality {
     const status = u.extraction_status orelse "";
     if (@hasField(Unit, "page_review")) {
@@ -1476,7 +1487,9 @@ pub fn pageQuality(u: Unit) PageQuality {
     }
     if (u.ocr_output_quality == null) return .{};
     if (std.mem.endsWith(u8, u.extraction_warning orelse "", ";quality_retry=identifier_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
-    if (std.mem.endsWith(u8, u.extraction_warning orelse "", ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
+    const warning = u.extraction_warning orelse "";
+    const prior = beforeRetry(warning);
+    if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
@@ -1523,10 +1536,19 @@ test "OCR resume OCR quality distinguishes short text, footer risk and proven em
     try std.testing.expectEqual(1, counts.summary.retryable_pages);
     try std.testing.expectEqual(0, counts.summary.selected(2));
     try std.testing.expect(identifiersConflict(u.text, "AB12345678 AB12345679"));
-    try std.testing.expect(!identifiersConflict(u.text, "Court records AB12345678"));
+    try std.testing.expect(identifiersConflict(u.text, "AB12345678 AB12345679."));
+    try std.testing.expect(!identifiersConflict(u.text, "Court records AB12345678."));
     u.text = @constCast("S/N: 1234ABC");
     try std.testing.expect(identifiersConflict(u.text, "S/N: 1234ABCD"));
     try std.testing.expect(pageQuality(u).retryReason(u) == .identifier_unverified);
+    const evidence = ";photo_evidence={\"code128\":\";quality_retry=reader_failed\"}";
+    try std.testing.expectEqualStrings(evidence, beforeRetry(evidence ++ ";quality_retry=reader_failed"));
+    u.extraction_warning = @constCast(";barcode_disagreement;quality_retry=reader_failed");
+    try std.testing.expect(pageQuality(u).retryReason(u) == .identifier_disagreement);
+    u.tables_json = @constCast("[]");
+    try std.testing.expect(pageQuality(u).retryReason(u) == null);
+    u.tables_json = null;
+    u.extraction_warning = null;
     u.text = @constCast("Short title");
     try std.testing.expect(pageQuality(u).status == .accepted);
     u.ocr_confidence = 0.25;
