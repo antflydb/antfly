@@ -10286,12 +10286,12 @@ pub const ApiHttpServer = struct {
         return try self.maybeRouteQueryToReadSchema(table_name, req);
     }
 
-    pub fn refreshLakePublication(self: *ApiHttpServer, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, context: api_operation.RequestContext) ![]const u8 {
+    pub fn refreshLakePublication(self: *ApiHttpServer, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, context: api_operation.RequestContext) !metadata_table_manager.TableRecord {
         const fresh = try self.queryTableDefinition(alloc, null, table.name, context) orelse return error.CatalogGenerationChanged;
         if (fresh.table_id != table.table_id or fresh.object_storage_generation != table.object_storage_generation or
             fresh.storage.engine != table.storage.engine or !std.mem.eql(u8, fresh.schema_json, table.schema_json) or
-            !std.mem.eql(u8, fresh.read_schema_json, table.read_schema_json) or !std.mem.eql(u8, fresh.indexes_json, table.indexes_json)) return error.CatalogGenerationChanged;
-        return fresh.lake_index_catalog_json;
+            !std.mem.eql(u8, fresh.read_schema_json, table.read_schema_json) or !try @import("lake_index_selection.zig").preservesDefinitions(alloc, table.indexes_json, fresh.indexes_json)) return error.CatalogGenerationChanged;
+        return fresh;
     }
 
     fn queryTableDefinition(self: *ApiHttpServer, alloc: std.mem.Allocator, resolver: ?*CatalogQueryResolver, table_name: []const u8, context: api_operation.RequestContext) !?metadata_table_manager.TableRecord {

@@ -49,11 +49,23 @@ pub const ReadSafetyBarrier = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    // Obtained on demand, only after all mutation fences are released.
+    // A registered root without a mounted replica is insufficient.
+    pub const Placement = struct {
+        node: u64,
+        store: u64,
+        replica: u64,
+        version: u64,
+        root: u128,
+    };
+
     pub const VTable = struct {
+        retained_placement: ?*const fn (*anyopaque, u64, FrozenProof) anyerror!?Placement = null,
         wait_read_safe: *const fn (ptr: *anyopaque, group_id: u64, request_ctx: []const u8) anyerror!void,
         wait_read_safe_controlled: ?*const fn (*anyopaque, u64, []const u8, Controls) anyerror!void = null,
         capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
+        validate_retained: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
     };
 
     /// Relative budget: the caller and quorum owner may use different clocks.
@@ -73,6 +85,22 @@ pub const ReadSafetyBarrier = struct {
         incarnation: u128,
         term: u64,
         applied_index: u64,
+        local_mount: ?u64 = null,
+        // Process-local admission evidence only. Never compare across owners.
+        local_catalog: ?u64 = null,
+
+        pub fn requireMount(self: @This(), current: ?u64) !void {
+            if (self.local_mount) |original| {
+                if (original == 0 or current != original) return error.NotLeader;
+            }
+        }
+
+        // A quorum can advance after the overlapping mutation fences are
+        // released. The immutable reader must remain in the completed prefix.
+        pub fn validateRetained(self: @This(), incarnation: u128, term: u64, is_leader: bool, quorum_index: u64, completed: u64) !void {
+            if (!is_leader or incarnation != self.incarnation or term != self.term) return error.NotLeader;
+            if (quorum_index < self.applied_index or completed < quorum_index) return error.ReadUnavailable;
+        }
 
         pub fn validate(self: @This(), incarnation: u128, term: u64, is_leader: bool, quorum_index: u64) !void {
             if (!is_leader or incarnation != self.incarnation or term != self.term) return error.NotLeader;

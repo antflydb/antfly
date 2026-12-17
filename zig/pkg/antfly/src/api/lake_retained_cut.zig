@@ -119,8 +119,29 @@ pub fn saveCached(a: A, store: *stores.ArtifactStore, store_identity: catalog.Di
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ref = try saveReference(arena.allocator(), store, store_identity, io, descriptor, cancellation, cache);
-    return generations.encode(a, prefix, .{ .artifact_id = @constCast(ref.id), .checksum = @constCast(try stores.sha256ChecksumFromArtifactId(ref.id)), .byte_len = ref.bytes, .provider_version = ref.generation });
+    const encoded = try generations.encode(a, prefix, .{ .artifact_id = @constCast(ref.id), .checksum = @constCast(try stores.sha256ChecksumFromArtifactId(ref.id)), .byte_len = ref.bytes, .provider_version = ref.generation });
+    errdefer a.free(encoded);
+    try checkIssue(descriptor.expires_ms, cancellation);
+    return encoded;
 }
+
+// The upload, a cache flight, or encoding can outlive the original lease.
+// Never hand out a cursor based on the time sampled before those waits.
+fn checkIssue(expiry: u64, cancellation: Token) !void {
+    try cancellation.check();
+    const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    if (now == 0 or now >= expiry) return error.DeadlineExceeded;
+}
+
+test "external lake retained cursor cohorts reject elapsed and canceled issuance" {
+    var canceled = std.atomic.Value(bool).init(false);
+    const token = Token.fromAtomic(&canceled);
+    try checkIssue(std.math.maxInt(u64), token);
+    try std.testing.expectError(error.DeadlineExceeded, checkIssue(1, token));
+    canceled.store(true, .release);
+    try std.testing.expectError(error.Canceled, checkIssue(std.math.maxInt(u64), token));
+}
+
 fn saveReference(a: A, store: *stores.ArtifactStore, store_identity: catalog.Digest, io: std.Io, descriptor: Descriptor, cancellation: Token, cache: ?*Cache) !StateRef {
     const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
     if (descriptor.expires_ms <= now or descriptor.expires_ms > now +| max_ttl_ms) return error.DeadlineExceeded;
@@ -142,6 +163,7 @@ fn saveReference(a: A, store: *stores.ArtifactStore, store_identity: catalog.Dig
     };
     const scope = try stores.UploadScope.forPublication(domain(descriptor.table_id, store_identity), descriptor.expires_ms, io);
     const ref = try upload(a, store, scope, envelope, cancellation);
+    try checkIssue(descriptor.expires_ms, cancellation);
     if (cache) |memo| memo.put(lease_key, ref, descriptor.expires_ms);
     return ref;
 }

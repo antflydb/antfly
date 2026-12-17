@@ -252,6 +252,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         keys="h",
         restrict=bounded,
         *,
+        offset=0,
         compound=False,
         proof=None,
         minimum=None,
@@ -273,6 +274,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 for k in keys
             },
         }
+        if offset:
+            payload["offset"] = offset
         if restrict:
             span = {
                 "field": "at",
@@ -314,6 +317,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         result = payload.get("responses", [payload])[0]
         if result["status"] != 200:
             return (f"query_{result['status']}",)
+        if offset:
+            assert not result["hits"].get("hits")
         total = result["hits"]["total"]
         errors = []
         if shards > 1:
@@ -414,8 +419,22 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         assert indexed == ("materialized_temporal",), indexed
         bounded_read = read(api.s, restrict=True, minimum=accelerated)
         assert bounded_read == indexed, bounded_read
+        # Hit pagination must not change the reduction or lose its cohort.
+        offset_proof = {}
+        assert (
+            read(
+                api.s, restrict=True, offset=1, minimum=accelerated, proof=offset_proof
+            )
+            == indexed
+        )
+        assert offset_proof == accelerated
         exact = read(
-            api.s, restrict=True, compound=True, proof=scanned, minimum=accelerated
+            api.s,
+            restrict=True,
+            compound=True,
+            proof=scanned,
+            minimum=accelerated,
+            offset=1,
         )
         assert successful(exact), exact
         assert len(scanned) == shards + 1 and scanned == accelerated

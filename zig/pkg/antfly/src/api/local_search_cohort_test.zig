@@ -113,6 +113,7 @@ const WirePeer = struct {
     revoke_at_delivery: bool = false,
     reject_pin: bool = false,
     lose_pin_reply: bool = false,
+    lose_alignment_reply: bool = false,
     db: *db_mod.DB,
     lifetime: *registry.Registry,
     held: ?db_mod.DB.StatementReadFence = null,
@@ -181,6 +182,12 @@ const WirePeer = struct {
         }
         const bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
         errdefer a.free(bytes);
+        if (self.lose_alignment_reply and packet.value.operation == .ranked_align) {
+            self.lose_alignment_reply = false;
+            // The remote owner has swapped the reservation. Losing the
+            // response must retire that new reader without replaying the RPC.
+            return error.ConnectionResetByPeer;
+        }
         if (self.lose_pin_reply and packet.value.operation == .ranked_pin) {
             self.lose_pin_reply = false;
             return error.ConnectionResetByPeer;
@@ -296,8 +303,10 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     // This raises only the right-hand sequence. Local sequence numbers
     // are incomparable, even for an instantaneously captured statement.
     try right.batch(.{ .writes = &.{.{ .key = "w", .value = "{\"body\":\"other\",\"n\":92,\"at\":\"2026-12-01T02:00:00Z\"}" }}, .sync_level = .full_index });
-    try left.updateRange(.{ .start = "", .end = "m" });
-    try right.updateRange(.{ .start = "m", .end = "" });
+    if (reopen) {
+        try left.updateRange(.{ .start = "", .end = "m" });
+        try right.updateRange(.{ .start = "m", .end = "" });
+    }
     // An immutable root has no writer from which to borrow a reader.
     // Its durable primary and index must prove the same local frontier.
     if (reopen) {
@@ -338,6 +347,15 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         .local_read_source = local.source(),
         .distributed_executor = .{ .ptr = &peer, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = WirePeer.execute } },
     };
+    if (!reopen) {
+        local.reject_pin = false;
+        try Owner.verifySingle(&coordinator, alloc, shard);
+        local.reject_pin = true;
+        try std.testing.expect(local.held == null and peer.held == null);
+        for (registry.slots) |slot| try std.testing.expect(slot.entry == null);
+        try left.updateRange(.{ .start = "", .end = "m" });
+        try right.updateRange(.{ .start = "m", .end = "" });
+    }
     // Fail after the remote pin has transferred to the cohort. Repeated
     // failures must release all owner slots and both acquisition fences.
     for (0..6) |_| {
@@ -776,6 +794,24 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try std.testing.expectEqual(2, proof.shard_reads.len);
         }
         try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"text"});
+        {
+            var before: usize = 0;
+            for (registry.slots) |slot| before += @intFromBool(slot.entry != null);
+            try std.testing.expect(try right.executor.pauseWorker("text"));
+            var armed = false;
+            defer if (!armed or peer.overtake_alignment) right.executor.resumeWorker("text");
+            try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":109}" }}, .sync_level = .write });
+            try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"counts"});
+            armed = true;
+            peer.overtake_alignment = true;
+            peer.lose_alignment_reply = true;
+            try std.testing.expectError(error.ConnectionResetByPeer, Owner.acquireWithBudget(&coordinator, alloc, published, false, null, .init(null)));
+            try std.testing.expect(!peer.overtake_alignment and !peer.lose_alignment_reply);
+            try std.testing.expect(local.held == null and peer.held == null);
+            var after: usize = 0;
+            for (registry.slots) |slot| after += @intFromBool(slot.entry != null);
+            try std.testing.expectEqual(before, after);
+        }
         try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .full_index });
         var advanced = try Owner.acquireAt(&coordinator, alloc, shard, false, frontier);
         defer advanced.deinit();
@@ -1492,4 +1528,18 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
         try std.testing.expectEqualStrings("a", vector_page.hits[0].id);
         try std.testing.expectEqualStrings("{\"body\":\"archive\"}", vector_page.hits[0].stored_data.?);
     }
+}
+
+test "retained read client search cohort distinguishes frozen and retained quorum validation" {
+    const proof = @import("../raft/read_gate.zig").ReadSafetyBarrier.FrozenProof{ .incarnation = 5, .term = 9, .applied_index = 20, .local_mount = 7 };
+    try proof.requireMount(7);
+    try std.testing.expectError(error.NotLeader, proof.requireMount(8));
+    try std.testing.expectError(error.NotLeader, proof.requireMount(null));
+    try std.testing.expectError(error.ReadUnavailable, proof.validate(5, 9, true, 21));
+    try proof.validateRetained(5, 9, true, 21, 23);
+    try std.testing.expectError(error.ReadUnavailable, proof.validateRetained(5, 9, true, 21, 20));
+    try std.testing.expectError(error.ReadUnavailable, proof.validateRetained(5, 9, true, 19, 20));
+    try std.testing.expectError(error.NotLeader, proof.validateRetained(5, 10, true, 21, 21));
+    try std.testing.expectError(error.NotLeader, proof.validateRetained(6, 9, true, 21, 21));
+    try std.testing.expectError(error.NotLeader, proof.validateRetained(5, 9, false, 21, 21));
 }

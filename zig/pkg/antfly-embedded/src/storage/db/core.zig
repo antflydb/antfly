@@ -1074,7 +1074,11 @@ pub const DBCore = struct {
         if (self.index_manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
             if (dense_checkpoint.config_hash != 0) return dense_checkpoint.applied_sequence;
         }
-        return apply_state.loadAppliedSequenceWithCheckpoint(
+        // Retained cuts mount checkpoint files through the generation
+        // store. A filesystem lookup can report zero for a complete reader
+        // or pick up a different generation under a reused local path.
+        return apply_state.loadAppliedSequenceWithCheckpointWithStorage(
+            self.index_manager.generation_storage,
             alloc,
             self.index_manager.checkpointIo(),
             self.store,
@@ -1096,7 +1100,8 @@ pub const DBCore = struct {
                 // or legacy sidecar simply falls back to the conservative
                 // pre-certificate proof.
                 var checkpoint = dense_checkpoint;
-                const sidecar = apply_state.loadProjectionCheckpointWithSidecar(
+                const sidecar = apply_state.loadProjectionCheckpointWithSidecarWithStorage(
+                    self.index_manager.generation_storage,
                     alloc,
                     self.index_manager.checkpointIo(),
                     self.store,
@@ -1114,7 +1119,8 @@ pub const DBCore = struct {
                 return checkpoint;
             }
         }
-        return apply_state.loadProjectionCheckpointWithSidecar(
+        return apply_state.loadProjectionCheckpointWithSidecarWithStorage(
+            self.index_manager.generation_storage,
             alloc,
             self.index_manager.checkpointIo(),
             self.store,
@@ -1179,7 +1185,8 @@ pub const DBCore = struct {
                 .config_hash = config_hash,
             });
         }
-        try apply_state.saveAppliedSequenceUpdateWithCheckpoint(
+        try apply_state.saveAppliedSequenceUpdateWithCheckpointWithStorage(
+            self.index_manager.generation_storage,
             self.alloc,
             self.index_manager.checkpointIo(),
             self.store,
@@ -1217,7 +1224,8 @@ pub const DBCore = struct {
             });
             try self.index_manager.saveDenseProjectionCheckpointMetadata(index_name, checkpoint_with_identity);
         }
-        try apply_state.saveProjectionCheckpointWithSidecar(
+        try apply_state.saveProjectionCheckpointWithSidecarWithStorage(
+            self.index_manager.generation_storage,
             self.alloc,
             self.index_manager.checkpointIo(),
             self.store,

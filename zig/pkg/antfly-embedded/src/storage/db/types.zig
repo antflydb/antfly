@@ -2026,6 +2026,13 @@ pub const ShardMinimum = struct {
 pub const max_statement_lag: u64 = 1024;
 
 pub const SearchRequest = struct {
+    /// Validate token lineage before comparing engine-local positions.
+    /// Numeric minima are local to the addressed database.
+    pub fn validateScalarDomain(self: *const SearchRequest, domain: ?[16]u8) !void {
+        if (self.minimum_revision_token == null or self.minimum_revision == null) return;
+        if (domain == null or !std.meta.eql(self.minimum_revision_domain, domain)) return error.InvalidQueryRequest;
+    }
+
     pub fn hasHitEvaluation(self: @This()) bool {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }

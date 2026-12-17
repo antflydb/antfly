@@ -1605,6 +1605,15 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
             "highlight": {"fields": ["body"]},
         }
         first = call("POST", "/tables/wal_windows/query", query)
+        accepted_lsn = accepted["read_receipt"]["wal_lsn"]
+        assert first["consistency"]["read_revision"] == accepted_lsn
+        assert first["freshness"]["target_revision"] >= accepted_lsn
+        floor = {"mode": "at_least", "minimum_revision_token": first["revision_token"]}
+        resumed = call(
+            "POST", "/tables/wal_windows/query", dict(query, consistency=floor)
+        )
+        assert resumed["consistency"]["read_revision"] == accepted_lsn
+        assert resumed["revision_token"] == first["revision_token"]
         hits = first["hits"]["hits"]
         assert first["profile"]["sort"]["plan"] == "score_top_k", first
         assert first["profile"]["sort"]["selection_reason"] == (
@@ -1682,6 +1691,8 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
             assert enrichment["wal_lsn"] == accepted["read_receipt"]["wal_lsn"], (
                 enrichment
             )
+            assert hybrid_first["revision_token"] == first["revision_token"]
+            assert hybrid_first["consistency"]["read_revision"] == accepted_lsn
             hybrid_request["remote_snapshot"] = hybrid_first["remote_snapshot"]
 
             # A retained cut covers the recipes selected when it was issued.
@@ -1767,7 +1778,7 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
                     ],
                 },
             )
-            latest_request = dict(query, embeddings=embeddings)
+            latest_request = dict(query, embeddings=embeddings, consistency=floor)
             latest_request["read_requirements"] = {
                 "visibility": "accepted",
                 "after_write": newer["read_receipt"],
@@ -1783,6 +1794,11 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
                 if response.ok:
                     latest = response.json()
                     latest = latest["responses"][0] if "responses" in latest else latest
+                    assert (
+                        latest["consistency"]["read_revision"]
+                        == newer["read_receipt"]["wal_lsn"]
+                    )
+                    assert latest["revision_token"] != first["revision_token"]
                     break
                 assert publication_pending(response) and time.monotonic() < deadline, (
                     response.text + server.debug_logs()

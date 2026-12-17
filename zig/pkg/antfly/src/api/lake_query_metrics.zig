@@ -57,7 +57,7 @@ pub const Phase = enum {
     public_dispatch,
 };
 const count = @typeInfo(Phase).@"enum".field_names.len;
-pub const Unavailable = enum { reader_lease_expired, text_cache_busy, runtime_cache_busy, snapshot_lease_expired, snapshot_retired, overlay_coverage_unavailable };
+pub const Unavailable = enum { reader_lease_expired, text_cache_busy, runtime_cache_busy, snapshot_lease_expired, snapshot_retired, overlay_coverage_unavailable, catalog_generation_changed, artifact_unavailable, invalid_row_identity, definition_changed, store_changed, credentials_changed, source_changed, snapshot_mismatch };
 const unavailable_count = @typeInfo(Unavailable).@"enum".field_names.len;
 pub const PublicStage = enum(u8) { binding, dispatch, cleanup };
 const public_stages = @typeInfo(PublicStage).@"enum".field_names.len;
@@ -219,6 +219,14 @@ pub const Metrics = struct {
             error.LakeSnapshotReadLeaseExpired => .snapshot_lease_expired,
             error.LakeSnapshotRetired => .snapshot_retired,
             error.LakeOverlayCoverageUnavailable => .overlay_coverage_unavailable,
+            error.CatalogGenerationChanged => .catalog_generation_changed,
+            error.LakeIndexArtifactUnavailable => .artifact_unavailable,
+            error.InvalidLogicalRowIdentity => .invalid_row_identity,
+            error.ExternalLakeIndexDefinitionChanged => .definition_changed,
+            error.ExternalLakeIndexStoreChanged => .store_changed,
+            error.ExternalLakeIndexCredentialsChanged => .credentials_changed,
+            error.ExternalLakeIndexSourceChanged => .source_changed,
+            error.ExternalLakeSnapshotMismatch => .snapshot_mismatch,
             else => return,
         };
         _ = self.unavailable[@backingInt(reason)].fetchAdd(1, .monotonic);
@@ -391,6 +399,14 @@ test "external lake unavailable reason counters preserve internal causes without
     metrics.recordUnavailable(error.LakeSnapshotReadLeaseExpired);
     metrics.recordUnavailable(error.LakeSnapshotRetired);
     metrics.recordUnavailable(error.LakeOverlayCoverageUnavailable);
+    metrics.recordUnavailable(error.CatalogGenerationChanged);
+    metrics.recordUnavailable(error.LakeIndexArtifactUnavailable);
+    metrics.recordUnavailable(error.InvalidLogicalRowIdentity);
+    metrics.recordUnavailable(error.ExternalLakeIndexDefinitionChanged);
+    metrics.recordUnavailable(error.ExternalLakeIndexStoreChanged);
+    metrics.recordUnavailable(error.ExternalLakeIndexCredentialsChanged);
+    metrics.recordUnavailable(error.ExternalLakeIndexSourceChanged);
+    metrics.recordUnavailable(error.ExternalLakeSnapshotMismatch);
     metrics.recordUnavailable(error.DeadlineExceeded);
     metrics.recordUnavailable(error.Canceled);
     const stats = metrics.snapshot();

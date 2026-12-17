@@ -79,7 +79,7 @@ pub const Request = struct {
         try writer.endObject();
     }
 
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align },
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement },
     ranked_body: ?[]const u8 = null,
     ranked_capture: ?registry.Token = null,
     ranked_component: ?usize = null,
@@ -120,6 +120,12 @@ pub const WireRow = struct {
     sql_nulls: ?[]const bool = null,
 };
 const native_page = @import("retained_read_page.zig");
+
+// ranked_prepare has no page sequence. Its sequence slot carries a
+// capability mask so a strict legacy JSON decoder can still parse the
+// reply. Legacy owners send zero. Never probe an unadvertised operation
+// on a retained token, since a protocol error invalidates that pin.
+pub const ranked_placement_capability: u64 = 1;
 
 pub const Response = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
@@ -199,6 +205,10 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
             const revision = try owner.alignRanked(scope, input.token orelse return error.InvalidRetainedReadToken);
             return encode(alloc, .{ .ranked_revision = revision });
         },
+        .ranked_placement => {
+            const placement = try owner.rankedPlacement(scope, input.token orelse return error.InvalidRetainedReadToken);
+            return std.json.Stringify.valueAlloc(alloc, placement, .{});
+        },
         .ranked_validate => {
             try owner.validateRanked(scope, input.token orelse return error.InvalidRetainedReadToken);
             return encode(alloc, .{});
@@ -206,7 +216,7 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
         .ranked_prepare => {
             const token = try owner.prepareRanked(scope, input.connection, table, input.ranked_body.?, deadline);
             errdefer owner.registry.close(token, scope) catch {};
-            return encode(alloc, .{ .token = token });
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability });
         },
         .ranked_pin => {
             const revision = try owner.pinRanked(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_capture.?);

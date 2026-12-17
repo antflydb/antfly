@@ -1487,6 +1487,10 @@ test "external lake native reuse avoids capture and invalidates writes metadata 
         const bytes = (try frozen.get(a, "doc")).?;
         defer a.free(bytes);
         try std.testing.expect(std.mem.indexOf(u8, bytes, "\"amount\":1") != null);
+        const checkpoint = try frozen.core.loadProjectionCheckpoint(a, "body_text");
+        try std.testing.expectEqual(.clean, checkpoint.status);
+        try std.testing.expectEqual(frozen.core.nextDerivedSequence(), checkpoint.applied_sequence);
+        try std.testing.expectEqual(checkpoint.applied_sequence, try frozen.core.loadAppliedSequence(a, "body_text"));
         var matches = try frozen.search(a, .{ .index_name = "body_text", .full_text = .{ .match = .{ .field = "body", .text = "original" } } });
         defer matches.deinit();
         try std.testing.expectEqual(@as(u32, 1), matches.total_hits);

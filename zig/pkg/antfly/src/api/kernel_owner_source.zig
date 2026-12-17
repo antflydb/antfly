@@ -7107,19 +7107,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             const retained = try alloc.create(RoutedRankedRead);
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .frozen_proof = proof };
-            return .{
-                .ptr = retained,
-                .vtable = &.{ .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close },
-                .read_revision = native.read_revision,
-                .target_revision = native.target_revision,
-                .identity_generation = native.identity_generation,
-                .target_identity_generation = native.target_identity_generation,
-                .projection_ready = native.projection_ready,
-                .reserved = native.reserved,
-                .publication = native.publication,
-                .range_digest = native.range_digest,
-                .schema_version = native.schema_version,
-            };
+            return native.wrapLocal(retained, &.{ .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close });
         }
 
         fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
@@ -7247,9 +7235,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
             try self.source.validateRoutedRead(self.alloc, self.route, self.group, self.table);
             if (self.frozen_proof) |proof| {
-                const verify = self.source.read_safety_barrier.vtable.validate_frozen orelse return error.SqlStatementSnapshotRequired;
+                const verify = self.source.read_safety_barrier.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
                 try verify(self.source.read_safety_barrier.ptr, self.group, proof, self.deadline_ns, self.cancellation orelse .none);
             } else if (!self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
+        }
+        fn retainedPlacement(raw: *anyopaque) !?Read.Placement {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const proof = self.frozen_proof orelse return null;
+            const barrier = self.source.read_safety_barrier;
+            const attest = barrier.vtable.retained_placement orelse return null;
+            try self.check();
+            const result = try attest(barrier.ptr, self.group, proof);
+            try self.check();
+            return result;
         }
         // Keep the native pin inside its own dispatch boundary. Only
         // expose a completed handoff after revalidating route and policy.
@@ -7322,7 +7320,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.cancellation) |token| try token.check();
             if (self.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
             try self.source.validateRoutedRead(self.alloc, self.route, self.group, self.table);
-            const validate = self.source.read_safety_barrier.vtable.validate_frozen orelse return error.SqlStatementSnapshotRequired;
+            const validate = self.source.read_safety_barrier.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
             try validate(self.source.read_safety_barrier.ptr, self.group, self.frozen_proof, self.deadline_ns, self.cancellation orelse .none);
         }
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, input: table_read_source.RelationalStatementScan) !table_read_source.RelationalReadView {

@@ -820,6 +820,18 @@ pub const RaftApplyStore = struct {
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         return alloc.dupe(u8, response.slice());
     }
+    pub fn hasStatementFrontier(self: *RaftApplyStore, group: u64, table: u64) !bool {
+        return self.projectionWithAllocator(bool, self.alloc, .{ .kind = .has_statement_frontier, .group_id = group, .arg0 = table });
+    }
+
+    pub fn getStatementFrontier(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64) !?[]u8 {
+        var response: abi.OwnedBytes = .{};
+        try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{ .kind = .statement_frontier, .group_id = group, .arg0 = table }, &response));
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        return try alloc.dupe(u8, response.slice());
+    }
+
     pub fn resolverProjectionValid(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, table: metadata.TableRecord) !bool {
         const bytes = try std.json.Stringify.valueAlloc(alloc, table, .{});
         defer alloc.free(bytes);

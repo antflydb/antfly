@@ -10737,8 +10737,37 @@ pub const DataServer = struct {
     fn dataReadSafetyBarrier(self: *DataServer) antfly.raft.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .capture_frozen = captureFrozenReadProof, .validate_frozen = validateFrozenReadProof },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof },
         };
+    }
+
+    fn retainedStatementPlacement(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof) !?antfly.raft.ReadSafetyBarrier.Placement {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (proof.local_mount == null or proof.applied_index == 0 or proof.term == 0) return null;
+        const captured_catalog = proof.local_catalog orelse return null;
+        const registration = self.store_registration orelse return null;
+        const root = blk: {
+            if (!self.reporter_incarnation_mutex.tryLock()) return null;
+            defer self.reporter_incarnation_mutex.unlock();
+            break :blk self.replica_root_incarnation;
+        };
+        if (root == 0 or !self.data_raft_mutex.tryLock()) return null;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return error.NotLeader;
+        const apply = self.data_raft_apply orelse return error.NotLeader;
+        const host = raft.host.http_host.host;
+        try proof.requireMount(host.runtime_host.group_incarnations.get(group_id));
+        const status = host.raftStatus(group_id) orelse return error.UnknownGroup;
+        if (!host.isLocalLeader(group_id) or status.hard.current_term != proof.term or
+            apply.read_barriers.incarnation != proof.incarnation or apply.read_barriers.appliedIndex(group_id) < proof.applied_index)
+            return error.NotLeader;
+        if (host.cfg.local_node_id != registration.node_id or status.id != registration.node_id) return null;
+        var point = (try host.readReplicaCatalogRecord(self.alloc, group_id)) orelse return null;
+        defer point.deinit(self.alloc);
+        const record = point.record orelse return null;
+        if (record.group_id != group_id or record.local_node_id != registration.node_id or
+            record.replica_id == 0 or record.metadata_version == 0 or point.token.revision == 0 or point.token.revision != captured_catalog) return null;
+        return .{ .node = registration.node_id, .store = registration.store_id, .root = root, .replica = record.replica_id, .version = record.metadata_version };
     }
 
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -10754,10 +10783,19 @@ pub const DataServer = struct {
         try self.seedCompletedDataReadIndexLocked(group_id);
         const applied = apply_sm.read_barriers.appliedIndex(group_id);
         if (applied < status.hard.commit_index) return error.ReadUnavailable;
-        return .{ .incarnation = apply_sm.read_barriers.incarnation, .term = status.hard.current_term, .applied_index = applied };
+        const captured = if (raft.host.http_host.host.deps.replica_catalog) |catalog| catalog.tryToken() else null;
+        return .{ .incarnation = apply_sm.read_barriers.incarnation, .term = status.hard.current_term, .applied_index = applied, .local_catalog = if (captured) |token| token.revision else null, .local_mount = raft.host.http_host.host.runtime_host.group_incarnations.get(group_id) orelse return error.NotLeader };
     }
 
     fn validateFrozenReadProof(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, requested_deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
+        return validateReadProof(ptr, group_id, proof, requested_deadline, cancellation, false);
+    }
+
+    fn validateRetainedReadProof(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, requested_deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
+        return validateReadProof(ptr, group_id, proof, requested_deadline, cancellation, true);
+    }
+
+    fn validateReadProof(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, requested_deadline: ?u64, cancellation: antfly.db.types.CancellationToken, retained: bool) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const raft = self.data_raft orelse return error.NotLeader;
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
@@ -10774,16 +10812,40 @@ pub const DataServer = struct {
         {
             defer self.data_raft_mutex.unlock();
             if (cancellation.isCancelled()) return error.Cancelled;
+            try proof.requireMount(raft.host.http_host.host.runtime_host.group_incarnations.get(group_id));
             const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
-            try proof.validate(apply_sm.read_barriers.incarnation, status.hard.current_term, raft.host.http_host.host.isLocalLeader(group_id), status.hard.commit_index);
+            if (retained) {
+                if (!raft.host.http_host.host.isLocalLeader(group_id) or status.hard.current_term != proof.term) return error.NotLeader;
+            } else try proof.validate(apply_sm.read_barriers.incarnation, status.hard.current_term, raft.host.http_host.host.isLocalLeader(group_id), status.hard.commit_index);
             try raft.requestReadIndex(group_id, registration.request_ctx);
         }
         while (self.dataRaftMonotonicNs() < deadline) {
             if (cancellation.isCancelled()) return error.Cancelled;
             if (apply_sm.read_barriers.takeObservedIndex(registration.token)) |index| {
+                if (retained) {
+                    // Retained reads hold no apply fence. Wait for this one
+                    // correlated quorum observation, never a moving target.
+                    while (self.dataRaftMonotonicNs() < deadline) {
+                        if (cancellation.isCancelled()) return error.Cancelled;
+                        if (self.data_raft_mutex.tryLock()) {
+                            defer self.data_raft_mutex.unlock();
+                            try proof.requireMount(raft.host.http_host.host.runtime_host.group_incarnations.get(group_id));
+                            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
+                            const completed = apply_sm.read_barriers.appliedIndex(group_id);
+                            proof.validateRetained(apply_sm.read_barriers.incarnation, status.hard.current_term, raft.host.http_host.host.isLocalLeader(group_id), index, completed) catch |err| switch (err) {
+                                error.ReadUnavailable => if (index < proof.applied_index) return err,
+                                else => return err,
+                            };
+                            if (completed >= index) return;
+                        }
+                        try io.sleep(.fromMilliseconds(1), .awake);
+                    }
+                    return error.ReadUnavailable;
+                }
                 if (index > proof.applied_index) return error.ReadUnavailable;
                 if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
                 defer self.data_raft_mutex.unlock();
+                try proof.requireMount(raft.host.http_host.host.runtime_host.group_incarnations.get(group_id));
                 const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
                 try proof.validate(apply_sm.read_barriers.incarnation, status.hard.current_term, raft.host.http_host.host.isLocalLeader(group_id), index);
                 return;

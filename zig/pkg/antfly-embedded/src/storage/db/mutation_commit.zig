@@ -5124,7 +5124,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return error.InvalidDerivedApplyState;
                 return checkpoint.applied_sequence;
             }
-            return try apply_state.loadAppliedSequenceWithCheckpoint(
+            return try apply_state.loadAppliedSequenceWithCheckpointWithStorage(
+                index_manager.generation_storage,
                 alloc,
                 index_manager.checkpointIo(),
                 store,
