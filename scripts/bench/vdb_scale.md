@@ -2888,6 +2888,24 @@ the reader waited 43.7–46.5 ms with ordinary rotation versus 2.2–3.1 ms
 with timed handoff after one leaf. This tests the admission mechanism
 independently of physical disk behavior.
 
+On Linux, the timed variant also checks the queue between ordered
+posting reads, before scoring begins. Each read covers at most one
+contiguous span. A waiting search can take the next turn after the
+current span has been checked and the one-millisecond slice has expired.
+The reader releases directory claims, the buffer, the worker and the
+I/O permit before rejoining bandwidth admission. The selection bitmap
+and pinned generation survive the handoff. Time in that queue is
+charged to scan admission and excluded from posting lookup time.
+
+The focused test queues a second reader before two disjoint extents.
+With timed rotation disabled the first reader reaches the second read
+before handing off. With it enabled the waiter receives the permit
+before the second read. The directory test also forces a yield after
+every extent and checks verified slots, skipped holes, bytes and calls
+against an uninterrupted scan. Neither test establishes a latency gain
+on the retained workload. Binaries through `1ccb16bd9a` rotate during
+scoring only, so their timings exclude the ordered-read handoff.
+
 The snapshot regression also exercises an HBC tree built entirely
 in the WAL before its first immutable checkpoint. Its scan reserves
 the whole estimated cost up front. A queued second reader must get

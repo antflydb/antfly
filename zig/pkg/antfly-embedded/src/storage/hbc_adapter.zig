@@ -2686,6 +2686,9 @@ const ExperimentalPostingReadState = struct {
     inherited_scans: usize = 0,
     stage_visits: u6 = 0,
     consolidated_source_sequence: ?u64 = null,
+    // The Linux cold fixture must validate the pinned chain against the
+    // writer before evicting any mapping. Production has no peer reader.
+    fixture_checkpoint: if (builtin.is_test) ?vectorindex_posting_wal.Checkpoint else void = if (builtin.is_test) null else {},
     covered_source_sequence: u64,
     wal_generation: u64,
     /// One complete base followed by ordered immutable replacement deltas.
@@ -15530,6 +15533,7 @@ pub const HBCIndex = struct {
         state.* = .{
             .alloc = alloc,
             .consolidated_source_sequence = opened.store.checkpoint.?.covered_source_sequence,
+            .fixture_checkpoint = if (builtin.is_test) opened.store.checkpoint else {},
             .covered_source_sequence = if (replay_wal) opened.store.covered_source_sequence else opened.store.checkpoint.?.covered_source_sequence,
             .wal_generation = opened.store.wal_generation,
             .retained_segments = opened.segments,
@@ -22361,7 +22365,7 @@ pub const HBCIndex = struct {
 
     /// Called only after exact selected-byte admission, while the transaction
     /// pins both the selected handles and their immutable backing mapping.
-    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *const SearchAdmissionLease, txn: anytype, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *SearchAdmissionLease, txn: anytype, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
         if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
         if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
@@ -22402,8 +22406,47 @@ pub const HBCIndex = struct {
             }
         };
         const span = @import("dense_perf_experiments.zig").orderedPostingSpan();
-        const ordered = try dir.readOrderedBounded(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req, .manager = self.resource_manager, .io = self.runtimeIo() }, span);
+        const source = Source{ .artifact = mapping, .start = base - origin, .request = &req, .manager = self.resource_manager, .io = self.runtimeIo() };
+        const ordered = try self.readPostingExtents(lease, dir, &selected.?, req, source, span);
         if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });
+    }
+
+    fn readPostingExtents(
+        self: *HBCIndex,
+        lease: *SearchAdmissionLease,
+        dir: *vectorindex_quantized_directory.VerifiedReader,
+        selected: *std.DynamicBitSetUnmanaged,
+        req: SearchRequest,
+        source: anytype,
+        span: usize,
+    ) !vectorindex_quantized_directory.VerifiedReader.ReadStats {
+        const Pause = struct {
+            manager: *resource_manager_mod.ResourceManager,
+            lease: *const SearchAdmissionLease,
+
+            pub fn shouldYield(p: @This()) bool {
+                return p.manager.dense_search_queued_queries.load(.acquire) != 0 and
+                    p.lease.scan_slice_start_ns != 0 and elapsedSince(p.lease.scan_slice_start_ns) >= std.time.ns_per_ms;
+            }
+        };
+        var ordered: vectorindex_quantized_directory.VerifiedReader.ReadStats = .{};
+        if (lease.bandwidth.manager != null and lease.bandwidth.manager.?.dense_timed_scan_rotation) {
+            if (selected.count() < 2) return ordered;
+            const pause = Pause{ .manager = lease.bandwidth.manager.?, .lease = lease };
+            while (true) {
+                const part = try dir.readOrderedSlice(self.alloc, self.runtimeIo(), selected, source, span, pause);
+                ordered.calls += part.calls;
+                ordered.bytes += part.bytes;
+                if (!part.yielded) break;
+                // Relinquish bandwidth only after readOrderedSlice drops all
+                // claims. Another owner may verify remaining entries meanwhile.
+                try self.reserveSelectedScanBandwidth(lease, lease.scan_credit_bytes, req);
+                lease.timed_scan_yields +|= 1;
+            }
+        } else {
+            ordered = try dir.readOrderedBounded(self.alloc, self.runtimeIo(), selected, source, span);
+        }
+        return ordered;
     }
 
     fn planAdjacentLeafReads(self: *HBCIndex, lease: *SearchAdmissionLease, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
@@ -27740,6 +27783,65 @@ test "native flat admission sums authenticated selected leaf costs" {
         try idx.admitTreeLeafScan(&tree, &tree_txn, &probes[1], request);
         try std.testing.expectEqual(1080, tree.selected_scan_bytes);
         try std.testing.expectEqual(896, tree.bandwidth.bytes);
+    }
+
+    // Cold ordered reads precede scoring. With a pending reader, the
+    // second disjoint extent must observe the handoff before any scoring.
+    for ([_]bool{ false, true }) |timed| {
+        var writer = try vectorindex_quantized_directory.Writer.init(alloc, 2, @backingInt(vec.DistanceMetric.l2_squared));
+        defer writer.deinit();
+        for (1..4) |id| try writer.append(id, &small);
+        const data = try writer.build();
+        defer alloc.free(data);
+        var dir = try vectorindex_quantized_directory.VerifiedReader.init(alloc, data);
+        defer dir.deinit();
+        dir.mapped_checksum_reads = true;
+        try dir.enableOrderedReads();
+        var bits = try std.DynamicBitSetUnmanaged.initFull(alloc, 3);
+        defer bits.deinit(alloc);
+        bits.unset(1);
+        resource_manager.dense_timed_scan_rotation = timed;
+        defer resource_manager.dense_timed_scan_rotation = false;
+        const req = SearchRequest{ .query = &.{ 0, 0 }, .k = 1 };
+        var lease: HBCIndex.SearchAdmissionLease = .{};
+        defer lease.release();
+        try idx.reserveSelectedScanBandwidth(&lease, resource_manager.dense_search_bandwidth_capacity_bytes, req);
+        const Probe = struct {
+            data: []const u8,
+            granted: std.atomic.Value(bool) = .init(false),
+            calls: usize = 0,
+            handed_off: bool = false,
+
+            fn waiter(p: *@This(), manager: *resource_manager_mod.ResourceManager) void {
+                var permit = manager.acquireDenseSearchBandwidth(1, null, null) catch return;
+                defer permit.release();
+                p.granted.store(true, .release);
+            }
+            pub fn check(_: *@This()) !void {}
+            pub fn read(p: *@This(), off: usize, out: []u8) !void {
+                p.calls += 1;
+                if (p.calls == 2) p.handed_off = p.granted.load(.acquire);
+                @memcpy(out, p.data[off..][0..out.len]);
+            }
+        };
+        var src = Probe{ .data = data };
+        const reader = try std.Thread.spawn(.{}, Probe.waiter, .{ &src, &resource_manager });
+        defer {
+            lease.bandwidth.release();
+            reader.join();
+        }
+        const deadline = nowNs() +| 5 * std.time.ns_per_s;
+        while (resource_manager.dense_search_queued_queries.load(.acquire) == 0) {
+            if (nowNs() >= deadline) return error.TestUnexpectedResult;
+            platform_time.yieldBriefly();
+        }
+        lease.scan_slice_start_ns = nowNs() -| 2 * std.time.ns_per_ms;
+        const result = try idx.readPostingExtents(&lease, &dir, &bits, req, &src, 1024 * 1024);
+        try std.testing.expectEqual(2, result.calls);
+        try std.testing.expectEqual(timed, src.handed_off);
+        try std.testing.expectEqual(@as(u64, @intFromBool(timed)), lease.timed_scan_yields);
+        try std.testing.expectEqual(0, bits.count());
+        try std.testing.expectEqual(resource_manager.dense_search_bandwidth_capacity_bytes, lease.bandwidth.bytes);
     }
 
     // Simulate an expensive replacement query competing with another
@@ -42118,7 +42220,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             defer gen.release();
             const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
             const store = &idx.experimental_posting_write_store.?;
-            const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
+            const checkpoint = root.fixture_checkpoint orelse return error.WrongCheckpointBoundary;
             const current = store.checkpoint orelse return error.WrongCheckpointBoundary;
             if (checkpoint.segmentCount() != root.retained_segments.len or checkpoint.segmentCount() == 0 or
                 checkpoint.segmentCount() != current.segmentCount()) return error.WrongCheckpointBoundary;

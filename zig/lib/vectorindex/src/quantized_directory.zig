@@ -1443,7 +1443,7 @@ pub const VerifiedReader = struct {
     pub const ordered_limit = 256 * 1024;
     const workers = 4;
     var buffers = std.atomic.Value(u32).init(0);
-    pub const ReadStats = struct { calls: usize = 0, bytes: usize = 0 };
+    pub const ReadStats = struct { calls: usize = 0, bytes: usize = 0, yielded: bool = false };
 
     fn notifyReaders(self: *VerifiedReader, io: std.Io) void {
         _ = self.epoch.fetchAdd(1, .release);
@@ -1463,10 +1463,19 @@ pub const VerifiedReader = struct {
     }
 
     pub fn readOrderedBounded(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype, span_limit: usize) !ReadStats {
+        return self.readOrderedSlice(alloc, io, selected, source, span_limit, null);
+    }
+
+    /// The predicate only observes contention. The caller may block for
+    /// readmission *after* return, when no claims, worker or buffer remain.
+    /// The bitmap retains exactly the unconsumed selection across a yield.
+    pub fn readOrderedSlice(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype, span_limit: usize, pause: anytype) !ReadStats {
         if (span_limit != ordered_limit and span_limit != 1024 * 1024) return error.InvalidOrderedReadSetup;
         var stats: ReadStats = .{};
         if (self.pending.len == 0 or selected.bit_length != self.pending.len) return error.InvalidOrderedReadSetup;
-        if (selected.count() < 2) return stats;
+        if (comptime @TypeOf(pause) == @TypeOf(null)) {
+            if (selected.count() < 2) return stats;
+        } else if (selected.findFirstSet() == null) return stats;
         while (true) {
             try source.check();
             const observed = self.epoch.load(.acquire);
@@ -1483,11 +1492,11 @@ pub const VerifiedReader = struct {
         if (buffers.fetchAdd(1, .acq_rel) >= 8) return stats;
         var buf: []u8 = &.{};
         defer alloc.free(buf);
-        while (selected.findFirstSet() != null) {
+        while (selected.findFirstSet()) |next_selected| {
             try source.check();
             const observed = self.epoch.load(.acquire);
             var progress = false;
-            var pos: usize = 0;
+            var pos = next_selected;
             while (pos < self.pending.len) {
                 const first = pos;
                 pos += 1;
@@ -1551,6 +1560,12 @@ pub const VerifiedReader = struct {
                     selected.unset(slot);
                 }
                 progress = true;
+                if (comptime @TypeOf(pause) != @TypeOf(null)) {
+                    if (pause.shouldYield() and selected.findFirstSet() != null) {
+                        stats.yielded = true;
+                        return stats;
+                    }
+                }
             }
             // Publish a batch of completed slots only after dropping claims.
             if (progress) self.notifyReaders(io) else try self.waitForReaders(io, observed);
@@ -2935,6 +2950,55 @@ test "ordered posting reads widen contiguous spans without crossing a hole" {
     }
     try std.testing.expectEqual(stats[0].bytes, stats[1].bytes);
     try std.testing.expect(stats[1].calls < stats[0].calls);
+
+    // Force a handoff at every extent. Re-enter with the same pending
+    // bitmap, but new worker and buffer ownership. Include a singleton tail.
+    {
+        const Pause = struct {
+            pub fn shouldYield(_: @This()) bool {
+                return true;
+            }
+        };
+        var sliced = try VerifiedReader.init(alloc, encoded);
+        defer sliced.deinit();
+        sliced.mapped_checksum_reads = true;
+        try sliced.enableOrderedReads();
+        var remaining = try std.DynamicBitSetUnmanaged.initFull(alloc, total);
+        defer remaining.deinit(alloc);
+        remaining.unset(total / 2);
+        var src = Source{ .dir = &sliced, .limit = VerifiedReader.ordered_limit };
+        var bytes: usize = 0;
+        var calls: usize = 0;
+        while (true) {
+            const prior = remaining.count();
+            const part = try sliced.readOrderedSlice(alloc, std.testing.io, &remaining, &src, src.limit, Pause{});
+            try std.testing.expectEqual(1, part.calls);
+            try std.testing.expect(remaining.count() < prior);
+            try std.testing.expectEqual(0, sliced.active.load(.acquire));
+            for (sliced.pending) |*claim| {
+                try std.testing.expect(claim.tryLock());
+                claim.unlock();
+            }
+            bytes += part.bytes;
+            calls += part.calls;
+            if (!part.yielded) break;
+        }
+        try std.testing.expectEqual(stats[0].bytes, bytes);
+        try std.testing.expectEqual(stats[0].calls, calls);
+        try std.testing.expectEqual(0, remaining.count());
+        for (0..total) |n| try std.testing.expectEqual(n == total / 2, sliced.needsVerificationAt(n));
+        remaining.set(total / 2);
+        // This is now the only selected entry. Use a source without a hole.
+        const Final = struct {
+            data: []const u8,
+            pub fn check(_: @This()) !void {}
+            pub fn read(self: @This(), offset: usize, out: []u8) !void {
+                @memcpy(out, self.data[offset..][0..out.len]);
+            }
+        };
+        const last = try sliced.readOrderedSlice(alloc, std.testing.io, &remaining, Final{ .data = encoded }, src.limit, Pause{});
+        try std.testing.expect(!last.yielded and last.calls == 1 and remaining.count() == 0);
+    }
 
     // With just enough scratch for the original span, a wide reader must
     // finish the short prefix, release all claims on OOM and allow retry.
