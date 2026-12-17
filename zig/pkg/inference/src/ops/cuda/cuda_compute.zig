@@ -21119,8 +21119,11 @@ fn tryRmsQ8Mirror(
     dim: usize,
     eps: f32,
 ) !?CT {
+    // Default on: GB10, E2B 116.9 -> 126.6 tok/s and E4B 69.7 -> 70.0 at 256
+    // tokens with the same tokens. ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR=0
+    // keeps the separate norm and quantize.
     if (!kernels_mod.KernelModule.rmsQ8MirrorWidth(dim) or self.capability_profile != .gemma4 or
-        self.ctx.info.compute_major < 8 or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR", false)) return null;
+        self.ctx.info.compute_major < 8 or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR", true)) return null;
     // Prefill rows reach here first, outside capture: retain the ring then.
     if (self.rms_q8_ring.ptr == 0 and !self.rms_q8_ring_unavailable) {
         self.rms_q8_ring = allocRetainedDeviceBuffer(self, rms_q8_ring_slots * rms_q8_ring_slot_bytes) catch |err| switch (err) {
