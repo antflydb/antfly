@@ -709,6 +709,13 @@ const State = struct {
     }
 
     fn unseal(self: *State, a: A, row: []const u8, path: ?[]const u8, encoded: []const u8) !record.SecretBytes {
+        var key: ?*const record.DataKey = null;
+        return self.unsealWithKey(a, row, path, encoded, &key);
+    }
+
+    // The field key is immutable after first unlock and belongs to the
+    // owner. Borrow it lazily for this page only, never across admission.
+    fn unsealWithKey(self: *State, a: A, row: []const u8, path: ?[]const u8, encoded: []const u8, key: *?*const record.DataKey) !record.SecretBytes {
         const prefix = if (self.column_schema == null) envelope_prefix else "";
         const plain_size = try self.plainSize(encoded);
         const n = field_overhead + plain_size;
@@ -720,7 +727,8 @@ const State = struct {
             std.crypto.secureZero(u8, plain);
             a.free(plain);
         }
-        try Cipher.decrypt(plain, sealed[field_overhead..], sealed[nonce_len..field_overhead].*, &self.associated(row, path), sealed[0..nonce_len].*, (try self.secret()).*);
+        if (key.* == null) key.* = try self.secret();
+        try Cipher.decrypt(plain, sealed[field_overhead..], sealed[nonce_len..field_overhead].*, &self.associated(row, path), sealed[0..nonce_len].*, key.*.?.*);
         return .{ .bytes = plain };
     }
 };
@@ -3253,7 +3261,8 @@ pub const ColumnTable = opaque {
 
         var parsed = try parseDocument(a, saved.json, 2 * max_document, false);
         defer parsed.deinit();
-        var private = if (decrypt) try revealPrivate(s, a, grant.decrypted_fields, row, &parsed.value) else null;
+        var field_key: ?*const record.DataKey = null;
+        var private = if (decrypt) try revealPrivate(s, a, grant.decrypted_fields, row, &parsed.value, &field_key) else null;
         errdefer if (private) |*value| value.deinit(a);
         try schema.checkPublic(parsed.value);
         try grant.check(s);
@@ -3277,7 +3286,7 @@ pub const ColumnTable = opaque {
         return output[0..count];
     }
 
-    fn revealPrivate(s: *State, a: A, selected: State.FieldMask, row: []const u8, value: *std.json.Value) !record.SecretBytes {
+    fn revealPrivate(s: *State, a: A, selected: State.FieldMask, row: []const u8, value: *std.json.Value, field_key: *?*const record.DataKey) !record.SecretBytes {
         const names = s.config.policy.paths();
         var decoded: [max_protected_fields]record.SecretBytes = undefined;
         var count: usize = 0;
@@ -3289,7 +3298,7 @@ pub const ColumnTable = opaque {
             const name = names[ordinal];
             const removed = value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
             if (removed.value != .string) return error.CorruptInput;
-            const secret = try s.unseal(a, row, s.fieldContext(name), removed.value.string);
+            const secret = try s.unsealWithKey(a, row, s.fieldContext(name), removed.value.string, field_key);
             if (s.config.policy.fields.len == 0) return secret;
             decoded[count] = secret;
             cells[count] = secret.bytes;
@@ -3434,6 +3443,8 @@ pub const ColumnTable = opaque {
             errdefer c.failed = true;
             var native = try c.reader.nextPage(a, s.io, budget);
             defer native.deinit();
+            try grant.check(s);
+            var field_key: ?*const record.DataKey = null;
             const rows = try a.alloc(Entry, native.rows.len);
             errdefer a.free(rows);
             var initialized: usize = 0;
@@ -3443,7 +3454,7 @@ pub const ColumnTable = opaque {
                 if (s.config.replica != null and stored.version == 0) return error.CorruptInput;
                 var parsed = try parseDocument(a, stored.json, 2 * max_document, false);
                 defer parsed.deinit();
-                var private = if (decrypt) try revealPrivate(s, a, c.selected, stored.key, &parsed.value) else null;
+                var private = if (decrypt) try revealPrivate(s, a, c.selected, stored.key, &parsed.value, &field_key) else null;
                 errdefer if (private) |*value| value.deinit(a);
                 try s.column_schema.?.checkPublic(parsed.value);
                 const key = try a.dupe(u8, stored.key);
@@ -4383,6 +4394,23 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             const expected_projection = try column_values.encode(scratch, &.{"attachment"}, &.{""});
             try std.testing.expectEqualSlices(u8, expected_projection, projected.private_value.?.bytes);
             try std.testing.expectError(error.CorruptInput, owner.get(a, both, "first", true));
+            {
+                // A rejected public predicate must not open the malformed
+                // notes envelope, but still requires the selected grant.
+                const exact: ColumnTable.RangeOptions = .{
+                    .lower = .{ .key = "first", .inclusive = true },
+                    .upper = .{ .key = "first", .inclusive = true },
+                    .conditions = &.{.{ .column = "visits", .op = .gt, .value = .{ .integer = 3 } }},
+                    .private_columns = multi.policy.fields,
+                };
+                try std.testing.expectError(error.Forbidden, owner.openRange(doctor, exact));
+                const excluded = try owner.openRange(both, exact);
+                defer excluded.close();
+                try std.testing.expectError(error.Forbidden, excluded.next(a, doctor, .{ .rows = 1 }));
+                var empty = try excluded.next(a, both, .{ .rows = 1 });
+                defer empty.deinit(a);
+                try std.testing.expectEqual(@as(usize, 0), empty.rows.len);
+            }
             {
                 const damaged = try owner.openRange(both, .{ .private_columns = multi.policy.fields });
                 defer damaged.close();

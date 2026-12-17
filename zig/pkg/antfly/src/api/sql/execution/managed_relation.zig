@@ -1287,6 +1287,38 @@ const RangeSet = struct {
     }
 };
 
+// The range encoder may discard an out-of-domain inequality bound. An
+// exact key must always bind both ends or fail before acquiring a cursor.
+fn asRange(entry: catalog.StatementScan) !catalog.StatementScan {
+    const key = entry.request.primary_key orelse return entry;
+    if (key.len == 0 or key.len > PointRouteRequest.max_key_bytes or key[0] == 0) return error.UnsupportedSqlExecution;
+    const bound: catalog.Scan.ManagedPrimaryBounds.Bound = .{ .key = key, .inclusive = true };
+    var scan = entry;
+    scan.request.managed_primary_bounds = .{ .lower = bound, .upper = bound };
+    scan.request.primary_key = null;
+    return scan;
+}
+
+// A retained equality range can evaluate the public conjunction on the
+// owner's snapshot before opening any protected cells. Keep plain points
+// and predicates outside the range wire limits on the point protocol.
+fn filterBeforeDecryption(entry: catalog.StatementScan) bool {
+    const conditions = entry.request.conditions;
+    if (entry.table.managed_private_projections.len == 0 or conditions.len == 0 or conditions.len > 256) return false;
+    var bytes: usize = 0;
+    for (conditions) |condition| {
+        const datum = condition.datum();
+        bytes +|= condition.column.len;
+        if (!datum.sql_null) switch (datum.value) {
+            .integer, .bool => {},
+            .string => |value| bytes +|= value.len,
+            else => return false,
+        };
+    }
+    // Reserve space for JSON escaping, route, grant and typed condition metadata.
+    return bytes <= range_wire.max_request_bytes / 12;
+}
+
 /// Capture every participating shard before confirming any of them. The
 /// shared data cut lies between the last capture and first confirmation.
 /// A point lookup must also retain a snapshot until that barrier.
@@ -1330,14 +1362,7 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
             n += 1;
             continue;
         }
-        var scan = entry;
-        if (scan.request.primary_key) |key| {
-            // Invalid exact keys cannot be widened into an unbounded scan.
-            if (key.len == 0 or key.len > PointRouteRequest.max_key_bytes or key[0] == 0) return error.UnsupportedSqlExecution;
-            const bound: catalog.Scan.ManagedPrimaryBounds.Bound = .{ .key = key, .inclusive = true };
-            scan.request.managed_primary_bounds = .{ .lower = bound, .upper = bound };
-            scan.request.primary_key = null;
-        }
+        const scan = try asRange(entry);
         const range = try captureRange(root, a, identity, scan, revision);
         cursor.* = range.cursor;
         set.managed[set.initialized] = range;
@@ -1385,12 +1410,13 @@ fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRe
     const mutation_preimage = try validateScan(root, entry);
     const request = entry.request;
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;
-    const key = request.primary_key orelse {
-        const range = try captureRange(root, a, identity, entry, null);
+    if (request.primary_key == null or (!mutation_preimage and filterBeforeDecryption(entry))) {
+        const range = try captureRange(root, a, identity, try asRange(entry), null);
         errdefer Range.close(range);
         try confirmRange(range);
         return .{ .ptr = range, .cursors = @as(*const [1]catalog.Cursor, &range.cursor), .close = Range.close };
-    };
+    }
+    const key = request.primary_key.?;
     const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
     const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
     var condition_arena = std.heap.ArenaAllocator.init(a);

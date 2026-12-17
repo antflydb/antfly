@@ -5818,6 +5818,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert cursor.description[2].type_code == 17
             return sorted(cursor.fetchall())
 
+        def private_point(key, minimum):
+            return reads.execute(
+                "SELECT notes FROM range_records WHERE _id = %s AND visits >= %s",
+                (key, minimum),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         # Only the managed input has notes. A bare reference must resolve
         # identically in projections, join residuals and hidden filters.
         def bare_projection():
@@ -5844,6 +5852,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             ).fetchone()
 
         def check_bare_denied():
+            # An empty filtered point must still check the decrypt grant.
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                private_point(split_key, 6)
             for query in (
                 bare_projection,
                 lambda: bare_residual(rows[0][2]),
@@ -5872,6 +5883,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             private_rows()
 
         change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
+        for key, visits, notes in rows:
+            assert private_point(key, visits) == [(notes,)]
+            assert private_point(key, visits + 1) == []
         assert private_rows() == rows
 
         assert bare_projection() == [("three", rows[0][2])]

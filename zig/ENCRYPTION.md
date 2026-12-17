@@ -185,7 +185,8 @@ format and the enrolled keys stay unchanged.
 
 Use the [detached proof registry](pkg/antfly/src/metadata/detached_proof.zig)
 through `hybrid_proof.detached` for metadata receipts that carry a separate
-ML-DSA-87 signature. Its 21 domains cover managed files, cohorts, rotation,
+ML-DSA-87 signature. Its domains cover schema validation, logical replication, source apply,
+managed files, cohorts, rotation,
 initial child roots, foreign key retirement, SQL boot and binding, CDC
 initialization, native restore, readiness and drain receipts. The seven
 native readiness and drain domains retain their original spelling. Other
@@ -217,6 +218,17 @@ Root enrollment verifies the initial key binding separately.
 The [candidate CLI checks](../scripts/test_key_dependency.py) exercise
 the reporting contract. These checks cover specific integrations.
 Broader backend and operator coverage remains open.
+
+### Document lookup authorization
+
+HTTP and MCP document reads go through
+[`lookupVisibleDocument`](pkg/antfly/src/api/http_server.zig).
+The storage owner evaluates the credential filter against the visible
+logical row before selecting fields. A routed owner must acknowledge
+the filter. Private controls that do not load a document cannot make
+that acknowledgement. The public result goes through the same derived
+artifact checks for both callers before returning chunks, embeddings
+or artifacts.
 
 ## Consensus backend coverage
 
@@ -3637,8 +3649,23 @@ uses the same encrypted scratch storage when decoding a sealed logical
 snapshot. The decoder owns the temporary LSM, its process-local keys
 and its private directory. It closes the LSM before dropping the keys
 and deleting the directory. A crash requires restarting the export from
-the sealed snapshot. The source pin and the destination archive still
-need their own protection.
+the sealed snapshot. The destination backup still needs its own
+archive policy.
+
+[Online source artifacts](pkg/antfly-embedded/src/storage/db/source_artifact_file.zig)
+inherit the primary mount's directory policy. A protected donor seals
+`source.afb2` in 64 KiB blocks. The receiver writes `source.receiving`
+under its own directory key. Each file binds a random generation and the
+source pin. Logical offsets and the source certificate stay stable across
+different replica keys and cipher suites. Transfers still need authenticated
+transport because the wire carries logical archive bytes.
+
+Verification cursors and indexes use the artifact cipher. The reader
+retains at most three plaintext pages per open artifact and clears them
+on close. A WAL-only mount protects the log and leaves these durable
+artifacts to volume encryption. The retained-transfer tests cover
+cross-key recovery, interrupted transfers, duplicate chunks, wrong
+keys, modified ciphertext and fresh nonces on a retried write.
 
 The local writer seals 64 KiB blocks, including the final short block,
 and authenticates rewritten offsets with new generations. A replacement
@@ -5713,7 +5740,15 @@ The table uses its existing encrypted conditional WAL and primary
 receipts.
 
 Use direct column projections in a managed SQL read to decrypt under
-the table grant. SQL inserts supply all required private values.
+the table grant. A read-only exact-key projection with protected output
+and a supported public filter uses an inclusive range bounded by that
+key. Conditions outside the range protocol limits keep the point path. The
+owner checks the projection grant even when the filter excludes the
+row. It evaluates the public filter before decrypting projected cells.
+Lite borrows the owner's resolved field key within a page read. The next
+page checks the grant again before borrowing the key.
+
+SQL inserts supply all required private values.
 An exact-key UPDATE can replace a subset of the private columns without
 decrypting the omitted values. The data owner checks the row version
 and copies unchanged ciphertext from that same preimage. Public columns,
@@ -10712,10 +10747,14 @@ does not yet archive retired verifiers separately.
 Snapshot installation checks the staged ledger before committing its
 watermark. Both snapshots and HA checkpoints enforce the decoder
 required by the records they contain. Classical evidence accepted before
-activation remains readable. The ledger does not record an independent
-algorithm choice for each receipt. When restoring older evidence, the
-integrity of the original checkpoint still matters because an absent
-countersignature alone cannot establish when the receipt was accepted.
+activation remains readable. A hybrid schema receipt uses a separate
+Ed25519 signing domain that commits to the presence of ML-DSA-87.
+ML-DSA-87 covers the resulting physical proof. Removing the
+countersignature changes the message checked by the classical verifier.
+The bootstrap certificate and its enclosed preparation each bind their
+own mode. This replaces the earlier PR-only hybrid schema encoding.
+Recovery still requires the authenticated historical checkpoint and
+original public enrollment.
 
 The [PostgreSQL recovery tests](e2e/antfly/test_pgwire_replication.py)
 exercise a populated table through `ALTER COLUMN ... SET NOT NULL`.
@@ -11605,8 +11644,10 @@ requires independent paths for its directories, repositories, individual
 payloads and envelopes. A missing, reused or overlapping restore scope
 blocks clearance for all keys. On a single host with quiescent mounts,
 pin `snapshot_recovery.verify_mounted_files` to true to compare physical
-file identities, account for hard links, rehash restored directory keys
-and recheck filesystem generations. The default offline check uses only
+file identities, account for hard links and recheck filesystem generations.
+The scan rehashes restored directory keys, individually pinned payloads
+and native repository members. Aggregate checkpoint and generation
+digests still require format-specific verification. The default offline check uses only
 the inventory paths. Simulated fleet tests found an old wrapping key inside a restored directory despite current provider
 keys and successful reads from all three live voters. Real IAM, KMS and
 snapshot recovery drills remain deployment gates.
