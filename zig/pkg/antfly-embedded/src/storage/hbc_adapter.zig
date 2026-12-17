@@ -3839,7 +3839,7 @@ const ExperimentalPostingReadState = struct {
 
     fn patchInput(self: *@This(), index: usize, id: u64, kind: vectorindex_posting_segment.EntryKind, window: ?*PatchReadWindow) !?[]const u8 {
         if (window) |w| if (w.prime_deltas and index < self.retained_segments.len) {
-            const hint = PatchReadWindow.DeltaHint{ .window = w, .segment = &self.retained_segments[index] };
+            const hint = PatchReadWindow.DeltaHint{ .window = w, .segment = &self.retained_segments[index], .root = self, .index = index };
             return self.segments[index].getValueWithReadHint(id, kind, hint);
         };
         return self.segments[index].getValue(id, kind);
@@ -6290,34 +6290,80 @@ const PatchReadWindow = struct {
     check_residency: bool = true,
 
     prime_deltas: bool = false,
+    group_deltas: bool = false,
+    grouped_entries: usize = 0,
+    grouped_calls: usize = 0,
     delta_calls: usize = 0,
     delta_bytes: usize = 0,
 
-    // Ask for only the mapped pages containing this winning value. A
+    // Advise only mapped pages needed by selected patch inputs. A
     // buffered read can trigger speculative readahead on the shared file
     // descriptor, including unrelated vector payloads and posting lists.
     const DeltaHint = struct {
         window: *PatchReadWindow,
         segment: *const posting_segment_store_mod.RetainedSegment,
 
+        root: ?*ExperimentalPostingReadState = null,
+        index: usize = 0,
+        const cap = 256 * 1024;
+
+        // Extend only through selected payload pages. A newer complete
+        // value or tombstone ends the dependency on this older segment.
+        // The logical key order can differ from physical order on disk.
+        fn plannedEnd(self: @This(), end: usize, bound: usize) !usize {
+            const root = self.root orelse return end;
+            const w = self.window;
+            var stop = end;
+            for (w.remaining[0..@min(32, w.remaining.len)]) |key| {
+                const kind = try experimentalPostingValueKeyKind(key);
+                const patch = experimentalPostingSegmentPatchKind(kind) orelse continue;
+                const id = experimentalPostingValueKeyId(key);
+                const latest = w.latest.get(key) orelse break;
+                const bytes = latest orelse break;
+                if (posting_rows.isManifest(bytes) or (kind == .quantized_checkpoint and w.repacked.contains(id))) break;
+                const limit_index = root.leafSegmentLimit(id, kind);
+                if (self.index >= limit_index) break;
+                const full = experimentalPostingSegmentKind(kind).?;
+                const tombstone = experimentalPostingSegmentTombstoneKind(kind).?;
+                const reader = &root.segments[self.index];
+                const extent = try reader.latestPayloadExtent(id, full) orelse blk: {
+                    if (try reader.containsEntry(id, tombstone)) break;
+                    break :blk try reader.latestPayloadExtent(id, patch) orelse break;
+                };
+                if (extent.offset < stop or extent.offset > bound or extent.len > bound - extent.offset or
+                    extent.offset > std.mem.alignForward(usize, stop, std.heap.pageSize())) break;
+                if (root.cachedCheckpointBase(id, kind)) |hit| {
+                    hit.pin.?.release();
+                    break;
+                }
+                for (root.segments[self.index + 1 .. limit_index]) |*newer| {
+                    if (try newer.containsEntry(id, full) or try newer.containsEntry(id, tombstone)) return stop;
+                }
+                stop = extent.offset + extent.len;
+                w.grouped_entries += 1;
+            }
+            return stop;
+        }
+
         pub fn prime(self: @This(), bytes: []const u8) !void {
-            const cap = 256 * 1024;
-            if (bytes.len <= std.heap.pageSize() or bytes.len > cap) return;
+            if (bytes.len == 0 or bytes.len > cap or (!self.window.group_deltas and bytes.len <= std.heap.pageSize())) return;
             const mapping = self.segment.borrowMapping() orelse return;
             const start = @intFromPtr(bytes.ptr) -% @intFromPtr(mapping.bytes.ptr);
             if (start > mapping.bytes.len or bytes.len > mapping.bytes.len - start) return;
             const w = self.window;
             const prefix = if (w.check_residency) warmPrefix(bytes, 0) else 0;
-            const size = bytes.len - prefix;
-            if (size <= std.heap.pageSize()) return;
+            if (prefix == bytes.len) return;
             const offset = std.mem.alignBackward(usize, start + prefix, std.heap.pageSize());
-            const len = start + bytes.len - offset;
+            const end = if (w.group_deltas) try self.plannedEnd(start + bytes.len, @min(mapping.bytes.len, offset +| cap)) else start + bytes.len;
+            if (end - (start + prefix) <= std.heap.pageSize()) return;
+            const len = end - offset;
             if (len > cap) return;
             if (builtin.os.tag == .linux) {
                 const address = @intFromPtr(mapping.bytes.ptr) + offset;
                 if (address % std.heap.pageSize() != 0) return;
                 std.posix.madvise(@ptrFromInt(address), len, std.posix.MADV.WILLNEED) catch return;
             } else if (!builtin.is_test) return;
+            if (end > start + bytes.len) w.grouped_calls += 1;
             w.delta_calls += 1;
             w.delta_bytes += len;
         }
@@ -6448,6 +6494,7 @@ const CheckpointPatchStats = struct {
     scan_edge_bytes: usize = 0,
     delta_prime_calls: usize = 0,
     delta_prime_bytes: usize = 0,
+    delta_group_calls: usize = 0,
     direct_node_bytes: usize = 0,
     edge_hint_bytes: usize = 0,
     compact_hint_bytes: usize = 0,
@@ -12432,7 +12479,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} delta_prime_calls={} delta_prime_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} delta_prime_calls={} delta_prime_bytes={} delta_group_calls={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -12461,6 +12508,7 @@ pub const HBCIndex = struct {
             result.patch_stats.scan_edge_bytes,
             result.patch_stats.delta_prime_calls,
             result.patch_stats.delta_prime_bytes,
+            result.patch_stats.delta_group_calls,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -15139,6 +15187,8 @@ pub const HBCIndex = struct {
         }
         if (window) |*w| w.prime_deltas = builtin.os.tag == .linux and root.segments.len > 1 and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_PATCH_READS");
+        if (window) |*w| w.group_deltas = w.prime_deltas and !direct_nodes and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_GROUP_DELTA_READS");
         defer if (window) |*w| w.deinit();
         for (keys, 1..) |key, visited| {
             const id = experimentalPostingValueKeyId(key);
@@ -15273,9 +15323,10 @@ pub const HBCIndex = struct {
         patch_stats.direct_node_bytes = node_budget.spent;
         if (window) |*w| {
             if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN"))
-                std.debug.print("checkpoint_prime through={} calls={} bytes={}\n", .{ covered_source_sequence, w.delta_calls, w.delta_bytes });
+                std.debug.print("checkpoint_prime through={} calls={} bytes={} grouped={}\n", .{ covered_source_sequence, w.delta_calls, w.delta_bytes, w.grouped_entries });
             patch_stats.delta_prime_calls = w.delta_calls;
             patch_stats.delta_prime_bytes = w.delta_bytes;
+            patch_stats.delta_group_calls = w.grouped_calls;
             patch_stats.window_calls = w.calls;
             patch_stats.window_entries = w.used;
             patch_stats.window_bytes = w.requested;
@@ -30574,6 +30625,47 @@ test "posting capture value leases release reconstructed patches at transaction 
     idx.clearExperimentalPostingMutationBase();
     try std.testing.expect(idx.experimental_posting_mutation_value_lease == null);
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
+}
+
+test "checkpoint patch window groups adjacent selected rows and stops at newer overrides" {
+    const alloc = std.testing.allocator;
+    const data: [4096]u8 = @splat(0x53);
+    var writer = vectorindex_posting_segment.Writer.init(alloc);
+    defer writer.deinit();
+    try writer.appendValueAt(10, .base_patch, 2, &data);
+    try writer.appendValueAt(11, .base_patch, 2, &data);
+    try writer.appendValueAt(12, .base_patch, 2, &data);
+    const segment = try writer.build();
+    defer alloc.free(segment);
+    const key = experimentalPostingValueKey(11, .base);
+    const next = experimentalPostingValueKey(12, .base);
+    var latest: ExperimentalPostingLatestValues = .empty;
+    defer latest.deinit(alloc);
+    try latest.put(alloc, key, &data);
+    try latest.put(alloc, next, &data);
+    var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
+    for ([_]vectorindex_posting_segment.EntryKind{ .base_patch, .base, .base_tombstone }) |newer| {
+        const override = try buildTestExperimentalPostingSegment(alloc, 11, newer, 3, if (newer == .base_tombstone) &.{} else &data);
+        defer alloc.free(override);
+        const root = try createTestExperimentalPostingReadState(alloc, &.{ segment, segment, override });
+        defer {
+            root.deinit();
+            alloc.destroy(root);
+        }
+        var window = PatchReadWindow{
+            .alloc = alloc,
+            .mapping = .{ .bytes = &.{} },
+            .latest = &latest,
+            .repacked = &repacked,
+            .remaining = &.{ key, next },
+        };
+        const hint = PatchReadWindow.DeltaHint{ .root = root, .window = &window, .index = 1, .segment = &root.retained_segments[1] };
+        try std.testing.expectEqual(data.len, try hint.plannedEnd(data.len, 2 * data.len - 1));
+        try std.testing.expectEqual(if (newer == .base_patch) @as(usize, 3 * data.len) else data.len, try hint.plannedEnd(data.len, 3 * data.len));
+        latest.getPtr(key).?.* = null;
+        try std.testing.expectEqual(data.len, try hint.plannedEnd(data.len, 3 * data.len));
+        latest.getPtr(key).?.* = &data;
+    }
 }
 
 test "checkpoint patch window primes only selected delta bytes without bypassing checksums" {

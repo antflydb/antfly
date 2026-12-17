@@ -1321,6 +1321,38 @@ bytes per insert through catch-up or through validation against either
 control. The isolated trial does not establish concurrent serving
 performance. It leaves Linux advice off by default.
 
+### Grouped cold patch inputs
+
+Repeat the cold chain with `ANTFLY_EXPERIMENT_DELTA_PATCH_READS=1` on
+both sides. Enable `ANTFLY_EXPERIMENT_GROUP_DELTA_READS=1` only on the
+candidate. Keep the node budget off. The planner looks ahead at most 32
+keys in the pinned generation and extends a hint up to 256 KiB. It stops
+before a gap containing an unselected page, a newer complete replacement
+or tombstone, a cache hit or a repacked value. A newer patch still depends
+on the previous value. The hints leave checksum verification and logical
+patch application unchanged.
+
+The isolated Linux ReleaseFast binary with SHA-256
+`9f143ccc35d807367277d702a97de751572321d7e607ade83de3d32359ed1b07`
+ran both orders with the 6,144-row profile above.
+
+| Four cold checkpoints | Individual advice | Grouped advice |
+|---|---:|---:|
+| Patch phase physical reads | 1,563–1,564 | 996 |
+| Reader preparation reads | 14 | 14 |
+| Total device read bytes | 26,103,808 | 26,103,808 |
+| Build and publish seconds | 5.03–5.10 | 3.19–3.25 |
+| Segment bytes | 32,266,555 | 32,266,555 |
+
+All four runs recovered 503/800 neighbors and the same ordered ID digest
+across five boundaries. Requested advice bytes increased even though
+device bytes were constant. This measures neither foreground interference
+nor full-server throughput. For that comparison use `--policy group_delta_reads`
+with `shipping`, `patch_window`, `delta_patch_reads` and `group_delta_reads`.
+Publication logs count successful grouped advice calls. Require fewer
+physical reads through catch-up and validation than both the individual
+advice arm and shipping. Keep the optimization opt-in pending those checks.
+
 ### Writer advice under pressure
 
 Use `--policy reserve_scan_edges` with `shipping`, `scan_edges` and

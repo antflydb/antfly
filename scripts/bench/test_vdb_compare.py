@@ -2106,6 +2106,46 @@ class CompareTests(unittest.TestCase):
 
         self.assertEqual(issues(), [])
         candidate = trials["delta_patch_reads"][1]
+        self.assertEqual(
+            arm_args("group_delta_reads"),
+            arm_args("delta_patch_reads")
+            + ["-e", "ANTFLY_EXPERIMENT_GROUP_DELTA_READS=1"],
+        )
+        from copy import deepcopy
+
+        grouped = deepcopy(candidate)
+        group_count = {"samples": 1, "total": 1}
+        grouped["checkpoint_work"]["work"]["published.delta.delta_group_calls"] = (
+            group_count
+        )
+        expanded = {
+            **trials,
+            "group_delta_reads": (fixture("group_delta_reads")[0], grouped),
+        }
+
+        def grouped_issues():
+            return compare(expanded, policy="group_delta_reads")["arms"][
+                "group_delta_reads"
+            ]["review"]
+
+        self.assertIn(
+            "no_saving_guest_reads_per_row_vs_delta_patch_reads", grouped_issues()
+        )
+        grouped["guest_reads_per_row"] = grouped["reads_per_row_through_validation"] = (
+            0.75
+        )
+        self.assertEqual(grouped_issues(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense posting checkpoint published generation=4 sequence=9 kind=delta delta_prime_calls=1 delta_prime_bytes=4096 delta_group_calls=2\n"
+                "dense posting checkpoint published generation=5 sequence=10 kind=delta delta_prime_calls=9 delta_prime_bytes=49152 delta_group_calls=0\n"
+            )
+            self.assertEqual(checkpoint_work(log)["events"]["invalid_delta_prime"], 1)
+        group_count["total"] = 2
+        self.assertIn("invalid_grouped_delta_counters", grouped_issues())
+        group_count["total"] = 0
+        self.assertIn("checkpoint_policy_not_exercised", grouped_issues())
         candidate["guest_reads_per_row"] = 2
         self.assertIn("no_saving_guest_reads_per_row_vs_patch_window", issues())
         candidate["guest_read_bytes_per_row"] = 106

@@ -808,6 +808,14 @@ pub const VerifiedReader = struct {
         return if (result) |found| found.value else null;
     }
 
+    /// Offset planning on the authenticated directory only. Callers must
+    /// still verify the value through the normal reader before using it.
+    pub fn latestPayloadExtent(self: *const VerifiedReader, id: PostingId, kind: EntryKind) !?struct { offset: usize, len: usize } {
+        const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        const entry = try self.reader.indexEntry(index);
+        return .{ .offset = entry.offset, .len = entry.len };
+    }
+
     /// Prime the pages of the selected version before checksum or patch
     /// processing. The hint cannot supply replacement bytes or bypass normal
     /// validation. The returned slice always belongs to this segment.
