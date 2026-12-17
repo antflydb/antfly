@@ -5440,7 +5440,10 @@ pub fn runFromIterator(
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
     var setup_io = std.Io.Threaded.init(alloc, .{});
-    defer setup_io.deinit();
+    defer {
+        supervisor.enterShutdownStage(.executors);
+        setup_io.deinit();
+    }
 
     var secret_store: antfly.common.secrets.FileStore = undefined;
     var secret_store_initialized = false;
@@ -5563,7 +5566,11 @@ pub fn runFromIterator(
     }
 
     var node_backend_runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
-    defer node_backend_runtime.deinit();
+    defer {
+        supervisor.enterShutdownStage(.backend);
+        node_backend_runtime.deinit();
+        supervisor.enterShutdownStage(.kernel);
+    }
     var native_query_repository: ?@import("../api/native_query_repository.zig").Repository = null;
     defer if (native_query_repository) |*repository| {
         node_backend_runtime.ptr().query_cut_repository = null;
@@ -6333,7 +6340,11 @@ pub fn runFromIterator(
         data_server.provisioned_storage.setDenseNativeAuthorityPermitted(true);
     }
     data_server.stops_borrowed_context_on_shutdown = control_only_storage_sources;
-    defer data_server.deinitWithDeadline(supervisor.deadline());
+    defer {
+        supervisor.enterShutdownStage(.storage);
+        data_server.deinitWithDeadline(supervisor.deadline());
+        supervisor.enterShutdownStage(.local_stores);
+    }
     if (comptime !control_only_storage_sources) if (native_query_repository) |*repository| {
         repository.attachResources(&data_server.provisioned_storage.resource_manager);
     };
@@ -6361,10 +6372,12 @@ pub fn runFromIterator(
         // embedded provider. Drain them while the node is valid, then release
         // tokenizer reservations while DataServer's ResourceManager is valid.
         // The earlier data_server.deinit defer performs final storage teardown.
+        supervisor.enterShutdownStage(.provider_drain);
         data_server.quiesceExternalProviderUsersWithDeadline(supervisor.deadline()) catch |err| {
             std.log.err("standalone provider shutdown barrier failed err={s}", .{@errorName(err)});
             @panic("standalone provider shutdown barrier failed");
         };
+        supervisor.enterShutdownStage(.inference);
         embedded_provider_lifetime.quiesce();
         if (comptime inline_inference_codegen)
             inference_host.linkedInferenceDestroy(antfly_node)
@@ -6623,9 +6636,13 @@ pub fn runFromIterator(
     }
 
     const process_shutdown_deadline = supervisor.deadline();
+    supervisor.enterShutdownStage(.physical_maintenance);
     data_server.stopPhysicalMaintenance();
+    supervisor.enterShutdownStage(.http_drain);
     unified_lifecycle.shutdown(process_shutdown_deadline);
+    supervisor.enterShutdownStage(.http_join);
     _ = unified_future.await(control_io);
+    supervisor.enterShutdownStage(.public_services);
     future_awaited = true;
     if (unified_lifecycle.runtimeFailure()) |err| return supervisor.fail("standalone", "unified-http", err);
 }

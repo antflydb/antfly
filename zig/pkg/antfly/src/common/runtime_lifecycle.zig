@@ -47,6 +47,49 @@ fn sleepWatchdog(ns: u64) void {
     };
 }
 
+/// One owner publishes teardown progress. A single atomic word lets the
+/// watchdog report a coherent stage and timestamp even if the owner is
+/// blocked in storage or already tearing down the I/O runtime.
+pub const ShutdownStage = enum(u8) {
+    untracked,
+    physical_maintenance,
+    http_drain,
+    http_join,
+    public_services,
+    sql_drain,
+    control_join,
+    metadata_services,
+    provider_drain,
+    inference,
+    storage,
+    local_stores,
+    backend,
+    kernel,
+    executors,
+};
+
+const ShutdownProgress = struct {
+    value: std.atomic.Value(u64) = .init(0),
+
+    fn enter(self: *@This(), stage: ShutdownStage, now_ms: u64) void {
+        self.value.store((now_ms << 8) | @backingInt(stage), .release);
+    }
+
+    const Sample = struct { stage: ShutdownStage, elapsed_ms: u64 };
+
+    fn sample(self: *const @This(), now_ms: u64) Sample {
+        const word = self.value.load(.acquire);
+        return .{
+            .stage = @fromBackingInt(@intCast(@as(u8, @truncate(word)))),
+            .elapsed_ms = if (word == 0) 0 else now_ms -| (word >> 8),
+        };
+    }
+
+    fn millis() u64 {
+        return @as(u64, @intCast(@max(platform_time.monotonicNs(), 0))) / std.time.ns_per_ms;
+    }
+};
+
 /// Last-resort process termination is deliberately independent of every
 /// `std.Io` executor being drained. A stuck task can consume or deadlock those
 /// executors, so scheduling the deadline on one of them would make the
@@ -58,7 +101,7 @@ const ShutdownWatchdog = struct {
     const Expiration = struct {
         context: ?*anyopaque = null,
         run: *const fn (?*anyopaque, u64) void = terminateProcess,
-        report: ?*const fn (?*anyopaque, u64) void = reportExpiration,
+        report: ?*const fn (?*anyopaque, u64, ShutdownProgress.Sample) void = reportExpiration,
 
         fn terminateProcess(_: ?*anyopaque, _: u64) void {
             // Give the reporter one polling interval. It may be blocked in
@@ -67,8 +110,8 @@ const ShutdownWatchdog = struct {
             @import("antfly_platform").process.exitImmediately(1);
         }
 
-        fn reportExpiration(_: ?*anyopaque, timeout_ms: u64) void {
-            std.log.err("graceful shutdown watchdog forcing exit timeout_ms={d}", .{timeout_ms});
+        fn reportExpiration(_: ?*anyopaque, timeout_ms: u64, progress: ShutdownProgress.Sample) void {
+            std.log.err("graceful shutdown watchdog forcing exit timeout_ms={d} stage={s} stage_ms={d}", .{ timeout_ms, @tagName(progress.stage), progress.elapsed_ms });
         }
     };
 
@@ -76,6 +119,7 @@ const ShutdownWatchdog = struct {
     deadline_ns: u64 = 0,
     timeout_ms: u64 = 0,
     expiration: Expiration = .{},
+    progress: ShutdownProgress = .{},
     thread: ?std.Thread = null,
     reporter: ?std.Thread = null,
 
@@ -123,7 +167,7 @@ const ShutdownWatchdog = struct {
     }
 
     fn report(self: *ShutdownWatchdog) void {
-        if (self.expired()) self.expiration.report.?(self.expiration.context, self.timeout_ms);
+        if (self.expired()) self.expiration.report.?(self.expiration.context, self.timeout_ms, self.progress.sample(ShutdownProgress.millis()));
     }
 };
 
@@ -331,6 +375,10 @@ pub const RuntimeSupervisor = struct {
     pub fn shouldStop(self: *RuntimeSupervisor, process_signal_requested_now: bool) bool {
         if (process_signal_requested_now) self.requestShutdown();
         return self.token().isCancelled();
+    }
+
+    pub fn enterShutdownStage(self: *RuntimeSupervisor, stage: ShutdownStage) void {
+        self.shutdown_watchdog.progress.enter(stage, ShutdownProgress.millis());
     }
 
     /// The process owner is the sole caller during ordered teardown, so the
@@ -655,11 +703,14 @@ test "runtime supervisor hard deadline expires outside std Io" {
         fired: std.atomic.Value(bool) = .init(false),
         reported_timeout_ms: u64 = 0,
 
-        fn report(raw: ?*anyopaque, timeout_ms: u64) void {
+        reported_stage: ShutdownStage = .untracked,
+
+        fn report(raw: ?*anyopaque, timeout_ms: u64, progress: ShutdownProgress.Sample) void {
             const self: *@This() = @ptrCast(@alignCast(raw orelse return));
             // Model a blocked logger. Hard expiration must run independently.
             while (!self.fired.load(.acquire)) sleepWatchdog(std.time.ns_per_ms);
             self.reported_timeout_ms = timeout_ms;
+            self.reported_stage = progress.stage;
         }
 
         fn expire(raw: ?*anyopaque, _: u64) void {
@@ -675,9 +726,22 @@ test "runtime supervisor hard deadline expires outside std Io" {
         .run = ExpirationState.expire,
         .report = ExpirationState.report,
     };
+    supervisor.enterShutdownStage(.provider_drain);
     _ = supervisor.deadline();
     while (!expiration.fired.load(.acquire)) sleepWatchdog(std.time.ns_per_ms);
     try std.testing.expectEqual(ShutdownWatchdog.State.expired, supervisor.shutdown_watchdog.state.load(.acquire));
     supervisor.markStopped();
     try std.testing.expectEqual(@as(u64, 1), expiration.reported_timeout_ms);
+    try std.testing.expectEqual(ShutdownStage.provider_drain, expiration.reported_stage);
+}
+
+test "shutdown progress tracks the current phase without extending the deadline" {
+    var progress: ShutdownProgress = .{};
+    try std.testing.expectEqual(ShutdownStage.untracked, progress.sample(5000).stage);
+    progress.enter(.http_join, 100);
+    progress.enter(.storage, 5100);
+    const latest = progress.sample(5900);
+    try std.testing.expectEqual(ShutdownStage.storage, latest.stage);
+    try std.testing.expectEqual(800, latest.elapsed_ms);
+    try std.testing.expectEqual(0, progress.sample(5000).elapsed_ms);
 }
