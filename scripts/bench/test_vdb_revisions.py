@@ -1,0 +1,124 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import vdb_revisions as rev
+from vdb_scale import MATCHED_LIMITS
+
+
+class Revisions(unittest.TestCase):
+    def setUp(self):
+        self.base = {
+            "rows": 1250000,
+            "initial_rows": 1000000,
+            "arm": "shipping",
+            "flags": [],
+            "preload": 65536,
+            "batch": 128,
+            "binary_sha256": "old",
+            "driver_sha256": "driver",
+            "input_manifest_sha256": "input",
+            "oracle_sha256": "oracle",
+            "seed_sha256": "seed",
+            "ordered_sha256": "ranking",
+            "acknowledged": 250000,
+            "read_cap": {
+                "initial": dict(
+                    device="253:16", path="/dev/vdb", riops=300, **MATCHED_LIMITS
+                )
+            },
+        }
+        self.pr = {**self.base, "binary_sha256": "new"}
+
+    def test_shipping_against_shipping(self):
+        rev.check_pair(self.base, self.pr)
+        for field in (
+            "driver_sha256",
+            "ordered_sha256",
+            "oracle_sha256",
+            "batch",
+            "profile_scans",
+            "seed_sha256",
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                rev.check_pair(self.base, {**self.pr, field: "changed"})
+        with self.assertRaisesRegex(ValueError, "same-binary"):
+            rev.check_pair(self.base, self.base)
+
+    def test_archive_binds_driver_binary_and_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = Path(tmp)
+            archive = trial / "sealed"
+            driver = trial / "driver"
+            binary = trial / "server"
+            binary.write_bytes(b"binary")
+            driver.write_bytes(b"driver")
+            r = {
+                **self.base,
+                "binary_sha256": rev.digest(binary),
+                "driver_sha256": rev.digest(driver),
+            }
+            (trial / "summary.json").write_text(json.dumps(r))
+            (trial / "server.log").touch()
+            with self.assertRaisesRegex(ValueError, "wrong artifact"):
+                rev.capture(trial, archive, "a" * 40, driver, binary)
+            rev.capture(trial, archive, "a" * 40, binary, driver)
+            self.assertEqual(r, rev.receipt(archive, "a" * 40))
+            with self.assertRaisesRegex(ValueError, "wrong artifact"):
+                rev.receipt(archive, "b" * 40)
+
+    def test_gate(self):
+        m = {
+            "ingestion_rows_s": 100,
+            "searchable_rows_s": 90,
+            "warm_p95_ms": 20,
+            "replacement_p95_ms": 19,
+            "reopened_p95_ms": 21,
+            "passed": True,
+            "watchdogs": 0,
+            "errors": 0,
+            "skips": 0,
+        }
+        with (
+            patch.object(rev, "receipt", side_effect=[self.base, self.pr]),
+            patch.object(
+                rev,
+                "read",
+                side_effect=[
+                    ({"_ranking_proof": [x]}, {"effort_sweep": {}}) for x in (1, 2)
+                ],
+            ),
+            patch.object(
+                rev,
+                "performance",
+                side_effect=[
+                    m,
+                    {**m, "skips": 1, "warm_p95_ms": 21, "ingestion_rows_s": 95},
+                ],
+            ),
+        ):
+            result = rev.compare(Path("a"), "a", Path("b"), "b")
+        for k in (
+            "steady_state_within_budget",
+            "ingestion_within_budget",
+            "ordered_equal",
+            "both_valid",
+        ):
+            self.assertFalse(result[k])

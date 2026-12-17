@@ -204,6 +204,12 @@ def prefix(root, candidate):
         and control["ordered_sha256"] == other.get("ordered_sha256"),
         "changed serving rankings",
     )
+    return prefix_metrics(
+        root / "shipping", control, candidate, other, (control["arm"], other["arm"])
+    )
+
+
+def prefix_metrics(base, control, candidate, other, labels):
     rows = min(control["acknowledged"], other["acknowledged"])
     check(
         0 < rows < inserted(control) and rows % control["batch"] == 0,
@@ -212,14 +218,16 @@ def prefix(root, candidate):
     batches = rows // control["batch"]
     report = {"diagnostic_only": True, "common_acknowledged": rows}
     windows = []
-    for path, r in ((root / "shipping", control), (candidate, other)):
+    for label, (path, r) in zip(
+        labels, ((base, control), (candidate, other)), strict=True
+    ):
         partial = r["acknowledged"] < inserted(r)
         samples, writes, _, intervals = _schedule(path, r, partial=partial)
         check(intervals, "missing timed intervals")
         end = intervals[batches - 1][1]
         check(end > 0, "invalid prefix duration")
         windows.append((samples, end))
-        report[r["arm"]] = {
+        report[label] = {
             "total_acknowledged": r["acknowledged"],
             "seconds_to_prefix": end,
             "writes_ms": summary(writes[:batches]),
@@ -232,10 +240,8 @@ def prefix(root, candidate):
     # The same number of writes can take different times. Also show identical
     # scheduled query positions through the earlier of the two boundaries.
     common = min(end for _, end in windows)
-    for r, (samples, _) in zip((control, other), windows):
-        report[r["arm"]]["common_schedule"] = serving_phases(samples, common)[
-            "ingestion"
-        ]
+    for label, (samples, _) in zip(labels, windows, strict=True):
+        report[label]["common_schedule"] = serving_phases(samples, common)["ingestion"]
     return report
 
 
