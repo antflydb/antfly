@@ -84,6 +84,30 @@ class CompareTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, k):
                     compare(inputs)
 
+    def test_capture_policy_requires_actual_publication(self):
+        self.assertEqual(
+            arm_args("capture"), ["-e", "ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE=1"]
+        )
+        inputs = {name: fixture(name) for name in ("shipping", "capture")}
+        with self.assertRaisesRegex(ValueError, "unmatched comparison arms"):
+            compare(inputs, policy="headroom")
+        for total in (0, 1):
+            inputs["capture"][1]["checkpoint_work"] = {
+                "work": {
+                    "completion blockers.during_source_capture": {
+                        "samples": 7,
+                        "total": total,
+                    },
+                    "completion blockers.source_capture_overlap_ns": {"total": 1000},
+                }
+            }
+            result = compare(inputs, policy="capture")
+            self.assertEqual(
+                "checkpoint_policy_not_exercised"
+                in result["arms"]["capture"]["review"],
+                total == 0,
+            )
+
     def test_checkpoint_policy_isolation(self):
         from vdb_scale import parse_args
 

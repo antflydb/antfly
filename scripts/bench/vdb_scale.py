@@ -396,6 +396,7 @@ def serving_phases(samples, ingestion_s):
 
 
 POLICY_FLAGS = {
+    "capture": "CHECKPOINT_DURING_CAPTURE",
     "headroom": "REPLAY_HEADROOM",
     "broad": "BROAD_POSTING_REWRITE",
 }
