@@ -658,6 +658,41 @@ class CompareTests(unittest.TestCase):
             set_trial("shipping", 10, 8192, 2)
             self.assertIn("metadata_hints_in_control", flags())
 
+    def test_writer_edge_retention_requires_actual_latest_reader_saving(self):
+        self.assertEqual(
+            arm_args("scan_edges"), ["-e", "ANTFLY_EXPERIMENT_SCAN_EDGES=1"]
+        )
+        trials = {arm: fixture(arm) for arm in ("shipping", "scan_edges")}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+
+            def trial(arm, hints, ns, reads):
+                log.write_text(
+                    "dense checkpoint worker kind=delta success=true reader_latest_rows=10 reader_prior_rows=0 "
+                    f"reader_blocks_ns={ns + 200} reader_latest_ns={ns} reader_hint_bytes=0\n"
+                    f"dense posting checkpoint published kind=delta edge_hint_bytes={hints}\n"
+                )
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(log),
+                    guest_reads_per_row=reads,
+                    reads_per_row_through_validation=reads,
+                )
+
+            def flags():
+                return compare(trials, policy="scan_edges")["arms"]["scan_edges"][
+                    "review"
+                ]
+
+            trial("shipping", 0, 100000, 4)
+            trial("scan_edges", 0, 10000, 3)
+            self.assertIn("checkpoint_policy_not_exercised", flags())
+            trial("scan_edges", 8192, 100000, 3)
+            self.assertIn("no_latest_directory_saving", flags())
+            trial("scan_edges", 8192, 10000, 4)
+            self.assertIn("no_validation_read_saving", flags())
+            trial("scan_edges", 8192, 10000, 3)
+            self.assertEqual([], flags())
+
     def test_apply_budget_needs_a_measured_yield(self):
         self.assertEqual(
             arm_args("apply"), ["-e", "ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET=1"]

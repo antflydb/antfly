@@ -629,6 +629,7 @@ POLICY_FLAGS = {
     "apply": ("DENSE_APPLY_BUDGET",),
     "slices": ("DENSE_REPLAY_SLICES",),
     "metadata_pages": ("DELTA_METADATA_PAGES",),
+    "scan_edges": ("SCAN_EDGES",),
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),

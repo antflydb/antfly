@@ -2297,7 +2297,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     report["review"].append("scan_contention_unverified")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
-            elif arm == "metadata_pages":
+            elif arm in ("metadata_pages", "scan_edges"):
                 prefix = "worker.delta.true."
                 rates = []
                 triggered = 0
@@ -2322,11 +2322,41 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     latest, prior, hinted = (v["total"] for v in values)
                     if latest + prior <= 0 or duration["total"] <= 0:
                         break
+                    if arm == "scan_edges":
+                        if hinted:
+                            report["review"].append("unexpected_read_advice")
+                        edges = stats.get("work", {}).get(
+                            "published.delta.edge_hint_bytes", {}
+                        )
+                        latest_time = stats.get("stages_ms", {}).get(
+                            prefix + "reader_latest", {}
+                        )
+                        if (
+                            not edges.get("samples")
+                            or not latest
+                            or latest_time.get("samples") != count
+                            or latest_time["total"] <= 0
+                        ):
+                            break
+                        hinted = edges["total"]
+                        report.setdefault("latest_ms_per_directory", []).append(
+                            latest_time["total"] / latest
+                        )
                     if trial is control and hinted:
                         report["review"].append("metadata_hints_in_control")
                     if trial is m:
                         triggered = hinted
                     rates.append(duration["total"] / (latest + prior))
+                if arm == "scan_edges":
+                    latest_rates = report.get("latest_ms_per_directory", [])
+                    if len(latest_rates) != 2 or latest_rates[1] >= latest_rates[0]:
+                        report["review"].append("no_latest_directory_saving")
+                    if (
+                        not 0
+                        < m.get("reads_per_row_through_validation", 0)
+                        < control.get("reads_per_row_through_validation", 0)
+                    ):
+                        report["review"].append("no_validation_read_saving")
                 if len(rates) != 2 or rates[1] >= rates[0]:
                     report["review"].append("no_reader_blocks_saving_per_directory")
                 if (
