@@ -716,6 +716,24 @@ Earlier allocations, cursors and unknown frames are retained. A redirect,
 incarnation mismatch or bitmap allocation failure disables pruning for
 the capture. The same surviving keys feed the WAL and the new reader.
 
+### Match the storage limit
+
+The scale driver sets four CPUs and 8 GiB. For the constrained comparison,
+also pass `--read-iops-device /dev/vdb` to **every measured arm** if
+`vdb` is the Docker guest disk backing `/data`. Substitute the actual
+whole-disk device for other VMs. Use its major and minor numbers for
+`vdb_compare.py --device`, even if the data mount is a partition.
+
+The driver sets a cgroup v2 limit of 300 read IOPS at container creation.
+It resolves the mounted partition to its parent in sysfs and checks
+`io.max` after startup, before shutdown and after the restart measurements.
+This keeps the verification outside the timed restart path. The comparison
+rejects missing phases, changed limits, mismatched accounting devices
+and mixtures of verified and unverified arms. A null `matched.read_cap`
+leaves the read limit unverified. Earlier scale trials without this option
+remain useful for diagnosis. Never present those as capped results.
+A limit bounds issued reads and does not guarantee device throughput.
+
 ### Iterate from one million indexed vectors
 
 Build one cleanly stopped four-bit seed. Keep its stopped container,

@@ -128,6 +128,46 @@ def run_cmd(*cmd):
     return subprocess.check_output(["docker", *cmd], text=True, timeout=180).strip()
 
 
+def read_cap_args(device):
+    if device is None:
+        return []
+    if not re.fullmatch(r"/dev/[A-Za-z0-9][A-Za-z0-9_.-]*", device):
+        raise ValueError("expected a guest block device such as /dev/vdb")
+    return ["--device-read-iops", f"{device}:300"]
+
+
+def read_cap(name, device):
+    # Docker charges I/O to the whole disk even when /data is on a
+    # partition. Inspect the actual mount rather than trusting a flag.
+    raw = run_cmd(
+        "exec",
+        name,
+        "sh",
+        "-ec",
+        """
+        mount=$(awk '$5 == "/data" {print $3}' /proc/self/mountinfo)
+        disk="/sys/dev/block/$mount"
+        if test -f "$disk/partition"; then disk="$disk/.."; fi
+        cat "$disk/dev"
+        sed -n 's/^DEVNAME=//p' "$disk/uevent"
+        cat /sys/fs/cgroup/io.max
+    """,
+    )
+    lines = raw.splitlines()
+    if (
+        len(lines) < 3
+        or not re.fullmatch(r"[0-9]+:[0-9]+", lines[0])
+        or "/dev/" + lines[1] != device
+    ):
+        raise ValueError("missing read limit or wrong data disk")
+    limits = [line.split()[1:] for line in lines[2:] if line.split()[:1] == lines[:1]]
+    if len(limits) != 1 or [
+        item for item in limits[0] if item.startswith("riops=")
+    ] != ["riops=300"]:
+        raise ValueError("missing 300 read IOPS limit on data disk")
+    return {"device": lines[0], "path": device, "riops": 300}
+
+
 class ReadinessDeadline(TimeoutError):
     """The readiness polling budget expired."""
 
@@ -678,6 +718,8 @@ def run(a):
             raise ValueError("invalid neighbors")
         q = [(v, ids) for (v, _), ids in zip(q, data["neighbors"], strict=True)]
     args = arm_args(a.arm)
+    disk = getattr(a, "read_iops_device", None)
+    cap_args = read_cap_args(disk)
     receipt = {
         "container": name,
         "binary_sha256": digest(binary),
@@ -1029,6 +1071,7 @@ def run(a):
         "--cpus=4",
         "--memory=8g",
         "--memory-swap=8g",
+        *cap_args,
         "--publish",
         f"127.0.0.1:{port}:8080",
         "-v",
@@ -1053,6 +1096,8 @@ def run(a):
             seed_ids = restore_seed(a.snapshot, seed, name, N)
         run_cmd("cp", str(binary), name + ":/antfly")
         start()
+        if disk:
+            receipt["read_cap"] = {"initial": read_cap(name, disk)}
         wait(lambda: call("") is not None, 60)
         for table in () if seed else TABLES:
             call(
@@ -1232,6 +1277,8 @@ def run(a):
             )
         receipt["after_validation"] = sample()
         receipt["validation_s"] = clock() - validation_start
+        if disk:
+            receipt["read_cap"]["pre_restart"] = read_cap(name, disk)
         stop()
         t = clock()
         start()
@@ -1286,6 +1333,8 @@ def run(a):
                 q, recovered, search, status, a.rows
             )
             restart["after_repeat_s"] = clock() - t
+        if disk:
+            receipt["read_cap"]["reopened"] = read_cap(name, disk)
         stop()
         receipt["verified"] = (
             not receipt["errors"]
@@ -1324,6 +1373,10 @@ def parse_args(argv=None):
     p.add_argument("--prefix-oracle", type=Path)
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--skip-effort-sweep", action="store_true")
+    p.add_argument(
+        "--read-iops-device",
+        help="Limit the Docker guest data disk (e.g. /dev/vdb) to 300 read IOPS",
+    )
     snapshots = p.add_mutually_exclusive_group()
     snapshots.add_argument("--seed-only", action="store_true")
     snapshots.add_argument("--snapshot", type=Path)

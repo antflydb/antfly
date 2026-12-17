@@ -22,6 +22,37 @@ from vdb_scale import checkpoint_summary, dense_ready, progress_summary, row
 
 
 class ScaleTests(unittest.TestCase):
+    def test_limit_requires_kernel_confirmation_on_backing_disk(self):
+        from unittest.mock import patch
+
+        from vdb_scale import read_cap, read_cap_args
+
+        self.assertEqual(read_cap_args(None), [])
+        self.assertEqual(
+            read_cap_args("/dev/vdb"), ["--device-read-iops", "/dev/vdb:300"]
+        )
+        with self.assertRaises(ValueError):
+            read_cap_args("/dev/vdb:500")
+        with patch("vdb_scale.run_cmd") as run:
+            run.return_value = (
+                "253:16\nvdb\n253:0 riops=max\n253:16 rbps=max riops=300 wiops=max"
+            )
+            self.assertEqual(read_cap("fixture", "/dev/vdb")["device"], "253:16")
+            for output in (
+                "",
+                "253:17 riops=300",
+                "253:16 riops=3000",
+                "253:16 riops=max",
+                "253:16 wiops=300",
+                "253:16 riops=300 riops=max",
+            ):
+                run.return_value = "253:16\nvdb\n" + output
+                with self.assertRaises(ValueError):
+                    read_cap("fixture", "/dev/vdb")
+            run.return_value = "253:16\nvdb\n253:16 riops=300"
+            with self.assertRaises(ValueError):
+                read_cap("fixture", "/dev/vda")
+
     def test_restart_distinguishes_transport_unavailable_and_pending(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
