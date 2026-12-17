@@ -7200,6 +7200,28 @@ replacement = run_http(
 ingestion = writes.report
 ```
 
+Run each opening test on a separate cold copy before any serving query.
+Use `reads.opening_wave(path, single=True)` for the single-query goal and
+`reads.opening_wave(path)` for the scheduled eight-query wave. For the
+recovery trial, pass `recovery_status` as a callback returning the
+replacement index status from the same running process. Status probes
+bracket the timed wave. The recovery check requires outstanding work
+before dispatch, a nondecreasing target and a higher applied sequence at
+the second observation. These observations establish progress across the
+sampling interval. They cannot prove overlap for each individual request.
+If a publication batch spans the entire wave, record the unproven progress
+separately from the latency result.
+
+The single-query goal is under one second. Eight arrivals at 0.5-second
+intervals have budgets of 12 seconds alone and 15 seconds during recovery.
+Measure completion from the first scheduled arrival to the last response,
+including dispatch delay. Missing, duplicate or skipped slots and failed
+checks cannot pass. The 408-arrival schedule retains its own latency gates.
+
+The frozen writer supplies all first-batch IDs to the preflight along with
+the last marker. Check those keys before issuing any inserts. A committed
+reply containing row errors contributes no confirmed batch to the receipt.
+
 Serving starts cold with no warm-up. Replacement retains the existing
 known-positive preflight and cycles through the frozen list from slot
 zero until observation ends. Each skipped arrival consumes its slot.
