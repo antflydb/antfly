@@ -11789,7 +11789,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             const retained = try alloc.create(RoutedRankedRead);
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
-            return native.wrapLocal(retained, &.{ .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .release = RoutedRankedRead.close });
+            return native.wrapLocal(retained, &.{ .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
         }
 
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
@@ -11964,6 +11964,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             errdefer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, values);
             try self.check();
             return values;
+        }
+        fn background(raw: *anyopaque, a: std.mem.Allocator, candidates: ?[]const u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            const result = try self.native.backgroundCounts(a, candidates);
+            errdefer a.free(result);
+            try self.check();
+            return result;
         }
         fn temporal(raw: *anyopaque, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));

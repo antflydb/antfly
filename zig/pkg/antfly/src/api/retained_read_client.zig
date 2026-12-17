@@ -28,7 +28,7 @@ fn unpublishedAdmissionBusy(operation: @FieldType(rpc.Request, "operation"), sta
         .admit, .admit_graph, .capture, .validate, .snapshot, .open => true,
         // These operations can run after query evaluation/row delivery. A
         // negative reply never authorizes replay of an advanced cursor.
-        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align, .ranked_placement => false,
+        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align, .ranked_placement, .ranked_background => false,
     };
 }
 
@@ -138,6 +138,7 @@ pub const Client = struct {
         proof: sc.Proof,
         pinned: bool = false,
         placement_supported: bool = false,
+        background_supported: bool = false,
         reserved: bool = false,
         cancelled: ?@import("antfly_cancellation").CancellationToken = null,
 
@@ -168,6 +169,7 @@ pub const Client = struct {
             defer parsed.deinit();
             client.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
             value.placement_supported = (parsed.value.sequence & rpc.ranked_placement_capability) != 0;
+            value.background_supported = (parsed.value.sequence & rpc.ranked_background_capability) != 0;
             return value;
         }
 
@@ -250,6 +252,15 @@ pub const Client = struct {
             if (!self.pinned) return error.RetainedReadSequenceMismatch;
             const c = self.client;
             var response = try self.invoke(a, .{ .operation = .ranked_temporal, .schema_version = c.schema_version, .token = c.token, .temporal_shards = shards });
+            defer response.deinit(a);
+            if (self.cancelled) |token| try token.check();
+            return a.dupe(u8, response.body);
+        }
+        pub fn backgroundCounts(self: *@This(), a: std.mem.Allocator, candidates: ?[]const u8) ![]u8 {
+            if (!self.pinned) return error.RetainedReadSequenceMismatch;
+            if (!self.background_supported) return error.UnsupportedQueryRequest;
+            const c = self.client;
+            var response = try self.invoke(a, .{ .operation = .ranked_background, .schema_version = c.schema_version, .token = c.token, .ranked_body = candidates });
             defer response.deinit(a);
             if (self.cancelled) |token| try token.check();
             return a.dupe(u8, response.body);
@@ -826,6 +837,9 @@ fn consumerTests() type {
             // An old owner never advertises placement. Even with a spent
             // admission deadline an unsupported probe makes no RPC.
             try std.testing.expect(try ranked.retainedPlacement() == null);
+            try std.testing.expectError(error.UnsupportedQueryRequest, ranked.backgroundCounts(a, null));
+            try std.testing.expectError(error.UnsupportedQueryRequest, ranked.backgroundCounts(a, "[]"));
+            try std.testing.expectEqual(execution, fresh.rpcDeadline(.{ .operation = .ranked_background, .schema_version = 5 }));
             ranked.placement_supported = true;
             try std.testing.expectError(error.DeadlineExceeded, ranked.retainedPlacement());
             for ([_]@FieldType(rpc.Request, "operation"){ .ranked_prepare, .ranked_pin, .ranked_align }) |operation| {

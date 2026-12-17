@@ -9714,6 +9714,7 @@ pub fn storageAggregateJson(
             },
             .text_analysis = if (wire.text_analysis) |*value| value else null,
             .distributed_text_stats = wire.distributed_text_stats,
+            .statement_background = wire.statement_background,
             .distributed_background_text_stats = wire.distributed_background_text_stats,
         },
     ) catch |err| return storageOwnerQueryFailure(err, .execute_aggregation, out_failure);

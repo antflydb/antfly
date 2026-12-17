@@ -62,6 +62,62 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ### December 17, owner execution and recovery
 
+- [x] Both standalone servers passed the one- and three-shard cases of
+  `pytest e2e/antfly/test_aggregations.py -k distributed_minimum_revisions`
+  with nested significant terms. Both branches used the same revision
+  for the foreground and two differently filtered backgrounds. These
+  binaries predate the allocation and decoder hardening below.
+- [x] Both branches passed all three `antfly-statement-frontier-test`
+  cases with `-Dstrip=true -j1`. The first committed frontier command
+  records decoder support in the existing metadata incarnation even
+  when the candidate loses admission. The v5 extension reserves both
+  schema fields and requires a final capability byte. Release readers
+  reject nonzero schema fields. Snapshot validation rejects a head
+  stripped of its floor. Restoring a snapshot after retirement retains
+  the floor without retaining the head.
+- [ ] Confirm the deployment floor on a fresh learner, an incompatible
+  same-ID restart and a mixed-version snapshot receiver. A durable
+  encoding check cannot preflight a process with an empty disk.
+- [x] Colony `3b8e4b973` passed 58 top-level import worker, scheduler
+  and admission tests on disposable PostgreSQL. An exclusive lifecycle
+  lock delayed the queued run without spending an attempt. With one
+  spare connection the worker then observed revocation and recorded
+  failure. Nectar `12b2eb8` passed 29 Slack and shared-source cases and
+  type checking. A disabled unrelated grant no longer hides legacy
+  installation recovery.
+- [ ] Repeat provider verification after rollout. The read-only check
+  found an unretained Engineering result, two unavailable personal
+  publications, an expired Calendar lease and no delegated Slack user.
+  Local pool contention and authorization regressions do not establish
+  why the production schedules stopped advancing.
+
+
+- [x] On both branches, 51 storage tests exercise scoped native counts
+  and analyzer serialization. Routed text reduction obtains each analyzer
+  from the retained owner. It submits sorted foreground terms to that
+  same pin and checks the number of returned counts, the visible
+  population and overflow before reducing. Only frequencies cross the
+  boundary. Missing protocol capability fails closed.
+- [x] The ranked cohort suite exercised counts on local and remote owners
+  after publishing newer versions. An excluded match contributed to
+  neither the numerator nor the denominator. Two nested reductions with
+  the same label and field returned distinct background populations
+  (4 and 2). Each reduction uses its original preorder position even
+  after the plan splits into primary and pipeline operations.
+- [x] The independent decoder check in
+  `antfly-metadata-relational-topology-test` passed with 37 main and
+  35 release cases. Metadata probes require an unambiguous version 1
+  response header. Numeric topology activation and cached readiness
+  cannot establish support for this command. Real mixed-version
+  replacement and durable downgrade protection still need qualification.
+- [x] Colony `a513a77b3` passed 60 selected publication, permission and
+  generation tests with disposable PostgreSQL. `3ef849046` passed
+  scheduler rollback and retry for manual and scheduled imports with
+  one available SQL connection. The scheduler selection passed 46
+  top-level cases. All four SSO subcases ran with a migrated identity fixture.
+  These changes do not repair historical orphan runs or prove the cause
+  of production delays.
+
 - [x] Both branches passed 24 cases in `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
   A route owner can request a candidate from all original pins after
   fence release. The candidate uses primary identity and revision even
@@ -121,10 +177,9 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   mapping, internal flush and final flush. Historical Gmail labels
   cannot distinguish those causes. Nectar `e1628f6` passed three Slack
   consent tests and type checking. Live delegated consent remains open.
-- [ ] Admission audit found nested significant terms and algebraic joins
-  can leave the routed cohort before reduction. Require all background
-  statistics, analyzer choices and join operands to use the original
-  readers on hosted and provisioned routes, including cancellation.
+- [ ] Exercise background statistics in the complete hosted and
+  provisioned stacks, including cancellation, replacement and analyzer
+  mismatch. Algebraic joins still need all operands pinned before admission.
   Temporal acceleration fallback already scans the retained readers.
 - [x] Seven native Sources cases passed per server, covering prefix
   resolution, migration, streaming, PDF admission, transcript evidence,
