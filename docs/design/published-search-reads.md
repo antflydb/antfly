@@ -62,6 +62,47 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
 
 ### December 17, owner execution and recovery
 
+- [x] `ea98a2f908` / `bc79a0214a` check activity before projection,
+  before and after loading deferred columns, and while streaming. In
+  the 65-row regression cancellation after 64 releases left exactly one
+  loader call and zero header starts. An expired deadline took priority
+  over a malformed projection.
+- [x] `859141a7f9` / `cfbb8fd015` prepare the route, table definition,
+  transition generation and current predecessor in one metadata read.
+  Capture and apply share ordered coverage checks. Missing or reversed
+  ranges and a foreign incarnation fail admission. A stale placement
+  invalidates the predecessor without discarding surviving histories.
+  Two nested routing sessions now reach the original metadata owner for
+  preparation and recovery. Both preserve an absent capability.
+- [x] `1c04ac54cb` / `e7aa5c1c83` passed 28 cases per branch in
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`. A frozen
+  cut requires equality with the correlated quorum. After capture,
+  subsequent commits can advance the quorum and completion cursor.
+  Rewound history and changed terms fail validation.
+- [x] Cloud SDK and CLI source, profile and connection tests passed at
+  `0772493`. Colony passed 22 provider and permission cases against a
+  disposable database, including native grepaf over Docs and Slides
+  fixtures. The separate live Slack test skipped without a delegated
+  account. Nectar `12b2eb8` passed 40 hosted and private-data cases.
+- [x] `ef62fb70a5` / `000a5bc2c4` passed all three metadata frontier
+  tests per branch. An expired routing budget rejects both preparation
+  and recovery. Both paths check the same budget during route traversal.
+- [x] Earlier standalone builds passed all 15 cases per branch with
+  `pytest -q -s e2e/antfly/test_hourly_statement.py` in `zig`. The
+  120,000-row test used 16 shards, four readers and 20 write batches.
+  Main completed 12 reads with read p99 2148 ms and batch p99 219 ms.
+  Release completed 10 reads with read p99 3327 ms and batch p99 253 ms.
+  The histogram and batch-version checks passed without a 503. Compilation
+  ran concurrently. These small samples qualify correctness for that
+  workload only. Repeat on the final candidate with isolated load before
+  drawing latency conclusions.
+- [ ] Verify a real owner issues the candidate through replicated apply
+  after admission. Exercise cold recovery, a lost proposal, a competing
+  placement change and a same-voter election without relying on the
+  coordinator cache. The prepare and recovery hooks alone cannot
+  establish that background publication is operating.
+
+
 - [x] Both standalone servers passed the one- and three-shard cases of
   `pytest e2e/antfly/test_aggregations.py -k distributed_minimum_revisions`
   with nested significant terms. Both branches used the same revision
@@ -123,11 +164,6 @@ and investigate any recurrence of `RaftApplyWriterUnavailable`.
   fence release. The candidate uses primary identity and revision even
   when returning an older publication or aligning with a newer target.
   A mismatched range discards the candidate.
-- [ ] Connect the trusted metadata owner to issuance after a linearizable
-  route stamp. Revalidate membership and decoder support before CAS.
-  Require current-term committed ancestry for election handoff and
-  demonstrate cold recovery through a real proposal. A captured candidate
-  alone grants no read authority.
 
 - [x] Both branches passed the pinned checkpoint assertions in
   `antfly-api-native-query-repository-test` (94 main, 90 release)
