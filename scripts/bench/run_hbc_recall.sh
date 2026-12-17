@@ -20,10 +20,14 @@ cd "$(git rev-parse --show-toplevel)"
 out=${1:?expected fresh results directory}
 rows=${2:-4096}
 rev=$(git rev-parse --verify "${3:-HEAD}^{commit}")
+refine=${ANTFLY_EXPERIMENT_SPLIT_REFINE_PERCENT:-0}
+[[ "$refine" =~ ^(0|[1-9][0-9]?|100)$ ]] || exit 2
 mkdir "$out"
+printf 'control_refine_percent=0\ncandidate_refine_percent=%s\n' "$refine" >"$out/settings"
 for arm in 0 1; do
   log="$out/$arm.log"
   ANTFLY_HBC_SPLIT_REUSE=1 ANTFLY_EXPERIMENT_IMMEDIATE_SPLIT_REUSE=$arm \
+    ANTFLY_EXPERIMENT_SPLIT_REFINE_PERCENT=$((arm * refine)) \
     ANTFLY_BENCH_HBC_LIFECYCLE=1 scripts/bench/run_hbc_quick.sh \
     "$rev" "$rows" mixed bypass mapped >"$log" 2>&1 || {
       tail -20 "$log" >&2
@@ -31,5 +35,5 @@ for arm in 0 1; do
     }
   echo "life_complete immediate=$arm" >>"$log"
 done
-(cd "$out" && shasum -a 256 0.log 1.log >SHA256SUMS)
+(cd "$out" && shasum -a 256 settings 0.log 1.log >SHA256SUMS)
 python3 scripts/bench/check_hbc_split.py --lifecycle "$rows" "$out/0.log" "$out/1.log"

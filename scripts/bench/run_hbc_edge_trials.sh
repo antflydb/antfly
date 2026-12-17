@@ -21,6 +21,14 @@ out=${2:?expected fresh results directory}
 dev=${3:?expected Docker block device}
 id=${4:?expected cgroup major:minor}
 mem=${5:-8g}
+profile=${6:-mixed}
+case "$profile" in
+  mixed) args=(mixed bypass cold 2048); samples=2048; options=(-e ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=1) ;;
+  steady) args=(ingest bypass mapped 16384); samples=16384; options=(-e ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=0) ;;
+  *) exit 2 ;;
+esac
+process=${ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR:-0}
+[[ "$process" == 0 || "$process" == 1 ]] || exit 2
 [[ -f "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 mkdir "$out"
 shasum -a 256 "$bin" >"$out/binary.sha256"
@@ -31,7 +39,8 @@ for edges in 0 1 1 0 1 0 0 1; do
   docker run --rm --network none --cpus 4 --memory "$mem" --memory-swap "$mem" \
     --device-read-iops "$dev:300" -v "$bin:/bench:ro" \
     -e ANTFLY_BENCH_DENSE_IO_DEVICE="$id" -e ANTFLY_EXPERIMENT_SCAN_EDGES="$edges" \
-    -e ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS=1 alpine:3.22 sh -ec '
+    -e ANTFLY_BENCH_WAVE_RSS=1 -e ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR="$process" \
+    "${options[@]}" alpine:3.22 sh -ec '
       cd /sys/fs/cgroup
       grep "^$ANTFLY_BENCH_DENSE_IO_DEVICE .*riops=300 " io.max
       read quota period < cpu.max
@@ -40,22 +49,22 @@ for edges in 0 1 1 0 1 0 0 1; do
       echo memory_limit=$(cat memory.max) edges=$ANTFLY_EXPERIMENT_SCAN_EDGES
       cd /tmp
       status=0
-      /bench /tmp/index 24576 mixed bypass cold 2048 || status=$?
+      /bench /tmp/index 24576 "$@" || status=$?
       echo benchmark_exit=$status
       cd /sys/fs/cgroup
       echo peak_bytes=$(cat memory.peak)
       cat memory.events
       grep -E "^(anon|file|pgmajfault|pgscan|pgsteal|workingset_refault_file) " memory.stat
       exit "$status"
-    ' >"$f" 2>&1 || {
+    ' bench "${args[@]}" >"$f" 2>&1 || {
       status=$?
       echo "container_exit=$status" >>"$f"
       (cd "$out" && shasum -a 256 *.log binary.sha256 >FAILED.SHA256SUMS)
       tail -18 "$f"
       exit "$status"
     }
-  grep -q 'phase=published queries=2048 ' "$f"
-  grep -q 'phase=consolidating queries=' "$f"
+  grep -q "phase=published queries=$samples " "$f"
+  if [[ "$profile" = mixed ]]; then grep -q 'phase=consolidating queries=' "$f"; fi
   grep -q '^oom_kill 0$' "$f"
   sed -n 's/^quick_reopen_and_search_us=[0-9]* ordered_hash=\([0-9a-f]*\)$/\1/p' "$f" >"$f.hash"
   grep -qx e7906771abc533b0 "$f.hash"

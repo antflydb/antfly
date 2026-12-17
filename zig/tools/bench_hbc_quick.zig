@@ -18,7 +18,7 @@ const isolate = @import("antfly_hbc_isolate_root");
 const hbc = isolate.hbc;
 const now = isolate.platform_time.monotonicNs;
 const Index = hbc.HBCIndex;
-const dims = 128;
+const dims = hbc.quick_dims;
 const prefix = 4096;
 const k = 10;
 const queries = 8;
@@ -97,6 +97,14 @@ const Source = struct {
     }
 };
 
+// Initialized before launching any reader. The fixture contains the
+// training prefix followed by exactly oracle_count held-out query rows.
+var external_queries: ?[]const [dims]f32 = null;
+fn queryVector(i: usize) [dims]f32 {
+    if (external_queries) |q| return q[i];
+    return vector(1000000 + i);
+}
+
 fn vector(id: u64) [dims]f32 {
     var result: [dims]f32 = undefined;
     var prng = std.Random.DefaultPrng.init(id + 100);
@@ -104,7 +112,7 @@ fn vector(id: u64) [dims]f32 {
     return result;
 }
 fn search(idx: *Index, i: usize) ![k]u64 {
-    var result = try idx.searchWithRequest(.{ .query = &vector(1000000 + i), .k = k, .search_effort = 0.5, .exact_result_scores = true });
+    var result = try idx.searchWithRequest(.{ .query = &queryVector(i), .k = k, .search_effort = 0.5, .exact_result_scores = true });
     defer result.deinit();
     if (result.getHits().len != k) return error.ShortResult;
     var order: [k]u64 = undefined;
@@ -134,7 +142,7 @@ fn reportRecall(phase: []const u8, data: []const [dims]f32, ids: []const [k]u64,
     defer alloc.free(scores);
     var total: usize = 0;
     for (ids, 0..) |row_ids, i| {
-        const q = vector(1000000 + i);
+        const q = queryVector(i);
         var top: [k]f64 = @splat(-std.math.inf(f64));
         for (data, scores) |*row, *score| {
             // Query norm is constant within one ranking.
@@ -418,8 +426,52 @@ fn checkpoint(idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
     std.debug.print("quick_boundaries full={} prequeue_ns={} queued_to_done_ns={} postcompletion_ns={} start_call_ns={}\n", .{ full, job.queued_ns -| t, job.completed_ns -| job.queued_ns, prepared -| job.completed_ns, dispatched -| t });
     std.debug.print("quick_checkpoint full={} build_us={} publish_us={}\n", .{ full, (prepared - t) / 1000, (installed - prepared) / 1000 });
 }
+// Track requested live bytes independently of allocator page retention.
+// Diagnostic only. Counters can perturb timing and are never used for gates.
+const LiveBytes = struct {
+    child: std.mem.Allocator,
+    live: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(n, a, ra) orelse return null;
+        _ = self.live.fetchAdd(n, .monotonic);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, buf: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(buf, a, n, ra)) return false;
+        _ = self.live.fetchAdd(n -% buf.len, .monotonic);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, buf: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(buf, a, n, ra) orelse return null;
+        _ = self.live.fetchAdd(n -% buf.len, .monotonic);
+        return p;
+    }
+    fn free(ctx: *anyopaque, buf: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(buf, a, ra);
+        _ = self.live.fetchSub(buf.len, .monotonic);
+    }
+    fn sample(self: *@This(), phase: []const u8) void {
+        std.debug.print("quick_live phase={s} bytes={}\n", .{ phase, self.live.load(.monotonic) });
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
-    const alloc = std.heap.smp_allocator;
+    // Retain the historical SMP control. The server chooses the process
+    // allocator, which can release freed pages differently under pressure.
+    const use_process = if (std.c.getenv("ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const track = if (std.c.getenv("ANTFLY_BENCH_WAVE_RSS")) |v| std.mem.eql(u8, std.mem.span(v), "2") else false;
+    var meter = LiveBytes{ .child = if (use_process) hbc.quickProcessAllocator() else std.heap.smp_allocator };
+    const alloc = if (track) meter.allocator() else meter.child;
+    defer if (track) meter.sample("closed");
+    std.debug.print("quick_allocator process={}\n", .{use_process});
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 6 and args.len != 7) return error.ExpectedSourceMode;
     const samples = if (args.len == 7) try std.fmt.parseInt(usize, args[6], 10) else 64;
@@ -437,10 +489,32 @@ pub fn main(init: std.process.Init) !void {
     if (!mixed and !only_search and !std.mem.eql(u8, args[3], "ingest")) return error.InvalidMode;
     const items = try alloc.alloc(hbc.BatchInsertItem, prefix + suffix);
     defer alloc.free(items);
-    const data = try alloc.alloc([dims]f32, items.len);
-    defer alloc.free(data);
+    const file = std.c.getenv("ANTFLY_BENCH_HBC_F32");
+    if (dims == 1536 and file == null) return error.MissingInput;
+    const storage = try alloc.alloc([dims]f32, items.len + if (file != null) @as(usize, oracle_count) else 0);
+    defer alloc.free(storage);
+    defer external_queries = null;
+    const data = storage[0..items.len];
+    if (file) |path_z| {
+        if (@import("builtin").cpu.arch.endian() != .little) return error.UnsupportedEndian;
+        const bytes = std.mem.sliceAsBytes(storage);
+        const input = try std.Io.Dir.cwd().openFile(init.io, std.mem.span(path_z), .{});
+        defer input.close(init.io);
+        if (try input.length(init.io) != bytes.len) return error.WrongFixtureSize;
+        if (try input.readPositionalAll(init.io, bytes, 0) != bytes.len) return error.ShortInput;
+        for (storage) |*row| {
+            var nonzero = false;
+            for (row.*) |v| {
+                if (!std.math.isFinite(v)) return error.InvalidInput;
+                nonzero = nonzero or v != 0;
+            }
+            if (!nonzero) return error.InvalidInput;
+        }
+        external_queries = storage[items.len..];
+        std.debug.print("quick_input rows={} dims={} queries={} hash={x}\n", .{ items.len, dims, oracle_count, std.hash.Wyhash.hash(0, bytes) });
+    }
     for (items, data, 1..) |*item, *v, id| {
-        v.* = vector(id);
+        if (file == null) v.* = vector(id);
         item.* = .{ .vector_id = id, .vector = v };
         item.metadata = std.mem.asBytes(&item.vector_id);
     }
@@ -473,7 +547,9 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const base = try ranking(&idx);
             try src.probe(&idx, base, "before");
+            if (track) meter.sample("ready");
             try steady(&idx, base, "before", times[0..samples]);
+            if (track) meter.sample("searched");
             try memory(init.io, "before");
             if (only_search) return;
             const trace_enabled = if (@import("builtin").os.tag == .linux)

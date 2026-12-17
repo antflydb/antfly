@@ -19,6 +19,7 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from summarize_hbc_edges import within_budget
 from check_hbc_split import compare_lifecycle, lifecycle
 
 
@@ -54,6 +55,11 @@ def log(text):
 
 
 class LifecycleRecall(unittest.TestCase):
+    def test_steady_regression_budget(self):
+        self.assertTrue(within_budget(100, 104.5))
+        self.assertFalse(within_budget(100, 105))
+        self.assertFalse(within_budget(0, 0))
+
     def test_invalid_receipts(self):
         good = receipt()
         for bad in (
@@ -70,6 +76,39 @@ class LifecycleRecall(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 lifecycle(log(bad), 4096, 0)
+
+    def test_real_inputs_must_match(self):
+        def real(arm, digest):
+            return log(
+                receipt(arm).replace(
+                    "driver=1",
+                    f"driver=1 dims=1536\nquick_input rows=8192 dims=1536 queries=256 hash={digest}",
+                )
+            )
+
+        with self.assertRaises(ValueError):
+            lifecycle(log(receipt().replace("driver=1", "driver=1 dims=1536")), 4096, 0)
+        with self.assertRaises(ValueError):
+            compare_lifecycle(
+                SimpleNamespace(
+                    control=real(0, "ab"),
+                    candidate=real(1, "cd"),
+                    rows=4096,
+                    rollback=None,
+                    budget_pp=0.5,
+                )
+            )
+
+    def test_invalid_instrumentation(self):
+        for header in (
+            " dims=1536\nquick_input rows=8192 dims=128 queries=256 hash=aa",
+            "\nquick_allocator process=unknown",
+            "\nquick_allocator process=true\nquick_allocator process=true",
+        ):
+            with self.assertRaises(ValueError):
+                lifecycle(
+                    log(receipt().replace("driver=1", "driver=1" + header)), 4096, 0
+                )
 
     def test_pair_only_overlapping_queries(self):
         args = SimpleNamespace(

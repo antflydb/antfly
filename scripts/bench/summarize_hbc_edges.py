@@ -39,13 +39,25 @@ def parse(path, flag):
 
     match(r"^quick_reopen_and_search_us=\d+ ordered_hash=e7906771abc533b0$")
     match(r"^oom_kill 0$")
-    cpu = match(r"^quota=(\d+) period=(\d+)$")
+    raw = bool(lines and re.match(r"^\d+:\d+ .*riops=300 ", lines[0]))
+    if raw:
+        # Direct container receipts concatenate io.max, cpu.max, memory.max,
+        # the driver output, memory.peak and memory.events, in that order.
+        cpu = re.fullmatch(r"(\d+) (\d+)", lines[1])
+        if not cpu or not lines[2].isdigit():
+            raise ValueError(f"{path}: invalid cgroup headers")
+        limit = int(lines[2])
+        peak = int(lines[lines.index(match(r"^low \d+$")[0]) - 1])
+    else:
+        cpu = match(r"^quota=(\d+) period=(\d+)$")
+        limit = int(match(rf"^memory_limit=(\d+) edges={flag}$")[1])
+        peak = int(match(r"^peak_bytes=(\d+)$")[1])
     if int(cpu[1]) != 4 * int(cpu[2]):
         raise ValueError(f"{path}: expected four CPUs")
     match(r"^\d+:\d+ .*riops=300 ")
-    limit = int(match(rf"^memory_limit=(\d+) edges={flag}$")[1])
+    samples = int(match(r"^quick phase=published queries=(2048|16384) ")[1])
     for phase in ("before", "fragmented", "published"):
-        match(rf"^quick phase={phase} queries=2048 ")
+        match(rf"^quick phase={phase} queries={samples} ")
     match(r"^quick phase=write_batch queries=192 ")
     segments = [s for s in lines if s.startswith("quick_build ")]
     if len(segments) != 2:
@@ -79,13 +91,36 @@ def parse(path, flag):
         )
         / 1e6,
         "reopen ms": int(match(r"^quick_reopen_and_search_us=(\d+) ")[1]) / 1000,
-        "peak MiB": int(match(r"^peak_bytes=(\d+)$")[1]) / 2**20,
+        "peak MiB": peak / 2**20,
         "limit events": int(match(r"^max (\d+)$")[1]),
-        "pages reclaimed": int(match(r"^pgsteal (\d+)$")[1]),
     }
-    for phase in ("ingest", "fragmented", "consolidating", "published"):
+    if not raw:
+        metrics["pages reclaimed"] = int(match(r"^pgsteal (\d+)$")[1])
+    if samples == 2048:
+        phases = ("ingest", "fragmented", "consolidating", "published")
+    else:
+        phases = ("fragmented", "published")
+        if any(
+            re.match(r"^quick phase=(ingest|consolidating) ", line) for line in lines
+        ):
+            raise ValueError(f"{path}: unexpected concurrent reader")
+    for phase in phases:
         metrics[phase + " p95 us"] = field(rf"^quick phase={phase} .*", "p95_us")
+    if any(line.startswith("quick_cpu ") for line in lines):
+        for phase in ("before", "fragmented", "published"):
+            metrics[phase + " CPU us/query"] = field(
+                rf"^quick_cpu phase={phase} queries={samples} .*", "cpu_ns"
+            ) / (samples * 1000)
+    if any(line.startswith("quick_memory ") for line in lines):
+        for phase in ("before", "fragmented", "published", "reopened"):
+            metrics[phase + " anon MiB"] = (
+                field(rf"^quick_memory phase={phase} .*", "anon_kib") / 1024
+            )
     return limit, size, metrics
+
+
+def within_budget(off, on):
+    return off > 0 and on * 100 < off * 105
 
 
 def summarize(folder):
@@ -93,17 +128,30 @@ def summarize(folder):
     for line in (folder / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split(None, 1)
         checksums[name] = digest
+    policies = set()
     for i, flag in enumerate(ORDER, 1):
         path = folder / f"{i}-{flag}.log"
         if hashlib.sha256(path.read_bytes()).hexdigest() != checksums.get(path.name):
             raise ValueError(f"{path}: missing or invalid checksum")
+        policy = re.findall(
+            r"^quick_allocator process=(true|false)$", path.read_text(), re.M
+        )
+        if len(policy) > 1:
+            raise ValueError(f"{path}: ambiguous allocator")
+        policies.add(policy[0] if policy else "legacy")
+    if len(policies) != 1:
+        raise ValueError("mixed allocator policies")
     series = [
         parse(folder / f"{i}-{flag}.log", flag) for i, flag in enumerate(ORDER, 1)
     ]
     if len({(limit, size) for limit, size, _ in series}) != 1:
         raise ValueError("Mixed limits or unequal segment sizes")
+    if any(row.keys() != series[0][2].keys() for _, _, row in series):
+        raise ValueError("mixed instrumentation")
+    print("process allocator", policies.pop())
     print(folder, "limit bytes", series[0][0], "segment bytes", series[0][1])
     print("metric                     off         on     change")
+    passed = True
     for key in series[0][2]:
         off, on = (
             median(row[key] for (_, _, row), arm in zip(series, ORDER) if arm == flag)
@@ -111,10 +159,15 @@ def summarize(folder):
         )
         delta = f"{(on / off - 1):+.1%}" if off else "n/a"
         print(f"{key:24} {off:9.2f} {on:9.2f} {delta:>9}")
+        if key == "published p95 us":
+            passed = within_budget(off, on)
+    print("published search p95 regression <5%", "PASS" if passed else "FAIL")
+    return passed
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: summarize_hbc_edges.py SERIES_DIR ...")
-    for arg in sys.argv[1:]:
-        summarize(Path(arg))
+    results = [summarize(Path(arg)) for arg in sys.argv[1:]]
+    if not all(results):
+        sys.exit("Published search p95 outside regression budget")
