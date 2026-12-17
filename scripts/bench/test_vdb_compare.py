@@ -740,6 +740,11 @@ class CompareTests(unittest.TestCase):
 
         r, m = trials["row_lifecycle"]
         self.assertIn("no_fragmented_generation_sample", result()["review"])
+        for name, (_, stats) in trials.items():
+            self.assertIn(f"missing_worker_search_{name}", result()["review"])
+            stats["worker_windows"] = {
+                "building": {"request_interval": {"completed": 1}}
+            }
         m["progress"]["peak_layout"] = dict(
             clean, debt_leaves=5, debt_chunks=13, debt_runs=18
         )
@@ -1745,6 +1750,23 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(result["outside"]["arrivals"], 2)
             self.assertEqual(result["unbracketed"]["arrivals"], 6)
             self.assertEqual(sum(r["arrivals"] for r in result.values()), 11)
+            intervals = worker_windows(
+                root,
+                "x",
+                [
+                    # Dispatch delayed into the worker. Finishes after two observations.
+                    {"i": 1, "dispatch_ms": 700, "ms": 2400},
+                    # Due during the worker but finishes after it.
+                    {"i": 3, "dispatch_ms": 0, "ms": 2700},
+                    {"i": 7, "dispatch_ms": 0, "ms": 50},
+                    {"i": 9, "dispatch_ms": 0, "ms": 1500},
+                ],
+            )
+            for state in ("building", "outside", "transition", "unbracketed"):
+                self.assertEqual(intervals[state]["request_interval"]["completed"], 1)
+            self.assertEqual(
+                intervals["building"]["request_interval"]["request_ms"]["p95"], 1700
+            )
             for i, rec in enumerate(records):
                 rec["observation_s"]["dense"] = [i - 0.1, i]
                 rec["dense"] = {
