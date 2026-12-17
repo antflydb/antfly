@@ -6689,6 +6689,8 @@ test "selected owner readiness compiled frontier survives store replacement with
     var ranges: [2]frontier.Base.Range = undefined;
     const next = try reopened.statementBase(group, incarnation, 9, &ids, &ranges, .{}) orelse return error.MissingStatementBase;
     try std.testing.expectEqualDeep(frontier.digest(bytes), next.predecessor.?);
+    try std.testing.expectEqual(@as(u64, 105), next.ranges[0].previous.?.revision);
+    try std.testing.expectEqual(@as(u64, 207), next.ranges[1].previous.?.revision);
 }
 
 test "selected owner readiness compiled projections retain independent query control versions" {

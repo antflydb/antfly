@@ -238,6 +238,24 @@ pub const Issuance = struct {
         const incarnation = opts.metadata_incarnation orelse return null;
         const budget = opts.replay_budget orelse return null;
         if (self.ranges.len != readers.len or readers.len > 4096) return null;
+        // Suppress duplicate and stale publications before allocating the
+        // proposal or requesting any owner placement attestations. Apply
+        // still validates the complete predecessor and every placement.
+        if (self.predecessor != null) {
+            var advanced = false;
+            for (self.ranges, readers) |route, *entry| {
+                try opts.check();
+                try budget.checkpoint();
+                const previous = route.previous orelse return null;
+                const domain = entry.proof.sequence_domain orelse return null;
+                const original = entry.fenced orelse return null;
+                if (route.group != entry.proof.group_id or !std.mem.eql(u8, &previous.domain, &domain)) return null;
+                if (original.revision < previous.revision) return null;
+                if (original.revision == previous.revision and original.identity != previous.identity) return null;
+                advanced = advanced or original.revision > previous.revision;
+            }
+            if (!advanced) return null;
+        }
         const vector = try alloc.alloc(durable.Participant, readers.len);
         defer alloc.free(vector);
         for (readers, self.ranges, vector) |*entry, route, *item| {
@@ -1125,6 +1143,29 @@ test "retained read client search cohort transfers an issued asymmetric frontier
     defer a.free(bytes);
     try std.testing.expectEqual(0, state.pinned);
 
+    // A quiet cut must not append another metadata command. A newer
+    // owner cannot compensate for another owner's rewind or reset.
+    for (&route, cut) |*range, revision|
+        range.previous = .{ .domain = @splat(@intCast(range.group)), .revision = revision, .identity = revision + 1000 };
+    for (0..5) |trial| {
+        state = .{ .width = 3, .alignment = .recover };
+        var issuer = opts;
+        issuer.issuance = .{ .generation = 3, .definition = @splat(1), .predecessor = durable.digest(bytes), .ranges = &route };
+        const saved = route[2];
+        defer route[2] = saved;
+        owners[0].initial = cut[0] + @as(u64, @intFromBool(trial != 0));
+        switch (trial) {
+            1 => route[2].previous.?.revision += 1,
+            2 => route[2].previous.?.domain = @splat(99),
+            3 => route[2].previous.?.identity += 1,
+            else => {},
+        }
+        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, issuer);
+        defer cohort.deinit();
+        try std.testing.expectEqual(trial == 4, cohort.candidate != null);
+    }
+    try std.testing.expectEqual(0, state.pinned);
+
     // Only the storage record survives. A second capture would lose
     // leadership, so an accepted read must use exactly the certified cut.
     var lookup = Lookup{ .state = &state, .bytes = bytes };
@@ -1185,6 +1226,8 @@ test "retained read client search cohort cold recovery checks the exact vector a
         .{ .group = 10, .shard = 10, .range = 10, .bounds = @splat(10) },
         .{ .group = 4, .shard = 4, .range = 4, .bounds = @splat(4) },
     };
+    for (&route, vector) |*range, row|
+        range.previous = .{ .domain = row.domain, .revision = row.revision, .identity = row.identity };
     opts.issuance = .{ .generation = 3, .definition = @splat(1), .predecessor = @splat(17), .ranges = &route };
     for (0..8) |trial| {
         route[1].bounds = @splat(if (trial == 6) 99 else 4);
